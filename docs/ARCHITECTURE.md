@@ -58,7 +58,7 @@ SpatialBlend v2 follows **"The Splittening"** 3-tier architecture so Godot maint
 - **Optimistic 90–120Hz Feel:** Object grabs and gizmo transforms apply immediately on Godot's local scene graph every frame while streaming throttled `25Hz` (`0.04s`) updates to Blender and reconciling authoritatively on release.
 - **Godot 4.7 Native Visuals:**
   - `AreaLight3D` for Blender Area Lights (`area_size`, `area_range`, `light_color`, `light_energy`).
-  - `GradientTexture2D.FILL_CONIC` for the VRChat-style Radial Puppet / `F9` Adjust Last Op dial.
+  - `GradientTexture2D.FILL_CONIC` for the Radial Puppet / `F9` Adjust Last Op dial.
   - `XRCamera3D`-parented floating status/error toast HUD.
   - `MultiMeshInstance3D` for GPU-instanced Edit-Mode BMesh vertices and face handles.
 

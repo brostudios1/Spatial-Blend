@@ -315,12 +315,21 @@ func _run_assertions(main_node: Node) -> void:
 	var b_basis: Basis = arm_mgr.get_active_bone_world_basis("TubeRig", Basis.IDENTITY)
 	_check(b_basis.y.dot(Vector3.RIGHT) > 0.99, "Minor: Pose Local bone basis aligns Y to bone head->tail (got %s)" % str(b_basis.y))
 
-	# First-party naming hygiene check across visible UI labels
-	var forbidden: Array[String] = ["Resonite", "Quill", "ProtoFlux", "VRChat", "Gravity Sketch", "MARUI", "Maya", "Alyx", "Substance"]
+	# First-party naming hygiene check across visible UI labels and scene node names
+	var forbidden: Array[String] = [
+		"Resonite", "Quill", "ProtoFlux", "VRChat", "Gravity Sketch", "MARUI",
+		"Maya", "Alyx", "Half-Life", "HalfLife", "Substance", "Rec Room",
+		"RecRoom", "ShapesXR", "Tilt Brush", "OpenBrush",
+	]
 	var hygiene_ok: bool = true
 	var stack: Array[Node] = [main_node]
 	while not stack.is_empty():
 		var cur: Node = stack.pop_back()
+		var nname: String = str(cur.name)
+		for bad_n in forbidden:
+			if bad_n.to_lower() in nname.to_lower():
+				hygiene_ok = false
+				_errors.append("Forbidden branded node name '%s' found on %s" % [bad_n, nname])
 		if cur is Label or cur is Button or cur is Label3D:
 			var txt: String = str(cur.get("text"))
 			for bad in forbidden:
@@ -329,7 +338,7 @@ func _run_assertions(main_node: Node) -> void:
 					_errors.append("Forbidden UI text '%s' found on %s" % [bad, cur.name])
 		for ch in cur.get_children():
 			stack.append(ch)
-	_check(hygiene_ok, "UI String Hygiene: Zero external tool names in live UI tree")
+	_check(hygiene_ok, "UI & Scene Hygiene: Zero third-party branded names in live tree")
 	_assertions_completed = true
 
 

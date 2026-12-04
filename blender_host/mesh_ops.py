@@ -4978,7 +4978,7 @@ class BlenderMeshEngine:
                 for f in rf:
                     hit_faces.add(f.index)
 
-            # Optional world-space Rec Room Drag-Sphere query
+            # Optional world-space Orb / Drag-Sphere selection query
             if "sphere_center" in params and isinstance(params["sphere_center"], list) and len(params["sphere_center"]) == 3:
                 sc_local = obj.matrix_world.inverted() @ Vector(godot_vec_to_blender(params["sphere_center"]))
                 avg_s = max(0.01, (obj.scale.x + obj.scale.y + obj.scale.z) / 3.0)

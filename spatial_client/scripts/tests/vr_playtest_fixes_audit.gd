@@ -390,7 +390,7 @@ var _tris_before_pick_clicks: int = 0
 func _find_visible_orb_nodes(n: Node, found: Array[String]) -> void:
 	if n is Node3D and not (n as Node3D).is_visible_in_tree():
 		return
-	if n.name in ["ProportionalFalloffSphere", "SelectOrbSphere", "RecRoomDragSphere", "ProportionalRadiusSphere", "PullNormalExtrude"]:
+	if n.name in ["ProportionalFalloffSphere", "SelectOrbSphere", "DragSelectSphere", "ProportionalRadiusSphere", "PullNormalExtrude"]:
 		found.append(n.name)
 	for ch in n.get_children():
 		_find_visible_orb_nodes(ch, found)

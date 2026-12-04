@@ -111,7 +111,7 @@ Every command sent from Client → Relay → Host uses:
 - `unpack_node_tree`, `pack_node_tree`, `add_node`, `remove_node`, `move_node`, `link_sockets`, `unlink_sockets`, `set_node_input`, `bind_object_socket`, `get_node_catalog`
 - Host broadcasts `node_tree_state` & `node_catalog_result` events.
 
-### Phase 4 — Quill Spatial Timeline (Slotted Actions) & VRChat Armature Rigging
+### Phase 4 — Spatial Timeline (Slotted Actions) & Armature Rigging
 - `get_timeline`, `set_frame`, `set_frame_range`, `insert_keyframe`, `move_keyframe`, `duplicate_keyframe`, `delete_keyframe`, `set_keyframe_interpolation`, `slide_clip`, `get_onion_skin`
 - `add_armature`, `parent_to_armature`, `parent_to_bone` (`Ctrl+P` Bone Parent keeping transform), `pose_bone`, `reset_pose`, `add_shape_key`, `set_shape_key`
 - Host broadcasts `timeline_state` & `onion_skin_state` events.

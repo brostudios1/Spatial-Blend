@@ -7,7 +7,7 @@ extends Node3D
 ##   - Raw BMesh vertices rendered via GPU-instanced `MultiMeshInstance3D` (orange selected / white unselected)
 ##   - Clean Quad/N-Gon Wireframe Cages (zero triangulation diagonals!)
 ##   - Face center handles + selection bitmasks
-##   - Rec Room Drag-Sphere paint-select translucent 3D bubble
+##   - Drag-Sphere paint-select translucent 3D bubble
 ##   - Proportional Editing (`O`) translucent radius sphere
 
 const SBTP_HEADER_SIZE: int = 48
@@ -45,7 +45,7 @@ var _seam_edge_mesh_inst: MeshInstance3D = null
 var _weight_multimesh: MultiMeshInstance3D = null
 var _weight_heat_mat: ShaderMaterial = null
 
-# Rec Room Drag-Sphere Select & Proportional Editing Spheres
+# Drag-Sphere Select & Proportional Editing Spheres
 var _drag_sphere: MeshInstance3D = null
 var _prop_sphere: MeshInstance3D = null
 
@@ -400,9 +400,9 @@ void fragment() {
 	_weight_multimesh.visible = false
 	add_child(_weight_multimesh)
 
-	# Rec Room Drag-Sphere Bubble (top_level world-space)
+	# Drag-Sphere Selection Bubble (top_level world-space)
 	_drag_sphere = MeshInstance3D.new()
-	_drag_sphere.name = "RecRoomDragSphere"
+	_drag_sphere.name = "DragSelectSphere"
 	_drag_sphere.top_level = true
 	_drag_sphere.visible = false
 	var ds_mesh := SphereMesh.new()
