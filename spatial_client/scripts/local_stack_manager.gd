@@ -391,7 +391,14 @@ func _has_backend_scripts(dir_path: String) -> bool:
 func _is_pid_alive(pid: int) -> bool:
 	if pid <= 0:
 		return false
-	return OS.is_process_running(pid)
+	if OS.is_process_running(pid):
+		return true
+	if OS.get_name() == "Linux":
+		return DirAccess.dir_exists_absolute("/proc/%d" % pid)
+	if OS.get_name() == "macOS":
+		var out_arr: Array = []
+		return OS.execute("kill", PackedStringArray(["-0", str(pid)]), out_arr, false) == 0
+	return false
 
 
 func _find_blender() -> Dictionary:
