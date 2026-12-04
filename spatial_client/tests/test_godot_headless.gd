@@ -330,6 +330,19 @@ func _run_assertions(main_node: Node) -> void:
 		var proof_b: String = SpatialNetworkClient.compute_auth_proof("WrongSecret", "abc123", "studio-1", "client")
 		_check(proof_a.length() == 64 and proof_a != proof_b, "Security: HMAC-SHA256 challenge-response auth proof computed cleanly")
 		_check(main_node._password_edit != null and main_node._tls_encrypt_check != null and main_node._tls_encrypt_check.button_pressed, "Security: Host password field and TLS wss:// toggle mounted (TLS ON by default)")
+		_check(main_node._connect_card.visible, "Launcher: Server & Client Setup panel stays open on startup until OK is clicked")
+		main_node._on_connected_to_relay({"room": "studio-1", "name": "Artist", "peers": [], "leases": {}})
+		_check(main_node._connect_card.visible, "Launcher: Server & Client Setup panel remains persistent after connecting")
+		_check(main_node._role_option != null and main_node._local_only_check != null and main_node._connect_ack_btn != null, "Launcher: Host/Client role selector, Use Locally Only checkbox, and OK button mounted")
+		main_node._role_option.select(1)
+		main_node._refresh_connection_role_ui()
+		_check(not main_node._local_only_check.visible and main_node._url_edit.editable, "Launcher: Client role shows editable remote Host URL and hides Host-only toggles")
+		main_node._role_option.select(0)
+		main_node._local_only_check.button_pressed = false
+		main_node._refresh_connection_role_ui()
+		_check(main_node._share_url_row.visible, "Launcher: Host Server (LAN) reveals Share URL row")
+		main_node._connect_ack_btn.pressed.emit()
+		_check(not main_node._connect_card.visible, "Launcher: Clicking OK closes Server & Client Setup panel")
 
 	# First-party naming hygiene check across visible UI labels and scene node names
 	var forbidden: Array[String] = [

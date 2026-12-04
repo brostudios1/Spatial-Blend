@@ -18,7 +18,7 @@ signal stack_status_changed(status_text: String, is_running: bool)
 const CONFIG_PATH: String = "user://spatialblend_launcher.cfg"
 const TLS_DIR_USER: String = "user://tls"
 const BLENDER_DOWNLOAD_URL: String = "https://www.blender.org/download/"
-const APP_VERSION: String = "0.1.0-alpha.2"
+const APP_VERSION: String = "0.1.0-alpha.3"
 const PASSWORD_ALPHABET: String = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%"
 
 var _relay_pid: int = -1
@@ -95,6 +95,20 @@ func ensure_local_tls_cert() -> Dictionary:
 		if key.save(key_user) != OK or cert.save(cert_user) != OK:
 			return {"ok": false, "cert_path": "", "key_path": ""}
 	return {"ok": true, "cert_path": cert_abs, "key_path": key_abs}
+
+
+## Return best-guess LAN IPv4 address for sharing a hosted room on the local network.
+static func get_primary_lan_ip() -> String:
+	var fallback_ip: String = ""
+	for addr in IP.get_local_addresses():
+		var s: String = str(addr).strip_edges()
+		if s.is_empty() or ":" in s or s.begins_with("127.") or s.begins_with("169.254."):
+			continue
+		if s.begins_with("192.168.") or s.begins_with("10.") or s.begins_with("172."):
+			return s
+		if fallback_ip.is_empty():
+			fallback_ip = s
+	return fallback_ip if not fallback_ip.is_empty() else "127.0.0.1"
 
 
 func resolve_bundle_root() -> String:
@@ -180,7 +194,8 @@ func start_local_stack(
 	room: String,
 	show_blender_gui: bool = true,
 	password: String = "",
-	use_tls: bool = true
+	use_tls: bool = true,
+	local_only: bool = false
 ) -> Dictionary:
 	var deps: Dictionary = detect_dependencies()
 	if not bool(deps.get("scripts_found", false)):
@@ -215,12 +230,13 @@ func start_local_stack(
 		clean_room = "studio-1"
 
 	# 1. Start relay_server/relay.py if port is free (skip if already running externally).
+	var bind_host: String = "127.0.0.1" if local_only else "0.0.0.0"
 	var relay_msg: String = "Relay reused on :%d" % port
 	if not _is_pid_alive(_relay_pid):
 		if not is_local_port_in_use(port):
 			var py_args := PackedStringArray([
 				str(deps["relay_script"]),
-				"--host", "0.0.0.0",
+				"--host", bind_host,
 				"--port", str(port),
 			])
 			if not clean_pw.is_empty():

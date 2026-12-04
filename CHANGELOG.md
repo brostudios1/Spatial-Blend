@@ -4,6 +4,14 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.3] — 2026-12-04
+
+### Changed
+- **Persistent Server & Client Setup Panel:**
+  - The startup **Server & Client Setup** panel now stays open until you explicitly click **OK** (never auto-hides when the local relay connects).
+  - Renamed the top-bar button to **Server / Client...** so you can reopen or hide the panel anytime.
+  - Added an explicit **Role** selector (**Host Server (This PC runs Blender)** vs **Client (Join Remote Host)**), a **Use Locally Only (127.0.0.1, Single-User)** checkbox, and a **Share URL** row with **Copy URL** when hosting for LAN collaborators.
+
 ## [0.1.0-alpha.2] — 2026-12-04
 
 ### Added

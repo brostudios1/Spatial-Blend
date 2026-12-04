@@ -33,11 +33,12 @@ No Godot or separate Python installation is required—only **Blender 5.3+** (Sp
 
 1. **Install Blender 5.3+** from [blender.org/download](https://www.blender.org/download/) *(or `flatpak install flathub org.blender.Blender` on Linux / `winget install BlenderFoundation.Blender` on Windows)*.
 2. **Download the latest alpha package** from **[GitHub Releases](https://github.com/brostudios1/Spatial-Blend/releases)**:
-   - **Windows (x64):** Extract `SpatialBlend-v0.1.0-alpha.2-windows-x64.zip` and double-click **`SpatialBlend.exe`**
-   - **Linux (x64):** Extract `SpatialBlend-v0.1.0-alpha.2-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
-3. **Automatic Local Studio Startup:** SpatialBlend automatically detects Blender, launches the local WebSocket Relay and Blender Host in the background with **TLS (`wss://`) encryption** and an **auto-generated session password**, and connects. If Blender isn't detected automatically, click **Install Blender** or **Locate...** right in the startup panel.
-   - All background processes stop automatically when you close SpatialBlend.
-   - For **multiplayer / remote LAN**, click **Room...** in the top bar, set or **Generate** a host password, and share your `wss://<ip>:8765` URL and password with collaborators.
+   - **Windows (x64):** Extract `SpatialBlend-v0.1.0-alpha.3-windows-x64.zip` and double-click **`SpatialBlend.exe`**
+   - **Linux (x64):** Extract `SpatialBlend-v0.1.0-alpha.3-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
+3. **Server & Client Setup Panel:** On launch, the **Server & Client Setup** panel stays open in the upper-left corner until you click **OK** (reopen anytime via **Server / Client...** in the top bar):
+   - **Use Locally Only (Single-User):** Checked by default — automatically starts a `127.0.0.1`-only encrypted (`wss://`) Relay + Blender Host with a random session password.
+   - **Host Server (Multiplayer):** Uncheck **Use Locally Only**, set or **Generate** a host password, and share your **Share URL** (`wss://<lan-ip>:8765`) + password with collaborators.
+   - **Client (Join Remote Host):** Switch **Role** to **Client**, enter the Host's URL, Room, your Name, and the Host Password, then click **Connect**.
 
 ---
 

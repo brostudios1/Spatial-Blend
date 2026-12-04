@@ -74,6 +74,10 @@ var _xr_runtime_detected: bool = false
 # Programmatic HUD references
 var _hud_layer: CanvasLayer
 var _connect_card: PanelContainer
+var _role_option: OptionButton
+var _local_only_check: CheckBox
+var _share_url_row: HBoxContainer
+var _share_url_lbl: Label
 var _url_edit: LineEdit
 var _room_edit: LineEdit
 var _name_edit: LineEdit
@@ -82,6 +86,8 @@ var _tls_encrypt_check: CheckBox
 var _tls_self_signed_check: CheckBox
 var _active_tls_cert_path: String = ""
 var _connect_btn: Button
+var _connect_ack_btn: Button
+var _local_row: HBoxContainer
 var _local_start_btn: Button
 var _local_gui_check: CheckBox
 var _dep_status_lbl: Label
@@ -341,7 +347,6 @@ func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void
 			window_mgr.set_vr_mode(true)
 			window_mgr.set_dock_hand(vr_rig.get_palette_controller(), vr_rig.is_palette_on_right())
 			window_mgr.set_panel_visible("workspace_palette", true)
-		_connect_card.visible = false
 		_xr_runtime_detected = true
 		_refresh_vr_recovery_button()
 		if notify:
@@ -750,7 +755,8 @@ func _build_hud_overlay() -> void:
 	hbox.add_child(_status_pill)
 
 	var conn_toggle := Button.new()
-	conn_toggle.text = "Room..."
+	conn_toggle.text = "Server / Client..."
+	conn_toggle.tooltip_text = "Open or close Server / Client connection & security setup"
 	conn_toggle.pressed.connect(func() -> void: _connect_card.visible = not _connect_card.visible)
 	hbox.add_child(conn_toggle)
 
@@ -787,10 +793,57 @@ func _build_hud_overlay() -> void:
 	_connect_card.add_child(cvbox)
 
 	var ctitle := Label.new()
-	ctitle.text = "SpatialBlend Studio (v%s)" % LocalStackManager.APP_VERSION
+	ctitle.text = "Server & Client Setup (v%s)" % LocalStackManager.APP_VERSION
 	ctitle.add_theme_font_size_override(&"font_size", 16)
 	ctitle.add_theme_color_override(&"font_color", Color(0.88, 0.95, 1.0))
 	cvbox.add_child(ctitle)
+
+	# Role Selector (Host Server vs Client) + Use Locally Only toggle
+	var role_row := HBoxContainer.new()
+	role_row.add_theme_constant_override(&"separation", 8)
+	cvbox.add_child(role_row)
+
+	var role_lbl := Label.new()
+	role_lbl.text = "Role:"
+	role_lbl.add_theme_font_size_override(&"font_size", 12)
+	role_lbl.add_theme_color_override(&"font_color", Color(0.78, 0.88, 0.98))
+	role_row.add_child(role_lbl)
+
+	_role_option = OptionButton.new()
+	_role_option.add_item("Host Server (This PC runs Blender)", 0)
+	_role_option.add_item("Client (Join Remote Host)", 1)
+	_role_option.selected = 0
+	_role_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_role_option.item_selected.connect(func(_idx: int) -> void: _refresh_connection_role_ui())
+	role_row.add_child(_role_option)
+
+	_local_only_check = CheckBox.new()
+	_local_only_check.text = "Use Locally Only (127.0.0.1, Single-User)"
+	_local_only_check.button_pressed = true
+	_local_only_check.tooltip_text = "Bind relay strictly to 127.0.0.1 so only this computer can connect. Uncheck to allow LAN/remote clients."
+	_local_only_check.toggled.connect(func(_on: bool) -> void: _refresh_connection_role_ui())
+	cvbox.add_child(_local_only_check)
+
+	_share_url_row = HBoxContainer.new()
+	_share_url_row.add_theme_constant_override(&"separation", 6)
+	_share_url_row.visible = false
+	cvbox.add_child(_share_url_row)
+
+	_share_url_lbl = Label.new()
+	_share_url_lbl.text = "Share URL: wss://127.0.0.1:8765"
+	_share_url_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_share_url_lbl.add_theme_font_size_override(&"font_size", 11)
+	_share_url_lbl.add_theme_color_override(&"font_color", Color(0.45, 0.92, 0.80))
+	_share_url_row.add_child(_share_url_lbl)
+
+	var copy_url_btn := Button.new()
+	copy_url_btn.text = "Copy URL"
+	copy_url_btn.pressed.connect(func() -> void:
+		var share_u: String = _get_share_relay_url()
+		DisplayServer.clipboard_set(share_u)
+		_show_toast("Copied Share URL: %s" % share_u, Color(0.36, 0.88, 1.0))
+	)
+	_share_url_row.add_child(copy_url_btn)
 
 	# One-Click Local Studio section (auto-starts Relay + Blender with zero terminal setup)
 	_dep_status_lbl = Label.new()
@@ -834,12 +887,12 @@ func _build_hud_overlay() -> void:
 	)
 	_dep_setup_row.add_child(recheck_b_btn)
 
-	var local_row := HBoxContainer.new()
-	local_row.add_theme_constant_override(&"separation", 8)
-	cvbox.add_child(local_row)
+	_local_row = HBoxContainer.new()
+	_local_row.add_theme_constant_override(&"separation", 8)
+	cvbox.add_child(_local_row)
 
 	_local_start_btn = Button.new()
-	_local_start_btn.text = "Start Local Studio (Relay + Blender)"
+	_local_start_btn.text = "Start Host Studio (Relay + Blender)"
 	_local_start_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var st_go := StyleBoxFlat.new()
 	st_go.bg_color = Color(0.10, 0.42, 0.34, 0.98)
@@ -852,13 +905,13 @@ func _build_hud_overlay() -> void:
 	st_go.content_margin_bottom = 6
 	_local_start_btn.add_theme_stylebox_override(&"normal", st_go)
 	_local_start_btn.pressed.connect(_on_start_local_studio_pressed)
-	local_row.add_child(_local_start_btn)
+	_local_row.add_child(_local_start_btn)
 
 	_local_gui_check = CheckBox.new()
 	_local_gui_check.text = "Blender GUI"
 	_local_gui_check.button_pressed = true
 	_local_gui_check.tooltip_text = "Keep Desktop Blender open alongside VR so you can press F8 to jump into Blender."
-	local_row.add_child(_local_gui_check)
+	_local_row.add_child(_local_gui_check)
 
 	var sep_conn := HSeparator.new()
 	cvbox.add_child(sep_conn)
@@ -976,10 +1029,14 @@ func _build_hud_overlay() -> void:
 	_connect_btn.pressed.connect(_on_connect_button_pressed)
 	btn_row.add_child(_connect_btn)
 
-	var hide_btn := Button.new()
-	hide_btn.text = "Hide"
-	hide_btn.pressed.connect(func() -> void: _connect_card.visible = false)
-	btn_row.add_child(hide_btn)
+	_connect_ack_btn = Button.new()
+	_connect_ack_btn.text = "OK"
+	_connect_ack_btn.custom_minimum_size = Vector2(76, 0)
+	_connect_ack_btn.tooltip_text = "Acknowledge and close setup panel (reopen anytime via 'Server / Client...')"
+	_connect_ack_btn.pressed.connect(func() -> void: _connect_card.visible = false)
+	btn_row.add_child(_connect_ack_btn)
+
+	_refresh_connection_role_ui()
 
 	var hint := Label.new()
 	hint.text = "F8: Flip to Desktop Blender • F12: Render Still • 1-4: Obj/Vert/Edge/Face • VR Y/B: Hand Menu • Stick: Push/Pull & Scale Points"
@@ -3076,9 +3133,41 @@ func _refresh_local_stack_ui(deps: Dictionary) -> void:
 		_local_start_btn.visible = s_ok
 		_local_start_btn.disabled = not (b_ok and p_ok and s_ok)
 		if local_stack != null and local_stack.is_stack_running():
-			_local_start_btn.text = "Stop Local Studio"
+			_local_start_btn.text = "Stop Host Studio"
 		else:
-			_local_start_btn.text = "Start Local Studio (Relay + Blender)"
+			_local_start_btn.text = "Start Host Studio (Relay + Blender)"
+	_refresh_connection_role_ui()
+
+
+func _is_host_role_selected() -> bool:
+	return _role_option == null or _role_option.selected == 0
+
+
+func _get_share_relay_url() -> String:
+	var port: int = local_stack.parse_port_from_url(_url_edit.text) if (local_stack != null and _url_edit != null) else 8765
+	var scheme: String = "wss" if (_tls_encrypt_check == null or _tls_encrypt_check.button_pressed) else "ws"
+	var ip: String = "127.0.0.1" if (_local_only_check != null and _local_only_check.button_pressed) else LocalStackManager.get_primary_lan_ip()
+	return "%s://%s:%d" % [scheme, ip, port]
+
+
+func _refresh_connection_role_ui() -> void:
+	var is_host: bool = _is_host_role_selected()
+	var local_only: bool = _local_only_check != null and _local_only_check.button_pressed
+	if _local_only_check != null:
+		_local_only_check.visible = is_host
+	if _local_row != null:
+		_local_row.visible = is_host
+	if _share_url_row != null:
+		_share_url_row.visible = is_host and not local_only
+	if _share_url_lbl != null:
+		_share_url_lbl.text = "Share URL: %s" % _get_share_relay_url()
+	if _url_edit != null:
+		_url_edit.editable = (not is_host) or (not local_only)
+		_url_edit.placeholder_text = "ws://127.0.0.1:8765 or wss://..." if is_host else "Host IP / URL (e.g. wss://192.168.1.50:8765)"
+	if _password_edit != null:
+		_password_edit.placeholder_text = "Host Password (protect your session)" if is_host else "Enter Host's Password"
+	if _tls_encrypt_check != null:
+		_tls_encrypt_check.visible = is_host
 
 
 func _on_start_local_studio_pressed() -> void:
@@ -3092,8 +3181,9 @@ func _on_start_local_studio_pressed() -> void:
 		return
 	var show_gui: bool = _local_gui_check != null and _local_gui_check.button_pressed
 	var use_tls: bool = _tls_encrypt_check == null or _tls_encrypt_check.button_pressed
+	var local_only: bool = _local_only_check != null and _local_only_check.button_pressed
 	var pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
-	var res: Dictionary = local_stack.start_local_stack(_url_edit.text, _room_edit.text, show_gui, pw, use_tls)
+	var res: Dictionary = local_stack.start_local_stack(_url_edit.text, _room_edit.text, show_gui, pw, use_tls, local_only)
 	if not bool(res.get("ok", false)):
 		_refresh_local_stack_ui(local_stack.get_last_dependencies())
 		return
@@ -3155,7 +3245,6 @@ func _on_connected_to_relay(welcome: Dictionary) -> void:
 				)
 
 	_connect_btn.text = "Disconnect"
-	_connect_card.visible = false
 	_on_connection_state_changed("Connected (%s)" % network.room_name)
 	print("[SpatialBlend] Joined room '%s' as '%s' (host_connected=%s)" % [
 		network.room_name, network.display_name, str(network.host_connected)
