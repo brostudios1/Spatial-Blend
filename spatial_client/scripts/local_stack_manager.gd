@@ -18,7 +18,7 @@ signal stack_status_changed(status_text: String, is_running: bool)
 const CONFIG_PATH: String = "user://spatialblend_launcher.cfg"
 const TLS_DIR_USER: String = "user://tls"
 const BLENDER_DOWNLOAD_URL: String = "https://www.blender.org/download/"
-const APP_VERSION: String = "0.1.0-alpha.3"
+const APP_VERSION: String = "0.1.0-alpha.4"
 const PASSWORD_ALPHABET: String = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%"
 
 var _relay_pid: int = -1

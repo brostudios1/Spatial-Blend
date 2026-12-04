@@ -4,6 +4,11 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.4] — 2026-12-04
+
+### Changed
+- **Top-Left `Network Config` Menu Button:** Moved the connection settings toggle out of the far-right overflow of the top bar and placed **Network Config ▾** directly next to the **SPATIALBLEND** title at the top-left, opening/closing the **Server & Client Setup** dropdown right underneath it.
+
 ## [0.1.0-alpha.3] — 2026-12-04
 
 ### Changed

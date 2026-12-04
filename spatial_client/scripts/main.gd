@@ -74,6 +74,7 @@ var _xr_runtime_detected: bool = false
 # Programmatic HUD references
 var _hud_layer: CanvasLayer
 var _connect_card: PanelContainer
+var _network_config_btn: Button
 var _role_option: OptionButton
 var _local_only_check: CheckBox
 var _share_url_row: HBoxContainer
@@ -628,6 +629,33 @@ func _build_hud_overlay() -> void:
 	brand.add_theme_color_override(&"font_color", Color(0.45, 0.86, 1.0))
 	hbox.add_child(brand)
 
+	_network_config_btn = Button.new()
+	_network_config_btn.text = "Network Config ▾"
+	_network_config_btn.toggle_mode = true
+	_network_config_btn.button_pressed = true
+	_network_config_btn.tooltip_text = "Open or close Network Config (Host / Client / Local, Password & TLS)"
+	var nc_norm := StyleBoxFlat.new()
+	nc_norm.bg_color = Color(0.11, 0.22, 0.34, 0.96)
+	nc_norm.border_color = Color(0.32, 0.78, 1.0, 0.92)
+	nc_norm.set_border_width_all(1)
+	nc_norm.set_corner_radius_all(5)
+	nc_norm.content_margin_left = 8
+	nc_norm.content_margin_right = 8
+	_network_config_btn.add_theme_stylebox_override(&"normal", nc_norm)
+	var nc_press := StyleBoxFlat.new()
+	nc_press.bg_color = Color(0.14, 0.34, 0.50, 0.98)
+	nc_press.border_color = Color(0.36, 0.92, 1.0, 1.0)
+	nc_press.set_border_width_all(1)
+	nc_press.set_corner_radius_all(5)
+	nc_press.content_margin_left = 8
+	nc_press.content_margin_right = 8
+	_network_config_btn.add_theme_stylebox_override(&"pressed", nc_press)
+	_network_config_btn.toggled.connect(func(on: bool) -> void:
+		if _connect_card != null:
+			_connect_card.visible = on
+	)
+	hbox.add_child(_network_config_btn)
+
 	_blender_flip_btn = Button.new()
 	_blender_flip_btn.text = "Blender [F8]"
 	_blender_flip_btn.tooltip_text = "Flip to full Desktop Blender window (F8)"
@@ -753,12 +781,6 @@ func _build_hud_overlay() -> void:
 	_status_pill.add_theme_font_size_override(&"font_size", 12)
 	_status_pill.add_theme_color_override(&"font_color", Color(0.95, 0.72, 0.30))
 	hbox.add_child(_status_pill)
-
-	var conn_toggle := Button.new()
-	conn_toggle.text = "Server / Client..."
-	conn_toggle.tooltip_text = "Open or close Server / Client connection & security setup"
-	conn_toggle.pressed.connect(func() -> void: _connect_card.visible = not _connect_card.visible)
-	hbox.add_child(conn_toggle)
 
 	_modal_banner = Label.new()
 	_modal_banner.set_anchors_preset(Control.PRESET_CENTER_TOP)
@@ -1032,8 +1054,12 @@ func _build_hud_overlay() -> void:
 	_connect_ack_btn = Button.new()
 	_connect_ack_btn.text = "OK"
 	_connect_ack_btn.custom_minimum_size = Vector2(76, 0)
-	_connect_ack_btn.tooltip_text = "Acknowledge and close setup panel (reopen anytime via 'Server / Client...')"
-	_connect_ack_btn.pressed.connect(func() -> void: _connect_card.visible = false)
+	_connect_ack_btn.tooltip_text = "Acknowledge and close setup panel (reopen anytime via 'Network Config' at top-left)"
+	_connect_ack_btn.pressed.connect(func() -> void:
+		_connect_card.visible = false
+		if _network_config_btn != null:
+			_network_config_btn.set_pressed_no_signal(false)
+	)
 	btn_row.add_child(_connect_ack_btn)
 
 	_refresh_connection_role_ui()
@@ -1072,6 +1098,8 @@ func _wire_signals() -> void:
 			_connect_btn.text = "Connect"
 		if _connect_card != null:
 			_connect_card.visible = true
+		if _network_config_btn != null:
+			_network_config_btn.set_pressed_no_signal(true)
 		if _password_edit != null:
 			_password_edit.grab_focus()
 		_show_toast("Auth failed: %s — enter the host password and click Connect" % reason, Color(1.0, 0.42, 0.36))

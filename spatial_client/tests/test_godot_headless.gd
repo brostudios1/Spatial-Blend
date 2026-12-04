@@ -343,6 +343,9 @@ func _run_assertions(main_node: Node) -> void:
 		_check(main_node._share_url_row.visible, "Launcher: Host Server (LAN) reveals Share URL row")
 		main_node._connect_ack_btn.pressed.emit()
 		_check(not main_node._connect_card.visible, "Launcher: Clicking OK closes Server & Client Setup panel")
+		_check(main_node._network_config_btn != null and main_node._network_config_btn.get_index() == 1, "Launcher: 'Network Config' button placed right next to SPATIALBLEND title")
+		main_node._network_config_btn.toggled.emit(true)
+		_check(main_node._connect_card.visible, "Launcher: Clicking 'Network Config' reopens Server & Client Setup dropdown")
 
 	# First-party naming hygiene check across visible UI labels and scene node names
 	var forbidden: Array[String] = [
