@@ -547,7 +547,7 @@ def test_w11_lookdev_render_and_file_io() -> None:
 
     # World: NISHITA, SOLID, and invalid HDRI must NOT wipe world nodes!
     _assert(eng.execute_command("world_set_mode", "", {"mode": "NISHITA", "strength": 1.2}).ok, "world NISHITA failed")
-    r_bad_hdri = eng.execute_command("world_set_mode", "", {"mode": "HDRI", "hdri_path": "Z:/does_not_exist_12345.hdr"})
+    r_bad_hdri = eng.execute_command("world_set_mode", "", {"mode": "HDRI", "hdri_path": os.path.join(tempfile.gettempdir(), "spatialblend_nonexistent_12345.hdr")})
     _assert(not r_bad_hdri.ok, "Invalid HDRI path should fail cleanly")
     _assert(len(bpy.context.scene.world.node_tree.nodes) >= 2, "Failed HDRI wiped existing World node tree!")
 

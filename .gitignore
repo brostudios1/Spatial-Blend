@@ -13,7 +13,10 @@ feature_profiles/
 script_templates/
 text_editor_themes/
 
-# Local MCP & dev tooling
+# Local launchers, MCP configs & dev tooling
+startup.ps1
+GEMINI.md
+WORKFLOW_AUDIT.md
 .agents/
 .sb_docs/
 .rag_index.db

@@ -1,57 +1,95 @@
-# SpatialBlend v2 — Blender 5.3 in VR & Desktop Spatial Suite
+# SpatialBlend — Blender 5.3 in VR & Desktop Spatial Suite
 
-**SpatialBlend v2** is a multiplayer, production-grade VR & Desktop spatial interface for **Blender 5.3**, powered by **Godot 4.7+ (OpenXR)** and a zero-dependency Python WebSocket relay ("The Splittening" 3-tier architecture).
+**SpatialBlend** is a cross-platform, multiplayer VR & Desktop spatial studio for **Blender 5.3+**, built on **Godot 4.7+ (OpenXR)** and a zero-dependency Python WebSocket relay.
 
-It combines Blender 5.3's full modeling, sculpting, Grease Pencil 3, Geometry/Shader Nodes, Slotted Actions animation, and Armature rigging pipeline with consensus-best VR ergonomics drawn from **Gravity Sketch**, **Quill Animator**, **Resonite**, **VRChat**, **Substance 3D Modeler**, **ShapesXR**, **Rec Room**, and **Half-Life: Alyx**.
+Its decoupled 3-tier architecture keeps the Godot client locked at 90–120 Hz for comfortable OpenXR interaction while Blender remains the authoritative engine for BMesh modeling, sculpting, Grease Pencil 3, Geometry/Shader Nodes, Slotted Actions animation, rigging, physics, and EEVEE/Cycles rendering.
 
 ---
 
 ## Architecture at a Glance
 
-| Tier | Folder | Runtime | Role |
+| Tier | Directory | Runtime | Role |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 — Blender 5.3 Host** | [`blender_host/`](blender_host/) | Blender 5.3 (`bpy`/`bmesh`) | Authoritative scene, BMesh topology (`SBTP`), evaluated meshes (`SBMS`), Geometry/Shader Nodes, Slotted Actions, Armatures, EEVEE/Cycles renders |
-| **Tier 2 — Relay Hub** | [`relay_server/`](relay_server/) | Python 3.10+ stdlib `asyncio` | Multi-room WebSocket hub, `SBMS`/`SBTP`/`SBVP` binary fan-out & caching, soft object/node-tree leases, lightweight peer presence |
-| **Tier 3 — Spatial Client** | [`spatial_client/`](spatial_client/) | Godot 4.7+ (OpenXR + Desktop) | 90–120Hz VR & Desktop viewport, `OpenXRCompositionLayerQuad` spatial panels, 3D Node Editor, Quill Spatial Timeline, VRChat Bone Parenting |
+| **Tier 1 — Blender Host** | [`blender_host/`](blender_host/) | Blender 5.3+ (`bpy` / `bmesh`) | Authoritative scene, BMesh topology (`SBTP`), evaluated meshes (`SBMS`), Geometry/Shader Nodes, Slotted Actions, Armatures, EEVEE/Cycles renders |
+| **Tier 2 — Relay Hub** | [`relay_server/`](relay_server/) | Python 3.10+ stdlib `asyncio` | Multi-room WebSocket hub, binary geometry/topology/texture fan-out & caching, soft object/node-tree leases, peer presence |
+| **Tier 3 — Spatial Client** | [`spatial_client/`](spatial_client/) | Godot 4.7+ (OpenXR + Desktop) | 90–120 Hz VR & Desktop viewport, `OpenXRCompositionLayerQuad` spatial panels, 3D Node Editor, Spatial Timeline, Armature rigging & posing |
 
 ---
 
-## Quick Start (Windows)
+## Prerequisites
 
-Run the one-click launcher from the project root:
+SpatialBlend runs on **Linux**, **macOS**, and **Windows**:
 
-```powershell
-.\startup.ps1
-```
-
-Or launch each tier manually:
-
-```cmd
-cmd /c "python relay_server\relay.py --host 0.0.0.0 --port 8765"
-cmd /c ""C:\Program Files\Blender Foundation\Blender 5.3\blender.exe" --python blender_host\host_worker.py -- --relay ws://127.0.0.1:8765 --room studio-1"
-cmd /c ""C:\Program Files\Godot_v4.7.2-stable_win64.exe\Godot_v4.7.2-stable_win64_console.exe" --path spatial_client"
-```
+- **Python 3.10+** (standard library only for `relay_server/` and `blender_host/host_worker.py`)
+- **Blender 5.3+** (available as `blender` in your `PATH`, or via `BLENDER_BIN`)
+- **Godot 4.7+** (available as `godot` in your `PATH`, via `GODOT_BIN`, or launched from the Godot Project Manager)
+- **Optional (VR):** Any OpenXR runtime — e.g., Monado / WiVRn / SteamVR on Linux, or SteamVR / Virtual Desktop / Meta Quest Link on Windows. Without a headset connected, the client boots automatically in full-featured Desktop mode.
 
 ---
 
-## Conflict-Free VR Controls (Quest / Pico / OpenXR)
+## Quick Start
 
-Capacitive touch tooltips (Substance 3D Modeler style) appear next to buttons whenever your thumb rests on them. Left-handed mode swaps Support and Dominant hands cleanly.
+Start each of the three tiers in its own terminal from the repository root.
+
+### 1. Start the Relay Server
+
+```bash
+python3 relay_server/relay.py --host 0.0.0.0 --port 8765
+```
+
+> Or run the relay in Docker:
+> ```bash
+> docker build -t spatialblend-relay relay_server/
+> docker run -p 8765:8765 spatialblend-relay
+> ```
+
+### 2. Start the Blender Host
+
+**Linux / macOS (helper script):**
+```bash
+./blender_host/start_host.sh --relay ws://127.0.0.1:8765 --room studio-1
+# Add --gui to open Blender's live desktop window alongside VR/Desktop clients:
+./blender_host/start_host.sh --relay ws://127.0.0.1:8765 --room studio-1 --gui
+```
+
+**Any OS (direct command):**
+```bash
+blender --background --python blender_host/host_worker.py -- \
+  --relay ws://127.0.0.1:8765 --room studio-1
+```
+
+*(Omit `--background` to run with Blender's live desktop viewport open. If `blender` is not on your `PATH`, substitute the path to your Blender executable or set `BLENDER_BIN`.)*
+
+### 3. Launch the Godot Spatial Client
+
+```bash
+godot --path spatial_client
+```
+
+*(Or open `spatial_client/project.godot` in the Godot 4.7+ Editor and press **F5**.)*
+
+Connect to `ws://127.0.0.1:8765` (or your LAN/remote relay address) and join room `studio-1`.
+
+---
+
+## VR Controls (OpenXR)
+
+Left-handed mode swaps Support and Dominant hands cleanly from the Settings panel.
 
 | Input | Action |
 | :--- | :--- |
-| **Both Grips (Hold)** | Gravity-Sketch two-hand world grab, orbit & pinch-scale (haptic tick at `1:1`) |
-| **Support `Y` / Dominant `B` Tap (<0.25s)** | Toggle **Main Spatial Workspace Palette** (grab top handle bar to pin in world; 1-tap `Dock` returns to hand) |
-| **Support `Y` / Dominant `B` Hold (≥0.25s)** | Open **VRChat Radial Puppet & `F9` Adjust Last Operation** conic dial (scrub with stick; <150ms Flick-and-Release) |
-| **Support `X` Tap** | Substance **Scope In / Scope Out** (isolates object & enters Edit Mode dimming the rest of the scene) |
-| **Support `X` Hold (Modifier)** | `X` + Dominant Grip = **ShapesXR Clone-Pull** (`Shift+D` / `Alt+D`); `X` + Trigger = Multi-Select / Duplicate Keyframe |
-| **Support Stick L / R** | Instant **Undo / Redo** (`Ctrl+Z` / `Ctrl+Shift+Z`) — switches to smooth walk locomotion in `1:1 Architectural Walk Mode` |
-| **Support Stick U / D** | Live resize of active Brush, Drag-Sphere, or Proportional Editing radius |
-| **Support Grip + Wrist-Flick** | **Half-Life: Alyx Panel Summon** — zips any distant pinned panel smoothly into your hand |
+| **Both Grips (Hold)** | Two-hand world grab, orbit & pinch-scale (haptic tick at `1:1`) |
+| **Support `Y` / Dominant `B` Tap (<0.25s)** | Toggle **Main Spatial Workspace Palette** (grab top handle bar to pin in world; `Dock` returns to hand) |
+| **Support `Y` / Dominant `B` Hold (≥0.25s)** | Open **Radial Puppet & `F9` Adjust Last Operation** conic dial (scrub with stick; fast flick-and-release) |
+| **Support `X` Tap** | **Scope In / Scope Out** (isolates active object & enters Edit Mode) |
+| **Support `X` Hold (Modifier)** | `X` + Dominant Grip = **Clone-Pull** (`Shift+D` / `Alt+D`); `X` + Trigger = Multi-Select / Duplicate Keyframe |
+| **Support Stick L / R** | Instant **Undo / Redo** (`Ctrl+Z` / `Ctrl+Shift+Z`) — switches to smooth walk locomotion in `1:1 Walk Mode` |
+| **Support Stick U / D** | Live resize of active Brush, Orb Select, or Proportional Editing radius |
+| **Support Grip + Wrist-Flick** | **Panel Summon** — brings any distant pinned panel smoothly to your hand |
 | **Support Trigger** | Axis/Snap Lock during transforms; **Wire Slicing** in 3D Spatial Node Graph |
-| **Dominant `A` Tap** | **Resonite Context Radial Ring** (tailored to Object / Edit / Bone / Node / Empty Air); when holding a prop near an Armature, locks **VRChat Bone Parenting Snap** (Blue → Green) |
-| **Dominant Grip** | Direct object/bone/node grab, reel-in hand-lock (twist to rotate, stick L/R to scale), **Resonite Drag-to-Slot** binding onto Inspector/Node slots |
-| **Dominant Trigger** | Primary UI click, tool apply, analog-pressure sculpt, 3D Ribbon / Grease Pencil 3 stroke, 3D Node wire pull, **Rec Room Drag-Sphere** paint-select |
+| **Dominant `A` Tap** | **Context Radial Menu** (bound dynamically to Object / Edit / Pose / Weight Paint / Nodes); when holding a prop near an Armature, locks **Bone Parenting Snap** |
+| **Dominant Grip** | Direct object/bone/node grab, reel-in hand-lock (twist to rotate, stick L/R to scale), **Drag-to-Slot** target binding onto Inspector/Node slots |
+| **Dominant Trigger** | Primary UI click, tool apply, analog-pressure sculpt, 3D Ribbon / Grease Pencil 3 stroke, 3D Node wire pull, **Orb Brush** paint-select |
 | **Back of Support Hand** | **Diegetic HUD Strip** showing Mode, Snap, Symmetry `X/Y/Z`, Scale (`Diorama` vs `1:1`), and MR Passthrough status |
 
 ---
@@ -64,32 +102,46 @@ Capacitive touch tooltips (Substance 3D Modeler style) appear next to buttons wh
 | `Numpad 1 / 3 / 7 / 0` / `F` | Front / Right / Top / Camera View / Focus |
 | `Tab` / `Ctrl+Tab` | Object ↔ Edit Mode / Mode Pie (`Object`, `Edit`, `Sculpt`, `Pose`, `Draw`) |
 | `1` / `2` / `3` | Vertex / Edge / Face Edit Mode |
-| `G` / `R` / `S` + `X/Y/Z` or `Shift+X/Y/Z` + `#` | Modal Grab / Rotate / Scale with axis/plane locks & numeric entry |
+| `G` / `R` / `S` + `X/Y/Z` (`XX`/`YY`/`ZZ` Local) + `#` | Modal Grab / Rotate / Scale with World/Local axis & plane locks and numeric entry |
 | `Shift+A` / `E` / `I` / `Ctrl+B` / `Ctrl+R` / `M` / `F` | Add Menu / Extrude / Inset / Bevel / Loop Cut / Merge / Fill |
-| `Z` / `Alt+Z` | Shading Pie (`Solid Clay`, `Wireframe`, `Material`, `X-Ray`, `Face Orientation`) / X-Ray |
-| `A` / `Alt+A` / `H` / `Alt+H` / `L` | Select All / None / Hide / Unhide / Select Linked |
+| `Z` / `Alt+Z` | Shading Pie (`Material`, `Solid Clay`, `Faces + Wire`, `Wireframe`, `X-Ray`, `Face Orientation`, `UV Grid`) / X-Ray |
+| `A` / `Alt+A` / `H` / `Alt+H` / `L` | Select All / Clear Selection / Hide / Unhide / Select Linked |
 | `O` / `Shift+Tab` / `X` | Proportional Editing / Snap Toggle / Delete |
-| `T` / `N` / `F3` / `F9` / `Space` / `Ctrl+S` | Toolbar / Properties / Universal Search / Adjust Last Op / Play-Pause / Save |
-| `F8` / `F9` (window) / `F12` | Flip to live Desktop Blender window / Toggle VR↔Flat Preview / Render Still |
+| `Ctrl+P` / `Ctrl+J` / `Ctrl+A` | Bind Auto Weights (or Parent Bone in Edit) / Join Meshes / Apply Transforms |
+| `T` / `N` / `F3` / `F9` / `Space` / `Ctrl+S` | Toolbar / Properties / Search / Adjust Last Op / Play-Pause / Save |
+| `F8` / `F9` (window) / `F12` | Focus Desktop Blender window / Toggle VR ↔ Desktop Preview / Render Still |
 
 ---
 
-## Key Features (Phases 1–4)
+## Key Features
 
-- **Phase 1 — Stability, Ergonomics & Blender Shell:** Conflict-free `VRInputRouter`, `OpenXRCompositionLayerQuad` panels with Desktop fallback, Progressive Disclosure Workspaces (`Simple` → `Layout`, `Modeling`, `Sculpt & Draw`, `Shading`, `GeoNodes`, `Animation`), Substance Dual-Ring Angle Snapping (`15°/45°` inside / fine outside), Diorama vs 1:1 Walk Mode, Mixed Reality Passthrough, 2D Reference Image Boards, VR QWERTY Keyboard, File Lifecycle (`.blend`, `.glb`, `.obj`, `.fbx`, `.usd`, `.stl`), Quad-Sphere, 3D Gaussian Splat bounding proxy, Godot 4.7 `AreaLight3D`, and live Camera Viewfinder Preview Quad.
-- **Phase 2 — Real Edit-Mode Topology (`SBTP`), Sculpt & GP3:** Raw BMesh quad/n-gon wireframe streaming with GPU-instanced `MultiMeshInstance3D` vertices, Rec Room Drag-Sphere Select, Knife Bisect, Bridge Edge Loops, Blender 5.3 built-in Relax/Curve Edge Loops, 7 pressure-sensitive Sculpt brushes with X/Y/Z symmetry, Voxel Remesh, 3D Ribbons, and native Blender 5.3 Grease Pencil 3 strokes.
-- **Phase 3 — Resonite ProtoFlux 3D Spatial Node Editor:** Real Blender Geometry Nodes & Shader Nodes unpacked into an ergonomic 3D arc of Node Cards (or packed into a glowing Node Orb), official Blender socket colors, live 3D Cubic Bezier wire pulling, drop-in-air type-filtered Add Node Browser, Support Trigger wire slicing, and Drag-to-Slot `Object Info` binding.
-- **Phase 4 — Quill Spatial Timeline & VRChat Armature Rigging:** Backed strictly by Blender 5.3 **Slotted Actions**, horizontal pinnable spatial board with Clip Bars, color-coded Diamond Keyframes (Stepped/Linear/Bezier), draggable 3D Playhead Needle, In/Out Loop Brackets, Auto-Key Puppeteering, `frame±1` Onion Skinning, and VRChat Drop-to-Snap Prop-to-Bone Parenting.
-- **Phase 5 — Production Surfacing, Deformation, Physics & Look-Dev Output:**
-  - **UV Mapping & 2D UV Editor:** Mark/Clear bright-red UV seams (`SBTP_HAS_SEAMS`), Smart/Angle/Cube/Cylinder/Sphere unwrap, Island Packing, Color-Grid Checker toggle, and pinnable floating 2D UV Editor (`ui_uv_editor.gd`).
-  - **Zero-Latency 3D Texture & Weight Paint:** Optimistic 90–120Hz local dab stamping + 25Hz batched NumPy pixel updates (`SBTX` `DIRTY_TILE` + stroke-level undo/redo ring buffer) and direct `obj.vertex_groups` Weight Paint rendered via Blender's canonical Blue→Cyan→Green→Yellow→Red heat-map shader (`SBTP_HAS_WEIGHTS`).
-  - **Shape Keys & Constraints:** Full Shape Key pipeline with **"Pin to Puppet"** (`Y/B` Hold Radial Puppet expression scrubbing + Slotted Action keyframing), plus Object/Bone Constraints (`TRACK_TO`, `DAMPED_TRACK`, `COPY_*`, `CHILD_OF`, `IK`, `SHRINKWRAP`, `FLOOR`) with **Resonite Drag-to-Slot** binding both Object `target` and Armature Bone `subtarget`.
-  - **Stepped Physics & Cache Baking:** Rigid Body (`ACTIVE`/`PASSIVE`), Cloth presets (`Cotton`/`Silk`/`Leather`/`Rubber` + Pin Vertex Group), Soft Body, Collision, and cooperative non-blocking timer-driven baking (`1–2` frames/tick with live `SBMS` streaming & Free All Bakes).
-  - **World HDRI, Compositor 5.3 & Non-Blocking Render Queue:** Solid / Nishita Physical Sky / HDRI (`SBTX` `HDRI_PREVIEW` mirrored into Godot `WorldEnvironment`), Blender 5.3 `scene.compositing_node_group` (Glare, Denoise, AgX/Filmic Exposure), and zero-freeze subprocess Cycles/EEVEE rendering (`subprocess.Popen`) with live progress HUD, VR Camera Shutter (`A` while gripping Camera), and pinnable high-res `SBTX` Render Result Quad.
+- **Workspace & Ergonomics:** Conflict-free `VRInputRouter`, crisp `OpenXRCompositionLayerQuad` spatial panels (with Desktop fallback), progressive workspaces (`Simple`, `Layout`, `Modeling`, `Sculpt & Draw`, `Shading`, `GeoNodes`, `Animation`), World/Local transform gizmos with dual-ring angle snapping, Diorama vs 1:1 Walk Mode, Mixed Reality Passthrough, 2D Reference Boards, VR QWERTY Keyboard, and full file I/O (`.blend`, `.glb`, `.obj`, `.fbx`, `.usd`, `.stl`).
+- **Edit Mesh Topology (`SBTP`), Sculpt & GP3:** Raw BMesh quad/n-gon wireframe streaming with GPU-instanced vertices, Orb Brush select, Knife Bisect, Bridge Edge Loops, LoopTools relax/curve, 7 pressure-sensitive Sculpt brushes with X/Y/Z symmetry, Voxel Remesh, 3D Ribbons, and native Blender 5.3 Grease Pencil 3 strokes.
+- **3D Spatial Node Editor:** Real Blender Geometry Nodes & Shader Nodes unpacked into a 3D arc of Node Cards (or packed into a Node Orb), official Blender socket colors, 3D Bezier wire pulling, type-filtered Add Node Browser, wire slicing, and Drag-to-Slot `Object Info` binding.
+- **Spatial Timeline & Armature Rigging:** Backed by Blender 5.3 **Slotted Actions** with Clip Bars, color-coded Diamond Keyframes, draggable Playhead, Loop Brackets, Auto-Key, `frame±1` Onion Skinning, full Armature Edit/Pose Mode with `Bind Auto Weights` and live evaluated depsgraph mesh deformation streaming.
+- **UV, Texture/Weight Paint, Deformation, Physics & Look-Dev:** UV seam marking, unwrapping, island packing & 2D UV Editor; zero-latency 3D Texture Paint (`SBTX`) and Weight Paint heat-map (`SBTP_HAS_WEIGHTS`); Shape Keys + Object/Bone Constraints; non-blocking Rigid Body, Cloth, Soft Body & Collision baking; Solid / Nishita Sky / HDRI world lighting, Blender 5.3 Compositor, and non-blocking EEVEE/Cycles rendering.
+
+---
+
+## Running Tests
+
+Ensure `blender` and `godot` are in your `PATH` (or set `BLENDER_BIN` / `GODOT_BIN`):
+
+```bash
+# Blender 5.3 host workflow & regression suite (headless)
+blender --background --factory-startup --python tests/test_blender_workflows.py
+
+# Godot 4.7 client headless E2E suite
+godot --headless --xr-mode off --path spatial_client --fixed-fps 60 --script res://tests/test_godot_headless.gd
+
+# Full-stack live WebSocket + GPU playtest verification
+python3 tests/vr_playtest_fixes_verify.py
+```
 
 ---
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System design, Blender 5.3 compliance, Godot 4.7+ OpenXR standards, pointer priority & optimistic 90–120Hz sync.
-- [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — Wire specification for JSON commands, `SBMS` v1 meshes, `SBTP` v1 Edit-Mode topology, `SBVP` v1 window portal frames, and soft leases.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System design, Blender 5.3 compliance, Godot 4.7+ OpenXR standards, pointer priority & optimistic 90–120 Hz sync.
+- [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — Wire specification for JSON commands, `SBMS` v1 meshes, `SBTP` v1 Edit-Mode topology, `SBTX` textures/renders, `SBVP` v1 window portal frames, and soft leases.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Coding standards and step-by-step guide for adding new modeling tools.

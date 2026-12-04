@@ -23,28 +23,12 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT / "tests"))
+from _paths import find_blender, find_godot
+
 RELAY_SCRIPT = PROJECT_ROOT / "relay_server" / "relay.py"
 HOST_WORKER = PROJECT_ROOT / "blender_host" / "host_worker.py"
 GODOT_PROJECT = PROJECT_ROOT / "spatial_client"
-
-BLENDER_CANDIDATES = [
-    os.environ.get("BLENDER_EXE", ""),
-    r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
-    "blender",
-]
-
-GODOT_CANDIDATES = [
-    os.environ.get("GODOT_EXE", ""),
-    r"C:\Program Files\Godot_v4.7.2-stable_win64.exe\Godot_v4.7.2-stable_win64_console.exe",
-    "godot",
-]
-
-
-def _pick_exe(candidates: list[str], label: str) -> str:
-    for cand in candidates:
-        if cand and os.path.isfile(cand):
-            return cand
-    raise FileNotFoundError(f"Could not locate {label} executable in {candidates}")
 
 
 def _pick_free_port() -> int:
@@ -80,8 +64,8 @@ def _terminate_proc(proc: subprocess.Popen[str] | None, name: str) -> None:
 
 
 def main() -> int:
-    blender_exe = _pick_exe(BLENDER_CANDIDATES, "Blender 5.3")
-    godot_exe = _pick_exe(GODOT_CANDIDATES, "Godot 4.7.2")
+    blender_exe = find_blender()
+    godot_exe = find_godot()
     port = _pick_free_port()
     room = "stress-audit"
     relay_url = f"ws://127.0.0.1:{port}"

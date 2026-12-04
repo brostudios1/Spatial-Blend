@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -13,6 +12,9 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+from _paths import find_blender as _find_blender, find_godot as _find_godot
+
 OUT_DIR = Path(os.environ.get("SB_PLAYTEST_OUT_DIR", str(ROOT / "tests" / "playtest_screenshots")))
 
 
@@ -20,25 +22,6 @@ def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
-
-
-def _find_blender() -> str:
-    for p in [
-        r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe",
-        r"C:\Program Files\Blender Foundation\Blender 5.0\blender.exe",
-    ]:
-        if os.path.isfile(p):
-            return p
-    return shutil.which("blender") or "blender"
-
-
-def _find_godot() -> str:
-    for p in [
-        r"C:\Program Files\Godot_v4.7.2-stable_win64.exe\Godot_v4.7.2-stable_win64_console.exe",
-    ]:
-        if os.path.isfile(p):
-            return p
-    return shutil.which("godot") or "godot"
 
 
 def main() -> int:

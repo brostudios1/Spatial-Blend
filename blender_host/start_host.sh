@@ -68,7 +68,7 @@ done
 
 if ! command -v "$BLENDER_BIN" >/dev/null 2>&1; then
   echo "Error: Blender executable '$BLENDER_BIN' not found in PATH." >&2
-  echo "Install Blender 3.6+ / 4.x or set BLENDER_BIN=/path/to/blender." >&2
+  echo "Install Blender 5.3+ or set BLENDER_BIN=/path/to/blender." >&2
   exit 1
 fi
 

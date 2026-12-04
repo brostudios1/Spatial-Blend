@@ -273,7 +273,7 @@ func _run_assertions(main_node: Node) -> void:
 	# LookDev & File Menu
 	render_lookdev.apply_world_state({"mode": "NISHITA", "strength": 1.5, "sun_elevation": 0.4, "sun_rotation": 0.2})
 	render_lookdev.apply_compositor_state({"glare_enabled": true, "denoise_enabled": true, "exposure": 0.2, "gamma": 1.0, "view_transform": "AgX"})
-	file_menu.notify_file_saved({"path": "C:/Projects/test_scene.blend", "filename": "test_scene.blend"})
+	file_menu.notify_file_saved({"path": "/tmp/test_scene.blend", "filename": "test_scene.blend"})
 	_check(file_menu._blend_label != null and ("test_scene.blend" in file_menu._blend_label.text), "W11: UIFileMenuPanel updated on file_saved")
 
 	# --- QC Blocker 10 Regression: Sculpt & GP3 Draw Context Dock Whitelist ---
