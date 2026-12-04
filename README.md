@@ -5,7 +5,15 @@
 ![SpatialBlend in VR — floating Workspace Palette, Context Radial Menu, and live Blender scene](docs/images/vr_preview.jpg)
 *Live OpenXR VR session showing the floating 3-band Workspace Palette, Hold-Flick Context Radial Menu, diegetic hand HUD, and real-time Blender mesh sync.*
 
-Its decoupled 3-tier architecture keeps the Godot client locked at 90–120 Hz for comfortable OpenXR interaction while Blender remains the authoritative engine for BMesh modeling, sculpting, Grease Pencil 3, Geometry/Shader Nodes, Slotted Actions animation, rigging, physics, and EEVEE/Cycles rendering.
+> [!NOTE]
+> **Alpha Software & AI-Assisted Development Disclosure:** SpatialBlend is in **alpha** and was **primarily developed with Gemini**. Bugs are still being worked out, and many workflows have not yet been thoroughly playtested end-to-end in VR. This is a personal side project with limited development time—I will continue iterating on and improving it as I use it for my own work.
+
+## Why SpatialBlend?
+
+I built this to share something I have always dreamed of having. Dedicated VR 3D apps rarely match the depth of Blender, and while full VR modeling is an edge-case workflow for Blender, it is one many artists would appreciate.
+
+**Why a decoupled overlay instead of a Blender fork?**
+Maintaining a deep VR interface inside Blender's low-level C/C++ internals, undo chain, and four-month release cycle would constantly break—trying to fork or replace Blender itself is a fool's errand. Running SpatialBlend as an external Godot/OpenXR overlay over stock Blender keeps the VR viewport locked at 90–120 Hz, insulates the spatial UI from upstream churn, and lets you flip straight back into Desktop Blender whenever a traditional workflow is faster or better suited to the task.
 
 ---
 
