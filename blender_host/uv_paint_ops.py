@@ -1,0 +1,1343 @@
+#!/usr/bin/env python3
+"""
+SpatialBlend v2 — Phase 5 UV Mapping, NumPy 3D Texture Paint & Vertex Weight Paint (Blender 5.3).
+
+Features:
+  - `SBTX` 32-byte binary texture packet encoder/decoder (`FULL_TEXTURE`, `DIRTY_TILE`, `RENDER_RESULT`, `HDRI_PREVIEW`)
+  - Direct NumPy pixel mutation (`image.pixels.foreach_get`/`foreach_set`) with pure-Python unit-test fallback
+    (zero fragile `bpy.ops.paint.*` viewport-context dependencies; works identically in GUI and `--background`)
+  - Stroke-level dirty-tile Undo/Redo ring buffer broadcasting restored `SBTX` `DIRTY_TILE` packets
+  - UV Seam marking (`e.seam`), UV Unwrap (`ANGLE_BASED`, `CONFORMAL`, `SMART`, `CUBE`, `CYLINDER`, `SPHERE`),
+    Island Packing, UV Checker Texture generator, and flattened 2D UV layout streaming
+  - Direct 3D Vertex Weight Painting (`MIX`, `ADD`, `SUB`, `BLUR`) with X/Y/Z symmetry and uint8 weight streaming
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+from dataclasses import dataclass
+from typing import Any
+
+try:
+    import numpy as np
+
+    HAS_NUMPY = True
+except ImportError:
+    np = None  # type: ignore[assignment]
+    HAS_NUMPY = False
+
+try:
+    import bmesh
+    import bpy
+    from mathutils import Vector
+
+    HAS_BPY = True
+except ImportError:
+    bmesh = None  # type: ignore[assignment]
+    bpy = None  # type: ignore[assignment]
+    Vector = None  # type: ignore[assignment]
+    HAS_BPY = False
+
+
+# ---------------------------------------------------------------------------
+# SBTX Binary Texture / Image Packet Protocol (32-Byte Header)
+# ---------------------------------------------------------------------------
+
+SBTX_MAGIC = b"SBTX"
+SBTX_HEADER_SIZE = 32
+
+SBTX_FLAG_FULL_TEXTURE = 0x01
+SBTX_FLAG_DIRTY_TILE = 0x02
+SBTX_FLAG_RENDER_RESULT = 0x04
+SBTX_FLAG_HDRI_PREVIEW = 0x08
+
+SBTX_ENC_RAW_RGBA8 = 0
+SBTX_ENC_PNG = 1
+SBTX_ENC_RGBE_HDR = 2
+
+
+def compute_asset_hash(name: str) -> int:
+    """Stable 64-bit FNV-1a hash of target object/image identifier."""
+    h = 0xCBF29CE484222325
+    for b in name.encode("utf-8"):
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def pack_sbtx_packet(
+    flags: int,
+    encoding: int,
+    asset_hash: int,
+    rect_x: int,
+    rect_y: int,
+    rect_w: int,
+    rect_h: int,
+    payload: bytes,
+) -> bytes:
+    """Pack a 32-byte little-endian SBTX header + raw encoded image/tile bytes."""
+    header = struct.pack(
+        "<4sHHQIIII",
+        SBTX_MAGIC,
+        int(flags) & 0xFFFF,
+        int(encoding) & 0xFFFF,
+        int(asset_hash) & 0xFFFFFFFFFFFFFFFF,
+        int(rect_x),
+        int(rect_y),
+        int(rect_w),
+        int(rect_h),
+    )
+    assert len(header) == SBTX_HEADER_SIZE
+    return header + payload
+
+
+def parse_sbtx_packet(data: bytes) -> tuple[dict[str, int], bytes] | None:
+    if len(data) < SBTX_HEADER_SIZE or data[:4] != SBTX_MAGIC:
+        return None
+    flags, encoding, asset_hash, rx, ry, rw, rh = struct.unpack_from("<HHQIIII", data, 4)
+    return (
+        {
+            "flags": flags,
+            "encoding": encoding,
+            "asset_hash": asset_hash,
+            "rect_x": rx,
+            "rect_y": ry,
+            "rect_w": rw,
+            "rect_h": rh,
+        },
+        data[SBTX_HEADER_SIZE:],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure NumPy (with Pure-Python Fallback) Paint Buffer & Stroke Undo Ring
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _TileUndoEntry:
+    stroke_id: str
+    rect_x: int
+    rect_y: int
+    rect_w: int
+    rect_h: int
+    before_rgba8: bytes
+    after_rgba8: bytes
+
+
+class PaintCanvasBuffer:
+    """
+    Deterministic RGBA paint surface with vectorized NumPy radial dab stamping
+    and stroke-level dirty-tile undo/redo ring buffer (standalone unit-testable!).
+    """
+
+    MAX_UNDO_STROKES = 32
+
+    def __init__(self, width: int, height: int, fill_rgba: tuple[float, float, float, float] = (0.78, 0.80, 0.84, 1.0)) -> None:
+        self.width = int(width)
+        self.height = int(height)
+        self._undo_stack: list[_TileUndoEntry] = []
+        self._redo_stack: list[_TileUndoEntry] = []
+        self._active_stroke_id: str = ""
+        self._stroke_snapshot: bytes = b""
+        self._stroke_bbox: list[int] | None = None  # [x0, y0, x1, y1]
+        self._smear_color: tuple[float, float, float, float] = fill_rgba
+
+        if HAS_NUMPY:
+            self.pixels = np.empty((self.height, self.width, 4), dtype=np.float32)
+            self.pixels[:, :, 0] = fill_rgba[0]
+            self.pixels[:, :, 1] = fill_rgba[1]
+            self.pixels[:, :, 2] = fill_rgba[2]
+            self.pixels[:, :, 3] = fill_rgba[3]
+        else:
+            self.pixels = [float(c) for _ in range(self.width * self.height) for c in fill_rgba]
+
+    def load_from_blender_image(self, img: Any) -> None:
+        w, h = int(img.size[0]), int(img.size[1])
+        self.width, self.height = w, h
+        if HAS_NUMPY:
+            flat = np.empty(w * h * 4, dtype=np.float32)
+            img.pixels.foreach_get(flat)
+            # Blender img.pixels is bottom-up; PaintCanvasBuffer is top-down (Godot UV space)
+            self.pixels = np.flipud(flat.reshape((h, w, 4))).copy()
+        else:
+            raw = list(img.pixels[:])
+            row_stride = w * 4
+            flipped: list[float] = []
+            for y in range(h - 1, -1, -1):
+                flipped.extend(raw[y * row_stride : (y + 1) * row_stride])
+            self.pixels = flipped
+
+    def write_to_blender_image(self, img: Any, pack: bool = True) -> None:
+        if HAS_NUMPY:
+            # Flip top-down PaintCanvasBuffer back to Blender bottom-up img.pixels layout
+            img.pixels.foreach_set(np.ascontiguousarray(np.flipud(self.pixels)).reshape(-1))
+        else:
+            row_stride = self.width * 4
+            flipped: list[float] = []
+            for y in range(self.height - 1, -1, -1):
+                flipped.extend(self.pixels[y * row_stride : (y + 1) * row_stride])
+            img.pixels.foreach_set(flipped)
+        img.update()
+        if pack:
+            try:
+                img.pack()
+            except Exception:
+                pass
+
+    def extract_rgba8_rect(self, rx: int, ry: int, rw: int, rh: int) -> bytes:
+        """Extract top-down RGBA8 bytes for Godot Image.create_from_data (flips Blender bottom-up Y)."""
+        rx = max(0, min(self.width - 1, rx))
+        ry = max(0, min(self.height - 1, ry))
+        rw = max(1, min(self.width - rx, rw))
+        rh = max(1, min(self.height - ry, rh))
+        if HAS_NUMPY:
+            sub = np.clip(self.pixels[ry : ry + rh, rx : rx + rw, :] * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+            return sub.tobytes()
+        buf = bytearray(rw * rh * 4)
+        p = self.pixels
+        idx = 0
+        for y in range(ry, ry + rh):
+            row_base = y * self.width * 4
+            for x in range(rx, rx + rw):
+                o = row_base + x * 4
+                buf[idx] = max(0, min(255, int(p[o] * 255.0 + 0.5)))
+                buf[idx + 1] = max(0, min(255, int(p[o + 1] * 255.0 + 0.5)))
+                buf[idx + 2] = max(0, min(255, int(p[o + 2] * 255.0 + 0.5)))
+                buf[idx + 3] = max(0, min(255, int(p[o + 3] * 255.0 + 0.5)))
+                idx += 4
+        return bytes(buf)
+
+    def restore_rgba8_rect(self, rx: int, ry: int, rw: int, rh: int, rgba8: bytes) -> None:
+        if HAS_NUMPY:
+            arr = np.frombuffer(rgba8, dtype=np.uint8).reshape((rh, rw, 4)).astype(np.float32) / 255.0
+            self.pixels[ry : ry + rh, rx : rx + rw, :] = arr
+        else:
+            p = self.pixels
+            idx = 0
+            for y in range(ry, ry + rh):
+                row_base = y * self.width * 4
+                for x in range(rx, rx + rw):
+                    o = row_base + x * 4
+                    p[o] = rgba8[idx] / 255.0
+                    p[o + 1] = rgba8[idx + 1] / 255.0
+                    p[o + 2] = rgba8[idx + 2] / 255.0
+                    p[o + 3] = rgba8[idx + 3] / 255.0
+                    idx += 4
+
+    def _begin_stroke_if_needed(self, stroke_id: str) -> None:
+        if stroke_id and stroke_id != self._active_stroke_id:
+            if self._active_stroke_id and self._stroke_bbox is not None:
+                self._commit_active_stroke()
+            self._active_stroke_id = stroke_id
+            self._stroke_snapshot = self.extract_rgba8_rect(0, 0, self.width, self.height)
+            self._stroke_bbox = None
+
+    def _expand_stroke_bbox(self, x0: int, y0: int, x1: int, y1: int) -> None:
+        if self._stroke_bbox is None:
+            self._stroke_bbox = [x0, y0, x1, y1]
+        else:
+            self._stroke_bbox[0] = min(self._stroke_bbox[0], x0)
+            self._stroke_bbox[1] = min(self._stroke_bbox[1], y0)
+            self._stroke_bbox[2] = max(self._stroke_bbox[2], x1)
+            self._stroke_bbox[3] = max(self._stroke_bbox[3], y1)
+
+    def _commit_active_stroke(self) -> None:
+        if not self._active_stroke_id or self._stroke_bbox is None or not self._stroke_snapshot:
+            self._active_stroke_id = ""
+            self._stroke_bbox = None
+            self._stroke_snapshot = b""
+            return
+        x0, y0, x1, y1 = self._stroke_bbox
+        rw = max(1, x1 - x0)
+        rh = max(1, y1 - y0)
+        # Slice pre-stroke snapshot down to the compact dirty tile bounding box!
+        if HAS_NUMPY:
+            snap_full = np.frombuffer(self._stroke_snapshot, dtype=np.uint8).reshape((self.height, self.width, 4))
+            before_tile = snap_full[y0 : y0 + rh, x0 : x0 + rw, :].tobytes()
+        else:
+            before_buf = bytearray(rw * rh * 4)
+            row_stride = self.width * 4
+            dst = 0
+            for yy in range(y0, y0 + rh):
+                s0 = yy * row_stride + x0 * 4
+                s1 = s0 + rw * 4
+                before_buf[dst : dst + rw * 4] = self._stroke_snapshot[s0:s1]
+                dst += rw * 4
+            before_tile = bytes(before_buf)
+        after_tile = self.extract_rgba8_rect(x0, y0, rw, rh)
+        self._undo_stack.append(_TileUndoEntry(self._active_stroke_id, x0, y0, rw, rh, before_tile, after_tile))
+        if len(self._undo_stack) > self.MAX_UNDO_STROKES:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self._active_stroke_id = ""
+        self._stroke_bbox = None
+        self._stroke_snapshot = b""
+
+    def apply_dabs(self, dabs: list[dict[str, Any]], stroke_id: str = "", is_end: bool = False) -> tuple[int, int, int, int, bytes] | None:
+        """Stamp one or more radial dabs onto the RGBA buffer and return the dirty tile rect + RGBA8 bytes."""
+        if stroke_id:
+            self._begin_stroke_if_needed(stroke_id)
+
+        bx0, by0 = self.width, self.height
+        bx1, by1 = 0, 0
+        touched = False
+
+        for dab in dabs:
+            u = float(dab.get("u", 0.5))
+            v = float(dab.get("v", 0.5))
+            # Support Godot top-left UV (v_godot = 1 - v_blender) or direct UV: store consistently in top-down buffer
+            cx = u * float(self.width)
+            cy = v * float(self.height)
+            rad_px = max(1.5, float(dab.get("radius_uv", 0.03)) * float(max(self.width, self.height)))
+            strength = max(0.01, min(1.0, float(dab.get("strength", 0.8))))
+            hardness = max(0.05, min(0.99, float(dab.get("hardness", 0.65))))
+            mode = str(dab.get("blend_mode", "draw")).lower()
+            col = dab.get("rgba") or [1.0, 0.4, 0.1, 1.0]
+            r_c = float(col[0])
+            g_c = float(col[1])
+            b_c = float(col[2])
+            a_c = float(col[3]) if len(col) > 3 else 1.0
+
+            x0 = max(0, int(math.floor(cx - rad_px - 1.0)))
+            y0 = max(0, int(math.floor(cy - rad_px - 1.0)))
+            x1 = min(self.width, int(math.ceil(cx + rad_px + 1.0)))
+            y1 = min(self.height, int(math.ceil(cy + rad_px + 1.0)))
+            if x1 <= x0 or y1 <= y0:
+                continue
+
+            touched = True
+            bx0 = min(bx0, x0)
+            by0 = min(by0, y0)
+            bx1 = max(bx1, x1)
+            by1 = max(by1, y1)
+
+            if HAS_NUMPY:
+                ys = np.arange(y0, y1, dtype=np.float32)[:, None] + 0.5
+                xs = np.arange(x0, x1, dtype=np.float32)[None, :] + 0.5
+                dist = np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2) / rad_px
+                inner = hardness
+                denom = max(1e-4, 1.0 - inner)
+                t = np.clip((1.0 - dist) / denom, 0.0, 1.0)
+                alpha = (t * t * (3.0 - 2.0 * t)) * strength
+                alpha = np.where(dist <= 1.0, alpha, 0.0).astype(np.float32)
+
+                region = self.pixels[y0:y1, x0:x1, :]
+                a3 = alpha[:, :, None]
+
+                if mode == "erase":
+                    region[:, :, 3] = np.clip(region[:, :, 3] * (1.0 - alpha), 0.0, 1.0)
+                elif mode == "soften":
+                    avg = region.mean(axis=(0, 1), keepdims=True)
+                    region[:, :, :3] = region[:, :, :3] * (1.0 - a3) + avg[:, :, :3] * a3
+                elif mode == "smear":
+                    # Sample current center pixel and blend previous smear color forward
+                    sc_x = max(0, min(self.width - 1, int(cx)))
+                    sc_y = max(0, min(self.height - 1, int(cy)))
+                    picked = tuple(float(x) for x in self.pixels[sc_y, sc_x, :])
+                    src_col = np.array(self._smear_color[:3], dtype=np.float32)[None, None, :]
+                    region[:, :, :3] = region[:, :, :3] * (1.0 - a3) + src_col * a3
+                    self._smear_color = (
+                        self._smear_color[0] * 0.65 + picked[0] * 0.35,
+                        self._smear_color[1] * 0.65 + picked[1] * 0.35,
+                        self._smear_color[2] * 0.65 + picked[2] * 0.35,
+                        1.0,
+                    )
+                else:
+                    src = np.array([r_c, g_c, b_c], dtype=np.float32)[None, None, :]
+                    region[:, :, :3] = region[:, :, :3] * (1.0 - a3) + src * a3
+                    region[:, :, 3] = np.clip(region[:, :, 3] + alpha * a_c * (1.0 - region[:, :, 3]), 0.0, 1.0)
+            else:
+                p = self.pixels
+                denom = max(1e-4, 1.0 - hardness)
+                for py in range(y0, y1):
+                    dy = (py + 0.5) - cy
+                    row_o = py * self.width * 4
+                    for px in range(x0, x1):
+                        dx = (px + 0.5) - cx
+                        dist = math.sqrt(dx * dx + dy * dy) / rad_px
+                        if dist > 1.0:
+                            continue
+                        t = max(0.0, min(1.0, (1.0 - dist) / denom))
+                        a = (t * t * (3.0 - 2.0 * t)) * strength
+                        o = row_o + px * 4
+                        if mode == "erase":
+                            p[o + 3] = max(0.0, p[o + 3] * (1.0 - a))
+                        else:
+                            inv = 1.0 - a
+                            p[o] = p[o] * inv + r_c * a
+                            p[o + 1] = p[o + 1] * inv + g_c * a
+                            p[o + 2] = p[o + 2] * inv + b_c * a
+                            p[o + 3] = min(1.0, p[o + 3] + a * a_c * (1.0 - p[o + 3]))
+
+        if touched:
+            self._expand_stroke_bbox(bx0, by0, bx1, by1)
+        if is_end and stroke_id:
+            self._commit_active_stroke()
+
+        if not touched:
+            return None
+        rw = max(1, bx1 - bx0)
+        rh = max(1, by1 - by0)
+        return bx0, by0, rw, rh, self.extract_rgba8_rect(bx0, by0, rw, rh)
+
+    def flood_fill(self, rgba: tuple[float, float, float, float], stroke_id: str) -> tuple[int, int, int, int, bytes]:
+        self._begin_stroke_if_needed(stroke_id)
+        if HAS_NUMPY:
+            self.pixels[:, :, 0] = rgba[0]
+            self.pixels[:, :, 1] = rgba[1]
+            self.pixels[:, :, 2] = rgba[2]
+            self.pixels[:, :, 3] = rgba[3]
+        else:
+            self.pixels = [float(c) for _ in range(self.width * self.height) for c in rgba]
+        self._expand_stroke_bbox(0, 0, self.width, self.height)
+        self._commit_active_stroke()
+        return 0, 0, self.width, self.height, self.extract_rgba8_rect(0, 0, self.width, self.height)
+
+    def undo_stroke(self) -> tuple[int, int, int, int, bytes] | None:
+        if self._active_stroke_id and self._stroke_bbox is not None:
+            self._commit_active_stroke()
+        if not self._undo_stack:
+            return None
+        entry = self._undo_stack.pop()
+        self.restore_rgba8_rect(entry.rect_x, entry.rect_y, entry.rect_w, entry.rect_h, entry.before_rgba8)
+        self._redo_stack.append(entry)
+        return entry.rect_x, entry.rect_y, entry.rect_w, entry.rect_h, entry.before_rgba8
+
+    def redo_stroke(self) -> tuple[int, int, int, int, bytes] | None:
+        if not self._redo_stack:
+            return None
+        entry = self._redo_stack.pop()
+        self.restore_rgba8_rect(entry.rect_x, entry.rect_y, entry.rect_w, entry.rect_h, entry.after_rgba8)
+        self._undo_stack.append(entry)
+        return entry.rect_x, entry.rect_y, entry.rect_w, entry.rect_h, entry.after_rgba8
+
+
+# ---------------------------------------------------------------------------
+# UV Mapping, 3D Texture Paint & Vertex Weight Paint Blender 5.3 Handler
+# ---------------------------------------------------------------------------
+
+class UVPaintOpsHandler:
+    """Manages UV seams/unwrapping, NumPy 3D Texture Painting & Vertex Weight Painting."""
+
+    def __init__(self, engine: Any) -> None:
+        self.engine = engine
+        self._canvases: dict[str, PaintCanvasBuffer] = {}  # image_name -> PaintCanvasBuffer
+        self._checker_backup: dict[str, Any] = {}  # obj_name -> previous image datablock
+        self._active_weight_group: dict[str, str] = {}  # obj_name -> vertex group name
+
+    # ------------------------------------------------------------------
+    # Active Weight Data Helper (for SBTP SBTP_HAS_WEIGHTS = 0x02)
+    # ------------------------------------------------------------------
+
+    def get_active_weights_u8(self, obj: Any) -> list[int] | None:
+        """Return compact uint8 (0..255) normalized active vertex-group weights for SBTP."""
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return None
+        gname = self._active_weight_group.get(obj.name, "")
+        vg = obj.vertex_groups.get(gname) if gname else (obj.vertex_groups.active if obj.vertex_groups else None)
+        if vg is None:
+            return None
+        vg_idx = vg.index
+        out: list[int] = []
+        for v in obj.data.vertices:
+            w = 0.0
+            for g in v.groups:
+                if g.group == vg_idx:
+                    w = float(g.weight)
+                    break
+            out.append(max(0, min(255, int(round(w * 255.0)))))
+        return out
+
+    # ------------------------------------------------------------------
+    # Section 5.1: UV Seams, Unwrap, Pack Islands, Checker & Layout
+    # ------------------------------------------------------------------
+
+    def op_uv_mark_seam(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "uv_mark_seam", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        clear = bool(params.get("clear", False))
+
+        self.engine._push_undo()
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            _, edges, _ = self.engine._resolve_bmesh_targets(obj, bm, "edge", params)
+            if not edges:
+                return OpResult(False, "uv_mark_seam", object_id, "Select at least 1 edge to mark/clear seam", self.engine.revision, [], [])
+            for e in edges:
+                e.seam = not clear
+            bm.to_mesh(obj.data)
+            obj.data.update()
+            cnt = len(edges)
+        finally:
+            bm.free()
+
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "uv_mark_seam",
+            obj.name,
+            f"{'Cleared' if clear else 'Marked'} UV seam on {cnt} edge(s)",
+            self.engine.revision,
+            [],
+            [],
+            topology_objects=[obj.name],
+        )
+
+    def op_uv_unwrap(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Unwrap mesh UVs cleanly without relying on fragile 3D viewport area context."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "uv_unwrap", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+
+        method = str(params.get("method", "SMART")).upper()
+        margin = max(0.0, min(0.2, float(params.get("margin", 0.02))))
+        self.engine._push_undo()
+
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            uv_layer = bm.loops.layers.uv.verify()
+            bm.faces.ensure_lookup_table()
+
+            # Compute deterministic box/spherical/cylindrical/seam-island projection cleanly in BMesh
+            if method == "SPHERE":
+                for f in bm.faces:
+                    for loop in f.loops:
+                        co = loop.vert.co
+                        r = max(1e-6, co.length)
+                        u = 0.5 + math.atan2(co.y, co.x) / (2.0 * math.pi)
+                        v = 0.5 + math.asin(max(-1.0, min(1.0, co.z / r))) / math.pi
+                        loop[uv_layer].uv = (u, v)
+            elif method == "CYLINDER":
+                zs = [v.co.z for v in bm.verts] or [0.0, 1.0]
+                zmin, zmax = min(zs), max(zs)
+                zspan = max(1e-5, zmax - zmin)
+                for f in bm.faces:
+                    for loop in f.loops:
+                        co = loop.vert.co
+                        u = 0.5 + math.atan2(co.y, co.x) / (2.0 * math.pi)
+                        v = (co.z - zmin) / zspan
+                        loop[uv_layer].uv = (u, v)
+            elif method == "CUBE":
+                for f in bm.faces:
+                    n = f.normal
+                    ax, ay, az = abs(n.x), abs(n.y), abs(n.z)
+                    for loop in f.loops:
+                        co = loop.vert.co
+                        if az >= ax and az >= ay:
+                            loop[uv_layer].uv = (co.x * 0.5 + 0.5, co.y * 0.5 + 0.5)
+                        elif ax >= ay:
+                            loop[uv_layer].uv = (co.y * 0.5 + 0.5, co.z * 0.5 + 0.5)
+                        else:
+                            loop[uv_layer].uv = (co.x * 0.5 + 0.5, co.z * 0.5 + 0.5)
+            else:
+                # ANGLE_BASED / CONFORMAL / SMART: partition connected islands across seams (or sharp angles for SMART)
+                islands = self._partition_uv_islands(bm, split_angle_deg=66.0 if method == "SMART" else 180.0)
+                self._project_and_pack_islands(islands, uv_layer, margin=margin)
+
+            bm.to_mesh(obj.data)
+            obj.data.update()
+        finally:
+            bm.free()
+
+        layout_evt = self._build_uv_layout_event(obj)
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "uv_unwrap",
+            obj.name,
+            f"UV Unwrapped '{obj.name}' ({method})",
+            self.engine.revision,
+            [obj.name],
+            [],
+            extra_events=[layout_evt],
+        )
+
+    def op_uv_pack_islands(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "uv_pack_islands", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        margin = max(0.002, min(0.15, float(params.get("margin", 0.02))))
+        rotate = bool(params.get("rotate", True))
+        self.engine._push_undo()
+
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            uv_layer = bm.loops.layers.uv.verify()
+            islands = self._partition_uv_islands(bm, split_angle_deg=180.0)
+            self._pack_existing_uv_islands(islands, uv_layer, margin=margin, allow_rotate=rotate)
+            bm.to_mesh(obj.data)
+            obj.data.update()
+        finally:
+            bm.free()
+
+        layout_evt = self._build_uv_layout_event(obj)
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "uv_pack_islands",
+            obj.name,
+            f"Packed {len(islands)} UV island(s) on '{obj.name}'",
+            self.engine.revision,
+            [obj.name],
+            [],
+            extra_events=[layout_evt],
+        )
+
+    def op_uv_checker_toggle(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "uv_checker_toggle", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+
+        enabled = bool(params.get("enabled", True))
+        res = max(256, min(2048, int(params.get("resolution", 512))))
+        mat = self.engine._ensure_material(obj)
+        tex_node = self._ensure_image_texture_node(mat)
+
+        if not enabled:
+            prev_img = self._checker_backup.pop(obj.name, None)
+            if prev_img is not None:
+                tex_node.image = prev_img
+                return self._emit_full_texture_result("uv_checker_toggle", obj, prev_img, "Disabled UV Checker")
+            # No prior image: detach the generated UV checker so Base Color returns cleanly
+            if tex_node.image is not None and tex_node.image.name.startswith("SB_UVChecker_"):
+                tex_node.image = None
+                nt = getattr(mat, "node_tree", None)
+                if nt is not None:
+                    for link in list(nt.links):
+                        if link.from_node == tex_node:
+                            nt.links.remove(link)
+            self.engine.revision += 1
+            return OpResult(True, "uv_checker_toggle", obj.name, "Disabled UV Checker", self.engine.revision, [obj.name], [])
+
+        if tex_node.image is not None and not tex_node.image.name.startswith("SB_UVChecker_"):
+            self._checker_backup[obj.name] = tex_node.image
+
+        chk_name = f"SB_UVChecker_{res}"
+        chk_img = bpy.data.images.get(chk_name)
+        if chk_img is None:
+            chk_img = bpy.data.images.new(name=chk_name, width=res, height=res, alpha=True)
+            chk_img.generated_type = "COLOR_GRID"
+        tex_node.image = chk_img
+        return self._emit_full_texture_result("uv_checker_toggle", obj, chk_img, f"Enabled {res}px Color-Grid UV Checker")
+
+    def op_uv_get_layout(self, object_id: str, _params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "uv_get_layout", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        return OpResult(
+            True,
+            "uv_get_layout",
+            obj.name,
+            f"Streamed UV layout for '{obj.name}'",
+            self.engine.revision,
+            [],
+            [],
+            extra_events=[self._build_uv_layout_event(obj)],
+        )
+
+    # ------------------------------------------------------------------
+    # Section 5.2A: Direct NumPy 3D Texture Paint + SBTX Tile Streaming
+    # ------------------------------------------------------------------
+
+    def _ensure_image_texture_node(self, mat: Any) -> Any:
+        nt = getattr(mat, "node_tree", None)
+        if nt is None and hasattr(mat, "use_nodes"):
+            mat.use_nodes = True
+            nt = mat.node_tree
+        bsdf = nt.nodes.get("Principled BSDF") or nt.nodes.new("ShaderNodeBsdfPrincipled")
+        tex_node = next((n for n in nt.nodes if n.type == "TEX_IMAGE"), None)
+        if tex_node is None:
+            tex_node = nt.nodes.new("ShaderNodeTexImage")
+            tex_node.location = (-360.0, 220.0)
+        # Link Base Color if not already linked to this image texture
+        base_in = bsdf.inputs["Base Color"]
+        if not any(l.from_node == tex_node for l in base_in.links):
+            nt.links.new(tex_node.outputs["Color"], base_in)
+        return tex_node
+
+    def _ensure_paint_image_and_canvas(
+        self, obj: Any, width: int = 1024, height: int = 1024, fill_rgba: tuple[float, float, float, float] = (0.78, 0.80, 0.84, 1.0)
+    ) -> tuple[Any, PaintCanvasBuffer]:
+        mat = self.engine._ensure_material(obj)
+        tex_node = self._ensure_image_texture_node(mat)
+        img = tex_node.image
+        if img is None or img.name.startswith("SB_UVChecker_"):
+            iname = f"Paint_{obj.name}"
+            img = bpy.data.images.get(iname)
+            if img is None:
+                img = bpy.data.images.new(name=iname, width=width, height=height, alpha=True)
+                canvas = PaintCanvasBuffer(width, height, fill_rgba=fill_rgba)
+                canvas.write_to_blender_image(img)
+                self._canvases[img.name] = canvas
+            tex_node.image = img
+
+        canvas = self._canvases.get(img.name)
+        if canvas is None:
+            canvas = PaintCanvasBuffer(int(img.size[0]), int(img.size[1]))
+            canvas.load_from_blender_image(img)
+            self._canvases[img.name] = canvas
+        return img, canvas
+
+    def _emit_full_texture_result(self, op: str, obj: Any, img: Any, message: str) -> Any:
+        from mesh_ops import OpResult
+
+        canvas = self._canvases.get(img.name)
+        if canvas is None:
+            canvas = PaintCanvasBuffer(int(img.size[0]), int(img.size[1]))
+            canvas.load_from_blender_image(img)
+            self._canvases[img.name] = canvas
+        ahash = compute_asset_hash(obj.name)
+        rgba8 = canvas.extract_rgba8_rect(0, 0, canvas.width, canvas.height)
+        pkt = pack_sbtx_packet(
+            SBTX_FLAG_FULL_TEXTURE,
+            SBTX_ENC_RAW_RGBA8,
+            ahash,
+            0,
+            0,
+            canvas.width,
+            canvas.height,
+            rgba8,
+        )
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            op,
+            obj.name,
+            message,
+            self.engine.revision,
+            [],
+            [],
+            extra_events=[{
+                "type": "sbtx_meta",
+                "asset_hash": ahash,
+                "object_id": obj.name,
+                "image_name": img.name,
+                "width": canvas.width,
+                "height": canvas.height,
+                "kind": "texture",
+            }],
+            extra_binary_packets=[pkt],
+        )
+
+    def op_paint_new_texture(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "paint_new_texture", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        w = max(256, min(2048, int(params.get("width", 1024))))
+        h = max(256, min(2048, int(params.get("height", w))))
+        c = params.get("color") or [0.78, 0.80, 0.84, 1.0]
+        fill = (float(c[0]), float(c[1]), float(c[2]), float(c[3] if len(c) > 3 else 1.0))
+
+        mat = self.engine._ensure_material(obj)
+        tex_node = self._ensure_image_texture_node(mat)
+        iname = f"Paint_{obj.name}_{w}"
+        img = bpy.data.images.get(iname)
+        if img is not None:
+            bpy.data.images.remove(img)
+        img = bpy.data.images.new(name=iname, width=w, height=h, alpha=True)
+        canvas = PaintCanvasBuffer(w, h, fill_rgba=fill)
+        canvas.write_to_blender_image(img)
+        self._canvases[img.name] = canvas
+        tex_node.image = img
+        return self._emit_full_texture_result("paint_new_texture", obj, img, f"Created {w}x{h} paint texture on '{obj.name}'")
+
+    def op_paint_dabs(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "paint_dabs", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        dabs = params.get("dabs") or []
+        if not dabs:
+            return OpResult(False, "paint_dabs", object_id, "No paint dabs provided", self.engine.revision, [], [])
+
+        stroke_id = str(params.get("stroke_id", ""))
+        is_end = bool(params.get("is_end", False))
+        had_canvas = any(
+            k.startswith(f"Paint_{obj.name}") for k in self._canvases.keys()
+        )
+        img, canvas = self._ensure_paint_image_and_canvas(obj)
+        newly_created = (not had_canvas) and (img.name in self._canvases)
+        tile = canvas.apply_dabs(dabs, stroke_id=stroke_id, is_end=is_end)
+        if tile is None:
+            return OpResult(True, "paint_dabs", obj.name, "No pixels affected", self.engine.revision, [], [])
+
+        canvas.write_to_blender_image(img, pack=is_end)
+        rx, ry, rw, rh, rgba8 = tile
+        ahash = compute_asset_hash(obj.name)
+        if newly_created:
+            full_rgba = canvas.extract_rgba8_rect(0, 0, canvas.width, canvas.height)
+            pkt = pack_sbtx_packet(SBTX_FLAG_FULL_TEXTURE, SBTX_ENC_RAW_RGBA8, ahash, 0, 0, canvas.width, canvas.height, full_rgba)
+        else:
+            pkt = pack_sbtx_packet(SBTX_FLAG_DIRTY_TILE, SBTX_ENC_RAW_RGBA8, ahash, rx, ry, rw, rh, rgba8)
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "paint_dabs",
+            obj.name,
+            f"Stamped {len(dabs)} dab(s) on '{obj.name}' ({rw}x{rh} tile)",
+            self.engine.revision,
+            [],
+            [],
+            extra_events=[{
+                "type": "sbtx_meta",
+                "asset_hash": ahash,
+                "object_id": obj.name,
+                "image_name": img.name,
+                "width": canvas.width,
+                "height": canvas.height,
+                "kind": "texture",
+            }],
+            extra_binary_packets=[pkt],
+        )
+
+    def op_paint_flood_fill(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "paint_flood_fill", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        c = params.get("rgba") or params.get("color") or [0.8, 0.8, 0.8, 1.0]
+        rgba = (float(c[0]), float(c[1]), float(c[2]), float(c[3] if len(c) > 3 else 1.0))
+        img, canvas = self._ensure_paint_image_and_canvas(obj)
+        rx, ry, rw, rh, rgba8 = canvas.flood_fill(rgba, stroke_id=str(params.get("stroke_id", "flood")))
+        canvas.write_to_blender_image(img, pack=True)
+        ahash = compute_asset_hash(obj.name)
+        pkt = pack_sbtx_packet(SBTX_FLAG_FULL_TEXTURE, SBTX_ENC_RAW_RGBA8, ahash, rx, ry, rw, rh, rgba8)
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "paint_flood_fill",
+            obj.name,
+            f"Flood-filled '{obj.name}' texture",
+            self.engine.revision,
+            [],
+            [],
+            extra_events=[{
+                "type": "sbtx_meta",
+                "asset_hash": ahash,
+                "object_id": obj.name,
+                "image_name": img.name,
+                "width": canvas.width,
+                "height": canvas.height,
+                "kind": "texture",
+            }],
+            extra_binary_packets=[pkt],
+        )
+
+    def op_paint_undo_redo(self, object_id: str, is_redo: bool = False) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "paint_redo" if is_redo else "paint_undo", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        img, canvas = self._ensure_paint_image_and_canvas(obj)
+        tile = canvas.redo_stroke() if is_redo else canvas.undo_stroke()
+        op_name = "paint_redo" if is_redo else "paint_undo"
+        if tile is None:
+            return OpResult(False, op_name, obj.name, "Nothing to redo" if is_redo else "Nothing to undo", self.engine.revision, [], [])
+        canvas.write_to_blender_image(img)
+        rx, ry, rw, rh, rgba8 = tile
+        ahash = compute_asset_hash(obj.name)
+        pkt = pack_sbtx_packet(SBTX_FLAG_DIRTY_TILE, SBTX_ENC_RAW_RGBA8, ahash, rx, ry, rw, rh, rgba8)
+        return OpResult(
+            True,
+            op_name,
+            obj.name,
+            f"{'Redid' if is_redo else 'Undid'} paint stroke ({rw}x{rh} tile)",
+            self.engine.revision,
+            [],
+            [],
+            extra_events=[{
+                "type": "sbtx_meta",
+                "asset_hash": ahash,
+                "object_id": obj.name,
+                "image_name": img.name,
+                "width": canvas.width,
+                "height": canvas.height,
+                "kind": "texture",
+            }],
+            extra_binary_packets=[pkt],
+        )
+
+    # ------------------------------------------------------------------
+    # Section 5.2B: Direct 3D Vertex Weight Painting (obj.vertex_groups)
+    # ------------------------------------------------------------------
+
+    def op_weight_set_active_group(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "weight_set_active_group", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        gname = str(params.get("group_name", "")).strip()
+        if bool(params.get("cycle", False)):
+            for mod in obj.modifiers:
+                if mod.type == "ARMATURE" and mod.object is not None and mod.object.type == "ARMATURE":
+                    for b in mod.object.data.bones:
+                        if getattr(b, "use_deform", True) and b.name not in obj.vertex_groups:
+                            obj.vertex_groups.new(name=b.name)
+            if len(obj.vertex_groups) == 0:
+                obj.vertex_groups.new(name="Group")
+            cur_idx = int(getattr(obj.vertex_groups, "active_index", -1))
+            next_idx = (cur_idx + 1) % len(obj.vertex_groups)
+            gname = obj.vertex_groups[next_idx].name
+        elif not gname:
+            # Auto-populate armature bone groups if skinned to an Armature!
+            for mod in obj.modifiers:
+                if mod.type == "ARMATURE" and mod.object is not None and mod.object.type == "ARMATURE":
+                    for b in mod.object.data.bones:
+                        if b.name not in obj.vertex_groups:
+                            obj.vertex_groups.new(name=b.name)
+            gname = obj.vertex_groups[0].name if len(obj.vertex_groups) > 0 else "Group"
+
+        vg = obj.vertex_groups.get(gname) or obj.vertex_groups.new(name=gname)
+        obj.vertex_groups.active_index = vg.index
+        self._active_weight_group[obj.name] = vg.name
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "weight_set_active_group",
+            obj.name,
+            f"Active weight group '{vg.name}' on '{obj.name}'",
+            self.engine.revision,
+            [],
+            [],
+            topology_objects=[obj.name],
+        )
+
+    def op_weight_paint_stroke(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult, godot_vec_to_blender
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "weight_paint_stroke", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        hits_g = params.get("hits") or params.get("points") or []
+        if not hits_g:
+            return OpResult(False, "weight_paint_stroke", object_id, "No weight hits provided", self.engine.revision, [], [])
+
+        gname = str(params.get("group_name") or self._active_weight_group.get(obj.name) or "Group")
+        vg = obj.vertex_groups.get(gname) or obj.vertex_groups.new(name=gname)
+        obj.vertex_groups.active_index = vg.index
+        self._active_weight_group[obj.name] = vg.name
+
+        radius = max(0.02, min(4.0, float(params.get("radius", 0.25))))
+        target_w = max(0.0, min(1.0, float(params.get("weight", 1.0))))
+        strength = max(0.01, min(1.0, float(params.get("strength", 0.5))))
+        mode = str(params.get("mode", "MIX")).upper()
+        sym_axes = params.get("symmetry_axes") or []
+        sym_x = ("x" in sym_axes) or ("X" in sym_axes) or bool(params.get("symmetry_x", False))
+        sym_y = ("y" in sym_axes) or ("Y" in sym_axes)
+        sym_z = ("z" in sym_axes) or ("Z" in sym_axes)
+
+        mirror_combos: list[tuple[float, float, float]] = [(1.0, 1.0, 1.0)]
+        if sym_x:
+            mirror_combos = [(sx * m, sy, sz) for sx, sy, sz in mirror_combos for m in (1.0, -1.0)]
+        if sym_y:
+            mirror_combos = [(sx, sy, sz * m) for sx, sy, sz in mirror_combos for m in (1.0, -1.0)]
+        if sym_z:
+            mirror_combos = [(sx, sy * m, sz) for sx, sy, sz in mirror_combos for m in (1.0, -1.0)]
+
+        inv_mw = obj.matrix_world.inverted()
+        avg_s = max(0.01, (obj.scale.x + obj.scale.y + obj.scale.z) / 3.0)
+        rad_local = radius / avg_s
+        rad_sq = rad_local * rad_local
+
+        local_hits = [inv_mw @ Vector(godot_vec_to_blender(h)) for h in hits_g if isinstance(h, list) and len(h) == 3]
+        vg_idx = vg.index
+        cur_weights: dict[int, float] = {}
+        for v in obj.data.vertices:
+            w0 = 0.0
+            for g in v.groups:
+                if g.group == vg_idx:
+                    w0 = float(g.weight)
+                    break
+            cur_weights[v.index] = w0
+
+        # Precompute neighbor map for BLUR mode
+        neighbors: dict[int, list[int]] = {}
+        if mode == "BLUR":
+            for e in obj.data.edges:
+                a, b = e.vertices[0], e.vertices[1]
+                neighbors.setdefault(a, []).append(b)
+                neighbors.setdefault(b, []).append(a)
+
+        updated = 0
+        for sx, sy, sz in mirror_combos:
+            for lh in local_hits:
+                center = Vector((lh.x * sx, lh.y * sy, lh.z * sz))
+                for v in obj.data.vertices:
+                    d2 = (v.co - center).length_squared
+                    if d2 >= rad_sq:
+                        continue
+                    t = 1.0 - (math.sqrt(d2) / rad_local)
+                    falloff = (t * t * (3.0 - 2.0 * t)) * strength
+                    old_w = cur_weights[v.index]
+                    if mode == "ADD":
+                        new_w = min(1.0, old_w + target_w * falloff)
+                    elif mode == "SUB":
+                        new_w = max(0.0, old_w - target_w * falloff)
+                    elif mode == "BLUR":
+                        nbrs = neighbors.get(v.index, [])
+                        if nbrs:
+                            avg_w = sum(cur_weights[ni] for ni in nbrs) / float(len(nbrs))
+                            new_w = old_w * (1.0 - falloff) + avg_w * falloff
+                        else:
+                            new_w = old_w
+                    else:
+                        new_w = old_w * (1.0 - falloff) + target_w * falloff
+                    cur_weights[v.index] = max(0.0, min(1.0, new_w))
+                    vg.add([v.index], cur_weights[v.index], "REPLACE")
+                    updated += 1
+
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "weight_paint_stroke",
+            obj.name,
+            f"Weight-painted '{vg.name}' ({mode}, {updated} vert updates)",
+            self.engine.revision,
+            self._weight_dirty_objects(obj),
+            [],
+            topology_objects=[obj.name],
+        )
+
+    # ------------------------------------------------------------------
+    # Internal UV Island Partitioning, Packing & Layout Serialization
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _partition_uv_islands(bm: Any, split_angle_deg: float = 180.0) -> list[list[Any]]:
+        cos_thresh = math.cos(math.radians(split_angle_deg))
+        visited: set[int] = set()
+        islands: list[list[Any]] = []
+        for f in bm.faces:
+            if f.index in visited:
+                continue
+            island: list[Any] = []
+            stack = [f]
+            visited.add(f.index)
+            while stack:
+                cur = stack.pop()
+                island.append(cur)
+                for e in cur.edges:
+                    if e.seam:
+                        continue
+                    for nf in e.link_faces:
+                        if nf.index in visited:
+                            continue
+                        if split_angle_deg < 179.0 and cur.normal.dot(nf.normal) < cos_thresh:
+                            continue
+                        visited.add(nf.index)
+                        stack.append(nf)
+            islands.append(island)
+        return islands
+
+    @staticmethod
+    def _project_and_pack_islands(islands: list[list[Any]], uv_layer: Any, margin: float = 0.02) -> None:
+        if not islands:
+            return
+        grid_n = max(1, int(math.ceil(math.sqrt(float(len(islands))))))
+        cell = 1.0 / float(grid_n)
+        usable = max(0.02, cell - margin)
+
+        for idx, faces in enumerate(islands):
+            avg_n = sum((f.normal for f in faces), Vector((0.0, 0.0, 0.0)))
+            avg_n = avg_n.normalized() if avg_n.length > 1e-6 else Vector((0.0, 0.0, 1.0))
+            ref = Vector((0.0, 0.0, 1.0)) if abs(avg_n.z) < 0.9 else Vector((1.0, 0.0, 0.0))
+            tangent = avg_n.cross(ref).normalized()
+            bitangent = avg_n.cross(tangent).normalized()
+
+            raw_uvs: list[tuple[Any, float, float]] = []
+            umin = vmin = 1e9
+            umax = vmax = -1e9
+            for f in faces:
+                for loop in f.loops:
+                    u = float(loop.vert.co.dot(tangent))
+                    v = float(loop.vert.co.dot(bitangent))
+                    raw_uvs.append((loop, u, v))
+                    umin = min(umin, u)
+                    umax = max(umax, u)
+                    vmin = min(vmin, v)
+                    vmax = max(vmax, v)
+
+            span = max(1e-5, max(umax - umin, vmax - vmin))
+            gx = idx % grid_n
+            gy = idx // grid_n
+            ox = gx * cell + margin * 0.5
+            oy = gy * cell + margin * 0.5
+            for loop, u, v in raw_uvs:
+                loop[uv_layer].uv = (ox + ((u - umin) / span) * usable, oy + ((v - vmin) / span) * usable)
+
+    @staticmethod
+    def _pack_existing_uv_islands(islands: list[list[Any]], uv_layer: Any, margin: float = 0.02, allow_rotate: bool = True) -> None:
+        if not islands:
+            return
+        grid_n = max(1, int(math.ceil(math.sqrt(float(len(islands))))))
+        cell = 1.0 / float(grid_n)
+        usable = max(0.02, cell - margin)
+        for idx, faces in enumerate(islands):
+            pts = [loop[uv_layer].uv.copy() for f in faces for loop in f.loops]
+            if not pts:
+                continue
+            umin = min(p.x for p in pts)
+            umax = max(p.x for p in pts)
+            vmin = min(p.y for p in pts)
+            vmax = max(p.y for p in pts)
+            w = max(1e-5, umax - umin)
+            h = max(1e-5, vmax - vmin)
+            rot90 = allow_rotate and (h > w * 1.25)
+            span = max(w, h)
+            gx = idx % grid_n
+            gy = idx // grid_n
+            ox = gx * cell + margin * 0.5
+            oy = gy * cell + margin * 0.5
+            for f in faces:
+                for loop in f.loops:
+                    uv = loop[uv_layer].uv
+                    nx = (uv.x - umin) / span
+                    ny = (uv.y - vmin) / span
+                    if rot90:
+                        nx, ny = ny, (w / span) - nx
+                    loop[uv_layer].uv = (ox + nx * usable, oy + ny * usable)
+
+    @staticmethod
+    def _build_uv_layout_event(obj: Any) -> dict[str, Any]:
+        """Extract flattened 2D UV wireframe edges (capped at 4096 edges for 90Hz UI speed)."""
+        edges_uv: list[list[float]] = []
+        me = obj.data
+        uv_layer = me.uv_layers.active
+        if uv_layer is not None:
+            uv_data = uv_layer.data
+            for poly in me.polygons:
+                loops = poly.loop_indices
+                n = len(loops)
+                for i in range(n):
+                    if len(edges_uv) >= 4096:
+                        break
+                    a = uv_data[loops[i]].uv
+                    b = uv_data[loops[(i + 1) % n]].uv
+                    edges_uv.append([round(float(a.x), 4), round(1.0 - float(a.y), 4), round(float(b.x), 4), round(1.0 - float(b.y), 4)])
+                if len(edges_uv) >= 4096:
+                    break
+        return {
+            "type": "uv_layout_result",
+            "object_id": obj.name,
+            "asset_hash": compute_asset_hash(obj.name),
+            "edge_count": len(edges_uv),
+            "edges": edges_uv,
+        }
+
+    # ------------------------------------------------------------------
+    # Weight Paint Radial Operators (Normalize, Mirror, Auto, Blur, Gradient)
+    # ------------------------------------------------------------------
+
+    def _resolve_weight_group(self, obj: Any, params: dict[str, Any] | None = None) -> Any:
+        req = str((params or {}).get("group_name", "")).strip()
+        if req and req in obj.vertex_groups:
+            vg = obj.vertex_groups[req]
+            obj.vertex_groups.active_index = vg.index
+            self._active_weight_group[obj.name] = vg.name
+            return vg
+        cached = self._active_weight_group.get(obj.name, "")
+        if cached and cached in obj.vertex_groups:
+            vg = obj.vertex_groups[cached]
+            obj.vertex_groups.active_index = vg.index
+            return vg
+        if obj.vertex_groups.active is not None:
+            return obj.vertex_groups.active
+        if len(obj.vertex_groups) > 0:
+            return obj.vertex_groups[0]
+        return obj.vertex_groups.new(name="Group")
+
+    def _weight_dirty_objects(self, obj: Any) -> list[str]:
+        has_arm = any(m.type == "ARMATURE" and getattr(m, "object", None) is not None for m in getattr(obj, "modifiers", []))
+        if has_arm:
+            try:
+                self.engine._view_layer().update()
+            except Exception:
+                pass
+            return [obj.name]
+        return []
+
+    def op_weight_normalize_all(self, object_id: str, _params: dict[str, Any]) -> Any:
+        """Normalize vertex weights across all vertex groups per vertex."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return OpResult(False, "weight_normalize_all", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        if len(obj.vertex_groups) == 0:
+            obj.vertex_groups.new(name="Group")
+        self.engine._push_undo()
+        n_norm = 0
+        for v in obj.data.vertices:
+            total = sum(g.weight for g in v.groups)
+            if total > 1e-6:
+                inv = 1.0 / total
+                for g in v.groups:
+                    obj.vertex_groups[g.group].add([v.index], min(1.0, g.weight * inv), "REPLACE")
+                n_norm += 1
+        obj.data.update()
+        self.engine.revision += 1
+        return OpResult(True, "weight_normalize_all", obj.name, f"Normalized weights on {n_norm} verts", self.engine.revision, self._weight_dirty_objects(obj), [], topology_objects=[obj.name])
+
+    def op_weight_mirror(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Mirror active vertex group weights symmetrically across the local X=0 plane."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return OpResult(False, "weight_mirror", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        vg = self._resolve_weight_group(obj, params)
+        verts = obj.data.vertices
+        if len(verts) == 0:
+            return OpResult(False, "weight_mirror", object_id, "Mesh has no vertices", self.engine.revision, [], [])
+        self.engine._push_undo()
+        # Determine target mirror group (.L <-> .R) or same group
+        target_vg = vg
+        if vg.name.endswith(".L") and (vg.name[:-2] + ".R") in obj.vertex_groups:
+            target_vg = obj.vertex_groups[vg.name[:-2] + ".R"]
+        elif vg.name.endswith(".R") and (vg.name[:-2] + ".L") in obj.vertex_groups:
+            target_vg = obj.vertex_groups[vg.name[:-2] + ".L"]
+        # Read current weights
+        src_w: dict[int, float] = {}
+        for v in verts:
+            try:
+                src_w[v.index] = vg.weight(v.index)
+            except RuntimeError:
+                src_w[v.index] = 0.0
+        mirrored = 0
+        for v in verts:
+            if v.co.x < -1e-4:
+                continue
+            w = src_w.get(v.index, 0.0)
+            # Find nearest vertex at (-x, y, z)
+            mirror_pt = Vector((-v.co.x, v.co.y, v.co.z))
+            best_idx = -1
+            best_d2 = 1e9
+            for ov in verts:
+                d2 = (ov.co - mirror_pt).length_squared
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_idx = ov.index
+            if best_idx >= 0:
+                target_vg.add([best_idx], w, "REPLACE")
+                mirrored += 1
+        obj.data.update()
+        self.engine.revision += 1
+        return OpResult(True, "weight_mirror", obj.name, f"Mirrored {mirrored} weights on '{vg.name}' -> '{target_vg.name}'", self.engine.revision, self._weight_dirty_objects(obj), [], topology_objects=[obj.name])
+
+    def op_weight_auto_weights(self, object_id: str, _params: dict[str, Any]) -> Any:
+        """Compute clean proximity-based automatic bone weights from linked/scene Armature."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return OpResult(False, "weight_auto_weights", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        arm = next((m.object for m in obj.modifiers if m.type == "ARMATURE" and getattr(m, "object", None) is not None and m.object.type == "ARMATURE"), None)
+        if arm is None:
+            arm = obj.parent if (obj.parent and obj.parent.type == "ARMATURE") else next((o for o in self.engine._scene().objects if o.type == "ARMATURE"), None)
+        if arm is None or arm.data is None or len(arm.data.bones) == 0:
+            vg = obj.vertex_groups.active or obj.vertex_groups.new(name="AutoWeight")
+            for v in obj.data.vertices:
+                vg.add([v.index], 1.0, "REPLACE")
+            self.engine.revision += 1
+            return OpResult(True, "weight_auto_weights", obj.name, "Filled default weight group (no Armature in scene)", self.engine.revision, self._weight_dirty_objects(obj), [], topology_objects=[obj.name])
+        self.engine._push_undo()
+        bones = [b for b in arm.data.bones if getattr(b, "use_deform", True)] or list(arm.data.bones)
+        bone_mids = [(b.name, arm.matrix_world @ ((b.head_local + b.tail_local) * 0.5)) for b in bones]
+        vgs = {}
+        for bname, _ in bone_mids:
+            vgs[bname] = obj.vertex_groups.get(bname) or obj.vertex_groups.new(name=bname)
+        mw = obj.matrix_world
+        for v in obj.data.vertices:
+            wp = mw @ v.co
+            scores: list[tuple[str, float]] = []
+            for bname, bpos in bone_mids:
+                d = (wp - bpos).length
+                scores.append((bname, 1.0 / ((d + 0.08) ** 2)))
+            scores.sort(key=lambda item: item[1], reverse=True)
+            top = scores[:4]
+            total = sum(s for _, s in top) or 1.0
+            for bname, s in top:
+                vgs[bname].add([v.index], s / total, "REPLACE")
+        if obj.vertex_groups.active is None and len(obj.vertex_groups) > 0:
+            obj.vertex_groups.active_index = 0
+        obj.data.update()
+        self.engine.revision += 1
+        return OpResult(True, "weight_auto_weights", obj.name, f"Computed Auto-Weights across {len(bones)} bone(s) on '{obj.name}'", self.engine.revision, self._weight_dirty_objects(obj), [], topology_objects=[obj.name])
+
+    def op_weight_blur_all(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Smooth/blur active vertex group weights across mesh neighbors."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return OpResult(False, "weight_blur_all", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        vg = self._resolve_weight_group(obj, params)
+        factor = max(0.05, min(1.0, float(params.get("factor", 0.5))))
+        self.engine._push_undo()
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            bm.verts.ensure_lookup_table()
+            cur_w: dict[int, float] = {}
+            for v in bm.verts:
+                try:
+                    cur_w[v.index] = vg.weight(v.index)
+                except RuntimeError:
+                    cur_w[v.index] = 0.0
+            new_w: dict[int, float] = {}
+            for v in bm.verts:
+                nbrs = [e.other_vert(v).index for e in v.link_edges]
+                if not nbrs:
+                    new_w[v.index] = cur_w[v.index]
+                else:
+                    avg = sum(cur_w[ni] for ni in nbrs) / float(len(nbrs))
+                    new_w[v.index] = cur_w[v.index] * (1.0 - factor) + avg * factor
+        finally:
+            bm.free()
+        for idx, val in new_w.items():
+            vg.add([idx], max(0.0, min(1.0, val)), "REPLACE")
+        obj.data.update()
+        self.engine.revision += 1
+        return OpResult(True, "weight_blur_all", obj.name, f"Smoothed weights on '{vg.name}'", self.engine.revision, self._weight_dirty_objects(obj), [], topology_objects=[obj.name])
+
+    def op_weight_gradient(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Apply a linear 0..1 weight gradient along an axis (default Z = vertical)."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data is None or len(obj.data.vertices) == 0:
+            return OpResult(False, "weight_gradient", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        vg = self._resolve_weight_group(obj, params)
+        axis = str(params.get("axis", "Z")).upper()
+        ax_i = {"X": 0, "Y": 1, "Z": 2}.get(axis, 2)
+        self.engine._push_undo()
+        vals = [v.co[ax_i] for v in obj.data.vertices]
+        lo, hi = min(vals), max(vals)
+        span = max(1e-5, hi - lo)
+        for v in obj.data.vertices:
+            t = max(0.0, min(1.0, (v.co[ax_i] - lo) / span))
+            vg.add([v.index], t, "REPLACE")
+        obj.data.update()
+        self.engine.revision += 1
+        return OpResult(True, "weight_gradient", obj.name, f"Applied {axis}-axis weight gradient on '{vg.name}'", self.engine.revision, self._weight_dirty_objects(obj), [], topology_objects=[obj.name])

@@ -1,0 +1,162 @@
+class_name UIOutlinerPanel
+extends Node3D
+
+## SpatialBlend v2 — Hierarchical Outliner Spatial Panel (Collections, Eye, Lock, Parent, Rename, Reorder).
+
+signal object_selected(object_id: String)
+signal command_requested(op: String, object_id: String, params: Dictionary)
+signal rename_requested(object_id: String)
+signal parent_selected_requested(parent_id: String)
+
+var _window_mgr: SpatialWindowManager = null
+var _panel_id: String = "outliner"
+var _list_box: VBoxContainer = null
+var _selected_id: String = ""
+
+
+func setup(window_mgr: SpatialWindowManager) -> void:
+	_window_mgr = window_mgr
+	var panel := _window_mgr.create_panel(_panel_id, "Outliner", Vector2(0.48, 0.52), Vector2i(1040, 1080), false)
+	_build_ui(panel.root_control)
+	_window_mgr.set_panel_visible(_panel_id, false)
+
+
+func refresh(outliner_entries: Array, collections: Array, selected_id: String) -> void:
+	_selected_id = selected_id
+	if _list_box == null:
+		return
+	for ch in _list_box.get_children():
+		ch.queue_free()
+
+	if not collections.is_empty():
+		var col_row := HBoxContainer.new()
+		col_row.add_theme_constant_override(&"separation", 4)
+		_list_box.add_child(col_row)
+		var col_hdr := Label.new()
+		col_hdr.text = "Collections (%d):" % collections.size()
+		col_hdr.add_theme_font_size_override(&"font_size", 10)
+		col_hdr.add_theme_color_override(&"font_color", Color(0.55, 0.78, 0.96))
+		col_row.add_child(col_hdr)
+		for c_item in collections:
+			var cname: String = str(c_item.get("name", "")) if c_item is Dictionary else str(c_item)
+			if cname.is_empty():
+				continue
+			var mv_btn := _mini_btn("-> " + cname, func() -> void:
+				if not _selected_id.is_empty():
+					command_requested.emit("move_to_collection", _selected_id, {"collection": cname})
+			)
+			col_row.add_child(mv_btn)
+
+	for item in outliner_entries:
+		if not (item is Dictionary):
+			continue
+		var oid: String = str(item.get("id", item.get("name", "")))
+		var otype: String = str(item.get("type", "MESH"))
+		var vis: bool = bool(item.get("visible", true))
+		var locked: bool = bool(item.get("locked", false))
+		var parent_name: String = str(item.get("parent", ""))
+		var pbone: String = str(item.get("parent_bone", ""))
+
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override(&"separation", 3)
+		_list_box.add_child(row)
+
+		var prefix: String = ("  └ " if not parent_name.is_empty() else "")
+		var badge: String = "[%s]" % otype.left(3)
+		var sel_btn := Button.new()
+		sel_btn.text = "%s%s %s%s" % [prefix, badge, oid, (" -> " + pbone if not pbone.is_empty() else "")]
+		sel_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		sel_btn.clip_text = true
+		sel_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		sel_btn.toggle_mode = true
+		sel_btn.set_pressed_no_signal(oid == _selected_id)
+		sel_btn.add_theme_font_size_override(&"font_size", 10)
+		sel_btn.pressed.connect(func() -> void: object_selected.emit(oid))
+		row.add_child(sel_btn)
+
+		var eye_btn := _mini_btn("Eye" if vis else "Off", func() -> void:
+			command_requested.emit("set_visibility", oid, {"visible": not vis})
+		)
+		row.add_child(eye_btn)
+
+		var lock_btn := _mini_btn("Lck" if locked else "Unl", func() -> void:
+			command_requested.emit("set_lock", oid, {"locked": not locked})
+		)
+		row.add_child(lock_btn)
+
+		var up_btn := _mini_btn("^", func() -> void:
+			command_requested.emit("reorder_outliner", oid, {"direction": "up"})
+		)
+		row.add_child(up_btn)
+
+		var dn_btn := _mini_btn("v", func() -> void:
+			command_requested.emit("reorder_outliner", oid, {"direction": "down"})
+		)
+		row.add_child(dn_btn)
+
+		var ren_btn := _mini_btn("Ren", func() -> void: rename_requested.emit(oid))
+		row.add_child(ren_btn)
+
+		var del_btn := _mini_btn("Del", func() -> void:
+			command_requested.emit("delete", oid, {"selection_mode": "object"})
+		)
+		row.add_child(del_btn)
+
+
+func _build_ui(root: Control) -> void:
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override(&"separation", 5)
+	root.add_child(vbox)
+
+	var hdr := HBoxContainer.new()
+	vbox.add_child(hdr)
+	var lbl := Label.new()
+	lbl.text = "OUTLINER & COLLECTIONS"
+	lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lbl.add_theme_font_size_override(&"font_size", 12)
+	lbl.add_theme_color_override(&"font_color", Color(0.40, 0.88, 1.0))
+	hdr.add_child(lbl)
+
+	var add_col := _mini_btn("+ Col", func() -> void:
+		command_requested.emit("create_collection", "", {"name": "Collection"})
+	)
+	hdr.add_child(add_col)
+
+	var parent_btn := _mini_btn("Parent", func() -> void:
+		if not _selected_id.is_empty():
+			parent_selected_requested.emit(_selected_id)
+	)
+	hdr.add_child(parent_btn)
+
+	var unparent_btn := _mini_btn("Unparent", func() -> void:
+		if not _selected_id.is_empty():
+			command_requested.emit("parent_object", _selected_id, {"parent_id": ""})
+	)
+	hdr.add_child(unparent_btn)
+
+	var unhide_btn := _mini_btn("Alt+H", func() -> void:
+		command_requested.emit("unhide_elements", "", {})
+	)
+	hdr.add_child(unhide_btn)
+
+	var close_btn := _mini_btn("X", func() -> void:
+		_window_mgr.set_panel_visible(_panel_id, false)
+	)
+	hdr.add_child(close_btn)
+
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	vbox.add_child(scroll)
+
+	_list_box = VBoxContainer.new()
+	_list_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_list_box.add_theme_constant_override(&"separation", 3)
+	scroll.add_child(_list_box)
+
+
+func _mini_btn(txt: String, cb: Callable) -> Button:
+	var b := Button.new()
+	b.text = txt
+	b.add_theme_font_size_override(&"font_size", 9)
+	b.pressed.connect(cb)
+	return b

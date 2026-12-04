@@ -1,0 +1,40 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Godot 4 caches & local editor user-data dirs
+.godot/
+*.import
+export_templates/
+feature_profiles/
+script_templates/
+text_editor_themes/
+
+# Local MCP & dev tooling
+.agents/
+.sb_docs/
+.rag_index.db
+rag_search.py
+spatialblend_local_mcp.py
+launch_spatialblend_mcp_dev.ps1
+spatial_client/.mcp.json
+spatial_client/addons/godot_mcp_toolkit/
+TODO.md
+qc_bundle.txt
+spatialblend_code.txt
+
+# Generated runtime outputs, test screenshots, saves & logs
+renders/
+saves/
+exports/
+references/
+tests/playtest_screenshots/
+tests/audit_screenshots/
+tests/gizmo_screenshots/
+*.blend1
+*.log
+.DS_Store
+Thumbs.db

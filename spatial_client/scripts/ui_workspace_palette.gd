@@ -1,0 +1,1541 @@
+class_name UIWorkspacePalette
+extends Node3D
+
+## SpatialBlend v2 — Compact 3-Band Hand Palette, ContextRadialMenu & RadialPuppet Host.
+##
+## Compact 3-Band Architecture (~0.38 x 0.24 m):
+##   - Band 1 (Header): Mode Status Pill, [Tab] Mode Switch, Workspace Selector, Swap L/R, Re-Dock
+##   - Band 2 (Dynamic Context Dock): Mode x Selection controls (Object / Edit / Weight / Anim / Nodes)
+##   - Band 3 (Core Action Grid + Bottom Strip): 4x2 selection-guarded grid (with Add Shape / Windows / Settings
+##     sub-pages) + Pick Ray, Orb Brush, Clear Sel, + Shape, Windows, Quick Render [F12], Selected readout.
+##
+## Viewport Shading [Z] lives in the dedicated 8-Way Shading Radial Menu (Support B Hold / Stick Click).
+
+signal workspace_selected(workspace_name: String)
+signal tool_selected(tool_name: String)
+signal action_requested(action_id: String)
+signal primitive_requested(prim_name: String)
+signal swatch_requested(swatch_name: String)
+signal redock_requested()
+signal hand_swap_requested()
+signal f9_parameter_adjusted(param_name: String, value: float)
+signal context_radial_action(action_id: String)
+signal context_radial_flick_confirmed(action_id: String)
+signal radial_slice_hovered(slice_index: int)
+signal dock_slider_changed(slider_id: String, value: float)
+signal settings_changed(setting_key: String, value: Variant)
+signal button_hovered()
+
+const RADIAL_COLLISION_LAYER: int = ContextRadialMenu.RADIAL_COLLISION_LAYER
+const WORKSPACES: Array[String] = ["Simple", "Layout", "Modeling", "Sculpt & Draw", "Shading", "GeoNodes", "Animation"]
+const WORKSPACE_SHORT_LABELS: Dictionary = {
+	"Simple": "Simple",
+	"Layout": "Layout",
+	"Modeling": "Model",
+	"Sculpt & Draw": "Sculpt",
+	"Shading": "Shade",
+	"GeoNodes": "Nodes",
+	"Animation": "Anim",
+}
+const PANEL_SIZE_M: Vector2 = Vector2(0.38, 0.24)
+const PANEL_RES_PX: Vector2i = Vector2i(1160, 720)
+const HOVER_SCALE_FACTOR: float = 1.08
+
+var context_radial: ContextRadialMenu = null
+var radial_puppet: RadialPuppet = null
+
+var _window_mgr: SpatialWindowManager = null
+var _panel_id: String = "workspace_palette"
+var _workspace_dropdown_btn: Button = null
+var _workspace_dropdown_popup: PanelContainer = null
+var _workspace_dropdown_items: Dictionary = {} # workspace_name -> Button
+var _tool_buttons: Dictionary = {}
+var _quick_tool_buttons: Dictionary = {}
+var _active_shading_mode: String = "material"
+var _selection_guarded_buttons: Array[Dictionary] = [] # [{btn: Button, needs_sub: bool}]
+var _last_has_obj: bool = false
+var _last_sel_mode: String = "object"
+var _last_sub_count: int = 0
+var _last_selected_name: String = ""
+var _mode_status_pill: Label = null
+var _mode_switch_btn: Button = null
+var _pose_mode_btn: Button = null
+var _selection_target_badge: Label = null
+var _bottom_status_bar: PanelContainer = null
+var _bottom_status_hbox: HBoxContainer = null
+var _status_sep_label: Label = null
+var _bottom_status_label: Label = null
+var _windows_btn: Button = null
+var _has_bound_armature: bool = false
+var _enter_pose_prompt_active: bool = false
+var _active_context_mode: String = "object" # object | edit | pose | weight_paint | animation | nodes
+var _active_selection_type: String = "MESH"
+var _active_edit_comp: String = "vertex"
+var _active_bone_part: String = "body" # body | head | tail
+var _armature_x_mirror: bool = false
+var _transform_space_local: bool = false
+var _prop_edit_enabled: bool = false
+var _prop_radius_val: float = 0.45
+var _weight_brush_mode: String = "MIX"
+var _weight_val: float = 1.0
+var _weight_rad: float = 0.25
+var _weight_str: float = 0.85
+var _anim_frame_val: int = 1
+var _anim_frame_max: int = 120
+var _anim_auto_key: bool = false
+var _nodes_preview_on: bool = true
+var _mode_dock_panel: PanelContainer = null
+var _mode_dock_hbox: HBoxContainer = null
+var _mode_dock_badge: Label = null
+var _action_grid: GridContainer = null
+var _settings_box: VBoxContainer = null
+var _subpage_bar: HBoxContainer = null
+var _subpage_back_btn: Button = null
+var _subpage_title: Label = null
+var _context_strip: HBoxContainer = null
+var _status_text_cache: String = ""
+var _active_workspace: String = "Simple"
+var _subpage: String = ""
+var _active_tool: String = "select"
+var _nodes_currently_visible: bool = false
+
+# Ergonomic Settings state (mirrored to VRInputRouter & VRRigController)
+var _radial_tap_toggle_mode: bool = false
+var _lap_rest_offset_enabled: bool = false
+var _lap_rest_pitch_deg: float = 22.0
+var _lap_rest_height_m: float = 0.24
+var _orb_brush_active: bool = false
+var _orb_brush_remove: bool = false
+var _multi_select_active: bool = false
+var _multi_selected_names: Array[String] = []
+
+
+func setup(window_mgr: SpatialWindowManager) -> void:
+	_window_mgr = window_mgr
+	var panel := _window_mgr.create_panel(_panel_id, "SpatialBlend Studio", PANEL_SIZE_M, PANEL_RES_PX, true)
+	_build_palette_ui(panel.root_control)
+
+	radial_puppet = RadialPuppet.new()
+	add_child(radial_puppet)
+	radial_puppet.parameter_adjusted.connect(func(pname: String, val: float) -> void:
+		f9_parameter_adjusted.emit(pname, val)
+	)
+
+	context_radial = ContextRadialMenu.new()
+	add_child(context_radial)
+	context_radial.radial_action_triggered.connect(func(act_id: String, from_flick: bool) -> void:
+		if from_flick:
+			context_radial_flick_confirmed.emit(act_id)
+		context_radial_action.emit(act_id)
+	)
+	context_radial.radial_slice_hovered.connect(func(idx: int) -> void:
+		radial_slice_hovered.emit(idx)
+	)
+
+
+func set_status_text(txt: String) -> void:
+	_status_text_cache = txt.strip_edges()
+	_refresh_bottom_status_line()
+
+
+func get_bottom_status_line_text() -> String:
+	var sel_t: String = _selection_target_badge.text if _selection_target_badge != null else ""
+	if _status_text_cache.is_empty():
+		return sel_t
+	return "%s  |  %s" % [sel_t, _status_text_cache]
+
+
+func set_has_bound_armature(has_arm: bool) -> void:
+	var changed: bool = (_has_bound_armature != has_arm)
+	_has_bound_armature = has_arm
+	if changed:
+		_refresh_mode_and_selection_badges()
+		_rebuild_mode_context_dock()
+
+
+func set_enter_pose_prompt(active: bool) -> void:
+	var changed: bool = (_enter_pose_prompt_active != active)
+	_enter_pose_prompt_active = active
+	if changed:
+		_rebuild_mode_context_dock()
+
+
+func _refresh_bottom_status_line() -> void:
+	var has_status: bool = not _status_text_cache.is_empty()
+	if _status_sep_label != null:
+		_status_sep_label.visible = has_status
+	if _bottom_status_label != null:
+		_bottom_status_label.visible = has_status
+		_bottom_status_label.text = _status_text_cache
+
+
+func set_last_op_meta(op_name: String, param_name: String, cur_val: float, min_v: float, max_v: float) -> void:
+	if radial_puppet != null:
+		radial_puppet.set_last_op_meta(op_name, param_name, cur_val, min_v, max_v)
+
+
+func set_active_tool(tool_name: String) -> void:
+	_active_tool = tool_name
+	for tid in _tool_buttons.keys():
+		var b: Button = _tool_buttons[tid]
+		if is_instance_valid(b):
+			b.set_pressed_no_signal(str(tid) == tool_name)
+	for qtid in _quick_tool_buttons.keys():
+		var qb: Button = _quick_tool_buttons[qtid]
+		if is_instance_valid(qb):
+			qb.set_pressed_no_signal(str(qtid) == tool_name)
+
+
+func set_active_shading_mode(mode_name: String) -> void:
+	_active_shading_mode = mode_name.to_lower().strip_edges()
+
+
+func set_nodes_view_active(vis: bool) -> void:
+	_nodes_currently_visible = vis
+
+
+func update_selection_availability(
+	has_obj: bool,
+	sel_mode: String,
+	sub_count: int,
+	selected_name: String = "",
+	obj_type: String = ""
+) -> void:
+	_last_has_obj = has_obj
+	_last_sel_mode = sel_mode
+	_last_sub_count = sub_count
+	if not selected_name.is_empty() or not has_obj:
+		_last_selected_name = selected_name if has_obj else ""
+	if not obj_type.is_empty():
+		_active_selection_type = obj_type.to_upper()
+	var ready_for_edit: bool = has_obj and (sel_mode == "object" or sub_count > 0)
+	for rec in _selection_guarded_buttons:
+		var btn: Button = rec.get("btn", null) as Button
+		if btn == null or not is_instance_valid(btn):
+			continue
+		var needs_sub: bool = bool(rec.get("needs_sub", false))
+		btn.disabled = (not ready_for_edit) if needs_sub else (not has_obj)
+	_refresh_mode_and_selection_badges()
+
+
+func _refresh_mode_and_selection_badges() -> void:
+	var in_edit: bool = (_active_context_mode == "edit") or (_last_sel_mode != "object")
+	if _mode_status_pill != null:
+		if in_edit:
+			_mode_status_pill.text = "EDIT RIG" if _active_selection_type == "ARMATURE" else "EDIT"
+			_mode_status_pill.add_theme_color_override(&"font_color", Color(1.0, 0.86, 0.28))
+		elif _active_context_mode == "pose":
+			_mode_status_pill.text = "POSE"
+			_mode_status_pill.add_theme_color_override(&"font_color", Color(0.24, 0.96, 1.0))
+		elif _active_context_mode == "weight_paint":
+			_mode_status_pill.text = "WEIGHT"
+			_mode_status_pill.add_theme_color_override(&"font_color", Color(1.0, 0.56, 0.30))
+		elif _active_context_mode == "animation":
+			_mode_status_pill.text = "ANIM"
+			_mode_status_pill.add_theme_color_override(&"font_color", Color(0.42, 0.96, 0.68))
+		elif _active_context_mode == "sculpt":
+			_mode_status_pill.text = "SCULPT"
+			_mode_status_pill.add_theme_color_override(&"font_color", Color(0.98, 0.44, 0.68))
+		elif _active_context_mode == "gp3_draw":
+			_mode_status_pill.text = "DRAW GP3"
+			_mode_status_pill.add_theme_color_override(&"font_color", Color(1.0, 0.84, 0.28))
+		elif _active_context_mode == "nodes":
+			_mode_status_pill.text = "NODES"
+			_mode_status_pill.add_theme_color_override(&"font_color", Color(0.76, 0.58, 1.0))
+		else:
+			_mode_status_pill.text = "OBJECT"
+			_mode_status_pill.add_theme_color_override(&"font_color", Color(0.36, 0.92, 1.0))
+
+	var in_pose: bool = (_active_context_mode == "pose")
+	var show_arm_modes: bool = (_active_selection_type == "ARMATURE") or _has_bound_armature or in_pose
+	if _mode_switch_btn != null:
+		if in_pose:
+			_mode_switch_btn.text = "Edit Bones"
+		elif in_edit:
+			_mode_switch_btn.text = "Object [Tab]"
+		elif _active_selection_type == "ARMATURE":
+			_mode_switch_btn.text = "Edit Bones"
+		else:
+			_mode_switch_btn.text = "Edit [Tab]"
+		var m_st := StyleBoxFlat.new()
+		m_st.bg_color = Color(0.42, 0.24, 0.08, 0.96) if in_edit else Color(0.10, 0.26, 0.42, 0.96)
+		m_st.border_color = Color(1.0, 0.78, 0.26, 0.98) if in_edit else Color(0.34, 0.88, 1.0, 0.96)
+		m_st.set_border_width_all(2)
+		m_st.set_corner_radius_all(5)
+		m_st.content_margin_left = 7
+		m_st.content_margin_right = 7
+		_mode_switch_btn.add_theme_stylebox_override(&"normal", m_st)
+
+	if _pose_mode_btn != null:
+		_pose_mode_btn.visible = show_arm_modes
+		_pose_mode_btn.text = "Object" if in_pose else "Pose Mode"
+		var p_st := StyleBoxFlat.new()
+		p_st.bg_color = Color(0.08, 0.36, 0.34, 0.98) if not in_pose else Color(0.12, 0.22, 0.36, 0.96)
+		p_st.border_color = Color(0.26, 0.96, 0.84, 1.0) if not in_pose else Color(0.36, 0.86, 1.0, 0.96)
+		p_st.set_border_width_all(2)
+		p_st.set_corner_radius_all(5)
+		p_st.content_margin_left = 7
+		p_st.content_margin_right = 7
+		_pose_mode_btn.add_theme_stylebox_override(&"normal", p_st)
+
+	if _selection_target_badge != null:
+		if not _last_has_obj:
+			_selection_target_badge.text = "Selected: None"
+			_selection_target_badge.add_theme_color_override(&"font_color", Color(0.62, 0.70, 0.80))
+		elif _last_sel_mode == "object" and _active_context_mode == "object" and _multi_selected_names.size() > 1:
+			var disp_names: String = " + ".join(_multi_selected_names.slice(0, 2))
+			if _multi_selected_names.size() > 2:
+				disp_names += " + ..."
+			_selection_target_badge.text = "Selected: %s (%d Objects)" % [disp_names, _multi_selected_names.size()]
+			_selection_target_badge.add_theme_color_override(&"font_color", Color(1.0, 0.68, 0.14))
+		elif _active_selection_type == "ARMATURE":
+			var arm_nm: String = _last_selected_name if not _last_selected_name.is_empty() else "Armature"
+			if _active_context_mode == "edit":
+				_selection_target_badge.text = "Selected: %s (Edit Bones)" % arm_nm
+				_selection_target_badge.add_theme_color_override(&"font_color", Color(1.0, 0.78, 0.24))
+			elif _active_context_mode == "pose":
+				_selection_target_badge.text = "Selected: %s (Pose)" % arm_nm
+				_selection_target_badge.add_theme_color_override(&"font_color", Color(0.32, 0.96, 0.88))
+			else:
+				_selection_target_badge.text = "Selected: %s (Armature)" % arm_nm
+				_selection_target_badge.add_theme_color_override(&"font_color", Color(1.0, 0.55, 0.10))
+		elif _last_sel_mode != "object":
+			var nm: String = _last_selected_name if not _last_selected_name.is_empty() else "Mesh"
+			if _last_sub_count > 0:
+				_selection_target_badge.text = "Selected: %s • %d %s" % [nm, _last_sub_count, _last_sel_mode.capitalize()]
+				_selection_target_badge.add_theme_color_override(&"font_color", Color(0.32, 0.98, 0.74))
+			else:
+				_selection_target_badge.text = "Selected: %s (0 %s)" % [nm, _last_sel_mode]
+				_selection_target_badge.add_theme_color_override(&"font_color", Color(1.0, 0.78, 0.34))
+		else:
+			var nm2: String = _last_selected_name if not _last_selected_name.is_empty() else "Object"
+			_selection_target_badge.text = "Selected: %s" % nm2
+			_selection_target_badge.add_theme_color_override(&"font_color", Color(0.38, 0.94, 1.0))
+	_refresh_bottom_status_line()
+
+
+func set_workspace(ws_name: String) -> void:
+	_active_workspace = ws_name
+	_subpage = ""
+	if _subpage_bar != null:
+		_subpage_bar.visible = false
+	if _settings_box != null:
+		_settings_box.visible = false
+	if _action_grid != null:
+		_action_grid.visible = true
+	if _windows_btn != null:
+		_windows_btn.set_pressed_no_signal(false)
+	if _workspace_dropdown_btn != null:
+		_workspace_dropdown_btn.text = "WS: %s ▾" % str(WORKSPACE_SHORT_LABELS.get(ws_name, ws_name))
+		_workspace_dropdown_btn.set_pressed_no_signal(false)
+	if _workspace_dropdown_popup != null:
+		_workspace_dropdown_popup.visible = false
+	for w_key in _workspace_dropdown_items.keys():
+		var wb: Button = _workspace_dropdown_items[w_key]
+		if is_instance_valid(wb):
+			wb.set_pressed_no_signal(str(w_key) == ws_name)
+	_rebuild_action_tiles(ws_name)
+
+
+func set_workspace_dropdown_open(open_now: bool) -> void:
+	if _workspace_dropdown_popup != null:
+		_workspace_dropdown_popup.visible = open_now
+	if _workspace_dropdown_btn != null:
+		_workspace_dropdown_btn.set_pressed_no_signal(open_now)
+		var short_lbl: String = str(WORKSPACE_SHORT_LABELS.get(_active_workspace, _active_workspace))
+		_workspace_dropdown_btn.text = "WS: %s %s" % [short_lbl, "▴" if open_now else "▾"]
+
+
+func is_workspace_dropdown_open() -> bool:
+	return _workspace_dropdown_popup != null and _workspace_dropdown_popup.visible
+
+
+func open_add_primitives_page() -> void:
+	_subpage = "add_primitives"
+	if _subpage_bar != null:
+		_subpage_bar.visible = true
+	if _subpage_back_btn != null:
+		_subpage_back_btn.text = "← %s" % str(WORKSPACE_SHORT_LABELS.get(_active_workspace, _active_workspace))
+	if _subpage_title != null:
+		_subpage_title.text = "ADD 3D SHAPE [Shift+A]"
+	if _settings_box != null:
+		_settings_box.visible = false
+	if _action_grid != null:
+		_action_grid.visible = true
+	if _windows_btn != null:
+		_windows_btn.set_pressed_no_signal(false)
+	_rebuild_primitives_tiles()
+
+
+func open_windows_page() -> void:
+	_subpage = "windows"
+	if _subpage_bar != null:
+		_subpage_bar.visible = true
+	if _subpage_back_btn != null:
+		_subpage_back_btn.text = "← %s" % str(WORKSPACE_SHORT_LABELS.get(_active_workspace, _active_workspace))
+	if _subpage_title != null:
+		_subpage_title.text = "Windows & Options"
+	if _settings_box != null:
+		_settings_box.visible = false
+	if _action_grid != null:
+		_action_grid.visible = true
+	if _windows_btn != null:
+		_windows_btn.set_pressed_no_signal(true)
+	_rebuild_windows_tiles()
+
+
+func open_settings_page() -> void:
+	_subpage = "settings"
+	if _subpage_bar != null:
+		_subpage_bar.visible = true
+	if _subpage_back_btn != null:
+		_subpage_back_btn.text = "← Windows / Options"
+	if _subpage_title != null:
+		_subpage_title.text = "ERGONOMICS & INPUT SETTINGS"
+	if _action_grid != null:
+		_action_grid.visible = false
+	if _settings_box != null:
+		_settings_box.visible = true
+		_rebuild_settings_controls()
+
+
+func close_subpage() -> void:
+	if _subpage == "settings":
+		open_windows_page()
+		return
+	_subpage = ""
+	if _subpage_bar != null:
+		_subpage_bar.visible = false
+	if _settings_box != null:
+		_settings_box.visible = false
+	if _action_grid != null:
+		_action_grid.visible = true
+	if _windows_btn != null:
+		_windows_btn.set_pressed_no_signal(false)
+	_rebuild_action_tiles(_active_workspace)
+
+
+# ---------------------------------------------------------------------------
+# RadialPuppet & ContextRadialMenu Facade (Clean Delegation)
+# ---------------------------------------------------------------------------
+
+func is_context_radial_open() -> bool:
+	return context_radial != null and context_radial.is_open()
+
+
+func is_radial_puppet_open() -> bool:
+	return radial_puppet != null and radial_puppet.is_open()
+
+
+func open_radial_puppet(anchor: Transform3D, cam_pos: Vector3 = Vector3.ZERO) -> void:
+	if radial_puppet != null:
+		radial_puppet.open_puppet(anchor, cam_pos)
+
+
+func update_radial_puppet_hand(hand_xform: Transform3D, alt_stick: Vector2 = Vector2.ZERO) -> float:
+	if radial_puppet == null:
+		return -1.0
+	return radial_puppet.update_hand(hand_xform, alt_stick)
+
+
+func scrub_radial_puppet(stick: Vector2) -> void:
+	if radial_puppet != null:
+		radial_puppet.scrub_stick(stick)
+
+
+func close_radial_puppet(is_flick: bool = false, stick: Vector2 = Vector2.ZERO) -> void:
+	if radial_puppet != null:
+		radial_puppet.close_puppet(is_flick, stick)
+
+
+func open_context_radial(anchor: Transform3D, target_kind: String, cam_pos: Vector3 = Vector3.ZERO) -> void:
+	if context_radial == null:
+		return
+	var resolved_kind: String = target_kind.to_lower().strip_edges()
+	if resolved_kind.is_empty():
+		resolved_kind = _active_context_mode
+	context_radial.set_context_metadata(_active_selection_type, _active_edit_comp)
+	context_radial.open_radial(anchor, resolved_kind, cam_pos)
+
+
+func resolve_eyes_free_flick(
+	open_xform: Transform3D,
+	release_xform: Transform3D,
+	target_kind: String,
+	cam_pos: Vector3 = Vector3.ZERO,
+	stick_peak: Vector2 = Vector2.ZERO
+) -> String:
+	if context_radial == null:
+		return ""
+	var resolved_kind: String = target_kind.to_lower().strip_edges()
+	if resolved_kind.is_empty():
+		resolved_kind = _active_context_mode
+	context_radial.set_context_metadata(_active_selection_type, _active_edit_comp)
+	return context_radial.resolve_eyes_free_flick(open_xform, release_xform, resolved_kind, cam_pos, stick_peak)
+
+
+func update_context_radial_hand(hand_xform: Transform3D, alt_stick: Vector2 = Vector2.ZERO) -> void:
+	if context_radial != null:
+		context_radial.update_hand(hand_xform, alt_stick)
+
+
+func hover_radial_slice_by_index(idx: int) -> void:
+	if context_radial != null:
+		context_radial.hover_slice_by_index(idx)
+
+
+func execute_hovered_radial_slice_keep_open() -> String:
+	if context_radial == null:
+		return ""
+	return context_radial.execute_hovered_slice_keep_open()
+
+
+func activate_hovered_radial_slice() -> String:
+	if context_radial == null:
+		return ""
+	return context_radial.activate_hovered_slice()
+
+
+func close_context_radial(_is_flick: bool = false, _stick: Vector2 = Vector2.ZERO) -> String:
+	if context_radial == null:
+		return ""
+	return context_radial.close_radial(true)
+
+
+func abort_context_radial() -> void:
+	if context_radial != null:
+		context_radial.abort_radial()
+
+
+func get_active_radial_items() -> Array[Dictionary]:
+	if context_radial == null:
+		return []
+	return context_radial.get_active_items()
+
+
+# ---------------------------------------------------------------------------
+# Compact 3-Band Hand Palette UI Construction (~0.38 x 0.24 m)
+# ---------------------------------------------------------------------------
+
+func _build_palette_ui(root: Control) -> void:
+	var vbox := VBoxContainer.new()
+	vbox.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	vbox.add_theme_constant_override(&"separation", 4)
+	root.add_child(vbox)
+
+	# =========================================================================
+	# BAND 1: Compact Header (Mode Pill + [Tab] Switch + Workspace Dropdown + Swap L/R + Re-Dock)
+	# =========================================================================
+	var band1 := HBoxContainer.new()
+	band1.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	band1.add_theme_constant_override(&"separation", 4)
+	vbox.add_child(band1)
+
+	var pill_wrap := PanelContainer.new()
+	var pill_st := StyleBoxFlat.new()
+	pill_st.bg_color = Color(0.06, 0.14, 0.24, 0.98)
+	pill_st.border_color = Color(0.32, 0.88, 1.0, 0.94)
+	pill_st.set_border_width_all(2)
+	pill_st.set_corner_radius_all(5)
+	pill_st.content_margin_left = 6
+	pill_st.content_margin_right = 6
+	pill_st.content_margin_top = 2
+	pill_st.content_margin_bottom = 2
+	pill_wrap.add_theme_stylebox_override(&"panel", pill_st)
+	band1.add_child(pill_wrap)
+
+	_mode_status_pill = Label.new()
+	_mode_status_pill.text = "OBJECT"
+	_mode_status_pill.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_mode_status_pill.add_theme_font_size_override(&"font_size", 11)
+	_mode_status_pill.add_theme_color_override(&"font_color", Color(0.36, 0.92, 1.0))
+	pill_wrap.add_child(_mode_status_pill)
+
+	_mode_switch_btn = _make_animated_button("Edit [Tab]", false)
+	_mode_switch_btn.custom_minimum_size = Vector2(78, 26)
+	_mode_switch_btn.clip_text = true
+	_mode_switch_btn.add_theme_font_size_override(&"font_size", 10)
+	_mode_switch_btn.pressed.connect(func() -> void:
+		if _active_context_mode == "pose":
+			action_requested.emit("mode:edit")
+		else:
+			action_requested.emit("mode_edit")
+	)
+	band1.add_child(_mode_switch_btn)
+
+	_pose_mode_btn = _make_animated_button("Pose Mode", false)
+	_pose_mode_btn.name = "PoseModeHeaderBtn"
+	_pose_mode_btn.custom_minimum_size = Vector2(74, 26)
+	_pose_mode_btn.clip_text = true
+	_pose_mode_btn.visible = false
+	_pose_mode_btn.add_theme_font_size_override(&"font_size", 10)
+	_pose_mode_btn.pressed.connect(func() -> void:
+		if _active_context_mode == "pose":
+			action_requested.emit("mode:object")
+		else:
+			action_requested.emit("mode:pose")
+	)
+	band1.add_child(_pose_mode_btn)
+
+	_workspace_dropdown_btn = _make_animated_button("WS: Simple ▾", true)
+	_workspace_dropdown_btn.name = "WorkspaceDropdownBtn"
+	_workspace_dropdown_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_workspace_dropdown_btn.custom_minimum_size = Vector2(110, 26)
+	_workspace_dropdown_btn.clip_text = true
+	_workspace_dropdown_btn.add_theme_font_size_override(&"font_size", 10)
+	_workspace_dropdown_btn.pressed.connect(func() -> void:
+		set_workspace_dropdown_open(not is_workspace_dropdown_open())
+	)
+	band1.add_child(_workspace_dropdown_btn)
+
+	var swap_btn := _make_animated_button("Swap L/R", false)
+	swap_btn.custom_minimum_size = Vector2(62, 26)
+	swap_btn.clip_text = true
+	swap_btn.add_theme_font_size_override(&"font_size", 10)
+	swap_btn.pressed.connect(func() -> void: hand_swap_requested.emit())
+	band1.add_child(swap_btn)
+
+	var redock_btn := _make_animated_button("Re-Dock", false)
+	redock_btn.custom_minimum_size = Vector2(58, 26)
+	redock_btn.clip_text = true
+	redock_btn.add_theme_font_size_override(&"font_size", 10)
+	redock_btn.pressed.connect(func() -> void: redock_requested.emit())
+	band1.add_child(redock_btn)
+
+	# =========================================================================
+	# BAND 2: Dynamic Context Dock (Mode x Selection)
+	# =========================================================================
+	_mode_dock_panel = PanelContainer.new()
+	_mode_dock_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var dock_st := StyleBoxFlat.new()
+	dock_st.bg_color = Color(0.08, 0.14, 0.24, 0.96)
+	dock_st.border_color = Color(0.30, 0.78, 0.96, 0.86)
+	dock_st.set_border_width_all(1)
+	dock_st.set_corner_radius_all(6)
+	dock_st.content_margin_left = 8
+	dock_st.content_margin_right = 8
+	dock_st.content_margin_top = 4
+	dock_st.content_margin_bottom = 4
+	_mode_dock_panel.add_theme_stylebox_override(&"panel", dock_st)
+	vbox.add_child(_mode_dock_panel)
+
+	_mode_dock_hbox = HBoxContainer.new()
+	_mode_dock_hbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_mode_dock_hbox.add_theme_constant_override(&"separation", 5)
+	_mode_dock_panel.add_child(_mode_dock_hbox)
+
+	# =========================================================================
+	# BAND 3: Core 4x2 Action Grid (with Sub-Pages) + Compact Bottom Selection Strip
+	# =========================================================================
+	_subpage_bar = HBoxContainer.new()
+	_subpage_bar.visible = false
+	_subpage_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_subpage_bar.add_theme_constant_override(&"separation", 8)
+	vbox.add_child(_subpage_bar)
+
+	_subpage_back_btn = _make_animated_button("← Back", false)
+	_subpage_back_btn.custom_minimum_size = Vector2(80, 24)
+	_subpage_back_btn.add_theme_font_size_override(&"font_size", 10)
+	_subpage_back_btn.pressed.connect(close_subpage)
+	_subpage_bar.add_child(_subpage_back_btn)
+
+	_subpage_title = Label.new()
+	_subpage_title.text = "ADD 3D SHAPE"
+	_subpage_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_subpage_title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_subpage_title.add_theme_font_size_override(&"font_size", 10)
+	_subpage_title.add_theme_color_override(&"font_color", Color(0.45, 0.94, 1.0))
+	_subpage_bar.add_child(_subpage_title)
+
+	_action_grid = GridContainer.new()
+	_action_grid.columns = 4
+	_action_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_action_grid.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_action_grid.add_theme_constant_override(&"h_separation", 4)
+	_action_grid.add_theme_constant_override(&"v_separation", 4)
+	vbox.add_child(_action_grid)
+
+	_settings_box = VBoxContainer.new()
+	_settings_box.visible = false
+	_settings_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_settings_box.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_settings_box.add_theme_constant_override(&"separation", 6)
+	vbox.add_child(_settings_box)
+
+	# Compact Bottom Studio Tool Strip (Full Width for 6 Core Controls — no cramped selection pill!)
+	_context_strip = HBoxContainer.new()
+	_context_strip.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_context_strip.custom_minimum_size = Vector2(0, 26)
+	_context_strip.add_theme_constant_override(&"separation", 3)
+	vbox.add_child(_context_strip)
+
+	for item in [
+		["tool_select", "Pick Ray", "select"],
+		["tool_orb_select", "Orb Brush", "orb_select"],
+		["clear_selection", "Clear Sel", ""],
+		["open_add_primitives", "+ Shape", ""],
+		["open_windows", "Windows / Options", ""],
+		["render_eevee", "Render [F12]", ""],
+	]:
+		var aid: String = str(item[0])
+		var tool_key: String = str(item[2])
+		var is_tog: bool = (not tool_key.is_empty()) or (aid == "open_windows")
+		var b := _make_animated_button(str(item[1]), is_tog)
+		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		if aid == "open_windows":
+			b.size_flags_stretch_ratio = 1.65
+		b.clip_text = true
+		b.add_theme_font_size_override(&"font_size", 9)
+		if aid == "clear_selection":
+			var clr_st := StyleBoxFlat.new()
+			clr_st.bg_color = Color(0.28, 0.16, 0.10, 0.96)
+			clr_st.border_color = Color(1.0, 0.72, 0.28, 0.95)
+			clr_st.set_border_width_all(1)
+			clr_st.set_corner_radius_all(5)
+			b.add_theme_stylebox_override(&"normal", clr_st)
+		elif aid == "render_eevee":
+			var ren_st := StyleBoxFlat.new()
+			ren_st.bg_color = Color(0.10, 0.30, 0.24, 0.96)
+			ren_st.border_color = Color(0.26, 0.94, 0.70, 0.95)
+			ren_st.set_border_width_all(1)
+			ren_st.set_corner_radius_all(5)
+			b.add_theme_stylebox_override(&"normal", ren_st)
+		b.pressed.connect(func() -> void:
+			if aid == "open_add_primitives":
+				if _subpage == "add_primitives":
+					close_subpage()
+				else:
+					open_add_primitives_page()
+			elif aid == "open_windows":
+				if _subpage == "windows" or _subpage == "settings":
+					_subpage = ""
+					close_subpage()
+				else:
+					open_windows_page()
+			else:
+				action_requested.emit(aid)
+		)
+		_context_strip.add_child(b)
+		if not tool_key.is_empty():
+			_quick_tool_buttons[tool_key] = b
+		elif aid == "open_windows":
+			_windows_btn = b
+
+	# Single-Line Full-Width Selection & Status Bar Across Entire Bottom Edge of Hand Palette
+	_bottom_status_bar = PanelContainer.new()
+	_bottom_status_bar.name = "BottomStatusBar"
+	_bottom_status_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_bottom_status_bar.custom_minimum_size = Vector2(0, 20)
+	var sb_st := StyleBoxFlat.new()
+	sb_st.bg_color = Color(0.05, 0.08, 0.14, 0.96)
+	sb_st.border_color = Color(0.22, 0.38, 0.56, 0.85)
+	sb_st.set_border_width_all(1)
+	sb_st.set_corner_radius_all(4)
+	sb_st.content_margin_left = 8
+	sb_st.content_margin_right = 8
+	sb_st.content_margin_top = 1
+	sb_st.content_margin_bottom = 1
+	_bottom_status_bar.add_theme_stylebox_override(&"panel", sb_st)
+	vbox.add_child(_bottom_status_bar)
+
+	_bottom_status_hbox = HBoxContainer.new()
+	_bottom_status_hbox.name = "BottomStatusLine"
+	_bottom_status_hbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_bottom_status_hbox.add_theme_constant_override(&"separation", 4)
+	_bottom_status_bar.add_child(_bottom_status_hbox)
+
+	_selection_target_badge = Label.new()
+	_selection_target_badge.name = "SelectionStatusLabel"
+	_selection_target_badge.text = "Selected: None"
+	_selection_target_badge.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_selection_target_badge.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_selection_target_badge.size_flags_stretch_ratio = 1.0
+	_selection_target_badge.clip_text = true
+	_selection_target_badge.max_lines_visible = 1
+	_selection_target_badge.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_selection_target_badge.add_theme_font_size_override(&"font_size", 10)
+	_selection_target_badge.add_theme_color_override(&"font_color", Color(0.62, 0.70, 0.80))
+	_bottom_status_hbox.add_child(_selection_target_badge)
+
+	_status_sep_label = Label.new()
+	_status_sep_label.text = "|"
+	_status_sep_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_status_sep_label.visible = false
+	_status_sep_label.add_theme_font_size_override(&"font_size", 10)
+	_status_sep_label.add_theme_color_override(&"font_color", Color(0.45, 0.56, 0.68))
+	_bottom_status_hbox.add_child(_status_sep_label)
+
+	_bottom_status_label = Label.new()
+	_bottom_status_label.name = "ActionFeedbackLabel"
+	_bottom_status_label.text = ""
+	_bottom_status_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_bottom_status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_bottom_status_label.size_flags_stretch_ratio = 1.4
+	_bottom_status_label.clip_text = true
+	_bottom_status_label.max_lines_visible = 1
+	_bottom_status_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	_bottom_status_label.visible = false
+	_bottom_status_label.add_theme_font_size_override(&"font_size", 10)
+	_bottom_status_label.add_theme_color_override(&"font_color", Color(0.76, 0.90, 1.0))
+	_bottom_status_hbox.add_child(_bottom_status_label)
+
+	# In-Panel VR Workspace Dropdown Overlay (ordinary Controls below VRCursorLayer -> 100% hover + visible cursor!)
+	var overlay_layer := Control.new()
+	overlay_layer.name = "DropdownOverlayLayer"
+	overlay_layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	overlay_layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	overlay_layer.z_index = 60
+	root.add_child(overlay_layer)
+
+	_workspace_dropdown_popup = PanelContainer.new()
+	_workspace_dropdown_popup.name = "WorkspaceDropdownPopup"
+	_workspace_dropdown_popup.visible = false
+	_workspace_dropdown_popup.mouse_filter = Control.MOUSE_FILTER_STOP
+	_workspace_dropdown_popup.position = Vector2(158.0, 32.0)
+	_workspace_dropdown_popup.custom_minimum_size = Vector2(215.0, 210.0)
+	var dd_st := StyleBoxFlat.new()
+	dd_st.bg_color = Color(0.05, 0.09, 0.16, 0.99)
+	dd_st.border_color = Color(0.32, 0.92, 1.0, 0.98)
+	dd_st.set_border_width_all(2)
+	dd_st.set_corner_radius_all(8)
+	dd_st.content_margin_left = 6
+	dd_st.content_margin_right = 6
+	dd_st.content_margin_top = 6
+	dd_st.content_margin_bottom = 6
+	_workspace_dropdown_popup.add_theme_stylebox_override(&"panel", dd_st)
+	overlay_layer.add_child(_workspace_dropdown_popup)
+
+	var dd_vbox := VBoxContainer.new()
+	dd_vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	dd_vbox.add_theme_constant_override(&"separation", 4)
+	_workspace_dropdown_popup.add_child(dd_vbox)
+
+	_workspace_dropdown_items.clear()
+	for ws in WORKSPACES:
+		var ws_id: String = ws
+		var item_btn := _make_animated_button(ws_id, true)
+		item_btn.custom_minimum_size = Vector2(196.0, 26.0)
+		item_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		item_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		item_btn.add_theme_font_size_override(&"font_size", 11)
+		item_btn.pressed.connect(func() -> void:
+			set_workspace(ws_id)
+			workspace_selected.emit(ws_id)
+		)
+		dd_vbox.add_child(item_btn)
+		_workspace_dropdown_items[ws_id] = item_btn
+
+	set_workspace("Simple")
+	set_active_tool("select")
+	set_active_shading_mode("material")
+	set_blender_context_mode("object", "MESH", "vertex")
+
+
+## Dynamically rebind Band 2 Context Dock and ContextRadialMenu metadata to Blender's active mode & selection.
+func set_blender_context_mode(context_mode: String, selection_type: String = "MESH", edit_comp: String = "vertex") -> void:
+	var m: String = context_mode.to_lower().strip_edges()
+	if not (m in ["object", "edit", "pose", "sculpt", "gp3_draw", "weight_paint", "animation", "nodes"]):
+		m = "object"
+	_active_context_mode = m
+	if not selection_type.is_empty():
+		_active_selection_type = selection_type.to_upper()
+	if not edit_comp.is_empty():
+		_active_edit_comp = edit_comp.to_lower()
+	if context_radial != null:
+		context_radial.set_context_metadata(_active_selection_type, _active_edit_comp)
+	_rebuild_mode_context_dock()
+	_refresh_mode_and_selection_badges()
+
+
+func sync_armature_dock_state(bone_part: String, x_mirror: bool) -> void:
+	var changed: bool = (_active_bone_part != bone_part) or (_armature_x_mirror != x_mirror)
+	_active_bone_part = bone_part
+	_armature_x_mirror = x_mirror
+	if changed and _active_selection_type == "ARMATURE":
+		_rebuild_mode_context_dock()
+
+
+func sync_dock_state(
+	space_local: bool,
+	prop_on: bool,
+	prop_rad: float,
+	wt_mode: String,
+	wt_val: float,
+	wt_rad: float,
+	wt_str: float,
+	frame_cur: int,
+	frame_max: int,
+	auto_key: bool
+) -> void:
+	var changed: bool = (
+		_transform_space_local != space_local
+		or _prop_edit_enabled != prop_on
+		or _weight_brush_mode != wt_mode
+		or _anim_auto_key != auto_key
+		or absf(_prop_radius_val - prop_rad) > 0.02
+		or _anim_frame_val != frame_cur
+	)
+	_transform_space_local = space_local
+	_prop_edit_enabled = prop_on
+	_prop_radius_val = prop_rad
+	_weight_brush_mode = wt_mode
+	_weight_val = wt_val
+	_weight_rad = wt_rad
+	_weight_str = wt_str
+	_anim_frame_val = frame_cur
+	_anim_frame_max = maxi(10, frame_max)
+	_anim_auto_key = auto_key
+	if changed:
+		_rebuild_mode_context_dock()
+
+
+func set_orb_brush_active(active: bool, remove_mode: bool) -> void:
+	var changed: bool = (_orb_brush_active != active) or (_orb_brush_remove != remove_mode)
+	_orb_brush_active = active
+	_orb_brush_remove = remove_mode
+	if changed:
+		_rebuild_mode_context_dock()
+
+
+func set_multi_select_active(enabled: bool) -> void:
+	var changed: bool = (_multi_select_active != enabled)
+	_multi_select_active = enabled
+	if changed:
+		_rebuild_mode_context_dock()
+
+
+func set_multi_selection_names(names: Array[String]) -> void:
+	_multi_selected_names = names.duplicate()
+
+
+func _rebuild_mode_context_dock() -> void:
+	if _mode_dock_hbox == null:
+		return
+	for ch in _mode_dock_hbox.get_children():
+		ch.queue_free()
+
+	_mode_dock_badge = Label.new()
+	_mode_dock_badge.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_mode_dock_badge.add_theme_font_size_override(&"font_size", 11)
+	_mode_dock_badge.add_theme_color_override(&"font_color", Color(1.0, 0.86, 0.30))
+	_mode_dock_hbox.add_child(_mode_dock_badge)
+
+	match _active_context_mode:
+		"edit":
+			if _active_selection_type == "ARMATURE":
+				_mode_dock_badge.text = "EDIT BONES ▸"
+				for bp in [["bone_part:body", "Body", "body"], ["bone_part:head", "Head", "head"], ["bone_part:tail", "Tail", "tail"]]:
+					var bpb := _make_animated_button(str(bp[1]), true)
+					bpb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					bpb.clip_text = true
+					bpb.set_pressed_no_signal(_active_bone_part == str(bp[2]))
+					var bpact: String = str(bp[0])
+					bpb.pressed.connect(func() -> void: action_requested.emit(bpact))
+					_mode_dock_hbox.add_child(bpb)
+				for ri in [["extrude_bone", "Ext [E]"], ["subdivide_bone", "Subdiv"], ["symmetrize_armature", "Sym"], ["clear_selection", "Clear Sel [Alt+A]"], ["mode:pose", "Pose Bones"]]:
+					var rb := _make_animated_button(str(ri[1]), false)
+					rb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					rb.clip_text = true
+					var ract: String = str(ri[0])
+					rb.pressed.connect(func() -> void: action_requested.emit(ract))
+					_mode_dock_hbox.add_child(rb)
+				var xm_btn := _make_animated_button("X-Mir", true)
+				xm_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				xm_btn.clip_text = true
+				xm_btn.set_pressed_no_signal(_armature_x_mirror)
+				xm_btn.pressed.connect(func() -> void: action_requested.emit("toggle_armature_x_mirror"))
+				_mode_dock_hbox.add_child(xm_btn)
+				if _orb_brush_active:
+					var orb_arm_b := _make_animated_button("Orb: -" if _orb_brush_remove else "Orb: +", true)
+					orb_arm_b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					orb_arm_b.clip_text = true
+					orb_arm_b.set_pressed_no_signal(_orb_brush_remove)
+					orb_arm_b.pressed.connect(func() -> void: action_requested.emit("orb_toggle_mode"))
+					_mode_dock_hbox.add_child(orb_arm_b)
+			elif _active_selection_type == "CURVE":
+				_mode_dock_badge.text = "EDIT CURVE ▸"
+				for cui in [["sel_vert", "Control Points"], ["smooth", "Smooth Curve"], ["clear_selection", "Clear Sel [Alt+A]"]]:
+					var cub := _make_animated_button(str(cui[1]), false)
+					cub.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					cub.clip_text = true
+					var cuact: String = str(cui[0])
+					cub.pressed.connect(func() -> void: action_requested.emit(cuact))
+					_mode_dock_hbox.add_child(cub)
+			else:
+				_mode_dock_badge.text = "EDIT ▸"
+				for ci in [["sel_vert", "Vertex [1]", "vertex"], ["sel_edge", "Edge [2]", "edge"], ["sel_face", "Face [3]", "face"]]:
+					var cb := _make_animated_button(str(ci[1]), true)
+					cb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					cb.clip_text = true
+					cb.set_pressed_no_signal(_active_edit_comp == str(ci[2]))
+					var act_c: String = str(ci[0])
+					cb.pressed.connect(func() -> void: action_requested.emit(act_c))
+					_mode_dock_hbox.add_child(cb)
+				var prop_btn := _make_animated_button("Proportional (O): %s" % ("ON" if _prop_edit_enabled else "OFF"), true)
+				prop_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				prop_btn.clip_text = true
+				prop_btn.set_pressed_no_signal(_prop_edit_enabled)
+				prop_btn.pressed.connect(func() -> void: action_requested.emit("toggle_proportional"))
+				_mode_dock_hbox.add_child(prop_btn)
+				if _orb_brush_active:
+					var orb_ed_b := _make_animated_button("Orb: -" if _orb_brush_remove else "Orb: +", true)
+					orb_ed_b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					orb_ed_b.clip_text = true
+					orb_ed_b.set_pressed_no_signal(_orb_brush_remove)
+					orb_ed_b.pressed.connect(func() -> void: action_requested.emit("orb_toggle_mode"))
+					_mode_dock_hbox.add_child(orb_ed_b)
+				_add_dock_slider("prop_radius", "Rad", 0.08, 2.50, 0.02, _prop_radius_val)
+		"pose":
+			_mode_dock_badge.text = "POSE ▸"
+			for pi_pose in [
+				["tool:rotate", "Rotate [R]"],
+				["tool:move", "Move [G]"],
+				["insert_keyframe", "Key [I]"],
+				["reset_pose", "Reset Pose"],
+				["clear_selection", "Clear Sel"],
+				["mode:edit", "Edit Bones"],
+			]:
+				var pb_pose := _make_animated_button(str(pi_pose[1]), false)
+				pb_pose.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				pb_pose.clip_text = true
+				var pact: String = str(pi_pose[0])
+				pb_pose.pressed.connect(func() -> void:
+					if pact.begins_with("tool:"):
+						var tn: String = pact.substr(5)
+						set_active_tool(tn)
+						tool_selected.emit(tn)
+					else:
+						action_requested.emit(pact)
+				)
+				_mode_dock_hbox.add_child(pb_pose)
+		"weight_paint":
+			_mode_dock_badge.text = "WEIGHT ▸"
+			for wm in [["ADD", "Add"], ["SUB", "Sub"], ["MIX", "Mix"]]:
+				var wb := _make_animated_button(str(wm[1]), true)
+				wb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				wb.clip_text = true
+				var wkey: String = str(wm[0])
+				wb.set_pressed_no_signal(_weight_brush_mode.to_upper() == wkey)
+				wb.pressed.connect(func() -> void:
+					_weight_brush_mode = wkey
+					action_requested.emit("weight_mode:%s" % wkey)
+					_rebuild_mode_context_dock()
+				)
+				_mode_dock_hbox.add_child(wb)
+			_add_dock_slider("weight_value", "Wt", 0.0, 1.0, 0.05, _weight_val)
+			_add_dock_slider("weight_radius", "Rad", 0.05, 0.80, 0.02, _weight_rad)
+			_add_dock_slider("weight_strength", "Str", 0.05, 1.0, 0.05, _weight_str)
+		"animation":
+			_mode_dock_badge.text = "ANIM ▸"
+			for ai in [
+				["play_pause", "▶ Play/Pause", false, false],
+				["step_frame_prev", "◀ -1", false, false],
+				["step_frame_next", "+1 ▶", false, false],
+				["toggle_autokey", "Auto-Key", true, _anim_auto_key],
+				["mode:pose", "Pose Bones", false, false],
+			]:
+				var ab := _make_animated_button(str(ai[1]), bool(ai[2]))
+				ab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				ab.clip_text = true
+				if bool(ai[2]):
+					ab.set_pressed_no_signal(bool(ai[3]))
+				var aact: String = str(ai[0])
+				ab.pressed.connect(func() -> void: action_requested.emit(aact))
+				_mode_dock_hbox.add_child(ab)
+			_add_dock_slider("anim_frame", "Fr %d" % _anim_frame_val, 1.0, float(_anim_frame_max), 1.0, float(_anim_frame_val))
+		"sculpt":
+			_mode_dock_badge.text = "SCULPT ▸"
+			for si in [
+				["sculpt_brush:draw", "Draw"],
+				["sculpt_brush:clay_strips", "Clay"],
+				["sculpt_brush:grab", "Grab"],
+				["sculpt_brush:smooth", "Smooth"],
+				["sculpt_brush:inflate", "Inflate"],
+				["toggle_sym_x", "Sym X"],
+				["voxel_remesh", "Remesh"],
+				["mode:object", "Object"],
+			]:
+				var sb := _make_animated_button(str(si[1]), false)
+				sb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				sb.clip_text = true
+				var sact: String = str(si[0])
+				sb.pressed.connect(func() -> void: action_requested.emit(sact))
+				_mode_dock_hbox.add_child(sb)
+		"gp3_draw":
+			_mode_dock_badge.text = "GP3 DRAW ▸"
+			for gi in [
+				["open_materials", "Ink Color"],
+				["toggle_sym_x", "Sym X"],
+				["undo", "Undo"],
+				["redo", "Redo"],
+				["mode:object", "Object"],
+			]:
+				var gb := _make_animated_button(str(gi[1]), false)
+				gb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				gb.clip_text = true
+				var gact: String = str(gi[0])
+				gb.pressed.connect(func() -> void: action_requested.emit(gact))
+				_mode_dock_hbox.add_child(gb)
+		"nodes":
+			_mode_dock_badge.text = "NODES ▸"
+			for ni in [
+				["node_cat_input", "Input"],
+				["node_cat_shader", "Shader"],
+				["node_cat_texture", "Texture"],
+				["node_cat_math", "Math"],
+			]:
+				var nb := _make_animated_button(str(ni[1]), false)
+				nb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				nb.clip_text = true
+				var nact: String = str(ni[0])
+				nb.pressed.connect(func() -> void: action_requested.emit(nact))
+				_mode_dock_hbox.add_child(nb)
+			var prev_btn := _make_animated_button("Preview: %s" % ("ON" if _nodes_preview_on else "OFF"), true)
+			prev_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			prev_btn.clip_text = true
+			prev_btn.set_pressed_no_signal(_nodes_preview_on)
+			prev_btn.pressed.connect(func() -> void:
+				_nodes_preview_on = not _nodes_preview_on
+				action_requested.emit("toggle_nodes_view")
+				_rebuild_mode_context_dock()
+			)
+			_mode_dock_hbox.add_child(prev_btn)
+		_:
+			if _active_selection_type == "ARMATURE" and _last_has_obj:
+				_mode_dock_badge.text = "RIG ▸"
+				if _enter_pose_prompt_active:
+					var ep_rig := _make_animated_button("★ Enter Pose Mode", false)
+					ep_rig.name = "EnterPosePromptBtn"
+					ep_rig.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					ep_rig.size_flags_stretch_ratio = 1.5
+					ep_rig.clip_text = true
+					var ep_st := StyleBoxFlat.new()
+					ep_st.bg_color = Color(0.08, 0.44, 0.36, 0.98)
+					ep_st.border_color = Color(0.28, 1.0, 0.80, 1.0)
+					ep_st.set_border_width_all(2)
+					ep_st.set_corner_radius_all(5)
+					ep_rig.add_theme_stylebox_override(&"normal", ep_st)
+					ep_rig.pressed.connect(func() -> void: action_requested.emit("mode:pose"))
+					_mode_dock_hbox.add_child(ep_rig)
+				for ari in [
+					["mode_edit", "Edit Bones [Tab]"],
+					["mode:pose", "Pose Bones"],
+					["add_single_bone", "+ Single Bone"],
+					["bind_auto_weights", "Bind Auto-Wts"],
+					["toggle_outliner", "Outliner"],
+				]:
+					var arb := _make_animated_button(str(ari[1]), false)
+					arb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					arb.clip_text = true
+					var a_id: String = str(ari[0])
+					arb.pressed.connect(func() -> void: action_requested.emit(a_id))
+					_mode_dock_hbox.add_child(arb)
+				var ms_rig := _make_animated_button("Multi-Sel", true)
+				ms_rig.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				ms_rig.clip_text = true
+				ms_rig.set_pressed_no_signal(_multi_select_active)
+				ms_rig.pressed.connect(func() -> void: action_requested.emit("toggle_multi_select"))
+				_mode_dock_hbox.add_child(ms_rig)
+			else:
+				_mode_dock_badge.text = "OBJECT ▸"
+				if _enter_pose_prompt_active:
+					var ep_obj := _make_animated_button("★ Enter Pose Mode", false)
+					ep_obj.name = "EnterPosePromptBtn"
+					ep_obj.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					ep_obj.size_flags_stretch_ratio = 1.65
+					ep_obj.clip_text = true
+					var ep_ost := StyleBoxFlat.new()
+					ep_ost.bg_color = Color(0.08, 0.44, 0.36, 0.98)
+					ep_ost.border_color = Color(0.28, 1.0, 0.80, 1.0)
+					ep_ost.set_border_width_all(2)
+					ep_ost.set_corner_radius_all(5)
+					ep_obj.add_theme_stylebox_override(&"normal", ep_ost)
+					ep_obj.pressed.connect(func() -> void: action_requested.emit("mode:pose"))
+					_mode_dock_hbox.add_child(ep_obj)
+				elif _has_bound_armature and _last_has_obj:
+					var pb_obj := _make_animated_button("Pose Bones", false)
+					pb_obj.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					pb_obj.clip_text = true
+					pb_obj.pressed.connect(func() -> void: action_requested.emit("mode:pose"))
+					_mode_dock_hbox.add_child(pb_obj)
+				for pi in [["cube", "+Cube"], ["sphere", "+Sphere"], ["cylinder", "+Cyl"], ["plane", "+Plane"]]:
+					var pb := _make_animated_button(str(pi[1]), false)
+					pb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					pb.clip_text = true
+					var pkey: String = str(pi[0])
+					pb.pressed.connect(func() -> void: primitive_requested.emit(pkey))
+					_mode_dock_hbox.add_child(pb)
+				var ms_obj := _make_animated_button("Multi-Sel", true)
+				ms_obj.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				ms_obj.clip_text = true
+				ms_obj.set_pressed_no_signal(_multi_select_active)
+				ms_obj.pressed.connect(func() -> void: action_requested.emit("toggle_multi_select"))
+				_mode_dock_hbox.add_child(ms_obj)
+				var out_btn := _make_animated_button("Outliner", false)
+				out_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				out_btn.clip_text = true
+				out_btn.pressed.connect(func() -> void: action_requested.emit("toggle_outliner"))
+				_mode_dock_hbox.add_child(out_btn)
+				var sp_btn := _make_animated_button("Space: %s" % ("Local" if _transform_space_local else "Global"), true)
+				sp_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				sp_btn.clip_text = true
+				sp_btn.set_pressed_no_signal(_transform_space_local)
+				sp_btn.pressed.connect(func() -> void: action_requested.emit("toggle_transform_space"))
+				_mode_dock_hbox.add_child(sp_btn)
+
+
+func _add_dock_slider(slider_id: String, short_name: String, min_v: float, max_v: float, step_v: float, init_v: float) -> void:
+	var wrap := HBoxContainer.new()
+	wrap.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	wrap.add_theme_constant_override(&"separation", 4)
+	var lbl := Label.new()
+	lbl.text = "%s:%.2f" % [short_name, init_v] if step_v < 1.0 else "%s" % short_name
+	lbl.add_theme_font_size_override(&"font_size", 10)
+	lbl.add_theme_color_override(&"font_color", Color(0.76, 0.92, 1.0))
+	wrap.add_child(lbl)
+	var sl := HSlider.new()
+	sl.min_value = min_v
+	sl.max_value = max_v
+	sl.step = step_v
+	sl.value = clampf(init_v, min_v, max_v)
+	sl.custom_minimum_size = Vector2(64, 20)
+	sl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	sl.value_changed.connect(func(v: float) -> void:
+		lbl.text = "%s:%.2f" % [short_name, v] if step_v < 1.0 else "Fr %d" % int(round(v))
+		dock_slider_changed.emit(slider_id, v)
+	)
+	wrap.add_child(sl)
+	_mode_dock_hbox.add_child(wrap)
+
+
+func _rebuild_action_tiles(ws_name: String) -> void:
+	if _action_grid == null:
+		return
+	for ch in _action_grid.get_children():
+		ch.queue_free()
+	_tool_buttons.clear()
+	_selection_guarded_buttons.clear()
+
+	var tiles: Array[Array] = []
+	match ws_name:
+		"Simple":
+			tiles = [
+				["page:add_primitives", "+ Add 3D Shape", "(Primitives)"],
+				["tool:move", "Move / Grab", "[G]"],
+				["tool:rotate", "Rotate", "[R]"],
+				["tool:scale", "Scale", "[S]"],
+				["act:duplicate", "Duplicate", "[Shift+D]"],
+				["act:extrude", "Extrude", "[E]"],
+				["act:bevel", "Bevel", "[Ctrl+B]"],
+				["act:delete", "Delete", "[X]"],
+			]
+		"Layout":
+			tiles = [
+				["page:add_primitives", "+ Add 3D Shape", "(Primitives)"],
+				["act:add_single_bone", "+ Single Bone", "[Armature]"],
+				["act:add_armature", "+ Humanoid Rig", "[Rig]"],
+				["act:bind_auto_weights", "Bind Auto-Wts", "[Ctrl+P]"],
+				["act:mode:pose", "Pose Bones", "[Pose]"],
+				["act:add_area_light", "+ Area Light", "[Area]"],
+				["act:place_camera", "+ Camera", "[Cam]"],
+				["act:join_objects", "Join Meshes", "[Ctrl+J]"],
+			]
+		"Modeling":
+			tiles = [
+				["act:extrude", "Extrude", "[E]"],
+				["act:inset", "Inset", "[I]"],
+				["act:bevel", "Bevel", "[Ctrl+B]"],
+				["act:loop_cut", "Loop Cut", "[Ctrl+R]"],
+				["act:duplicate_elements", "Dup Elements", "[Shift+D]"],
+				["act:separate_selection", "Separate", "[P]"],
+				["act:knife_bisect", "Knife Bisect", "[K]"],
+				["act:bridge_loops", "Bridge Loops", "[Brdg]"],
+				["act:merge_verts", "Merge Verts", "[M]"],
+				["act:fill_face", "Fill Face", "[F]"],
+				["act:select_edge_loop", "Loop Select", "[Alt+Clk]"],
+				["act:relax_loops", "Relax Loops", "[Smooth]"],
+			]
+		"Sculpt & Draw":
+			tiles = [
+				["tool:sculpt_draw", "Draw Brush", "[D]"],
+				["tool:sculpt_clay", "Clay Strips", "[C]"],
+				["tool:sculpt_inflate", "Inflate", "[Inf]"],
+				["tool:sculpt_grab", "Grab Brush", "[G]"],
+				["tool:sculpt_smooth", "Smooth", "[Sm]"],
+				["tool:sculpt_crease", "Crease", "[Cr]"],
+				["tool:sculpt_pinch", "Pinch", "[Pn]"],
+				["tool:gp3_draw", "Grease Pencil 3", "[GP3]"],
+				["act:voxel_remesh", "Voxel Remesh", "[Ctrl+R]"],
+				["act:toggle_sym_x", "Symmetry X", "[Sym X]"],
+				["act:toggle_sym_y", "Symmetry Y", "[Sym Y]"],
+				["act:toggle_sym_z", "Symmetry Z", "[Sym Z]"],
+			]
+		"Shading":
+			tiles = [
+				["swatch:clay", "Clay Matte", "[Mat]"],
+				["swatch:chrome", "Chrome", "[Met]"],
+				["swatch:gold", "Gold", "[Met]"],
+				["swatch:plastic_cyan", "Cyan Gloss", "[PBR]"],
+				["swatch:emerald", "Emerald", "[PBR]"],
+				["swatch:neon_glow", "Neon Glow", "[Emit]"],
+				["swatch:glass", "Glass", "[Trans]"],
+				["act:unpack_shader", "3D Shader Nodes", "[Nodes]"],
+			]
+		"GeoNodes":
+			tiles = [
+				["act:toggle_nodes_view", "Show / Hide Nodes", "[Toggle]"],
+				["act:unpack_geonodes", "Unpack GeoNodes", "[3D]"],
+				["act:pack_geonodes", "Pack Node Orb", "[Orb]"],
+				["act:add_gn_distribute", "+ Distribute Pts", "[Pts]"],
+				["act:add_gn_instance", "+ Instance Pts", "[Inst]"],
+				["act:add_gn_join", "+ Join Geo", "[Join]"],
+				["act:add_gn_objinfo", "+ Object Info", "[Slot]"],
+				["act:add_gn_subsurf", "+ Subdiv Node", "[Mesh]"],
+			]
+		"Animation":
+			tiles = [
+				["act:toggle_timeline", "Spatial Timeline", "[Timeline]"],
+				["act:play_pause", "Play / Pause", "[Space]"],
+				["act:insert_keyframe", "Insert Key", "[I]"],
+				["act:toggle_autokey", "Auto-Key Puppet", "[Rec]"],
+				["act:toggle_onion", "Onion Skin +/-1", "[Ghost]"],
+				["act:add_armature", "+ Avatar Rig", "[Rig]"],
+				["act:reset_pose", "Reset Pose", "[Alt+R]"],
+				["act:render_still", "Render Frame", "[F12]"],
+			]
+
+	_populate_tile_grid(tiles)
+
+
+func _rebuild_primitives_tiles() -> void:
+	if _action_grid == null:
+		return
+	for ch in _action_grid.get_children():
+		ch.queue_free()
+	_tool_buttons.clear()
+	_selection_guarded_buttons.clear()
+
+	var prim_tiles: Array[Array] = [
+		["prim:cube", "+ Cube", "[Mesh]"],
+		["prim:quad_sphere", "+ Quad-Sphere", "[Mesh]"],
+		["prim:sphere", "+ UV Sphere", "[Mesh]"],
+		["prim:cylinder", "+ Cylinder", "[Mesh]"],
+		["prim:cone", "+ Cone", "[Mesh]"],
+		["prim:torus", "+ Torus", "[Mesh]"],
+		["prim:plane", "+ Plane", "[Mesh]"],
+		["prim:monkey", "+ Suzanne", "[Mesh]"],
+		["act:add_single_bone", "+ Single Bone", "[Armature]"],
+		["act:add_armature", "+ Humanoid Rig", "[Rig]"],
+		["act:add_area_light", "+ Area Light", "[Light]"],
+		["act:place_camera", "+ Camera", "[Cam]"],
+	]
+	_populate_tile_grid(prim_tiles)
+
+
+func _rebuild_windows_tiles() -> void:
+	if _action_grid == null:
+		return
+	for ch in _action_grid.get_children():
+		ch.queue_free()
+	_tool_buttons.clear()
+	_selection_guarded_buttons.clear()
+
+	var win_tiles: Array[Array] = [
+		["act:toggle_properties", "Properties", "[Panel]"],
+		["act:toggle_outliner", "Outliner", "[Panel]"],
+		["act:open_uv_editor", "UV Editor", "[Panel]"],
+		["act:open_lookdev", "LookDev", "[Panel]"],
+		["act:open_files", "Files / I/O", "[Panel]"],
+		["act:arrange_cockpit", "Arrange Cockpit", "[Arc]"],
+		["act:toggle_nodes_view", "3D Nodes", "[Graph]"],
+		["page:settings", "Settings", "[Ergonomics]"],
+	]
+	_populate_tile_grid(win_tiles)
+
+
+func _rebuild_settings_controls() -> void:
+	if _settings_box == null:
+		return
+	for ch in _settings_box.get_children():
+		ch.queue_free()
+
+	# 1. Radial Menu Tap-Toggle Accessibility Option
+	var tap_cb := CheckButton.new()
+	tap_cb.text = "Radial Tap-Toggle Mode (A taps open/closed instead of Hold-Flick-Release)"
+	tap_cb.button_pressed = _radial_tap_toggle_mode
+	tap_cb.add_theme_font_size_override(&"font_size", 13)
+	tap_cb.add_theme_color_override(&"font_color", Color(0.92, 0.96, 1.0))
+	tap_cb.toggled.connect(func(on: bool) -> void:
+		_radial_tap_toggle_mode = on
+		settings_changed.emit("radial_tap_toggle_mode", on)
+	)
+	_settings_box.add_child(tap_cb)
+
+	# 2. Lap-Rest Controller Aim Offset
+	var lap_cb := CheckButton.new()
+	lap_cb.text = "Lap-Rest Controller Aim Offset (raises virtual cursor for seated precision)"
+	lap_cb.button_pressed = _lap_rest_offset_enabled
+	lap_cb.add_theme_font_size_override(&"font_size", 13)
+	lap_cb.add_theme_color_override(&"font_color", Color(0.92, 0.96, 1.0))
+	lap_cb.toggled.connect(func(on: bool) -> void:
+		_lap_rest_offset_enabled = on
+		settings_changed.emit("lap_rest_offset_enabled", on)
+	)
+	_settings_box.add_child(lap_cb)
+
+	# 3. Lap-Rest Pitch & Height Sliders
+	var sl_row := HBoxContainer.new()
+	sl_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	sl_row.add_theme_constant_override(&"separation", 12)
+	_settings_box.add_child(sl_row)
+
+	var p_lbl := Label.new()
+	p_lbl.text = "Lap Pitch: %.0f°" % _lap_rest_pitch_deg
+	p_lbl.add_theme_font_size_override(&"font_size", 12)
+	p_lbl.add_theme_color_override(&"font_color", Color(0.76, 0.92, 1.0))
+	sl_row.add_child(p_lbl)
+
+	var p_sl := HSlider.new()
+	p_sl.min_value = 8.0
+	p_sl.max_value = 38.0
+	p_sl.step = 1.0
+	p_sl.value = _lap_rest_pitch_deg
+	p_sl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	p_sl.value_changed.connect(func(v: float) -> void:
+		_lap_rest_pitch_deg = v
+		p_lbl.text = "Lap Pitch: %.0f°" % v
+		settings_changed.emit("lap_rest_pitch_deg", v)
+	)
+	sl_row.add_child(p_sl)
+
+	var h_lbl := Label.new()
+	h_lbl.text = "Lap Height: %.2fm" % _lap_rest_height_m
+	h_lbl.add_theme_font_size_override(&"font_size", 12)
+	h_lbl.add_theme_color_override(&"font_color", Color(0.76, 0.92, 1.0))
+	sl_row.add_child(h_lbl)
+
+	var h_sl := HSlider.new()
+	h_sl.min_value = 0.08
+	h_sl.max_value = 0.42
+	h_sl.step = 0.02
+	h_sl.value = _lap_rest_height_m
+	h_sl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	h_sl.value_changed.connect(func(v: float) -> void:
+		_lap_rest_height_m = v
+		h_lbl.text = "Lap Height: %.2fm" % v
+		settings_changed.emit("lap_rest_height_m", v)
+	)
+	sl_row.add_child(h_sl)
+
+	# 4. Quick Studio Mode Toggles (Tex Paint, Weight Paint, Timeline, Level Horizon)
+	var extra_row := HBoxContainer.new()
+	extra_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	extra_row.add_theme_constant_override(&"separation", 8)
+	_settings_box.add_child(extra_row)
+	for ex in [
+		["toggle_tex_paint", "3D Tex Paint"],
+		["toggle_weight_paint", "Weight Paint"],
+		["toggle_timeline", "3D Timeline"],
+		["level_horizon", "Level Horizon"],
+	]:
+		var eb := _make_animated_button(str(ex[1]), false)
+		eb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		eb.custom_minimum_size = Vector2(0, 38)
+		var eact: String = str(ex[0])
+		eb.pressed.connect(func() -> void: action_requested.emit(eact))
+		extra_row.add_child(eb)
+
+
+func _populate_tile_grid(tiles: Array[Array]) -> void:
+	for entry in tiles:
+		var cmd_key: String = str(entry[0])
+		var title_txt: String = str(entry[1])
+		var label_txt: String = "%s\n%s" % [title_txt, str(entry[2])]
+		var is_tool: bool = cmd_key.begins_with("tool:")
+		var btn := _make_animated_button(label_txt, is_tool)
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		btn.size_flags_vertical = Control.SIZE_EXPAND_FILL
+		btn.clip_text = true
+		btn.add_theme_font_size_override(&"font_size", 10)
+		btn.pressed.connect(func() -> void:
+			if cmd_key == "page:add_primitives":
+				open_add_primitives_page()
+			elif cmd_key == "page:settings":
+				open_settings_page()
+			elif cmd_key.begins_with("tool:"):
+				var t: String = cmd_key.substr(5)
+				if t == "sculpt" or t.begins_with("sculpt_"):
+					action_requested.emit("mode:sculpt")
+				elif t == "gp3_draw":
+					action_requested.emit("mode:draw")
+				set_active_tool(t)
+				tool_selected.emit(t)
+			elif cmd_key.begins_with("prim:"):
+				primitive_requested.emit(cmd_key.substr(5))
+			elif cmd_key.begins_with("swatch:"):
+				swatch_requested.emit(cmd_key.substr(7))
+			elif cmd_key.begins_with("act:"):
+				action_requested.emit(cmd_key.substr(4))
+		)
+		_action_grid.add_child(btn)
+		if is_tool:
+			var tkey: String = cmd_key.substr(5)
+			_tool_buttons[tkey] = btn
+			btn.set_pressed_no_signal(tkey == _active_tool)
+			if tkey in ["move", "rotate", "scale"]:
+				_selection_guarded_buttons.append({"btn": btn, "needs_sub": true})
+		elif cmd_key.begins_with("swatch:"):
+			_selection_guarded_buttons.append({"btn": btn, "needs_sub": false})
+		elif cmd_key.begins_with("act:"):
+			var aid_chk: String = cmd_key.substr(4)
+			if aid_chk in ["extrude", "inset", "bevel", "subdivide", "loop_cut", "knife_bisect", "bridge_loops", "relax_loops", "curve_loops"]:
+				_selection_guarded_buttons.append({"btn": btn, "needs_sub": true})
+			elif aid_chk in ["voxel_remesh", "unpack_shader", "unpack_geonodes", "insert_keyframe"]:
+				_selection_guarded_buttons.append({"btn": btn, "needs_sub": false})
+	update_selection_availability(_last_has_obj, _last_sel_mode, _last_sub_count)
+
+
+func _make_animated_button(text: String, is_toggle: bool) -> Button:
+	var btn := Button.new()
+	btn.text = text
+	btn.toggle_mode = is_toggle
+	btn.add_theme_font_size_override(&"font_size", 10)
+	btn.add_theme_color_override(&"font_color", Color(0.95, 0.98, 1.0))
+	btn.add_theme_color_override(&"font_hover_color", Color(1.0, 1.0, 1.0))
+	btn.add_theme_color_override(&"font_pressed_color", Color(0.98, 1.0, 1.0))
+	var norm_st := StyleBoxFlat.new()
+	norm_st.bg_color = Color(0.11, 0.16, 0.25, 0.96)
+	norm_st.border_color = Color(0.24, 0.44, 0.66, 0.88)
+	norm_st.set_border_width_all(1)
+	norm_st.set_corner_radius_all(5)
+	norm_st.content_margin_left = 5
+	norm_st.content_margin_right = 5
+	btn.add_theme_stylebox_override(&"normal", norm_st)
+	var press_st := StyleBoxFlat.new()
+	press_st.bg_color = Color(0.14, 0.44, 0.60, 0.98)
+	press_st.border_color = Color(0.34, 0.94, 1.0, 1.0)
+	press_st.set_border_width_all(2)
+	press_st.set_corner_radius_all(5)
+	press_st.content_margin_left = 5
+	press_st.content_margin_right = 5
+	btn.add_theme_stylebox_override(&"pressed", press_st)
+	var hover_st := StyleBoxFlat.new()
+	hover_st.bg_color = Color(0.16, 0.30, 0.46, 0.98)
+	hover_st.border_color = Color(0.32, 0.94, 1.0, 1.0)
+	hover_st.set_border_width_all(2)
+	hover_st.set_corner_radius_all(5)
+	hover_st.content_margin_left = 5
+	hover_st.content_margin_right = 5
+	btn.add_theme_stylebox_override(&"hover", hover_st)
+	# SpatialBlend ergonomic hover elevation (1.08x scale + highlight rim + haptic/audio tick hook)
+	btn.mouse_entered.connect(func() -> void:
+		btn.pivot_offset = btn.size * 0.5
+		var tw: Tween = btn.create_tween()
+		tw.tween_property(btn, "scale", Vector2(HOVER_SCALE_FACTOR, HOVER_SCALE_FACTOR), 0.07)
+		button_hovered.emit()
+	)
+	btn.mouse_exited.connect(func() -> void:
+		var tw: Tween = btn.create_tween()
+		tw.tween_property(btn, "scale", Vector2.ONE, 0.07)
+	)
+	return btn

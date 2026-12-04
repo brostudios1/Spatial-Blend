@@ -1,0 +1,1097 @@
+#!/usr/bin/env python3
+"""
+SpatialBlend Relay Server (Zero-Dependency Python asyncio RFC-6455 WebSocket Hub).
+
+Implements the Tier-2 decoupled networking hub in "The Splittening" architecture:
+  - Manages isolated multiplayer modeling rooms
+  - Enforces soft object leases with automatic TTL expiry & disconnect cleanup
+  - Broadcasts lightweight cursor/frustum presence between peers
+  - Routes modeling commands from clients to the privileged Blender host
+  - Fans out binary mesh buffers (SBMS v1) from Blender host to all room clients
+  - Caches latest scene_state & binary meshes per room for instant guest join
+
+Zero external dependencies: requires only Python 3.10+ standard library.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+from dataclasses import dataclass, field
+import hashlib
+import json
+import logging
+import secrets
+import signal
+import struct
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+PROTOCOL_VERSION = 1
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+SBMS_MAGIC = b"SBMS"
+SBMS_HEADER_SIZE = 80
+SBTP_MAGIC = b"SBTP"
+SBTP_HEADER_SIZE = 48
+SBTX_MAGIC = b"SBTX"
+SBTX_HEADER_SIZE = 32
+
+SBTX_FLAG_FULL_TEXTURE = 0x01
+SBTX_FLAG_DIRTY_TILE = 0x02
+SBTX_FLAG_RENDER_RESULT = 0x04
+SBTX_FLAG_HDRI_PREVIEW = 0x08
+
+OP_CONT = 0x0
+OP_TEXT = 0x1
+OP_BINARY = 0x2
+OP_CLOSE = 0x8
+OP_PING = 0x9
+OP_PONG = 0xA
+
+DEFAULT_LEASE_TTL = 15.0
+MAX_PAYLOAD_BYTES = 32 * 1024 * 1024  # 32 MiB max single mesh packet
+SEND_QUEUE_LIMIT = 256
+
+# Operations that mutate a specific object or node tree and therefore respect soft leases.
+LEASE_GUARDED_OPS = frozenset({
+    "transform",
+    "move_elements",
+    "scale_elements",
+    "rotate_elements",
+    "extrude",
+    "inset",
+    "bevel",
+    "subdivide",
+    "smooth",
+    "merge_verts",
+    "delete",
+    "delete_elements",
+    "dissolve_elements",
+    "loop_cut",
+    "fill_face",
+    "knife_bisect",
+    "bridge_edge_loops",
+    "relax_edge_loops",
+    "curve_edge_loops",
+    "set_edit_mode",
+    "select_elements",
+    "sculpt_stroke",
+    "voxel_remesh",
+    "move_curve_point",
+    "shade_smooth",
+    "shade_flat",
+    "mirror_x",
+    "subsurf",
+    "add_modifier",
+    "remove_modifier",
+    "apply_modifier",
+    "toggle_modifier",
+    "move_modifier",
+    "set_modifier_target",
+    "set_rna_prop",
+    "set_material",
+    "apply_swatch",
+    "rename_object",
+    "parent_object",
+    "parent_to_armature",
+    "parent_to_bone",
+    "pose_bone",
+    "reset_pose",
+    "add_shape_key",
+    "set_shape_key",
+    # Phase 3: Node Tree soft-lease guarded ops
+    "add_node",
+    "remove_node",
+    "move_node",
+    "link_sockets",
+    "unlink_sockets",
+    "set_node_input",
+    "bind_object_socket",
+    # Phase 4: Timeline keyframe mutations
+    "insert_keyframe",
+    "move_keyframe",
+    "duplicate_keyframe",
+    "delete_keyframe",
+    "set_keyframe_interpolation",
+    "slide_clip",
+    # Phase 5: UV, Texture/Weight Paint, Shape Keys, Constraints & Physics
+    "uv_mark_seam",
+    "uv_unwrap",
+    "uv_pack_islands",
+    "uv_checker_toggle",
+    "paint_new_texture",
+    "paint_dabs",
+    "paint_flood_fill",
+    "paint_undo",
+    "paint_redo",
+    "weight_paint_stroke",
+    "weight_set_active_group",
+    "shapekey_add",
+    "shapekey_remove",
+    "shapekey_rename",
+    "shapekey_set_active",
+    "shapekey_set_value",
+    "shapekey_keyframe",
+    "constraint_add",
+    "constraint_update",
+    "constraint_remove",
+    "constraint_reorder",
+    "constraint_set_target",
+    "physics_set_rigidbody",
+    "physics_set_cloth",
+    "physics_set_softbody",
+    "physics_set_collision",
+})
+
+HOST_BROADCAST_EVENTS = frozenset({
+    "render_result",
+    "edge_loop_result",
+    "node_tree_state",
+    "node_catalog_result",
+    "timeline_state",
+    "onion_skin_state",
+    "camera_preview_result",
+    "file_list_result",
+    "file_saved",
+    "file_exported",
+    "reference_image_result",
+    # Phase 5 events
+    "sbtx_meta",
+    "uv_layout_result",
+    "physics_progress",
+    "render_progress",
+    "world_state",
+    "compositor_state",
+})
+
+# High-contrast, color-blind-friendly collaborator palette (hex strings).
+PEER_COLORS = [
+    "#4CC9F0",  # Electric Cyan
+    "#F72585",  # Vivid Magenta
+    "#FFB703",  # Warm Amber
+    "#06D6A0",  # Mint Emerald
+    "#B5179E",  # Royal Violet
+    "#FB8500",  # Tangerine
+    "#80ED99",  # Soft Lime
+    "#FF6B6B",  # Coral Red
+    "#4EA8DE",  # Sky Blue
+    "#C77DFF",  # Lavender
+]
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("spatialblend.relay")
+
+
+# ---------------------------------------------------------------------------
+# Fast RFC-6455 Framing Utilities
+# ---------------------------------------------------------------------------
+
+def unmask_payload(payload: bytes, mask_key: bytes) -> bytes:
+    """Fast C-accelerated XOR unmasking using Python big-int arithmetic."""
+    n = len(payload)
+    if n == 0:
+        return b""
+    full_mask = (mask_key * ((n // 4) + 1))[:n]
+    unmasked_int = int.from_bytes(payload, "big") ^ int.from_bytes(full_mask, "big")
+    return unmasked_int.to_bytes(n, "big")
+
+
+def encode_ws_frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
+    """Encode a server-to-client (unmasked) RFC-6455 WebSocket frame."""
+    first_byte = (0x80 if fin else 0x00) | (opcode & 0x0F)
+    length = len(payload)
+    if length < 126:
+        header = struct.pack("!BB", first_byte, length)
+    elif length < 65536:
+        header = struct.pack("!BBH", first_byte, 126, length)
+    else:
+        header = struct.pack("!BBQ", first_byte, 127, length)
+    return header + payload
+
+
+def parse_sbms_object_id(data: bytes) -> str | None:
+    """Extract object_id from an SBMS v1 binary mesh packet header for caching."""
+    if len(data) < SBMS_HEADER_SIZE or data[:4] != SBMS_MAGIC:
+        return None
+    name_len = struct.unpack_from("<H", data, 6)[0]
+    if len(data) < SBMS_HEADER_SIZE + name_len:
+        return None
+    try:
+        return data[SBMS_HEADER_SIZE : SBMS_HEADER_SIZE + name_len].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def parse_sbtp_object_id(data: bytes) -> str | None:
+    """Extract object_id from an SBTP v1 binary Edit-Mode topology packet header."""
+    if len(data) < SBTP_HEADER_SIZE or data[:4] != SBTP_MAGIC:
+        return None
+    name_len = struct.unpack_from("<H", data, 6)[0]
+    if len(data) < SBTP_HEADER_SIZE + name_len:
+        return None
+    try:
+        return data[SBTP_HEADER_SIZE : SBTP_HEADER_SIZE + name_len].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def parse_sbtx_header(data: bytes) -> tuple[int, int, int, int, int, int, int] | None:
+    """Parse 32-byte little-endian SBTX header: (flags, encoding, asset_hash, rx, ry, rw, rh)."""
+    if len(data) < SBTX_HEADER_SIZE or data[:4] != SBTX_MAGIC:
+        return None
+    flags, encoding, asset_hash, rx, ry, rw, rh = struct.unpack_from("<HHQIIII", data, 4)
+    return flags, encoding, asset_hash, rx, ry, rw, rh
+
+
+# ---------------------------------------------------------------------------
+# WebSocket Connection Wrapper
+# ---------------------------------------------------------------------------
+
+class WebSocketClosed(Exception):
+    """Raised when a WebSocket connection closes cleanly or abruptly."""
+
+
+class WebSocketConnection:
+    """Async RFC-6455 WebSocket transport backed by asyncio StreamReader/Writer."""
+
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        max_payload_bytes: int = MAX_PAYLOAD_BYTES,
+    ) -> None:
+        self.reader = reader
+        self.writer = writer
+        self.max_payload_bytes = max_payload_bytes
+        self.remote_addr = writer.get_extra_info("peername")
+        self.closed = False
+        self._send_queue: asyncio.Queue[bytes | None] = asyncio.Queue(
+            maxsize=SEND_QUEUE_LIMIT
+        )
+        self._writer_task: asyncio.Task[None] = asyncio.create_task(self._writer_loop())
+
+    async def _writer_loop(self) -> None:
+        try:
+            while True:
+                frame = await self._send_queue.get()
+                if frame is None:
+                    break
+                self.writer.write(frame)
+                await self.writer.drain()
+        except (ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        finally:
+            self.closed = True
+            try:
+                self.writer.close()
+                await self.writer.wait_closed()
+            except Exception:
+                pass
+
+    def enqueue_frame(self, opcode: int, payload: bytes, drop_if_full: bool = False) -> None:
+        """Queue an outgoing WebSocket frame without blocking the caller."""
+        if self.closed:
+            return
+        frame = encode_ws_frame(opcode, payload)
+        try:
+            self._send_queue.put_nowait(frame)
+        except asyncio.QueueFull:
+            if drop_if_full:
+                return
+            # Evict oldest frame to keep latency low for real-time VR clients.
+            try:
+                self._send_queue.get_nowait()
+                self._send_queue.put_nowait(frame)
+            except (asyncio.QueueEmpty, asyncio.QueueFull):
+                pass
+
+    def send_json(self, obj: dict[str, Any], drop_if_full: bool = False) -> None:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        self.enqueue_frame(OP_TEXT, raw, drop_if_full=drop_if_full)
+
+    def send_binary(self, data: bytes) -> None:
+        self.enqueue_frame(OP_BINARY, data, drop_if_full=False)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        if self.closed:
+            return
+        payload = struct.pack("!H", code) + reason.encode("utf-8")[:123]
+        try:
+            self._send_queue.put_nowait(encode_ws_frame(OP_CLOSE, payload))
+            self._send_queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
+        self.closed = True
+        try:
+            await asyncio.wait_for(self._writer_task, timeout=1.0)
+        except Exception:
+            self._writer_task.cancel()
+
+    async def recv_message(self) -> tuple[int, bytes]:
+        """Read one complete (possibly fragmented) WebSocket message."""
+        fragments: list[bytes] = []
+        message_opcode: int | None = None
+        total_bytes = 0
+
+        while True:
+            try:
+                hdr = await self.reader.readexactly(2)
+            except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
+                raise WebSocketClosed() from exc
+
+            b1, b2 = hdr[0], hdr[1]
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+
+            if length == 126:
+                ext = await self.reader.readexactly(2)
+                length = struct.unpack("!H", ext)[0]
+            elif length == 127:
+                ext = await self.reader.readexactly(8)
+                length = struct.unpack("!Q", ext)[0]
+
+            if length > self.max_payload_bytes:
+                await self.close(1009, "Message too large")
+                raise WebSocketClosed("Payload exceeded maximum size")
+
+            mask_key = await self.reader.readexactly(4) if masked else b""
+            payload = await self.reader.readexactly(length) if length > 0 else b""
+            if masked:
+                payload = unmask_payload(payload, mask_key)
+
+            # Handle control frames (may be interleaved inside fragmented frames).
+            if opcode == OP_CLOSE:
+                await self.close(1000, "Normal closure")
+                raise WebSocketClosed("Peer closed connection")
+            if opcode == OP_PING:
+                self.enqueue_frame(OP_PONG, payload)
+                continue
+            if opcode == OP_PONG:
+                continue
+
+            if opcode in (OP_TEXT, OP_BINARY):
+                if message_opcode is not None:
+                    await self.close(1002, "Unexpected new data frame mid-fragment")
+                    raise WebSocketClosed("Protocol error")
+                message_opcode = opcode
+                fragments = [payload]
+                total_bytes = len(payload)
+            elif opcode == OP_CONT:
+                if message_opcode is None:
+                    await self.close(1002, "Unexpected continuation frame")
+                    raise WebSocketClosed("Protocol error")
+                total_bytes += len(payload)
+                if total_bytes > self.max_payload_bytes:
+                    await self.close(1009, "Fragmented message too large")
+                    raise WebSocketClosed("Fragmented payload too large")
+                fragments.append(payload)
+            else:
+                await self.close(1002, f"Unsupported opcode {opcode}")
+                raise WebSocketClosed("Unsupported opcode")
+
+            if fin:
+                return message_opcode, b"".join(fragments)
+
+
+# ---------------------------------------------------------------------------
+# Room, Peer, and Soft Lease State
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Peer:
+    peer_id: str
+    role: str  # "client" | "host"
+    room_name: str
+    name: str
+    color: str
+    conn: WebSocketConnection
+    tool: str = "select"
+    joined_at: float = field(default_factory=time.time)
+
+    def public_info(self) -> dict[str, Any]:
+        return {
+            "peer_id": self.peer_id,
+            "role": self.role,
+            "name": self.name,
+            "color": self.color,
+            "tool": self.tool,
+        }
+
+
+@dataclass
+class ObjectLease:
+    object_id: str
+    owner_id: str
+    owner_name: str
+    owner_color: str
+    expires_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "owner_id": self.owner_id,
+            "owner_name": self.owner_name,
+            "owner_color": self.owner_color,
+            "expires_at": self.expires_at,
+        }
+
+
+class Room:
+    """Manages peers, host authority, soft object leases, and mesh cache for one room."""
+
+    def __init__(self, name: str, lease_ttl: float = DEFAULT_LEASE_TTL) -> None:
+        self.name = name
+        self.lease_ttl = lease_ttl
+        self.peers: dict[str, Peer] = {}
+        self.host: Peer | None = None
+        self.leases: dict[str, ObjectLease] = {}
+        self.last_scene_state: dict[str, Any] | None = None
+        self.mesh_cache: dict[str, bytes] = {}
+        self.topology_cache: dict[str, bytes] = {}
+        self.texture_cache: dict[int, bytes] = {}  # asset_hash -> latest FULL_TEXTURE / HDRI_PREVIEW SBTX
+        self.texture_meta_cache: dict[int, dict[str, Any]] = {}  # asset_hash -> sbtx_meta dict
+        self._color_index = 0
+
+    def next_color(self) -> str:
+        color = PEER_COLORS[self._color_index % len(PEER_COLORS)]
+        self._color_index += 1
+        return color
+
+    def is_empty(self) -> bool:
+        return len(self.peers) == 0
+
+    def broadcast_json(
+        self,
+        payload: dict[str, Any],
+        exclude_id: str | None = None,
+        only_role: str | None = None,
+        drop_if_full: bool = False,
+    ) -> None:
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        for peer_id, peer in list(self.peers.items()):
+            if peer_id == exclude_id:
+                continue
+            if only_role is not None and peer.role != only_role:
+                continue
+            peer.conn.enqueue_frame(OP_TEXT, raw, drop_if_full=drop_if_full)
+
+    def broadcast_binary(
+        self,
+        data: bytes,
+        exclude_id: str | None = None,
+        only_role: str | None = "client",
+    ) -> None:
+        for peer_id, peer in list(self.peers.items()):
+            if peer_id == exclude_id:
+                continue
+            if only_role is not None and peer.role != only_role:
+                continue
+            peer.conn.send_binary(data)
+
+    def acquire_lease(self, peer: Peer, object_id: str) -> tuple[bool, ObjectLease]:
+        now = time.time()
+        existing = self.leases.get(object_id)
+        if existing and existing.expires_at > now and existing.owner_id != peer.peer_id:
+            return False, existing
+
+        lease = ObjectLease(
+            object_id=object_id,
+            owner_id=peer.peer_id,
+            owner_name=peer.name,
+            owner_color=peer.color,
+            expires_at=now + self.lease_ttl,
+        )
+        self.leases[object_id] = lease
+        self.broadcast_json({
+            "type": "lease_update",
+            "object_id": object_id,
+            "owner_id": lease.owner_id,
+            "owner_name": lease.owner_name,
+            "owner_color": lease.owner_color,
+            "expires_at": lease.expires_at,
+        })
+        return True, lease
+
+    def release_lease(self, peer_id: str, object_id: str, force: bool = False) -> bool:
+        existing = self.leases.get(object_id)
+        if not existing:
+            return False
+        if not force and existing.owner_id != peer_id:
+            return False
+        del self.leases[object_id]
+        self.broadcast_json({
+            "type": "lease_update",
+            "object_id": object_id,
+            "owner_id": None,
+            "owner_name": None,
+            "owner_color": None,
+            "expires_at": 0.0,
+        })
+        return True
+
+    def release_all_leases_for(self, peer_id: str) -> None:
+        owned = [oid for oid, lease in self.leases.items() if lease.owner_id == peer_id]
+        for oid in owned:
+            self.release_lease(peer_id, oid, force=True)
+
+    def expire_stale_leases(self, now: float) -> None:
+        expired = [oid for oid, lease in self.leases.items() if lease.expires_at <= now]
+        for oid in expired:
+            del self.leases[oid]
+            self.broadcast_json({
+                "type": "lease_update",
+                "object_id": oid,
+                "owner_id": None,
+                "owner_name": None,
+                "owner_color": None,
+                "expires_at": 0.0,
+            })
+
+    def leases_snapshot(self) -> dict[str, Any]:
+        now = time.time()
+        return {
+            oid: lease.to_dict()
+            for oid, lease in self.leases.items()
+            if lease.expires_at > now
+        }
+
+
+# ---------------------------------------------------------------------------
+# Relay Server
+# ---------------------------------------------------------------------------
+
+class SpatialBlendRelay:
+    """Zero-dependency asyncio WebSocket relay server for SpatialBlend."""
+
+    def __init__(
+        self,
+        host: str = "0.0.0.0",
+        port: int = 8765,
+        lease_ttl: float = DEFAULT_LEASE_TTL,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.lease_ttl = lease_ttl
+        self.rooms: dict[str, Room] = {}
+        self.started_at = time.time()
+        self._server: asyncio.AbstractServer | None = None
+        self._janitor_task: asyncio.Task[None] | None = None
+
+    def get_or_create_room(self, room_name: str) -> Room:
+        room = self.rooms.get(room_name)
+        if room is None:
+            room = Room(room_name, lease_ttl=self.lease_ttl)
+            self.rooms[room_name] = room
+            logger.info("Created room '%s'", room_name)
+        return room
+
+    def cleanup_room_if_empty(self, room_name: str) -> None:
+        room = self.rooms.get(room_name)
+        if room and room.is_empty():
+            del self.rooms[room_name]
+            logger.info("Removed empty room '%s'", room_name)
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(
+            self._handle_tcp_client, self.host, self.port
+        )
+        self._janitor_task = asyncio.create_task(self._lease_janitor_loop())
+        addrs = ", ".join(str(sock.getsockname()) for sock in (self._server.sockets or []))
+        logger.info("SpatialBlend Relay listening on %s (protocol v%d)", addrs, PROTOCOL_VERSION)
+
+    async def stop(self) -> None:
+        if self._janitor_task:
+            self._janitor_task.cancel()
+            try:
+                await self._janitor_task
+            except asyncio.CancelledError:
+                pass
+        for room in list(self.rooms.values()):
+            for peer in list(room.peers.values()):
+                await peer.conn.close(1001, "Server shutting down")
+        if self._server:
+            self._server.close()
+            await self._server.wait_closed()
+        logger.info("SpatialBlend Relay stopped")
+
+    async def _lease_janitor_loop(self) -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            now = time.time()
+            for room in list(self.rooms.values()):
+                room.expire_stale_leases(now)
+
+    async def _handle_tcp_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """Perform HTTP -> RFC-6455 WebSocket upgrade (or answer GET /health)."""
+        try:
+            raw_headers = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"), timeout=10.0
+            )
+        except Exception:
+            writer.close()
+            return
+
+        header_text = raw_headers.decode("iso-8859-1", errors="replace")
+        lines = header_text.split("\r\n")
+        if not lines:
+            writer.close()
+            return
+
+        request_parts = lines[0].split(" ")
+        if len(request_parts) < 2:
+            writer.close()
+            return
+        method, target = request_parts[0], request_parts[1]
+        parsed_url = urlparse(target)
+
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        # Lightweight HTTP health endpoint for Docker/VPS liveness probes.
+        if method == "GET" and parsed_url.path == "/health" and "sec-websocket-key" not in headers:
+            body = json.dumps({
+                "status": "ok",
+                "protocol_version": PROTOCOL_VERSION,
+                "uptime_sec": round(time.time() - self.started_at, 2),
+                "rooms": {
+                    rname: {
+                        "peers": len(r.peers),
+                        "host_connected": r.host is not None,
+                        "cached_meshes": len(r.mesh_cache),
+                    }
+                    for rname, r in self.rooms.items()
+                },
+            }).encode("utf-8")
+            response = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
+            writer.write(response)
+            await writer.drain()
+            writer.close()
+            return
+
+        ws_key = headers.get("sec-websocket-key")
+        upgrade = headers.get("upgrade", "").lower()
+        if method != "GET" or upgrade != "websocket" or not ws_key:
+            writer.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            return
+
+        accept_digest = hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
+        accept_key = base64.b64encode(accept_digest).decode("ascii")
+        handshake = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept_key}\r\n"
+            "\r\n"
+        ).encode("ascii")
+        writer.write(handshake)
+        await writer.drain()
+
+        query = parse_qs(parsed_url.query)
+        default_room = (query.get("room") or ["default"])[0].strip() or "default"
+
+        conn = WebSocketConnection(reader, writer)
+        await self._run_peer_session(conn, default_room)
+
+    async def _run_peer_session(self, conn: WebSocketConnection, default_room: str) -> None:
+        peer: Peer | None = None
+        room: Room | None = None
+
+        try:
+            # First frame MUST be a JSON `hello` message.
+            opcode, raw = await asyncio.wait_for(conn.recv_message(), timeout=15.0)
+            if opcode != OP_TEXT:
+                await conn.close(1002, "Expected JSON hello message")
+                return
+            hello = json.loads(raw.decode("utf-8"))
+            if hello.get("type") != "hello":
+                await conn.close(1002, "First message must be type=hello")
+                return
+
+            role = str(hello.get("role", "client")).lower()
+            if role not in ("client", "host"):
+                await conn.close(1002, "Invalid role; expected 'client' or 'host'")
+                return
+
+            room_name = str(hello.get("room") or default_room).strip()[:64] or "default"
+            room = self.get_or_create_room(room_name)
+
+            # Enforce single active host per room (allow takeover if previous host closed).
+            if role == "host" and room.host is not None:
+                if room.host.conn.closed:
+                    room.peers.pop(room.host.peer_id, None)
+                    room.host = None
+                else:
+                    # Gracefully displace previous host to support fast restarts.
+                    old_host = room.host
+                    logger.info(
+                        "Replacing active host %s in room '%s'",
+                        old_host.peer_id,
+                        room_name,
+                    )
+                    old_host.conn.send_json({
+                        "type": "error",
+                        "code": "host_replaced",
+                        "message": "Another Blender host connected to this room",
+                    })
+                    await old_host.conn.close(4000, "Replaced by newer host")
+                    room.peers.pop(old_host.peer_id, None)
+                    room.host = None
+
+            peer_id = f"{'h' if role == 'host' else 'p'}_{secrets.token_hex(4)}"
+            display_name = str(hello.get("name") or ("BlenderHost" if role == "host" else f"Guest-{peer_id[-4:]}")).strip()[:40]
+            req_color = str(hello.get("color") or "").strip()
+            color = req_color if (req_color.startswith("#") and len(req_color) == 7) else room.next_color()
+
+            peer = Peer(
+                peer_id=peer_id,
+                role=role,
+                room_name=room_name,
+                name=display_name,
+                color=color,
+                conn=conn,
+            )
+            room.peers[peer_id] = peer
+            if role == "host":
+                room.host = peer
+
+            logger.info(
+                "Peer joined room='%s' id=%s role=%s name='%s'",
+                room_name,
+                peer_id,
+                role,
+                display_name,
+            )
+
+            # Send authoritative welcome snapshot.
+            conn.send_json({
+                "type": "welcome",
+                "protocol_version": PROTOCOL_VERSION,
+                "peer_id": peer_id,
+                "room": room_name,
+                "role": role,
+                "name": display_name,
+                "color": color,
+                "host_connected": room.host is not None,
+                "peers": [
+                    p.public_info()
+                    for pid, p in room.peers.items()
+                    if pid != peer_id
+                ],
+                "leases": room.leases_snapshot(),
+            })
+
+            # Announce arrival to other peers.
+            room.broadcast_json(
+                {"type": "peer_joined", "peer": peer.public_info()},
+                exclude_id=peer_id,
+            )
+
+            # If a client joined, immediately replay cached scene_state + binary meshes,
+            # and ask host for a sync if cache is empty.
+            if role == "client":
+                if room.last_scene_state is not None:
+                    conn.send_json(room.last_scene_state)
+                for cached_mesh in list(room.mesh_cache.values()):
+                    conn.send_binary(cached_mesh)
+                for cached_topo in list(room.topology_cache.values()):
+                    conn.send_binary(cached_topo)
+                for meta_msg in list(room.texture_meta_cache.values()):
+                    conn.send_json(meta_msg)
+                for cached_tex in list(room.texture_cache.values()):
+                    conn.send_binary(cached_tex)
+                if room.host is not None and not room.mesh_cache:
+                    room.host.conn.send_json({
+                        "type": "sync_request",
+                        "requester_id": peer_id,
+                        "room": room_name,
+                    })
+
+            # Main message pump.
+            while True:
+                opcode, payload = await conn.recv_message()
+                if opcode == OP_BINARY:
+                    self._handle_binary_frame(room, peer, payload)
+                elif opcode == OP_TEXT:
+                    try:
+                        msg = json.loads(payload.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        conn.send_json({
+                            "type": "error",
+                            "code": "invalid_json",
+                            "message": "Malformed JSON frame",
+                        })
+                        continue
+                    if isinstance(msg, dict):
+                        self._handle_json_message(room, peer, msg)
+
+        except (WebSocketClosed, asyncio.TimeoutError, ConnectionError, OSError):
+            pass
+        except Exception:
+            logger.exception("Unhandled error in peer session")
+        finally:
+            if peer is not None and room is not None:
+                room.peers.pop(peer.peer_id, None)
+                if room.host is peer:
+                    room.host = None
+                room.release_all_leases_for(peer.peer_id)
+                room.broadcast_json({
+                    "type": "peer_left",
+                    "peer_id": peer.peer_id,
+                    "role": peer.role,
+                    "host_connected": room.host is not None,
+                })
+                logger.info(
+                    "Peer left room='%s' id=%s role=%s",
+                    room.name,
+                    peer.peer_id,
+                    peer.role,
+                )
+                self.cleanup_room_if_empty(room.name)
+            await conn.close()
+
+    def _handle_binary_frame(self, room: Room, sender: Peer, payload: bytes) -> None:
+        """Only the privileged Blender host may stream binary SBMS/SBTP/SBVP frames."""
+        if sender.role != "host":
+            sender.conn.send_json({
+                "type": "error",
+                "code": "forbidden",
+                "message": "Only the Blender host can publish binary mesh frames",
+            })
+            return
+
+        object_id = parse_sbms_object_id(payload)
+        if object_id is not None:
+            room.mesh_cache[object_id] = payload
+        else:
+            topo_id = parse_sbtp_object_id(payload)
+            if topo_id is not None:
+                room.topology_cache[topo_id] = payload
+            else:
+                sbtx_hdr = parse_sbtx_header(payload)
+                if sbtx_hdr is not None:
+                    flags, _enc, asset_hash, _rx, _ry, _rw, _rh = sbtx_hdr
+                    if flags & (SBTX_FLAG_FULL_TEXTURE | SBTX_FLAG_HDRI_PREVIEW):
+                        room.texture_cache[asset_hash] = payload
+
+        # Fan out directly to all connected Godot clients in the room.
+        room.broadcast_binary(payload, exclude_id=sender.peer_id, only_role="client")
+
+    def _handle_json_message(self, room: Room, sender: Peer, msg: dict[str, Any]) -> None:
+        mtype = msg.get("type")
+
+        if mtype == "ping":
+            sender.conn.send_json({"type": "pong", "t": msg.get("t", time.time())})
+            return
+
+        if mtype == "presence":
+            tool = str(msg.get("tool") or sender.tool)[:32]
+            sender.tool = tool
+            out = {
+                "type": "presence",
+                "peer_id": sender.peer_id,
+                "name": sender.name,
+                "color": sender.color,
+                "mode": msg.get("mode", "desktop"),
+                "tool": tool,
+                "camera": msg.get("camera"),
+                "cursor": msg.get("cursor"),
+            }
+            # Presence is high-frequency ephemeral telemetry: drop if a peer's queue backs up.
+            room.broadcast_json(out, exclude_id=sender.peer_id, drop_if_full=True)
+            return
+
+        if mtype == "lease_acquire":
+            object_id = str(msg.get("object_id") or "").strip()
+            if not object_id:
+                return
+            ok, lease = room.acquire_lease(sender, object_id)
+            if not ok:
+                sender.conn.send_json({
+                    "type": "lease_denied",
+                    "object_id": object_id,
+                    "owner_id": lease.owner_id,
+                    "owner_name": lease.owner_name,
+                    "owner_color": lease.owner_color,
+                    "expires_at": lease.expires_at,
+                })
+            return
+
+        if mtype == "lease_release":
+            object_id = str(msg.get("object_id") or "").strip()
+            if object_id:
+                room.release_lease(sender.peer_id, object_id)
+            return
+
+        if mtype == "cmd":
+            self._handle_modeling_command(room, sender, msg)
+            return
+
+        if mtype == "scene_state":
+            if sender.role != "host":
+                return
+            room.last_scene_state = msg
+            for removed_id in msg.get("removed") or []:
+                room.mesh_cache.pop(str(removed_id), None)
+                room.topology_cache.pop(str(removed_id), None)
+                room.release_lease("", str(removed_id), force=True)
+            # Prune stale mesh/topology cache entries that are no longer in the authoritative manifest.
+            live_ids = {
+                str(o.get("object_id"))
+                for o in (msg.get("objects") or [])
+                if isinstance(o, dict) and o.get("object_id")
+            }
+            for cached_id in list(room.mesh_cache.keys()):
+                if cached_id not in live_ids:
+                    room.mesh_cache.pop(cached_id, None)
+            for cached_id in list(room.topology_cache.keys()):
+                if cached_id not in live_ids:
+                    room.topology_cache.pop(cached_id, None)
+            room.broadcast_json(msg, exclude_id=sender.peer_id, only_role="client")
+            return
+
+        if mtype == "cmd_ack":
+            if sender.role != "host":
+                return
+            room.broadcast_json(msg, exclude_id=sender.peer_id, only_role="client")
+            return
+
+        if mtype in HOST_BROADCAST_EVENTS:
+            if sender.role != "host":
+                return
+            if mtype == "sbtx_meta" and "asset_hash" in msg:
+                try:
+                    room.texture_meta_cache[int(msg["asset_hash"])] = msg
+                except (TypeError, ValueError):
+                    pass
+            room.broadcast_json(msg, exclude_id=sender.peer_id, only_role="client")
+            return
+
+        sender.conn.send_json({
+            "type": "error",
+            "code": "unknown_type",
+            "message": f"Unsupported message type: {mtype!r}",
+        })
+
+    def _handle_modeling_command(self, room: Room, sender: Peer, msg: dict[str, Any]) -> None:
+        req_id = str(msg.get("req_id") or secrets.token_hex(4))
+        op = str(msg.get("op") or "").strip()
+        object_id = str(msg.get("object_id") or "").strip()
+
+        if room.host is None or room.host.conn.closed:
+            sender.conn.send_json({
+                "type": "cmd_ack",
+                "req_id": req_id,
+                "sender_id": sender.peer_id,
+                "ok": False,
+                "op": op,
+                "object_id": object_id,
+                "message": "No Blender host connected to this room",
+            })
+            return
+
+        # Soft-lock check on object-mutating operations.
+        if op in LEASE_GUARDED_OPS and object_id:
+            ok, lease = room.acquire_lease(sender, object_id)
+            if not ok:
+                sender.conn.send_json({
+                    "type": "cmd_ack",
+                    "req_id": req_id,
+                    "sender_id": sender.peer_id,
+                    "ok": False,
+                    "op": op,
+                    "object_id": object_id,
+                    "message": f"Object '{object_id}' is currently leased by {lease.owner_name}",
+                })
+                return
+
+        forwarded = {
+            "type": "cmd",
+            "req_id": req_id,
+            "sender_id": sender.peer_id,
+            "sender_name": sender.name,
+            "op": op,
+            "object_id": object_id,
+            "params": msg.get("params") if isinstance(msg.get("params"), dict) else {},
+        }
+        room.host.conn.send_json(forwarded)
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+async def _run_server(host: str, port: int, lease_ttl: float) -> None:
+    relay = SpatialBlendRelay(host=host, port=port, lease_ttl=lease_ttl)
+    await relay.start()
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
+
+    try:
+        await stop_event.wait()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await relay.stop()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="SpatialBlend Zero-Dependency Asyncio WebSocket Relay Server"
+    )
+    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    parser.add_argument(
+        "--lease-ttl",
+        type=float,
+        default=DEFAULT_LEASE_TTL,
+        help=f"Soft object lease TTL in seconds (default: {DEFAULT_LEASE_TTL})",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        help="Logging verbosity",
+    )
+    args = parser.parse_args()
+    logging.getLogger().setLevel(getattr(logging, args.log_level))
+
+    try:
+        asyncio.run(_run_server(args.host, args.port, args.lease_ttl))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

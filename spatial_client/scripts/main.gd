@@ -1,0 +1,3045 @@
+extends Node3D
+
+## SpatialBlend Thin Client Main Bootstrapper (Godot 4.7+ OpenXR + Desktop Blender Flip).
+##
+## Programmatic Scene Graph: `scenes/main.tscn` contains only this root Node3D.
+##
+## Key Workflows:
+##   - Auto-detects OpenXR VR on startup and auto-connects to ws://127.0.0.1:8765 (studio-1)
+##   - Press F8 to flip directly over to the live Desktop Blender window (edits in Desktop
+##     Blender automatically stream back to VR in real time!)
+##   - Press F9 for built-in flat-screen Desktop viewport mode (for remote guests without Blender)
+##   - Full Object / Vertex (Nodes) / Edge / Face selection modes, procedural materials,
+##     camera placement, lights, 19-bone humanoid avatar rig, and quick Blender still renders
+
+const DEFAULT_RELAY_URL: String = "ws://127.0.0.1:8765"
+const DEFAULT_ROOM: String = "studio-1"
+const SELECTION_MODES: Array[String] = ["object", "vertex", "edge", "face"]
+
+var world_root: Node3D
+var mesh_builder: SpatialMeshBuilder
+var peer_presence: PeerPresenceManager
+var network: SpatialNetworkClient
+var vr_rig: VRRigController
+var desktop_ctrl: DesktopController
+var spatial_palette: SpatialPalette
+var blender_portal: BlenderWindowPortal
+
+# SpatialBlend v2 Subsystems (Phases 1-4)
+var _studio_env_node: WorldEnvironment = null
+var _studio_grid_node: MeshInstance3D = null
+var window_mgr: SpatialWindowManager = null
+var workspace_palette: UIWorkspacePalette = null
+var transform_gizmo: SpatialTransformGizmo = null
+var spatial_env: SpatialEnvironmentManager = null
+var virtual_keyboard: UIVirtualKeyboard = null
+var file_menu: UIFileMenu = null
+var outliner_panel: UIOutlinerPanel = null
+var properties_panel: UIPropertiesPanel = null
+var topo_overlay: EditTopologyOverlay = null
+var node_graph: SpatialNodeGraph = null
+var spatial_timeline: SpatialTimeline = null
+var armature_mgr: SpatialArmatureManager = null
+# Phase 5 Spatial Subsystems (UV, 3D Texture/Weight Paint, Look-Dev & Async Render Queue)
+var uv_editor: UIUVEditorPanel = null
+var uv_paint: SpatialUVPaintController = null
+var render_lookdev: UIRenderLookDevPanel = null
+var _pinned_shape_key_obj: String = ""
+var _pinned_shape_key_name: String = ""
+var _gp3_color: Color = Color(1.0, 0.85, 0.25, 1.0)
+var _gp3_radius: float = 0.018
+var _in_edit_mode: bool = false
+var _scope_isolated: bool = false
+var _rename_target_id: String = ""
+
+var _xr_interface: XRInterface = null
+var _xr_keepalive_viewport: SubViewport = null
+var _is_vr_mode: bool = false
+var _active_tool: String = "select"
+var _selection_mode: String = "object"
+var _selected_object_id: String = ""
+var _selected_object_ids: Array[String] = []
+var _multi_select_mode: bool = false
+var _selection_explicitly_cleared: bool = false
+var _wireframe_enabled: bool = false
+var _active_blender_ui_mode: String = "object"
+var _last_blender_ctx_sig: String = ""
+var _last_blender_active_obj: String = ""
+var _ui_tick_player: AudioStreamPlayer = null
+var _ui_tick_playback: AudioStreamGeneratorPlayback = null
+var _xr_probe_accum: float = 0.0
+var _xr_runtime_detected: bool = false
+
+# Programmatic HUD references
+var _hud_layer: CanvasLayer
+var _connect_card: PanelContainer
+var _url_edit: LineEdit
+var _room_edit: LineEdit
+var _name_edit: LineEdit
+var _connect_btn: Button
+var _blender_flip_btn: Button
+var _mode_badge: Button
+var _status_pill: Label
+var _stats_label: Label
+var _modal_banner: Label
+var _param_slider: HSlider
+var _param_label: Label
+var _sel_mode_buttons: Dictionary = {}
+var _tool_buttons: Dictionary = {}
+var _toast_box: VBoxContainer
+
+
+func _ready() -> void:
+	_build_studio_environment()
+	_build_world_graph()
+	_build_network_and_controllers()
+	_build_hud_overlay()
+	_wire_signals()
+
+	# Auto-detect active OpenXR headset/runtime (Quest via Virtual Desktop / Link / SteamVR).
+	_xr_interface = XRServer.find_interface("OpenXR")
+	var xr_ready: bool = _xr_interface != null and (_xr_interface.is_initialized() or _xr_interface.initialize())
+	if xr_ready:
+		vr_rig.xr_origin.global_position = Vector3(0.0, 0.0, 2.2)
+		_set_vr_mode(true, false, false)
+		print("[SpatialBlend] OpenXR active — booted in VR mode (F8 flips to Desktop Blender; F9 built-in flat mode)")
+		_show_toast("OpenXR VR active — F8 flips to Desktop Blender • Y/B toggles Hand Menu", Color(0.26, 0.92, 0.72))
+	else:
+		_set_vr_mode(false, false, false)
+		print("[SpatialBlend] No OpenXR headset detected — booted in Desktop mode (F8 flips to Desktop Blender)")
+		_show_toast("Auto-connecting to %s (%s)..." % [DEFAULT_RELAY_URL, DEFAULT_ROOM], Color(0.36, 0.84, 1.0))
+
+	# Allow environment overrides (useful for LAN deployments & automated UI stress suites)
+	var env_url: String = OS.get_environment("SB_RELAY_URL").strip_edges()
+	if not env_url.is_empty():
+		_url_edit.text = env_url
+	var env_room: String = OS.get_environment("SB_ROOM").strip_edges()
+	if not env_room.is_empty():
+		_room_edit.text = env_room
+
+	# Auto-connect to local relay_server on startup for immediate Blender sync.
+	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text)
+	if err == OK:
+		_connect_btn.text = "Disconnect"
+
+
+func _process(delta: float) -> void:
+	_publish_local_presence()
+	_update_stats_readout()
+	# Low-overhead periodic OpenXR availability probe while in flatscreen mode (every 3.5s)
+	if not _is_vr_mode and DisplayServer.get_name() != "headless":
+		_xr_probe_accum += delta
+		if _xr_probe_accum >= 3.5:
+			_xr_probe_accum = 0.0
+			_probe_openxr_availability()
+
+
+func _probe_openxr_availability() -> void:
+	if _xr_interface == null:
+		_xr_interface = XRServer.find_interface("OpenXR")
+	var ready_now: bool = _xr_interface != null and _xr_interface.is_initialized()
+	if ready_now != _xr_runtime_detected:
+		_xr_runtime_detected = ready_now
+		_refresh_vr_recovery_button()
+		if ready_now:
+			_show_toast("OpenXR headset detected — click 'Enter VR (OpenXR) [F9]' to switch!", Color(0.26, 0.96, 0.72))
+
+
+func _refresh_vr_recovery_button() -> void:
+	if _mode_badge == null:
+		return
+	var st := StyleBoxFlat.new()
+	st.set_corner_radius_all(5)
+	st.content_margin_left = 10
+	st.content_margin_right = 10
+	if _is_vr_mode:
+		_mode_badge.text = "Exit VR -> Flat [F9]"
+		st.bg_color = Color(0.16, 0.24, 0.36, 0.95)
+		st.border_color = Color(0.34, 0.78, 1.0, 0.90)
+		st.set_border_width_all(1)
+	else:
+		_mode_badge.text = "Enter VR (OpenXR) Ready! [F9]" if _xr_runtime_detected else "Enter VR (OpenXR) [F9]"
+		st.bg_color = Color(0.08, 0.48, 0.36, 0.98) if _xr_runtime_detected else Color(0.10, 0.36, 0.44, 0.96)
+		st.border_color = Color(0.28, 1.0, 0.74, 1.0)
+		st.set_border_width_all(2)
+	_mode_badge.add_theme_stylebox_override(&"normal", st)
+	_mode_badge.add_theme_color_override(&"font_color", Color(0.96, 1.0, 0.98))
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event.is_action_pressed(&"toggle_vr_mode") or (
+		event is InputEventKey and (event as InputEventKey).pressed and not (event as InputEventKey).echo and (event as InputEventKey).keycode == KEY_F8
+	):
+		_flip_to_blender()
+		get_viewport().set_input_as_handled()
+		return
+
+	if event is InputEventKey:
+		var kev: InputEventKey = event
+		if kev.pressed and not kev.echo:
+			var focus_owner: Control = get_viewport().gui_get_focus_owner()
+			if focus_owner is LineEdit or focus_owner is TextEdit:
+				return
+			if kev.keycode == KEY_V and kev.ctrl_pressed and kev.shift_pressed:
+				_toggle_vr_mode()
+				get_viewport().set_input_as_handled()
+				return
+			if kev.keycode == KEY_A and kev.alt_pressed:
+				_handle_quick_action("clear_selection")
+				get_viewport().set_input_as_handled()
+				return
+			match kev.keycode:
+				KEY_F9:
+					if kev.shift_pressed:
+						_toggle_vr_mode()
+						get_viewport().set_input_as_handled()
+				KEY_F12:
+					_handle_quick_action("render_still")
+					get_viewport().set_input_as_handled()
+				KEY_1:
+					if _in_edit_mode:
+						_set_selection_mode("vertex")
+					else:
+						_set_selection_mode("object")
+				KEY_2:
+					_set_selection_mode("edge" if _in_edit_mode else "vertex")
+				KEY_3:
+					_set_selection_mode("face" if _in_edit_mode else "edge")
+				KEY_4:
+					_set_selection_mode("face")
+
+
+# ---------------------------------------------------------------------------
+# F8: Flip Directly Over to Live Desktop Blender (Full Blender Control!)
+# ---------------------------------------------------------------------------
+
+func _flip_to_blender() -> void:
+	print("[SpatialBlend] F8 pressed — flipping focus to Desktop Blender window...")
+	if network.is_connected_and_ready():
+		network.send_command("focus_blender")
+	_show_toast("Flipping to Desktop Blender — all edits sync live back to VR!", Color(1.0, 0.72, 0.24))
+
+	# On Windows, also attempt direct foreground activation of the Blender process as backup.
+	if OS.get_name() == "Windows":
+		var ps_cmd: String = (
+			"$p = Get-Process blender -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1; "
+			+ "if ($p) { "
+			+ "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class SBWin { [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int c); [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h); }'; "
+			+ "[SBWin]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; [SBWin]::SetForegroundWindow($p.MainWindowHandle) | Out-Null }"
+		)
+		OS.create_process("powershell", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd], false)
+
+
+# ---------------------------------------------------------------------------
+# F9: Vulkan-Safe VR <-> Built-In Flat-Screen Toggle (For Remote Guests)
+# ---------------------------------------------------------------------------
+
+func _toggle_vr_mode() -> void:
+	_set_vr_mode(not _is_vr_mode, true, true)
+
+
+func _ensure_xr_keepalive_viewport() -> SubViewport:
+	if _xr_keepalive_viewport != null and is_instance_valid(_xr_keepalive_viewport):
+		return _xr_keepalive_viewport
+	_xr_keepalive_viewport = SubViewport.new()
+	_xr_keepalive_viewport.name = "XRKeepAliveViewport"
+	_xr_keepalive_viewport.own_world_3d = false
+	_xr_keepalive_viewport.msaa_3d = Viewport.MSAA_DISABLED
+	_xr_keepalive_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	add_child(_xr_keepalive_viewport)
+	return _xr_keepalive_viewport
+
+
+func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void:
+	if enable_vr:
+		# Always re-query OpenXRInterface so runtimes started AFTER SpatialBlend launched (SteamVR / Virtual Desktop) can attach!
+		_xr_interface = XRServer.find_interface("OpenXR")
+		if _xr_interface == null:
+			if notify:
+				_show_toast("OpenXR interface not found — staying in Desktop mode", Color(1.0, 0.65, 0.25))
+			_is_vr_mode = false
+			_apply_desktop_active_state()
+			return
+
+		if not _xr_interface.is_initialized():
+			# Clear any stale failed initialization state before forcing a fresh OpenXR initialize()!
+			_xr_interface.uninitialize()
+			var ok: bool = _xr_interface.initialize()
+			if not ok:
+				if notify:
+					_show_toast("OpenXR runtime unavailable — start SteamVR/Virtual Desktop (or relaunch) then press F9", Color(1.0, 0.65, 0.25))
+				_is_vr_mode = false
+				_apply_desktop_active_state()
+				return
+
+		XRServer.primary_interface = _xr_interface
+		if _xr_keepalive_viewport != null and is_instance_valid(_xr_keepalive_viewport):
+			_xr_keepalive_viewport.use_xr = false
+			if vr_rig.xr_origin.get_parent() == _xr_keepalive_viewport:
+				_xr_keepalive_viewport.remove_child(vr_rig.xr_origin)
+				vr_rig.add_child(vr_rig.xr_origin)
+
+		var prev_cam: Transform3D = desktop_ctrl.get_camera_world_transform()
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+		# Crisp VR clarity: supersample eye buffers (1.35x), disable blurry foveation, use FXAA.
+		if _xr_interface.get(&"render_target_size_multiplier") != null:
+			_xr_interface.set(&"render_target_size_multiplier", 1.35)
+		if _xr_interface.get(&"foveation_level") != null:
+			_xr_interface.set(&"foveation_level", 0)
+		if _xr_interface.get(&"foveation_dynamic") != null:
+			_xr_interface.set(&"foveation_dynamic", false)
+		get_viewport().scaling_3d_scale = 1.0
+		get_viewport().screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
+		get_viewport().use_xr = true
+		print("[SpatialBlend] OpenXR per-eye render target: %s (1.35x supersample, FXAA, foveation=0)" % str(_xr_interface.get_render_target_size()))
+		_is_vr_mode = true
+
+		desktop_ctrl.set_active(false)
+		vr_rig.set_active(true)
+		if sync_pose:
+			vr_rig.align_rig_to_camera_transform(prev_cam)
+		spatial_palette.set_vr_mode(true)
+		spatial_palette.visible = false # v2 uses UIWorkspacePalette via SpatialWindowManager!
+		if window_mgr != null:
+			window_mgr.set_vr_mode(true)
+			window_mgr.set_dock_hand(vr_rig.get_palette_controller(), vr_rig.is_palette_on_right())
+			window_mgr.set_panel_visible("workspace_palette", true)
+		_connect_card.visible = false
+		_xr_runtime_detected = true
+		_refresh_vr_recovery_button()
+		if notify:
+			_show_toast("Switched to OpenXR VR mode", Color(0.26, 0.92, 0.72))
+	else:
+		var prev_vr_cam: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		get_viewport().use_xr = false
+		_is_vr_mode = false
+
+		if _xr_interface != null and _xr_interface.is_initialized():
+			var keepalive: SubViewport = _ensure_xr_keepalive_viewport()
+			if vr_rig.xr_origin.get_parent() != keepalive:
+				if vr_rig.xr_origin.get_parent() != null:
+					vr_rig.xr_origin.get_parent().remove_child(vr_rig.xr_origin)
+				keepalive.add_child(vr_rig.xr_origin)
+			vr_rig.xr_camera.current = true
+			keepalive.use_xr = true
+
+		_apply_desktop_active_state()
+		if sync_pose:
+			desktop_ctrl.align_to_camera_transform(prev_vr_cam)
+		if notify:
+			_show_toast("Switched to Godot Flat Preview (press F8 to jump into full Desktop Blender)", Color(0.36, 0.84, 1.0))
+
+
+func _apply_desktop_active_state() -> void:
+	vr_rig.set_active(false)
+	desktop_ctrl.set_active(true)
+	spatial_palette.set_vr_mode(false)
+	spatial_palette.visible = false
+	if window_mgr != null:
+		window_mgr.set_vr_mode(false)
+		window_mgr.set_panel_visible("workspace_palette", false)
+	_refresh_vr_recovery_button()
+
+
+# ---------------------------------------------------------------------------
+# Programmatic Scene Construction
+# ---------------------------------------------------------------------------
+
+func _build_studio_environment() -> void:
+	var env := Environment.new()
+	var sky := Sky.new()
+	var sky_mat := ProceduralSkyMaterial.new()
+	sky_mat.sky_top_color = Color(0.11, 0.14, 0.21)
+	sky_mat.sky_horizon_color = Color(0.18, 0.22, 0.30)
+	sky_mat.ground_bottom_color = Color(0.08, 0.09, 0.12)
+	sky_mat.ground_horizon_color = Color(0.14, 0.16, 0.22)
+	sky.sky_material = sky_mat
+	env.background_mode = Environment.BG_SKY
+	env.sky = sky
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	env.ambient_light_energy = 0.65
+	env.tonemap_mode = Environment.TONE_MAPPER_ACES
+
+	var world_env := WorldEnvironment.new()
+	world_env.name = "StudioEnvironment"
+	world_env.environment = env
+	add_child(world_env)
+	_studio_env_node = world_env
+
+	var key_light := DirectionalLight3D.new()
+	key_light.name = "StudioKeyLight"
+	key_light.rotation_degrees = Vector3(-48.0, 35.0, 0.0)
+	key_light.light_energy = 1.15
+	key_light.shadow_enabled = true
+	key_light.shadow_blur = 1.6
+	add_child(key_light)
+
+	var fill_light := DirectionalLight3D.new()
+	fill_light.name = "StudioFillLight"
+	fill_light.rotation_degrees = Vector3(-25.0, -145.0, 0.0)
+	fill_light.light_color = Color(0.75, 0.86, 1.0)
+	fill_light.light_energy = 0.40
+	fill_light.shadow_enabled = false
+	add_child(fill_light)
+
+
+func _build_world_graph() -> void:
+	world_root = Node3D.new()
+	world_root.name = "WorldRoot"
+	add_child(world_root)
+
+	var grid := MeshInstance3D.new()
+	grid.name = "StudioGrid"
+	grid.mesh = _build_studio_grid_mesh(12, 1.0)
+	grid.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var grid_mat := StandardMaterial3D.new()
+	grid_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	grid_mat.vertex_color_use_as_albedo = true
+	grid_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	grid.material_override = grid_mat
+	world_root.add_child(grid)
+	_studio_grid_node = grid
+
+	mesh_builder = SpatialMeshBuilder.new()
+	mesh_builder.name = "MeshBuilder"
+	world_root.add_child(mesh_builder)
+
+	peer_presence = PeerPresenceManager.new()
+	peer_presence.name = "PeerPresence"
+	world_root.add_child(peer_presence)
+
+
+func _build_studio_grid_mesh(half_extent: int, step: float) -> ArrayMesh:
+	var verts := PackedVector3Array()
+	var colors := PackedColorArray()
+	var minor_col := Color(0.32, 0.38, 0.48, 0.30)
+	var major_col := Color(0.45, 0.54, 0.68, 0.50)
+	var x_axis_col := Color(0.95, 0.32, 0.36, 0.85)
+	var z_axis_col := Color(0.32, 0.58, 0.98, 0.85)
+
+	var limit: float = float(half_extent) * step
+	for i in range(-half_extent, half_extent + 1):
+		var c: float = float(i) * step
+		var col_z: Color = z_axis_col if i == 0 else (major_col if i % 4 == 0 else minor_col)
+		verts.append(Vector3(c, 0.0, -limit))
+		verts.append(Vector3(c, 0.0, limit))
+		colors.append(col_z)
+		colors.append(col_z)
+
+		var col_x: Color = x_axis_col if i == 0 else (major_col if i % 4 == 0 else minor_col)
+		verts.append(Vector3(-limit, 0.0, c))
+		verts.append(Vector3(limit, 0.0, c))
+		colors.append(col_x)
+		colors.append(col_x)
+
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_COLOR] = colors
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
+	return mesh
+
+
+func _build_network_and_controllers() -> void:
+	network = SpatialNetworkClient.new()
+	network.name = "NetworkClient"
+	add_child(network)
+
+	spatial_palette = SpatialPalette.new()
+	spatial_palette.name = "SpatialPalette"
+	add_child(spatial_palette)
+
+	blender_portal = BlenderWindowPortal.new()
+	blender_portal.name = "BlenderWindowPortal"
+	add_child(blender_portal)
+
+	vr_rig = VRRigController.new()
+	vr_rig.name = "VRRigController"
+	add_child(vr_rig)
+	vr_rig.setup(world_root, mesh_builder, spatial_palette, blender_portal)
+
+	desktop_ctrl = DesktopController.new()
+	desktop_ctrl.name = "DesktopController"
+	add_child(desktop_ctrl)
+
+	# SpatialBlend v2 Phase 1-4 Spatial Systems
+	window_mgr = SpatialWindowManager.new()
+	window_mgr.name = "SpatialWindowManager"
+	add_child(window_mgr)
+
+	workspace_palette = UIWorkspacePalette.new()
+	workspace_palette.name = "UIWorkspacePalette"
+	add_child(workspace_palette)
+	workspace_palette.setup(window_mgr)
+
+	virtual_keyboard = UIVirtualKeyboard.new()
+	virtual_keyboard.name = "UIVirtualKeyboard"
+	add_child(virtual_keyboard)
+	virtual_keyboard.setup(window_mgr)
+
+	file_menu = UIFileMenu.new()
+	file_menu.name = "UIFileMenu"
+	add_child(file_menu)
+	file_menu.setup(window_mgr)
+
+	outliner_panel = UIOutlinerPanel.new()
+	outliner_panel.name = "UIOutlinerPanel"
+	add_child(outliner_panel)
+	outliner_panel.setup(window_mgr)
+
+	properties_panel = UIPropertiesPanel.new()
+	properties_panel.name = "UIPropertiesPanel"
+	add_child(properties_panel)
+	properties_panel.setup(window_mgr, vr_rig.input_router)
+
+	uv_editor = UIUVEditorPanel.new()
+	uv_editor.name = "UIUVEditorPanel"
+	add_child(uv_editor)
+	uv_editor.setup(window_mgr)
+
+	uv_paint = SpatialUVPaintController.new()
+	uv_paint.name = "SpatialUVPaintController"
+	add_child(uv_paint)
+	uv_paint.setup(vr_rig.input_router, mesh_builder, world_root)
+
+	render_lookdev = UIRenderLookDevPanel.new()
+	render_lookdev.name = "UIRenderLookDevPanel"
+	add_child(render_lookdev)
+	render_lookdev.setup(window_mgr, _studio_env_node, vr_rig.input_router)
+
+	transform_gizmo = SpatialTransformGizmo.new()
+	transform_gizmo.name = "SpatialTransformGizmo"
+	world_root.add_child(transform_gizmo)
+
+	topo_overlay = EditTopologyOverlay.new()
+	topo_overlay.name = "EditTopologyOverlay"
+	world_root.add_child(topo_overlay)
+	transform_gizmo.bind_pivot_sources(mesh_builder, topo_overlay)
+
+	node_graph = SpatialNodeGraph.new()
+	node_graph.name = "SpatialNodeGraph"
+	add_child(node_graph)
+
+	spatial_timeline = SpatialTimeline.new()
+	spatial_timeline.name = "SpatialTimeline"
+	add_child(spatial_timeline)
+
+	armature_mgr = SpatialArmatureManager.new()
+	armature_mgr.name = "SpatialArmatureManager"
+	world_root.add_child(armature_mgr)
+	transform_gizmo.bind_pivot_sources(mesh_builder, topo_overlay, armature_mgr)
+
+	spatial_env = SpatialEnvironmentManager.new()
+	spatial_env.name = "SpatialEnvironmentManager"
+	add_child(spatial_env)
+	spatial_env.setup(_studio_env_node, world_root, _studio_grid_node, vr_rig.xr_camera)
+
+	vr_rig.setup_v2_systems(
+		window_mgr,
+		workspace_palette,
+		transform_gizmo,
+		topo_overlay,
+		node_graph,
+		spatial_timeline,
+		armature_mgr,
+		properties_panel
+	)
+	vr_rig.set_uv_paint_controller(uv_paint)
+
+
+func _build_hud_overlay() -> void:
+	_hud_layer = CanvasLayer.new()
+	_hud_layer.name = "StudioHUD"
+	_hud_layer.layer = 10
+	add_child(_hud_layer)
+
+	desktop_ctrl.setup(world_root, mesh_builder, _hud_layer)
+
+	var top_bar := PanelContainer.new()
+	top_bar.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	top_bar.offset_left = 10
+	top_bar.offset_right = -10
+	top_bar.offset_top = 8
+	top_bar.offset_bottom = 54
+	var bar_style := StyleBoxFlat.new()
+	bar_style.bg_color = Color(0.07, 0.09, 0.14, 0.88)
+	bar_style.border_color = Color(0.22, 0.30, 0.44, 0.8)
+	bar_style.set_border_width_all(1)
+	bar_style.set_corner_radius_all(10)
+	bar_style.content_margin_left = 10
+	bar_style.content_margin_right = 10
+	top_bar.add_theme_stylebox_override(&"panel", bar_style)
+	_hud_layer.add_child(top_bar)
+
+	var hbox := HBoxContainer.new()
+	hbox.add_theme_constant_override(&"separation", 6)
+	top_bar.add_child(hbox)
+
+	var brand := Label.new()
+	brand.text = "SPATIALBLEND"
+	brand.add_theme_font_size_override(&"font_size", 14)
+	brand.add_theme_color_override(&"font_color", Color(0.45, 0.86, 1.0))
+	hbox.add_child(brand)
+
+	_blender_flip_btn = Button.new()
+	_blender_flip_btn.text = "Blender [F8]"
+	_blender_flip_btn.tooltip_text = "Flip to full Desktop Blender window (F8)"
+	_blender_flip_btn.pressed.connect(_flip_to_blender)
+	hbox.add_child(_blender_flip_btn)
+
+	_mode_badge = Button.new()
+	_mode_badge.text = "Enter VR (OpenXR) [F9]"
+	_mode_badge.tooltip_text = "Initialize OpenXR & Enter VR Mode (F9 or Ctrl+Shift+V)"
+	_mode_badge.pressed.connect(_toggle_vr_mode)
+	hbox.add_child(_mode_badge)
+	_refresh_vr_recovery_button()
+
+	hbox.add_child(VSeparator.new())
+
+	# Selection Mode Strip (1=Obj, 2=Vert, 3=Edge, 4=Face)
+	for sm in [["object", "Obj"], ["vertex", "Vert"], ["edge", "Edge"], ["face", "Face"]]:
+		var sid: String = str(sm[0])
+		var sbtn := Button.new()
+		sbtn.text = str(sm[1])
+		sbtn.toggle_mode = true
+		sbtn.pressed.connect(func() -> void: _set_selection_mode(sid))
+		hbox.add_child(sbtn)
+		_sel_mode_buttons[sid] = sbtn
+
+	hbox.add_child(VSeparator.new())
+
+	for item in [
+		["select", "Sel"],
+		["move", "Move"],
+		["scale", "Scale"],
+	]:
+		var tid: String = str(item[0])
+		var btn := Button.new()
+		btn.text = str(item[1])
+		btn.toggle_mode = true
+		btn.pressed.connect(func() -> void: _set_active_tool(tid))
+		hbox.add_child(btn)
+		_tool_buttons[tid] = btn
+
+	for aitem in [
+		["extrude", "Ext"],
+		["inset", "Inset"],
+		["bevel", "Bev"],
+		["subdivide", "Sub"],
+		["smooth", "Smo"],
+		["delete", "Del"],
+	]:
+		var aid: String = str(aitem[0])
+		var abtn := Button.new()
+		abtn.text = str(aitem[1])
+		abtn.pressed.connect(func() -> void: _handle_quick_action(aid))
+		hbox.add_child(abtn)
+
+	hbox.add_child(VSeparator.new())
+
+	var add_menu := MenuButton.new()
+	add_menu.text = "+ Add"
+	var popup: PopupMenu = add_menu.get_popup()
+	var add_items: Array[Array] = [
+		["cube", "Cube"],
+		["sphere", "Sphere"],
+		["cylinder", "Cylinder"],
+		["cone", "Cone"],
+		["torus", "Torus"],
+		["plane", "Plane"],
+		["monkey", "Suzanne"],
+		["__cam", "Camera at View"],
+		["__light", "Point Light"],
+		["__rig", "Avatar Rig (19 Bones)"],
+	]
+	for i in range(add_items.size()):
+		popup.add_item(str(add_items[i][1]), i)
+	popup.id_pressed.connect(func(id: int) -> void:
+		if id < 0 or id >= add_items.size():
+			return
+		var key: String = str(add_items[id][0])
+		if key == "__cam":
+			_handle_quick_action("place_camera")
+		elif key == "__light":
+			_handle_quick_action("add_point_light")
+		elif key == "__rig":
+			_handle_quick_action("add_armature")
+		else:
+			_request_add_primitive(key)
+	)
+	hbox.add_child(add_menu)
+
+	var render_btn := Button.new()
+	render_btn.text = "Render [F12]"
+	render_btn.pressed.connect(func() -> void: _handle_quick_action("render_still"))
+	hbox.add_child(render_btn)
+
+	_param_label = Label.new()
+	_param_label.text = "Amt: 0.25"
+	_param_label.custom_minimum_size = Vector2(72, 0)
+	hbox.add_child(_param_label)
+
+	_param_slider = HSlider.new()
+	_param_slider.min_value = 0.0
+	_param_slider.max_value = 1.0
+	_param_slider.step = 0.01
+	_param_slider.value = spatial_palette.get_parameter_value()
+	_param_slider.custom_minimum_size = Vector2(78, 20)
+	_param_slider.value_changed.connect(func(v: float) -> void:
+		spatial_palette.set_parameter_value(v)
+		_refresh_param_hud_label()
+	)
+	hbox.add_child(_param_slider)
+
+	var spacer := Control.new()
+	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hbox.add_child(spacer)
+
+	_stats_label = Label.new()
+	_stats_label.text = "0 obj • 0 tris • 0 FPS"
+	_stats_label.add_theme_font_size_override(&"font_size", 11)
+	_stats_label.add_theme_color_override(&"font_color", Color(0.66, 0.74, 0.84))
+	hbox.add_child(_stats_label)
+
+	_status_pill = Label.new()
+	_status_pill.text = "Offline"
+	_status_pill.add_theme_font_size_override(&"font_size", 12)
+	_status_pill.add_theme_color_override(&"font_color", Color(0.95, 0.72, 0.30))
+	hbox.add_child(_status_pill)
+
+	var conn_toggle := Button.new()
+	conn_toggle.text = "Room..."
+	conn_toggle.pressed.connect(func() -> void: _connect_card.visible = not _connect_card.visible)
+	hbox.add_child(conn_toggle)
+
+	_modal_banner = Label.new()
+	_modal_banner.set_anchors_preset(Control.PRESET_CENTER_TOP)
+	_modal_banner.offset_top = 64
+	_modal_banner.offset_left = -280
+	_modal_banner.offset_right = 280
+	_modal_banner.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_modal_banner.add_theme_font_size_override(&"font_size", 15)
+	_modal_banner.add_theme_color_override(&"font_color", Color(1.0, 0.80, 0.25))
+	_modal_banner.visible = false
+	_hud_layer.add_child(_modal_banner)
+
+	_connect_card = PanelContainer.new()
+	_connect_card.set_anchors_preset(Control.PRESET_TOP_LEFT)
+	_connect_card.offset_left = 14
+	_connect_card.offset_top = 66
+	_connect_card.custom_minimum_size = Vector2(360, 0)
+	var card_style := StyleBoxFlat.new()
+	card_style.bg_color = Color(0.07, 0.09, 0.14, 0.94)
+	card_style.border_color = Color(0.28, 0.72, 0.96, 0.75)
+	card_style.set_border_width_all(2)
+	card_style.set_corner_radius_all(12)
+	card_style.content_margin_left = 16
+	card_style.content_margin_right = 16
+	card_style.content_margin_top = 14
+	card_style.content_margin_bottom = 14
+	_connect_card.add_theme_stylebox_override(&"panel", card_style)
+	_hud_layer.add_child(_connect_card)
+
+	var cvbox := VBoxContainer.new()
+	cvbox.add_theme_constant_override(&"separation", 8)
+	_connect_card.add_child(cvbox)
+
+	var ctitle := Label.new()
+	ctitle.text = "Join SpatialBlend Studio"
+	ctitle.add_theme_font_size_override(&"font_size", 16)
+	ctitle.add_theme_color_override(&"font_color", Color(0.88, 0.95, 1.0))
+	cvbox.add_child(ctitle)
+
+	_url_edit = LineEdit.new()
+	_url_edit.text = DEFAULT_RELAY_URL
+	_url_edit.placeholder_text = "ws://127.0.0.1:8765 or wss://..."
+	cvbox.add_child(_url_edit)
+
+	var row_rm := HBoxContainer.new()
+	row_rm.add_theme_constant_override(&"separation", 8)
+	cvbox.add_child(row_rm)
+
+	_room_edit = LineEdit.new()
+	_room_edit.text = DEFAULT_ROOM
+	_room_edit.placeholder_text = "Room"
+	_room_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row_rm.add_child(_room_edit)
+
+	_name_edit = LineEdit.new()
+	_name_edit.text = "Artist-%03d" % (randi() % 900 + 100)
+	_name_edit.placeholder_text = "Display Name"
+	_name_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row_rm.add_child(_name_edit)
+
+	var btn_row := HBoxContainer.new()
+	btn_row.add_theme_constant_override(&"separation", 8)
+	cvbox.add_child(btn_row)
+
+	_connect_btn = Button.new()
+	_connect_btn.text = "Connect"
+	_connect_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_connect_btn.pressed.connect(_on_connect_button_pressed)
+	btn_row.add_child(_connect_btn)
+
+	var hide_btn := Button.new()
+	hide_btn.text = "Hide"
+	hide_btn.pressed.connect(func() -> void: _connect_card.visible = false)
+	btn_row.add_child(hide_btn)
+
+	var hint := Label.new()
+	hint.text = "F8: Flip to Desktop Blender • F12: Render Still • 1-4: Obj/Vert/Edge/Face • VR Y/B: Hand Menu • Stick: Push/Pull & Scale Points"
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hint.add_theme_font_size_override(&"font_size", 11)
+	hint.add_theme_color_override(&"font_color", Color(0.62, 0.72, 0.84))
+	cvbox.add_child(hint)
+
+	_toast_box = VBoxContainer.new()
+	_toast_box.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
+	_toast_box.offset_left = -420
+	_toast_box.offset_right = -16
+	_toast_box.offset_top = -240
+	_toast_box.offset_bottom = -16
+	_toast_box.alignment = BoxContainer.ALIGNMENT_END
+	_toast_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_hud_layer.add_child(_toast_box)
+
+	_set_selection_mode("object")
+	_set_active_tool("select")
+
+
+# ---------------------------------------------------------------------------
+# Signal Wiring
+# ---------------------------------------------------------------------------
+
+func _wire_signals() -> void:
+	network.connection_state_changed.connect(_on_connection_state_changed)
+	network.connected_to_relay.connect(_on_connected_to_relay)
+	network.disconnected_from_relay.connect(_on_disconnected_from_relay)
+	network.peer_joined.connect(_on_peer_joined)
+	network.peer_left.connect(_on_peer_left)
+	network.presence_received.connect(peer_presence.update_presence)
+	network.scene_state_received.connect(_on_v2_scene_state_received)
+	network.mesh_packet_received.connect(_on_mesh_packet_received)
+	network.topology_packet_received.connect(_on_topology_packet_received)
+	network.texture_packet_received.connect(_on_texture_packet_received)
+	network.sbtx_meta_received.connect(uv_paint.register_sbtx_meta)
+	network.uv_layout_received.connect(uv_editor.apply_uv_layout)
+	network.physics_progress_received.connect(properties_panel.update_physics_progress)
+	network.render_progress_received.connect(render_lookdev.apply_render_progress)
+	network.world_state_received.connect(render_lookdev.apply_world_state)
+	network.compositor_state_received.connect(render_lookdev.apply_compositor_state)
+	network.file_saved_received.connect(func(info: Dictionary) -> void:
+		file_menu.notify_file_saved(info)
+		_show_toast("Saved: %s" % str(info.get("filename", "")), Color(0.28, 0.96, 0.68))
+	)
+	network.file_exported_received.connect(func(info: Dictionary) -> void:
+		_show_toast("Exported %s: %s" % [str(info.get("format", "")).to_upper(), str(info.get("filename", ""))], Color(0.32, 0.92, 1.0))
+	)
+	network.node_tree_state_received.connect(func(st: Dictionary) -> void:
+		var anchor: Vector3 = _get_selected_anchor_world()
+		node_graph.apply_node_tree_state(st, anchor)
+	)
+	network.timeline_state_received.connect(func(st: Dictionary) -> void:
+		spatial_timeline.apply_timeline_state(st)
+	)
+	network.onion_skin_received.connect(func(st: Dictionary) -> void:
+		spatial_timeline.apply_onion_skin_state(st, mesh_builder)
+	)
+	network.motion_path_received.connect(func(st: Dictionary) -> void:
+		spatial_timeline.apply_motion_path_state(st, world_root)
+	)
+	network.camera_preview_received.connect(func(prev: Dictionary) -> void:
+		var cam_xf: Transform3D = world_root.global_transform * mesh_builder.get_camera_world_transform_by_name(str(prev.get("camera_id", "")))
+		spatial_env.update_camera_viewfinder(prev, cam_xf)
+	)
+	network.file_list_received.connect(file_menu.refresh_file_list)
+	network.reference_image_received.connect(func(ref_d: Dictionary) -> void:
+		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		var fwd: Vector3 = -cam_xf.basis.z
+		fwd.y = 0.0
+		fwd = fwd.normalized() if fwd.length() > 0.01 else Vector3(0.0, 0.0, -1.0)
+		var b_xf := Transform3D(Basis.IDENTITY, cam_xf.origin + fwd * 1.15)
+		spatial_env.spawn_reference_board(ref_d, b_xf)
+		_show_toast("Pinned Reference Board: %s" % str(ref_d.get("name", "")), Color(0.32, 0.94, 0.80))
+	)
+	network.lease_updated.connect(_on_lease_updated)
+	network.lease_denied.connect(_on_lease_denied)
+	network.cmd_ack_received.connect(_on_cmd_ack)
+	network.render_result_received.connect(_on_render_result)
+	network.edge_loop_result_received.connect(func(res: Dictionary) -> void:
+		mesh_builder.apply_edge_loop_result(str(res.get("object_id", "")), res.get("edges", []))
+		_refresh_selection_ui_state()
+	)
+	network.portal_frame_received.connect(blender_portal.apply_sbvp_frame)
+	network.error_received.connect(func(code: String, msg: String) -> void:
+		_show_toast("Relay Error [%s]: %s" % [code, msg], Color(1.0, 0.42, 0.42))
+	)
+
+	mesh_builder.scene_metadata_updated.connect(func(outliner: Array, mods_rna: Array, skeys: Array) -> void:
+		spatial_palette.refresh_dynamic_panels(outliner, mods_rna, skeys, _selected_object_id)
+		_refresh_selection_ui_state()
+	)
+
+	blender_portal.portal_input_event.connect(func(action: String, u: float, v: float, button: String, wheel_delta: int) -> void:
+		network.send_command("portal_input", "", {"action": action, "u": u, "v": v, "button": button, "wheel_delta": wheel_delta})
+	)
+
+	spatial_palette.selection_mode_selected.connect(_set_selection_mode)
+	spatial_palette.tool_selected.connect(_set_active_tool)
+	spatial_palette.primitive_requested.connect(_request_add_primitive)
+	spatial_palette.action_requested.connect(_handle_quick_action)
+	spatial_palette.material_changed.connect(_on_material_changed)
+	spatial_palette.hand_swap_requested.connect(_on_hand_swap_requested)
+	spatial_palette.proportional_toggled.connect(func(on: bool) -> void:
+		_show_toast("Proportional Editing: %s (Thumbstick Y resizes sphere)" % ("ON" if on else "OFF"), Color(0.32, 0.88, 1.0))
+	)
+	spatial_palette.modifier_added.connect(func(mtype: String) -> void:
+		var oid: String = _get_target_object_id()
+		if not oid.is_empty():
+			network.send_command("add_modifier", oid, {"mod_type": mtype})
+	)
+	spatial_palette.modifier_action_requested.connect(func(act: String, mname: String) -> void:
+		var oid: String = _get_target_object_id()
+		if oid.is_empty():
+			return
+		match act:
+			"toggle":
+				network.send_command("toggle_modifier", oid, {"modifier_name": mname})
+			"apply":
+				network.send_command("apply_modifier", oid, {"modifier_name": mname})
+			"remove":
+				network.send_command("remove_modifier", oid, {"modifier_name": mname})
+			"up", "down":
+				network.send_command("move_modifier", oid, {"modifier_name": mname, "direction": act})
+	)
+	spatial_palette.rna_prop_changed.connect(func(mname: String, prop: String, value: Variant) -> void:
+		var oid: String = _get_target_object_id()
+		if not oid.is_empty():
+			network.send_command("set_rna_prop", oid, {"target": "modifier", "modifier_name": mname, "prop": prop, "value": value})
+	)
+	spatial_palette.outliner_select_requested.connect(func(oname: String) -> void:
+		_on_local_object_selected(oname)
+		_show_toast("Selected '%s'" % oname, Color(0.45, 0.88, 1.0))
+	)
+	spatial_palette.outliner_visibility_requested.connect(func(oname: String) -> void:
+		network.send_command("set_visibility", oname)
+	)
+	spatial_palette.shape_key_changed.connect(func(kname: String, val: float) -> void:
+		var oid: String = _get_target_object_id()
+		if not oid.is_empty():
+			network.send_command("set_shape_key", oid, {"name": kname, "value": val})
+	)
+	spatial_palette.parameter_changed.connect(func(val: float) -> void:
+		_param_slider.set_value_no_signal(val)
+		_refresh_param_hud_label()
+	)
+
+	vr_rig.object_selected.connect(func(oid: String) -> void: _on_local_object_selected(oid, false))
+	vr_rig.object_multi_selected.connect(func(oid: String, additive: bool) -> void: _on_local_object_selected(oid, additive))
+	vr_rig.selection_mode_cycle_requested.connect(_cycle_selection_mode)
+	vr_rig.subobject_picked.connect(_on_subobject_picked)
+	vr_rig.tool_applied.connect(_on_tool_applied)
+	vr_rig.object_transform_committed.connect(_on_object_transform_committed)
+	vr_rig.objects_transform_committed.connect(_on_objects_transform_committed)
+	vr_rig.subobject_move_requested.connect(_on_subobject_move_requested)
+	vr_rig.subobject_scale_requested.connect(_on_subobject_scale_requested)
+	vr_rig.subobject_scale_vec_requested.connect(_on_subobject_scale_vec_requested)
+	vr_rig.subobject_rotate_requested.connect(_on_subobject_rotate_requested)
+	vr_rig.curve_stroke_committed.connect(func(pts: Array, rad: float) -> void:
+		network.send_command("add_curve_stroke", "", {"points": pts, "radius": rad, "mirror_x": spatial_palette.is_symmetry_x_enabled()})
+	)
+	vr_rig.sculpt_stroke_requested.connect(func(oid: String, brush: String, pts: Array, norms: Array, rad: float, strength: float, sym_x: bool, inv: bool, rec: bool) -> void:
+		var sx: bool = sym_x or (transform_gizmo != null and transform_gizmo.symmetry_x)
+		var sy: bool = transform_gizmo != null and transform_gizmo.symmetry_y
+		var sz: bool = transform_gizmo != null and transform_gizmo.symmetry_z
+		network.send_command("sculpt_stroke", oid, {
+			"brush": brush,
+			"points": pts,
+			"normals": norms,
+			"radius": rad,
+			"strength": strength,
+			"symmetry_x": sx,
+			"symmetry_y": sy,
+			"symmetry_z": sz,
+			"invert": inv,
+			"record_undo": rec,
+		})
+	)
+	vr_rig.bone_pose_requested.connect(func(arm: String, bone: String, dq: Quaternion, kf: bool) -> void:
+		var q: Quaternion = dq.normalized()
+		network.send_command("set_pose_bone_transform", arm, {"bone_name": bone, "delta_rot": [q.x, q.y, q.z, q.w], "space": "world", "insert_keyframe": kf})
+	)
+	vr_rig.bone_pose_transform_requested.connect(func(arm: String, bone: String, dp: Vector3, dq: Quaternion, ds: Vector3, kf: bool, rec: bool) -> void:
+		var p: Dictionary = {"bone_name": bone, "space": "world", "insert_keyframe": kf, "record_undo": rec}
+		if dp.length_squared() > 1e-8:
+			p["delta_pos"] = [dp.x, dp.y, dp.z]
+		var q: Quaternion = dq.normalized()
+		if absf(q.get_angle()) > 1e-5:
+			p["delta_rot"] = [q.x, q.y, q.z, q.w]
+		if ds.distance_to(Vector3.ONE) > 1e-4:
+			p["delta_scale"] = [ds.x, ds.y, ds.z]
+		network.send_command("set_pose_bone_transform", arm, p)
+	)
+	vr_rig.bone_selected.connect(_on_bone_selected)
+	vr_rig.bone_joint_moved.connect(func(arm: String, bone: String, part: String, d_wr: Vector3, rec: bool) -> void:
+		network.send_command("move_bone_joint", arm, {
+			"bone_name": bone,
+			"part": part,
+			"delta_pos": [d_wr.x, d_wr.y, d_wr.z],
+			"record_undo": rec,
+		})
+	)
+	vr_rig.extrude_pull_committed.connect(func(eoid: String, amount: float) -> void:
+		var ep: Dictionary = mesh_builder.get_selection_params()
+		ep["amount"] = clampf(amount, -5.0, 5.0)
+		network.send_command("extrude", eoid, ep)
+	)
+	vr_rig.proportional_radius_changed.connect(func(r: float) -> void:
+		spatial_palette.set_status_text("Proportional Radius: %.2fm" % r)
+	)
+	vr_rig.object_lease_requested.connect(network.acquire_lease)
+	vr_rig.object_lease_released.connect(network.release_lease)
+	vr_rig.peer_frustum_clicked.connect(_on_peer_frustum_clicked)
+	vr_rig.quick_action_requested.connect(_handle_quick_action)
+
+	desktop_ctrl.set_armature_manager(armature_mgr)
+	desktop_ctrl.object_selected.connect(func(oid: String) -> void: _on_local_object_selected(oid, false))
+	desktop_ctrl.object_multi_selected.connect(func(oid: String, additive: bool) -> void: _on_local_object_selected(oid, additive))
+	desktop_ctrl.bone_selected.connect(_on_bone_selected)
+	desktop_ctrl.bone_joint_moved.connect(func(arm: String, bone: String, part: String, d_wr: Vector3, rec: bool) -> void:
+		network.send_command("move_bone_joint", arm, {
+			"bone_name": bone,
+			"part": part,
+			"delta_pos": [d_wr.x, d_wr.y, d_wr.z],
+			"record_undo": rec,
+		})
+	)
+	desktop_ctrl.bone_pose_transform_requested.connect(func(arm: String, bone: String, dp: Vector3, dq: Quaternion, ds: Vector3, kf: bool, rec: bool) -> void:
+		var p: Dictionary = {"bone_name": bone, "space": "world", "insert_keyframe": kf, "record_undo": rec}
+		if dp.length_squared() > 1e-8:
+			p["delta_pos"] = [dp.x, dp.y, dp.z]
+		var q: Quaternion = dq.normalized()
+		if absf(q.get_angle()) > 1e-5:
+			p["delta_rot"] = [q.x, q.y, q.z, q.w]
+		if ds.distance_to(Vector3.ONE) > 1e-4:
+			p["delta_scale"] = [ds.x, ds.y, ds.z]
+		network.send_command("set_pose_bone_transform", arm, p)
+	)
+	desktop_ctrl.subobject_picked.connect(_on_subobject_picked)
+	desktop_ctrl.tool_applied.connect(_on_tool_applied)
+	desktop_ctrl.object_transform_committed.connect(_on_object_transform_committed)
+	desktop_ctrl.objects_transform_committed.connect(_on_objects_transform_committed)
+	desktop_ctrl.subobject_move_requested.connect(_on_subobject_move_requested)
+	desktop_ctrl.subobject_rotate_requested.connect(_on_subobject_rotate_requested)
+	desktop_ctrl.subobject_scale_vec_requested.connect(_on_subobject_scale_vec_requested)
+	desktop_ctrl.object_lease_requested.connect(network.acquire_lease)
+	desktop_ctrl.object_lease_released.connect(network.release_lease)
+	desktop_ctrl.peer_frustum_clicked.connect(_on_peer_frustum_clicked)
+	desktop_ctrl.tool_selected_from_pie.connect(_set_active_tool)
+	desktop_ctrl.primitive_requested.connect(_request_add_primitive)
+	desktop_ctrl.quick_action_requested.connect(_handle_v2_action)
+	desktop_ctrl.modal_hint_changed.connect(func(txt: String) -> void:
+		_modal_banner.text = txt
+		_modal_banner.visible = not txt.is_empty()
+	)
+
+	# Wire SpatialBlend v2 Phase 1-4 Panels, Input Router, Gizmo, Nodes, Timeline & Armature!
+	_wire_v2_signals()
+
+
+func _wire_v2_signals() -> void:
+	if vr_rig.input_router != null:
+		var ir: VRInputRouter = vr_rig.input_router
+		ir.palette_toggle_requested.connect(func() -> void:
+			var p := window_mgr.get_panel("workspace_palette")
+			if p != null:
+				window_mgr.set_panel_visible("workspace_palette", not p.visible)
+		)
+		ir.deep_options_opened.connect(func(anchor: Transform3D) -> void:
+			var cam_p: Vector3 = vr_rig.xr_camera.global_position if vr_rig.xr_camera != null else Vector3.ZERO
+			workspace_palette.open_radial_puppet(anchor, cam_p)
+		)
+		ir.deep_options_scrubbed.connect(workspace_palette.scrub_radial_puppet)
+		ir.deep_options_closed.connect(workspace_palette.close_radial_puppet)
+		ir.scope_toggle_requested.connect(_toggle_isolate_scope)
+		ir.undo_requested.connect(func() -> void:
+			if uv_paint != null and uv_paint.active_mode == "texture_paint":
+				return
+			_handle_quick_action("undo")
+		)
+		ir.redo_requested.connect(func() -> void:
+			if uv_paint != null and uv_paint.active_mode == "texture_paint":
+				return
+			_handle_quick_action("redo")
+		)
+		ir.radius_adjusted.connect(vr_rig.adjust_active_radius)
+		ir.panel_summon_requested.connect(func(ctrl: XRController3D) -> void:
+			var summoned: String = window_mgr.summon_panel_along_ray(ctrl)
+			if not summoned.is_empty():
+				_show_toast("Summoned panel '%s'" % summoned, Color(0.32, 0.92, 1.0))
+		)
+		ir.context_radial_requested.connect(func(anchor: Transform3D) -> void:
+			var kind: String = _resolve_active_radial_context_kind()
+			var cam_p: Vector3 = vr_rig.xr_camera.global_position if vr_rig.xr_camera != null else Vector3.ZERO
+			workspace_palette.open_context_radial(anchor, kind, cam_p)
+		)
+		ir.context_radial_flicked.connect(func(open_xf: Transform3D, rel_xf: Transform3D, stick_peak: Vector2) -> void:
+			var kind: String = _resolve_active_radial_context_kind()
+			var cam_p: Vector3 = vr_rig.xr_camera.global_position if vr_rig.xr_camera != null else Vector3.ZERO
+			workspace_palette.resolve_eyes_free_flick(open_xf, rel_xf, kind, cam_p, stick_peak)
+		)
+		ir.context_radial_closed.connect(workspace_palette.close_context_radial)
+		ir.shading_radial_requested.connect(func(anchor: Transform3D) -> void:
+			var cam_p: Vector3 = vr_rig.xr_camera.global_position if vr_rig.xr_camera != null else Vector3.ZERO
+			workspace_palette.open_context_radial(anchor, "shading", cam_p)
+		)
+		ir.shading_radial_flicked.connect(func(open_xf: Transform3D, rel_xf: Transform3D, stick_peak: Vector2) -> void:
+			var cam_p: Vector3 = vr_rig.xr_camera.global_position if vr_rig.xr_camera != null else Vector3.ZERO
+			workspace_palette.resolve_eyes_free_flick(open_xf, rel_xf, "shading", cam_p, stick_peak)
+		)
+		ir.shading_radial_closed.connect(workspace_palette.close_context_radial)
+		workspace_palette.context_radial_flick_confirmed.connect(func(_act_id: String) -> void:
+			if vr_rig.input_router != null:
+				vr_rig.input_router.trigger_haptic(true, 280.0, 0.42, 0.024)
+			_play_ui_tick_sound(1180.0)
+		)
+		workspace_palette.radial_slice_hovered.connect(func(sidx: int) -> void:
+			if sidx >= 0:
+				if vr_rig.input_router != null:
+					vr_rig.input_router.trigger_haptic(true, 220.0, 0.28, 0.018)
+				_play_ui_tick_sound(980.0)
+		)
+		workspace_palette.button_hovered.connect(func() -> void:
+			if vr_rig.input_router != null:
+				vr_rig.input_router.trigger_haptic(true, 180.0, 0.16, 0.012)
+			_play_ui_tick_sound(740.0)
+		)
+		workspace_palette.dock_slider_changed.connect(_on_dock_slider_changed)
+		workspace_palette.settings_changed.connect(_on_palette_setting_changed)
+		ir.bone_snap_cycle_requested.connect(func() -> void:
+			var res: Dictionary = armature_mgr.toggle_lock_bone_snap()
+			if not res.is_empty():
+				var st: String = "LOCKED" if bool(res.get("locked", false)) else "UNLOCKED"
+				_show_toast("Bone Snap %s -> %s" % [st, str(res.get("bone", ""))], Color(0.24, 1.0, 0.56))
+		)
+		ir.two_hand_scale_crossed_one_to_one.connect(func() -> void:
+			_show_toast("World Scale: 1:1 (Haptic Tick)", Color(0.32, 0.96, 0.78))
+		)
+
+	vr_rig.clone_pull_requested.connect(func(oid: String, linked: bool, lpos: Vector3) -> void:
+		if _in_edit_mode or _selection_mode != "object":
+			var dp: Dictionary = mesh_builder.get_selection_params()
+			dp["nudge_normal"] = true
+			network.send_command("duplicate_elements", oid, dp)
+			mesh_builder.clear_subobject_selection()
+		else:
+			network.send_command("clone_pull", oid, {"linked": linked, "pos": [lpos.x, lpos.y, lpos.z]})
+	)
+	vr_rig.drag_sphere_select_requested.connect(func(oid: String, smode: String, center_wr: Vector3, rad_wr: float, select_action: String) -> void:
+		network.send_command("select_elements", oid, {
+			"selection_mode": smode,
+			"sphere_center": [center_wr.x, center_wr.y, center_wr.z],
+			"sphere_radius": rad_wr,
+			"action": select_action,
+		})
+	)
+	vr_rig.gp3_stroke_committed.connect(func(pts: Array, pressures: Array, rad: float) -> void:
+		network.send_command("add_gp3_stroke", "", {
+			"points": pts,
+			"pressures": pressures,
+			"radius": rad,
+			"color": [_gp3_color.r, _gp3_color.g, _gp3_color.b, _gp3_color.a],
+		})
+	)
+	vr_rig.single_shot_modal_committed.connect(func(op_name: String, oid: String, amount: float) -> void:
+		if oid.is_empty() or not network.is_connected_and_ready():
+			return
+		var params: Dictionary = mesh_builder.get_selection_params()
+		match op_name:
+			"extrude":
+				params["amount"] = amount
+			"inset":
+				params["thickness"] = absf(amount)
+				params["depth"] = 0.0
+			"bevel":
+				params["offset"] = absf(amount)
+				params["segments"] = 2
+		network.send_command(op_name, oid, params)
+		_show_toast("Committed %s (%.2fm) — returned to %s" % [op_name.capitalize(), amount, _active_tool], Color(0.32, 0.96, 0.78))
+	)
+	vr_rig.single_shot_modal_cancelled.connect(func(op_name: String) -> void:
+		_show_toast("Cancelled %s — returned to %s" % [op_name.capitalize(), _active_tool], Color(0.84, 0.88, 0.94))
+	)
+	vr_rig.tool_auto_restored.connect(func(tname: String) -> void:
+		_set_active_tool(tname)
+	)
+
+	workspace_palette.workspace_selected.connect(func(ws: String) -> void:
+		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		window_mgr.apply_workspace_layout(ws, cam_xf)
+		_show_toast("Workspace: %s" % ws, Color(0.38, 0.88, 1.0))
+	)
+	workspace_palette.tool_selected.connect(_set_active_tool)
+	workspace_palette.action_requested.connect(_handle_v2_action)
+	workspace_palette.primitive_requested.connect(_request_add_primitive)
+	workspace_palette.swatch_requested.connect(func(sw: String) -> void:
+		var oid: String = _get_target_object_id()
+		if not oid.is_empty():
+			network.send_command("apply_swatch", oid, {"swatch": sw})
+	)
+	workspace_palette.redock_requested.connect(func() -> void:
+		window_mgr.redock_panel_to_hand("workspace_palette")
+	)
+	workspace_palette.hand_swap_requested.connect(_on_hand_swap_requested)
+	workspace_palette.f9_parameter_adjusted.connect(func(pname: String, val: float) -> void:
+		if not _pinned_shape_key_obj.is_empty() and not _pinned_shape_key_name.is_empty() and pname == "value":
+			network.send_command("shapekey_set_value", _pinned_shape_key_obj, {"name": _pinned_shape_key_name, "value": clampf(val, 0.0, 1.0)})
+		else:
+			network.send_command("adjust_last_op", "", {pname: val})
+	)
+	workspace_palette.context_radial_action.connect(func(act_id: String) -> void:
+		# Single-Shot Modal Auto-Return for Extrude / Inset / Bevel from ContextRadialMenu in VR!
+		if _is_vr_mode and (act_id in ["extrude", "inset", "bevel"]) and (_active_tool in ["select", "orb_select"]):
+			var target_oid: String = _get_target_object_id()
+			var has_sel: bool = (not target_oid.is_empty()) and (_selection_mode == "object" or _get_active_subobject_selection_count(target_oid) > 0)
+			if has_sel:
+				vr_rig.begin_single_shot_modal(act_id, _active_tool)
+				_show_toast("%s Modal: Drag hand • Trigger=Confirm • B/SupTrig=Cancel" % act_id.capitalize(), Color(0.32, 0.94, 1.0))
+				return
+		_handle_v2_action(act_id)
+	)
+
+	file_menu.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+		network.send_command(op, oid, params)
+	)
+	file_menu.keyboard_requested.connect(func(purpose: String, prompt: String, init_t: String) -> void:
+		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		virtual_keyboard.open_for(purpose, prompt, init_t, cam_xf)
+	)
+
+	outliner_panel.object_selected.connect(_on_local_object_selected)
+	outliner_panel.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+		network.send_command(op, oid, params)
+	)
+	outliner_panel.rename_requested.connect(func(oid: String) -> void:
+		_rename_target_id = oid
+		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		virtual_keyboard.open_for("rename", "Rename '%s':" % oid, oid, cam_xf)
+	)
+	outliner_panel.parent_selected_requested.connect(func(parent_oid: String) -> void:
+		var sel_ids: Array[String] = mesh_builder.get_selected_object_ids()
+		var count: int = 0
+		for sid in sel_ids:
+			if sid != parent_oid:
+				network.send_command("parent_object", sid, {"parent_id": parent_oid})
+				count += 1
+		if count == 0:
+			_show_toast("Multi-select child object(s) + parent first, then click Parent", Color(1.0, 0.78, 0.28))
+	)
+
+	properties_panel.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+		network.send_command(op, oid, params)
+	)
+	properties_panel.drag_to_slot_bound.connect(func(owner_id: String, mname: String, dropped_id: String) -> void:
+		_show_toast("Bound '%s' -> %s.%s" % [dropped_id, owner_id, mname], Color(0.24, 1.0, 0.72))
+	)
+	properties_panel.shape_key_pinned_to_puppet.connect(func(oid: String, kname: String) -> void:
+		if _pinned_shape_key_obj == oid and _pinned_shape_key_name == kname:
+			_pinned_shape_key_obj = ""
+			_pinned_shape_key_name = ""
+			if vr_rig.input_router != null:
+				vr_rig.input_router.set_puppet_param_override("")
+			_show_toast("Unpinned Shape Key '%s' from Radial Puppet" % kname, Color(0.84, 0.88, 0.94))
+			return
+		_pinned_shape_key_obj = oid
+		_pinned_shape_key_name = kname
+		workspace_palette.set_last_op_meta("shapekey:" + kname, "value", 0.5, 0.0, 1.0)
+		if vr_rig.input_router != null:
+			vr_rig.input_router.set_puppet_param_override("shapekey")
+		_show_toast("Pinned Shape Key '%s' to Y/B Hold Radial Puppet! (Click again to unpin)" % kname, Color(0.32, 0.96, 0.84))
+	)
+	properties_panel.weight_group_selected.connect(func(oid: String, gname: String) -> void:
+		uv_paint.set_weight_group(gname)
+		topo_overlay.set_weight_overlay_enabled(true)
+		network.send_command("weight_set_active_group", oid, {"group_name": gname})
+		_show_toast("Weight Group '%s' active on '%s'" % [gname, oid], Color(0.28, 0.92, 1.0))
+	)
+	properties_panel.weight_mode_selected.connect(func(wmode: String) -> void:
+		uv_paint.weight_mode = wmode
+		_sync_context_dock_ui()
+		_show_toast("Weight Paint Mode: %s" % wmode, Color(1.0, 0.72, 0.24))
+	)
+	properties_panel.active_color_changed.connect(func(col: Color) -> void:
+		_gp3_color = col
+		vr_rig.set_gp3_color(col)
+		uv_paint.brush_color = col
+	)
+	properties_panel.gp3_width_changed.connect(func(rad: float) -> void:
+		_gp3_radius = rad
+		vr_rig.set_gp3_radius(rad)
+	)
+
+	uv_editor.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+		var merged: Dictionary = params.duplicate()
+		if op == "uv_mark_seam" and bool(merged.get("use_active_selection", false)):
+			merged.erase("use_active_selection")
+			var sel_p: Dictionary = mesh_builder.get_selection_params()
+			for sk in sel_p.keys():
+				merged[sk] = sel_p[sk]
+		network.send_command(op, oid, merged)
+	)
+	uv_editor.paint_blend_mode_selected.connect(func(bmode: String) -> void:
+		uv_paint.paint_blend_mode = bmode
+		_show_toast("3D Paint Brush: %s" % bmode.to_upper(), Color(0.32, 0.96, 0.84))
+	)
+	uv_editor.paint_flood_fill_requested.connect(func() -> void:
+		uv_paint.trigger_flood_fill()
+	)
+	uv_paint.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+		network.send_command(op, oid, params)
+	)
+	uv_paint.texture_updated.connect(func(_oid: String, tex: ImageTexture) -> void:
+		uv_editor.set_canvas_texture(tex)
+	)
+	render_lookdev.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+		network.send_command(op, oid, params)
+	)
+	render_lookdev.status_toast.connect(_show_toast)
+	# Shape Key RadialPuppet scrubbing is routed once via workspace_palette.f9_parameter_adjusted.
+
+	virtual_keyboard.submitted.connect(_on_virtual_keyboard_submitted)
+
+	node_graph.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+		network.send_command(op, oid, params)
+	)
+	node_graph.graph_visibility_changed.connect(workspace_palette.set_nodes_view_active)
+	spatial_timeline.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+		network.send_command(op, oid, params)
+	)
+	armature_mgr.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+		network.send_command(op, oid, params)
+	)
+	transform_gizmo.angle_snap_tick.connect(func(deg: float) -> void:
+		if vr_rig.input_router != null:
+			vr_rig.input_router.trigger_haptic(true, 220.0, 0.35, 0.02)
+		_show_toast("Angle Snap: %.0f°" % deg, Color(0.42, 0.90, 1.0))
+	)
+
+
+func _on_v2_scene_state_received(state: Dictionary) -> void:
+	mesh_builder.apply_scene_state(state)
+	outliner_panel.refresh(mesh_builder.get_outliner_entries(), mesh_builder.get_collections(), _selected_object_id)
+	if not _selected_object_id.is_empty():
+		properties_panel.refresh_for_object(mesh_builder.get_object_meta(_selected_object_id))
+	if state.get("armatures") is Array:
+		armature_mgr.apply_armatures_state(state.get("armatures"))
+		if not _selected_object_id.is_empty():
+			var arm_st: Dictionary = armature_mgr.get_armature_state(_selected_object_id)
+			if not arm_st.is_empty() and workspace_palette != null:
+				workspace_palette.sync_armature_dock_state(str(arm_st.get("selected_part", "body")), bool(arm_st.get("x_mirror", false)))
+	if state.get("blender_context") is Dictionary:
+		_apply_blender_context(state.get("blender_context") as Dictionary)
+	var last_op_v: Variant = state.get("last_op", null)
+	if last_op_v is Dictionary:
+		var lop: String = str(last_op_v.get("op", "extrude"))
+		var lp: Dictionary = last_op_v.get("params", {}) if last_op_v.get("params") is Dictionary else {}
+		if lop == "bevel":
+			workspace_palette.set_last_op_meta(lop, "offset", float(lp.get("offset", 0.08)), 0.01, 0.45)
+		elif lop == "inset":
+			workspace_palette.set_last_op_meta(lop, "thickness", float(lp.get("thickness", 0.08)), 0.01, 0.45)
+		else:
+			workspace_palette.set_last_op_meta(lop, "amount", float(lp.get("amount", 0.25)), -1.0, 1.5)
+
+
+func _on_topology_packet_received(packet: PackedByteArray) -> void:
+	var oid: String = topo_overlay.apply_sbtp_packet(packet, mesh_builder.get_object_node(_selected_object_id))
+	if not oid.is_empty():
+		topo_overlay.set_active_target(oid, mesh_builder.get_object_node(oid))
+	_refresh_selection_ui_state()
+
+
+func _on_texture_packet_received(packet: PackedByteArray) -> void:
+	if packet.size() < 32:
+		return
+	var flags: int = packet.decode_u16(4)
+	if (flags & (SpatialUVPaintController.SBTX_FLAG_FULL_TEXTURE | SpatialUVPaintController.SBTX_FLAG_DIRTY_TILE)) != 0:
+		uv_paint.enqueue_sbtx_packet(packet)
+	if (flags & (UIRenderLookDevPanel.SBTX_FLAG_RENDER_RESULT | UIRenderLookDevPanel.SBTX_FLAG_HDRI_PREVIEW)) != 0:
+		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		render_lookdev.enqueue_sbtx_packet(packet, cam_xf)
+
+
+func _toggle_isolate_scope() -> void:
+	if not _scope_isolated and not _selected_object_id.is_empty():
+		_scope_isolated = true
+		_in_edit_mode = true
+		mesh_builder.set_scope_isolate(_selected_object_id)
+		_set_selection_mode("vertex")
+		network.send_command("set_edit_mode", _selected_object_id, {"enabled": true})
+		_show_toast("Scoped In: '%s' (Edit Mode)" % _selected_object_id, Color(1.0, 0.70, 0.22))
+	else:
+		_scope_isolated = false
+		_in_edit_mode = false
+		mesh_builder.set_scope_isolate("")
+		_set_selection_mode("object")
+		network.send_command("set_edit_mode", _selected_object_id, {"enabled": false})
+		_show_toast("Scoped Out: Full Scene (Object Mode)", Color(0.36, 0.88, 1.0))
+
+
+func _get_selected_anchor_world() -> Vector3:
+	if not _selected_object_id.is_empty():
+		var n: Node3D = mesh_builder.get_object_node(_selected_object_id)
+		if n != null:
+			return n.global_position
+	var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+	return cam_xf.origin - cam_xf.basis.z * 1.2
+
+
+func _on_virtual_keyboard_submitted(purpose: String, text: String) -> void:
+	if text.is_empty():
+		return
+	match purpose:
+		"rename":
+			if not _rename_target_id.is_empty():
+				network.send_command("rename_object", _rename_target_id, {"new_name": text})
+		"save_as":
+			var save_dir: String = file_menu.get_current_directory() if file_menu != null else ""
+			network.send_command("save_as", "", {"filename": text, "directory": save_dir})
+		"search":
+			_handle_v2_action(text.to_lower().replace(" ", "_"))
+
+
+func _handle_v2_action(action_id: String) -> void:
+	var oid: String = _get_target_object_id()
+	var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+
+	if action_id.begins_with("shade:"):
+		var sm: String = action_id.substr(6)
+		mesh_builder.set_viewport_shading(sm)
+		workspace_palette.set_active_shading_mode(mesh_builder.get_viewport_shading())
+		var friendly_map: Dictionary = {
+			"material": "Material (Textures & PBR)",
+			"solid": "Solid Clay (No Textures)",
+			"solid_wire": "Faces + Wireframe",
+			"wireframe": "Wireframe Mesh",
+			"xray": "X-Ray (See-Through)",
+			"face_orientation": "Face Orientation (Blue=Front / Red=Back)",
+			"uv_grid": "UV Map Grid",
+		}
+		var lbl: String = str(friendly_map.get(mesh_builder.get_viewport_shading(), sm.to_upper()))
+		_show_toast("Viewport View: %s" % lbl, Color(0.36, 0.88, 1.0))
+		return
+	if action_id.begins_with("mode:"):
+		var md: String = action_id.substr(5)
+		var is_arm_sel: bool = _is_selected_object_armature()
+		if md == "edit":
+			_in_edit_mode = true
+			_active_blender_ui_mode = "edit"
+			if is_arm_sel:
+				_set_selection_mode("object")
+			else:
+				_set_selection_mode("vertex")
+			if transform_gizmo != null:
+				transform_gizmo.set_context_mode("edit")
+			if workspace_palette != null:
+				workspace_palette.set_blender_context_mode("edit", "ARMATURE" if is_arm_sel else "MESH", "vertex")
+			if not oid.is_empty():
+				network.send_command("set_edit_mode", oid, {"enabled": true})
+		elif md == "sculpt":
+			_in_edit_mode = false
+			_active_blender_ui_mode = "sculpt"
+			_set_selection_mode("object")
+			_set_active_tool("sculpt")
+			if workspace_palette != null:
+				workspace_palette.set_blender_context_mode("sculpt", "MESH", "object")
+			if not oid.is_empty():
+				network.send_command("set_blender_mode", oid, {"mode": "SCULPT"})
+		elif md == "draw":
+			_in_edit_mode = false
+			_active_blender_ui_mode = "gp3_draw"
+			_set_selection_mode("object")
+			_set_active_tool("gp3_draw")
+			if workspace_palette != null:
+				workspace_palette.set_blender_context_mode("gp3_draw", "GREASEPENCIL", "object")
+			network.send_command("set_blender_mode", oid, {"mode": "PAINT_GREASE_PENCIL"})
+		elif md == "pose":
+			var arm_target: String = mesh_builder.get_bound_armature_id(oid) if mesh_builder != null else ""
+			if arm_target.is_empty() and mesh_builder != null:
+				arm_target = mesh_builder.get_first_armature_id()
+			if arm_target.is_empty():
+				_show_toast("Select an Armature or rigged Mesh to enter Pose Mode", Color(1.0, 0.72, 0.28))
+				return
+			if arm_target != _selected_object_id:
+				_on_local_object_selected(arm_target, false)
+			oid = arm_target
+			_in_edit_mode = false
+			_active_blender_ui_mode = "pose"
+			_set_selection_mode("object")
+			if transform_gizmo != null:
+				transform_gizmo.set_context_mode("pose")
+			if workspace_palette != null:
+				workspace_palette.set_enter_pose_prompt(false)
+				workspace_palette.set_blender_context_mode("pose", "ARMATURE", "vertex")
+			_set_active_tool("rotate")
+			network.send_command("set_blender_mode", arm_target, {"mode": "POSE"})
+		else:
+			_in_edit_mode = false
+			_active_blender_ui_mode = "object"
+			_set_selection_mode("object")
+			if transform_gizmo != null:
+				transform_gizmo.set_context_mode("object")
+			if workspace_palette != null:
+				var om_exit: Dictionary = mesh_builder.get_object_meta(oid) if not oid.is_empty() else {}
+				workspace_palette.set_blender_context_mode("object", str(om_exit.get("obj_type", "MESH")), "vertex")
+			network.send_command("set_edit_mode", oid, {"enabled": false})
+			network.send_command("set_blender_mode", oid, {"mode": "OBJECT"})
+		_show_toast("Mode: %s" % md.to_upper(), Color(0.42, 0.92, 1.0))
+		return
+
+	match action_id:
+		"toggle_edit_mode", "mode_edit", "edit_mode":
+			var is_arm_t: bool = _is_selected_object_armature()
+			_in_edit_mode = not _in_edit_mode
+			_active_blender_ui_mode = "edit" if _in_edit_mode else "object"
+			_set_selection_mode("object" if (is_arm_t or not _in_edit_mode) else "vertex")
+			if is_arm_t and _active_tool == "orb_select":
+				_set_active_tool("select")
+			if transform_gizmo != null:
+				transform_gizmo.set_context_mode(_active_blender_ui_mode)
+			if workspace_palette != null:
+				var ometa: Dictionary = mesh_builder.get_object_meta(oid) if not oid.is_empty() else {}
+				workspace_palette.set_blender_context_mode(_active_blender_ui_mode, str(ometa.get("obj_type", "MESH")), "vertex")
+			if not oid.is_empty():
+				network.send_command("set_edit_mode", oid, {"enabled": _in_edit_mode})
+				if not _in_edit_mode:
+					network.send_command("set_blender_mode", oid, {"mode": "OBJECT"})
+		"add_single_bone":
+			network.send_command("add_armature", "", {"preset": "single_bone", "name": "Armature"})
+			_show_toast("Added Single Bone Armature (Select & press [Tab] to Edit Bones)", Color(0.32, 0.96, 0.78))
+		"add_bone":
+			if not oid.is_empty():
+				network.send_command("add_bone", oid, {})
+		"extrude_bone":
+			if not oid.is_empty():
+				network.send_command("extrude_bone", oid, {
+					"bone_name": armature_mgr.active_bone_name,
+					"part": armature_mgr.active_bone_part,
+					"length": 0.35,
+				})
+		"subdivide_bone":
+			if not oid.is_empty():
+				network.send_command("subdivide_bone", oid, {"bone_name": armature_mgr.active_bone_name, "cuts": 1})
+		"delete_bone":
+			if not oid.is_empty():
+				network.send_command("delete_bone", oid, {"bone_name": armature_mgr.active_bone_name})
+		"duplicate_bone":
+			if not oid.is_empty():
+				network.send_command("duplicate_bone", oid, {"bone_name": armature_mgr.active_bone_name})
+		"parent_bone_edit":
+			if not oid.is_empty():
+				network.send_command("parent_bone_edit", oid, {"connected": false})
+		"clear_bone_parent":
+			if not oid.is_empty():
+				network.send_command("clear_bone_parent", oid, {"bone_name": armature_mgr.active_bone_name})
+		"symmetrize_armature":
+			if not oid.is_empty():
+				network.send_command("symmetrize_armature", oid, {})
+		"toggle_armature_x_mirror":
+			if not oid.is_empty():
+				network.send_command("set_armature_x_mirror", oid, {})
+		"bind_auto_weights":
+			var bind_sel: Array[String] = _selected_object_ids.duplicate()
+			if bind_sel.is_empty() and not oid.is_empty():
+				bind_sel.append(oid)
+			if not bind_sel.is_empty():
+				network.send_command("parent_to_armature", oid, {
+					"bind_mode": "auto_weights",
+					"selected_objects": bind_sel,
+				})
+			else:
+				_show_toast("Select a Mesh and Armature (or click Bind Auto-Wts with one selected)", Color(1.0, 0.72, 0.28))
+		"toggle_multi_select":
+			_multi_select_mode = not _multi_select_mode
+			if vr_rig != null:
+				vr_rig.set_multi_select_mode(_multi_select_mode)
+			if workspace_palette != null:
+				workspace_palette.set_multi_select_active(_multi_select_mode)
+			_show_toast("Multi-Select Mode: %s" % ("ON (Tap objects to add/toggle)" if _multi_select_mode else "OFF"), Color(1.0, 0.78, 0.24) if _multi_select_mode else Color(0.36, 0.88, 1.0))
+		"sel_vert":
+			_in_edit_mode = true
+			_active_blender_ui_mode = "edit"
+			_set_selection_mode("vertex")
+			topo_overlay.set_selection_mode("vertex")
+			if workspace_palette != null:
+				workspace_palette.set_blender_context_mode("edit", "MESH", "vertex")
+			if not oid.is_empty():
+				network.send_command("set_edit_mode", oid, {"enabled": true, "edit_select_mode": "vertex"})
+		"sel_edge":
+			_in_edit_mode = true
+			_active_blender_ui_mode = "edit"
+			_set_selection_mode("edge")
+			topo_overlay.set_selection_mode("edge")
+			if workspace_palette != null:
+				workspace_palette.set_blender_context_mode("edit", "MESH", "edge")
+			if not oid.is_empty():
+				network.send_command("set_edit_mode", oid, {"enabled": true, "edit_select_mode": "edge"})
+		"sel_face":
+			_in_edit_mode = true
+			_active_blender_ui_mode = "edit"
+			_set_selection_mode("face")
+			topo_overlay.set_selection_mode("face")
+			if workspace_palette != null:
+				workspace_palette.set_blender_context_mode("edit", "MESH", "face")
+			if not oid.is_empty():
+				network.send_command("set_edit_mode", oid, {"enabled": true, "edit_select_mode": "face"})
+		"select_all":
+			if _in_edit_mode or _selection_mode != "object":
+				if not oid.is_empty():
+					mesh_builder.clear_subobject_selection()
+					network.send_command("select_all", oid, {"select": true, "selection_mode": _selection_mode})
+			else:
+				_selection_explicitly_cleared = false
+				network.send_command("select_all", "", {"select": true, "selection_mode": "object"})
+				var all_ids: PackedStringArray = mesh_builder.get_object_ids()
+				if _selected_object_id.is_empty() and not all_ids.is_empty():
+					_on_local_object_selected(all_ids[0])
+		"select_none":
+			_handle_quick_action("clear_selection")
+		"select_linked":
+			if not oid.is_empty():
+				network.send_command("select_linked", oid, mesh_builder.get_selection_params())
+				mesh_builder.clear_subobject_selection()
+		"hide_selected":
+			if not oid.is_empty():
+				var hp: Dictionary = mesh_builder.get_selection_params()
+				network.send_command("hide_elements", oid, hp)
+				if _in_edit_mode or _selection_mode != "object":
+					mesh_builder.clear_subobject_selection()
+					_refresh_selection_ui_state()
+		"toggle_snap":
+			transform_gizmo.snap_enabled = not transform_gizmo.snap_enabled
+			if vr_rig.input_router != null:
+				vr_rig.input_router.update_diegetic_status(_selection_mode, transform_gizmo.snap_enabled, transform_gizmo.get_symmetry_summary(), spatial_env.passthrough_enabled)
+			_show_toast("Snapping: %s" % ("ON" if transform_gizmo.snap_enabled else "OFF"), Color(0.36, 0.92, 0.78))
+		"toggle_xray":
+			var next_sm: String = "material" if mesh_builder.get_viewport_shading() == "xray" else "xray"
+			mesh_builder.set_viewport_shading(next_sm)
+			workspace_palette.set_active_shading_mode(next_sm)
+			_show_toast("Viewport View: %s" % ("X-Ray (See-Through)" if next_sm == "xray" else "Material (Textures & PBR)"), Color(0.36, 0.88, 1.0))
+		"toggle_diorama":
+			var is_walk: bool = spatial_env.toggle_scale_mode()
+			if vr_rig.input_router != null:
+				vr_rig.input_router.set_walk_mode(is_walk)
+			_show_toast("Scale Mode: %s" % ("1:1 Architectural Walk" if is_walk else "Diorama Workbench"), Color(0.36, 0.90, 1.0))
+		"toggle_passthrough":
+			var mr_on: bool = spatial_env.set_passthrough(not spatial_env.passthrough_enabled, _xr_interface)
+			if vr_rig.input_router != null:
+				vr_rig.input_router.update_diegetic_status(_selection_mode, transform_gizmo.snap_enabled, transform_gizmo.get_symmetry_summary(), mr_on)
+			_show_toast("Mixed Reality Passthrough: %s" % ("ON" if mr_on else "OFF"), Color(0.36, 0.96, 0.80))
+		"open_files":
+			file_menu.toggle_visible(cam_xf)
+		"open_materials":
+			properties_panel.open_at_tab(0, cam_xf)
+		"open_add_primitives":
+			window_mgr.set_panel_visible("workspace_palette", true)
+			workspace_palette.open_add_primitives_page()
+		"tool_select":
+			_set_active_tool("select")
+			if workspace_palette != null:
+				workspace_palette.set_orb_brush_active(false, vr_rig.is_orb_select_remove_mode())
+			_show_toast("Tool: Select (Trigger picks • Transform is separate)", Color(0.36, 0.88, 1.0))
+		"tool_orb_select":
+			if _active_tool == "orb_select":
+				vr_rig.set_orb_select_remove_mode(not vr_rig.is_orb_select_remove_mode())
+			_set_active_tool("orb_select")
+			if workspace_palette != null:
+				workspace_palette.set_orb_brush_active(true, vr_rig.is_orb_select_remove_mode())
+			_show_toast("Orb Brush: %s (Support X = invert • Stick U/D = Resize)" % ("REMOVE (-)" if vr_rig.is_orb_select_remove_mode() else "ADD (+)"), Color(0.28, 0.92, 1.0))
+		"orb_toggle_mode":
+			vr_rig.set_orb_select_remove_mode(not vr_rig.is_orb_select_remove_mode())
+			_set_active_tool("orb_select")
+			if workspace_palette != null:
+				workspace_palette.set_orb_brush_active(true, vr_rig.is_orb_select_remove_mode())
+			_show_toast("Orb Brush Mode: %s" % ("REMOVE (-)" if vr_rig.is_orb_select_remove_mode() else "ADD (+)"), Color(1.0, 0.42, 0.34) if vr_rig.is_orb_select_remove_mode() else Color(0.28, 0.92, 1.0))
+		"orb_mode_add":
+			vr_rig.set_orb_select_remove_mode(false)
+			_set_active_tool("orb_select")
+			if workspace_palette != null:
+				workspace_palette.set_orb_brush_active(true, false)
+			_show_toast("Orb Brush Mode: ADD (+)", Color(0.28, 0.92, 1.0))
+		"orb_mode_remove":
+			vr_rig.set_orb_select_remove_mode(true)
+			_set_active_tool("orb_select")
+			if workspace_palette != null:
+				workspace_palette.set_orb_brush_active(true, true)
+			_show_toast("Orb Brush Mode: REMOVE (-)", Color(1.0, 0.42, 0.34))
+		"open_uv_editor":
+			uv_editor.toggle_visible(cam_xf, oid)
+		"open_lookdev":
+			render_lookdev.toggle_visible(cam_xf)
+		"toggle_tex_paint":
+			var on_tp: bool = uv_paint.active_mode != "texture_paint"
+			uv_paint.set_paint_mode("texture_paint" if on_tp else "", oid)
+			topo_overlay.set_weight_overlay_enabled(false)
+			_set_active_tool("texture_paint" if on_tp else "select")
+			_show_toast("3D Texture Paint: %s" % ("ON (Trigger paints, Stick U/D radius)" if on_tp else "OFF"), Color(0.32, 0.96, 0.84))
+		"toggle_weight_paint":
+			var on_wp: bool = uv_paint.active_mode != "weight_paint"
+			uv_paint.set_paint_mode("weight_paint" if on_wp else "", oid)
+			topo_overlay.set_weight_overlay_enabled(on_wp)
+			_set_active_tool("weight_paint" if on_wp else "select")
+			if not oid.is_empty():
+				network.send_command("set_blender_mode", oid, {"mode": "WEIGHT_PAINT" if on_wp else "OBJECT"})
+				if on_wp:
+					network.send_command("weight_set_active_group", oid, {})
+			_show_toast("3D Weight Paint: %s" % ("ON (Blue->Red Heat Map)" if on_wp else "OFF"), Color(1.0, 0.72, 0.24))
+		"toggle_measure":
+			var on_m: bool = _active_tool != "measure"
+			_set_active_tool("measure" if on_m else "select")
+			_show_toast("3D Tape Measure: %s" % ("ON (Hold Trigger to measure)" if on_m else "OFF"), Color(1.0, 0.90, 0.24))
+		"toggle_proportional":
+			var new_p: bool = not spatial_palette.is_proportional_enabled()
+			spatial_palette.set_proportional_enabled(new_p)
+			_sync_context_dock_ui()
+			if mesh_builder != null:
+				var sub_ok: bool = _get_active_subobject_selection_count(oid) > 0
+				mesh_builder.set_proportional_visual(new_p and (_active_tool in ["move", "rotate", "scale"]), vr_rig.get_proportional_radius(), sub_ok)
+			_show_toast("Proportional Editing: %s (Support Stick U/D resizes radius)" % ("ON" if new_p else "OFF"), Color(0.32, 0.88, 1.0))
+		"keyframe_pose":
+			if not oid.is_empty():
+				var kp_params: Dictionary = {"frame": spatial_timeline.frame_current}
+				if _is_selected_object_armature() and _active_blender_ui_mode == "pose" and not armature_mgr.active_bone_name.is_empty():
+					kp_params["bone_name"] = armature_mgr.active_bone_name
+				network.send_command("insert_keyframe", oid, kp_params)
+		"parent_bone":
+			var snap_res: Dictionary = armature_mgr.toggle_lock_bone_snap()
+			if not snap_res.is_empty():
+				_show_toast("Bone Snap %s -> %s" % ["LOCKED" if bool(snap_res.get("locked", false)) else "UNLOCKED", str(snap_res.get("bone", ""))], Color(0.24, 1.0, 0.56))
+			else:
+				_show_toast("Hold a prop near an Armature bone to snap-parent it", Color(0.45, 0.88, 1.0))
+		"uv_mark_seam":
+			if not oid.is_empty():
+				network.send_command("uv_mark_seam", oid, mesh_builder.get_selection_params())
+		"uv_clear_seam":
+			if not oid.is_empty():
+				var p_clr: Dictionary = mesh_builder.get_selection_params()
+				p_clr["clear"] = true
+				network.send_command("uv_mark_seam", oid, p_clr)
+		"uv_smart_unwrap":
+			if not oid.is_empty():
+				network.send_command("uv_unwrap", oid, {"method": "SMART", "margin": 0.02})
+		"open_keyboard":
+			virtual_keyboard.open_for("search", "F3 Universal Command Search:", "", cam_xf)
+		"open_search":
+			virtual_keyboard.open_for("search", "F3 Universal Search (e.g. extrude, relax_loops, unpack_geonodes):", "", cam_xf)
+		"open_f9":
+			workspace_palette.open_radial_puppet(cam_xf)
+		"toggle_toolbar":
+			var wp := window_mgr.get_panel("workspace_palette")
+			if wp != null:
+				window_mgr.set_panel_visible("workspace_palette", not wp.visible)
+		"toggle_properties":
+			var pp := window_mgr.get_panel("properties")
+			if pp != null:
+				if pp.visible:
+					window_mgr.set_panel_visible("properties", false)
+				else:
+					properties_panel.open_at_tab(0, cam_xf)
+		"load_reference":
+			network.send_command("load_reference_image", "", {})
+		"knife_bisect":
+			if not oid.is_empty():
+				network.send_command("knife_bisect", oid, {"plane_no": [1.0, 0.0, 0.0]})
+		"bridge_loops":
+			if not oid.is_empty():
+				network.send_command("bridge_edge_loops", oid, mesh_builder.get_selection_params())
+		"relax_loops":
+			if not oid.is_empty():
+				network.send_command("relax_edge_loops", oid, mesh_builder.get_selection_params())
+		"curve_loops":
+			if not oid.is_empty():
+				network.send_command("curve_edge_loops", oid, mesh_builder.get_selection_params())
+		"unpack_geonodes":
+			if not oid.is_empty():
+				network.send_command("unpack_node_tree", oid, {"tree_kind": "GEOMETRY"})
+		"pack_geonodes", "pack_nodes":
+			if not oid.is_empty():
+				network.send_command("pack_node_tree", oid, {"tree_kind": node_graph.tree_kind})
+		"unpack_shader":
+			if not oid.is_empty():
+				network.send_command("unpack_node_tree", oid, {"tree_kind": "SHADER"})
+		"toggle_nodes_view":
+			if node_graph.visible:
+				node_graph.set_graph_visible(false)
+				_show_toast("3D Node Editor Hidden", Color(0.70, 0.82, 0.94))
+			elif not node_graph.owner_object_id.is_empty():
+				node_graph.set_graph_visible(true)
+				_show_toast("3D Node Editor Shown (%s)" % node_graph.owner_object_id, Color(0.28, 0.94, 0.78))
+			elif not oid.is_empty():
+				network.send_command("unpack_node_tree", oid, {"tree_kind": "GEOMETRY"})
+			else:
+				_show_toast("Select an object first to open 3D Nodes", Color(1.0, 0.72, 0.28))
+		"add_gn_subsurf":
+			if not oid.is_empty():
+				network.send_command("add_node", oid, {"tree_kind": "GEOMETRY", "idname": "GeometryNodeSubdivisionSurface"})
+		"add_gn_noise":
+			if not oid.is_empty():
+				network.send_command("add_node", oid, {"tree_kind": "GEOMETRY", "idname": "ShaderNodeTexNoise"})
+		"add_gn_objinfo":
+			if not oid.is_empty():
+				network.send_command("add_node", oid, {"tree_kind": "GEOMETRY", "idname": "GeometryNodeObjectInfo"})
+		"add_gn_instance":
+			if not oid.is_empty():
+				network.send_command("add_node", oid, {"tree_kind": "GEOMETRY", "idname": "GeometryNodeInstanceOnPoints"})
+		"add_gn_distribute":
+			if not oid.is_empty():
+				network.send_command("add_node", oid, {"tree_kind": "GEOMETRY", "idname": "GeometryNodeDistributePointsOnFaces"})
+		"add_gn_join":
+			if not oid.is_empty():
+				network.send_command("add_node", oid, {"tree_kind": "GEOMETRY", "idname": "GeometryNodeJoinGeometry"})
+		"add_gn_transform":
+			if not oid.is_empty():
+				network.send_command("add_node", oid, {"tree_kind": "GEOMETRY", "idname": "GeometryNodeTransform"})
+		"duplicate_elements":
+			if oid.is_empty():
+				_show_toast("Select an object first", Color(1.0, 0.72, 0.28))
+				return
+			if _get_active_subobject_selection_count(oid) == 0:
+				_show_toast("Select at least 1 %s to duplicate" % _selection_mode, Color(1.0, 0.72, 0.28))
+				return
+			var de_p: Dictionary = mesh_builder.get_selection_params()
+			de_p["nudge_normal"] = true
+			network.send_command("duplicate_elements", oid, de_p)
+			mesh_builder.clear_subobject_selection()
+		"separate_selection":
+			if oid.is_empty():
+				_show_toast("Select an object first", Color(1.0, 0.72, 0.28))
+				return
+			if not _in_edit_mode and _selection_mode == "object":
+				_show_toast("Switch to Edit Mode [Tab] and select geometry to Separate", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("separate_selection", oid, mesh_builder.get_selection_params())
+			mesh_builder.clear_subobject_selection()
+		"join_objects":
+			if _in_edit_mode or _selection_mode != "object":
+				_show_toast("Switch to Object Mode [Tab] to Join meshes", Color(1.0, 0.72, 0.28))
+				return
+			if not oid.is_empty():
+				var join_ids: Array[String] = mesh_builder.get_selected_object_ids()
+				network.send_command("join_objects", oid, {"selection_mode": "object", "source_ids": join_ids})
+		"apply_transforms":
+			if not oid.is_empty():
+				network.send_command("apply_transforms", oid, {"location": false, "rotation": true, "scale": true})
+		"linked_duplicate":
+			if oid.is_empty():
+				_show_toast("Select an object first", Color(1.0, 0.72, 0.28))
+				return
+			if _in_edit_mode or _selection_mode != "object":
+				_handle_quick_action("duplicate")
+			else:
+				network.send_command("linked_duplicate", oid, {"selection_mode": "object"})
+		"select_edge_loop":
+			if not oid.is_empty():
+				network.send_command("select_edge_loop", oid, mesh_builder.get_selection_params())
+		"toggle_scope":
+			_toggle_isolate_scope()
+		"arrange_cockpit":
+			var arranged: Array[String] = window_mgr.arrange_cockpit_arc(cam_xf)
+			_show_toast("Arranged Cockpit Arc (%d panels)" % arranged.size(), Color(0.32, 0.94, 1.0))
+		"level_horizon":
+			vr_rig.level_horizon()
+			_show_toast("Horizon Leveled to World UP", Color(0.32, 0.96, 0.78))
+		"frame_selected":
+			var target_aabb: AABB = _compute_frame_target_aabb()
+			if _is_vr_mode:
+				vr_rig.frame_selected(target_aabb)
+			else:
+				var ctr: Vector3 = target_aabb.get_center()
+				var dist: float = maxf(1.4, target_aabb.size.length() * 1.35)
+				var fxf := Transform3D(Basis.IDENTITY, ctr + Vector3(0.0, dist * 0.38, dist)).looking_at(ctr, Vector3.UP)
+				desktop_ctrl.snap_to_world_transform(fxf)
+			_show_toast("Framed Selection [F]", Color(1.0, 0.86, 0.28))
+		"open_windows":
+			window_mgr.set_panel_visible("workspace_palette", true)
+			workspace_palette.open_windows_page()
+		"open_settings":
+			window_mgr.set_panel_visible("workspace_palette", true)
+			workspace_palette.open_settings_page()
+		"toggle_sym_x":
+			transform_gizmo.symmetry_x = not transform_gizmo.symmetry_x
+			_sync_uv_paint_symmetry()
+			if vr_rig.input_router != null:
+				vr_rig.input_router.update_diegetic_status(_selection_mode, transform_gizmo.snap_enabled, transform_gizmo.get_symmetry_summary(), spatial_env.passthrough_enabled)
+			_show_toast("Symmetry: %s" % transform_gizmo.get_symmetry_summary(), Color(0.40, 0.90, 1.0))
+		"toggle_sym_y":
+			transform_gizmo.symmetry_y = not transform_gizmo.symmetry_y
+			_sync_uv_paint_symmetry()
+			if vr_rig.input_router != null:
+				vr_rig.input_router.update_diegetic_status(_selection_mode, transform_gizmo.snap_enabled, transform_gizmo.get_symmetry_summary(), spatial_env.passthrough_enabled)
+			_show_toast("Symmetry: %s" % transform_gizmo.get_symmetry_summary(), Color(0.40, 0.90, 1.0))
+		"toggle_sym_z":
+			transform_gizmo.symmetry_z = not transform_gizmo.symmetry_z
+			_sync_uv_paint_symmetry()
+			if vr_rig.input_router != null:
+				vr_rig.input_router.update_diegetic_status(_selection_mode, transform_gizmo.snap_enabled, transform_gizmo.get_symmetry_summary(), spatial_env.passthrough_enabled)
+			_show_toast("Symmetry: %s" % transform_gizmo.get_symmetry_summary(), Color(0.40, 0.90, 1.0))
+		"toggle_timeline":
+			spatial_timeline.toggle_board(cam_xf)
+		"play_pause":
+			spatial_timeline.toggle_play_pause()
+		"insert_keyframe":
+			if not oid.is_empty():
+				var ik_params: Dictionary = {"frame": spatial_timeline.frame_current}
+				if _is_selected_object_armature() and _active_blender_ui_mode == "pose" and not armature_mgr.active_bone_name.is_empty():
+					ik_params["bone_name"] = armature_mgr.active_bone_name
+				network.send_command("insert_keyframe", oid, ik_params)
+		"toggle_autokey":
+			spatial_timeline.toggle_auto_key()
+		"toggle_onion":
+			spatial_timeline.toggle_onion_skin(oid)
+		"join_or_parent":
+			if _in_edit_mode or _selection_mode != "object":
+				_show_toast("Switch to Object Mode [Tab] to Join or Parent", Color(1.0, 0.72, 0.28))
+				return
+			if not oid.is_empty():
+				var sel_jp: Array[String] = mesh_builder.get_selected_object_ids()
+				var all_meshes: bool = true
+				for jid in sel_jp:
+					if str(mesh_builder.get_object_meta(jid).get("obj_type", "MESH")).to_upper() != "MESH":
+						all_meshes = false
+						break
+				if all_meshes:
+					network.send_command("join_objects", oid, {"selection_mode": "object", "source_ids": sel_jp})
+				else:
+					for jid in sel_jp:
+						if jid != oid:
+							network.send_command("parent_object", jid, {"parent_id": oid})
+		"origin_to_geometry":
+			if not oid.is_empty():
+				network.send_command("origin_to_geometry", oid, {})
+		"shade_toggle":
+			if not oid.is_empty():
+				network.send_command("shade_toggle", oid, mesh_builder.get_selection_params())
+		"snap_to_grid":
+			if not oid.is_empty():
+				var snap_p: Dictionary = mesh_builder.get_selection_params()
+				snap_p["step"] = transform_gizmo.snap_grid_step
+				network.send_command("snap_to_grid", oid, snap_p)
+		"toggle_outliner":
+			var opnl := window_mgr.get_panel("outliner")
+			if opnl != null:
+				if opnl.visible:
+					window_mgr.set_panel_visible("outliner", false)
+				else:
+					var fwd_o: Vector3 = -cam_xf.basis.z
+					fwd_o.y = 0.0
+					fwd_o = fwd_o.normalized() if fwd_o.length() > 0.01 else Vector3(0.0, 0.0, -1.0)
+					var right_o: Vector3 = cam_xf.basis.x
+					right_o.y = 0.0
+					right_o = right_o.normalized() if right_o.length() > 0.01 else Vector3.RIGHT
+					opnl.global_position = cam_xf.origin + fwd_o * 0.90 - right_o * 0.42 + Vector3(0.0, 0.04, 0.0)
+					opnl.look_at(cam_xf.origin, Vector3.UP)
+					opnl.rotate_object_local(Vector3.UP, PI)
+					opnl.is_pinned = true
+					window_mgr.set_panel_visible("outliner", true)
+		"toggle_transform_space":
+			transform_gizmo.orientation = "local" if transform_gizmo.orientation != "local" else "global"
+			_sync_context_dock_ui()
+			_show_toast("Transform Space: %s" % transform_gizmo.orientation.to_upper(), Color(0.36, 0.90, 1.0))
+		"weight_cycle_group":
+			if not oid.is_empty():
+				network.send_command("weight_set_active_group", oid, {"cycle": true})
+		"weight_normalize_all", "weight_mirror", "weight_auto_weights", "weight_blur_all", "weight_gradient":
+			if not oid.is_empty():
+				network.send_command(action_id, oid, {})
+		"delete_keyframe":
+			if not oid.is_empty():
+				network.send_command("delete_keyframe", oid, {"frame": spatial_timeline.frame_current})
+		"cycle_interp":
+			if not oid.is_empty():
+				network.send_command("set_keyframe_interpolation", oid, {"frame": spatial_timeline.frame_current})
+		"copy_pose":
+			if not oid.is_empty():
+				network.send_command("copy_pose", oid, {})
+		"paste_pose":
+			if not oid.is_empty():
+				network.send_command("paste_pose", oid, {})
+		"step_frame_prev":
+			spatial_timeline.frame_current = maxi(spatial_timeline.frame_start, spatial_timeline.frame_current - 1)
+			network.send_command("set_frame", "", {"frame": spatial_timeline.frame_current})
+			_sync_context_dock_ui()
+		"step_frame_next":
+			spatial_timeline.frame_current = mini(spatial_timeline.frame_end, spatial_timeline.frame_current + 1)
+			network.send_command("set_frame", "", {"frame": spatial_timeline.frame_current})
+			_sync_context_dock_ui()
+		"add_node_browser":
+			if not oid.is_empty():
+				var fwd_n: Vector3 = -cam_xf.basis.z
+				fwd_n = fwd_n.normalized() if fwd_n.length() > 0.01 else Vector3(0.0, 0.0, -1.0)
+				if node_graph.owner_object_id != oid or not node_graph.visible:
+					network.send_command("unpack_node_tree", oid, {"tree_kind": node_graph.tree_kind})
+				node_graph.open_add_node_browser(cam_xf.origin + fwd_n * 0.92)
+		"remove_node":
+			if not oid.is_empty():
+				var rem_nm: String = node_graph.get_last_removable_node_name()
+				if not rem_nm.is_empty():
+					network.send_command("remove_node", oid, {"tree_kind": node_graph.tree_kind, "node_name": rem_nm})
+		"node_mute", "node_group", "node_reroute", "node_frame":
+			if not oid.is_empty():
+				network.send_command(action_id, oid, {"tree_kind": node_graph.tree_kind})
+		"node_cat_input":
+			if not oid.is_empty():
+				network.send_command("add_node", oid, {"tree_kind": node_graph.tree_kind, "idname": "GeometryNodeObjectInfo" if node_graph.tree_kind == "GEOMETRY" else "ShaderNodeTexCoord"})
+		"node_cat_shader":
+			if not oid.is_empty():
+				network.send_command("add_node", oid, {"tree_kind": node_graph.tree_kind, "idname": "GeometryNodeSetMaterial" if node_graph.tree_kind == "GEOMETRY" else "ShaderNodeBsdfPrincipled"})
+		"node_cat_texture":
+			if not oid.is_empty():
+				network.send_command("add_node", oid, {"tree_kind": node_graph.tree_kind, "idname": "ShaderNodeTexNoise"})
+		"node_cat_math":
+			if not oid.is_empty():
+				network.send_command("add_node", oid, {"tree_kind": node_graph.tree_kind, "idname": "ShaderNodeMath"})
+		"add_cube":
+			_request_add_primitive("cube")
+		"add_quad_sphere":
+			_request_add_primitive("quad_sphere")
+		"snap_to_camera":
+			var cxf: Transform3D = world_root.global_transform * mesh_builder.get_camera_world_transform_by_name("")
+			desktop_ctrl.snap_to_world_transform(cxf)
+		_:
+			if action_id.begins_with("sculpt_brush:"):
+				var sb_name: String = action_id.substr(13).to_lower()
+				if vr_rig != null:
+					vr_rig.set_sculpt_brush(sb_name)
+				_show_toast("Sculpt Brush: %s" % sb_name.capitalize(), Color(0.98, 0.44, 0.68))
+				return
+			if action_id.begins_with("weight_mode:"):
+				var wm: String = action_id.substr(12).to_upper()
+				uv_paint.weight_mode = wm
+				_show_toast("Weight Brush Mode: %s" % wm, Color(1.0, 0.78, 0.24))
+				return
+			if action_id.begins_with("bone_part:"):
+				var bp: String = action_id.substr(10).to_lower()
+				if not oid.is_empty():
+					armature_mgr.set_active_bone(oid, armature_mgr.active_bone_name, bp)
+					if mesh_builder != null:
+						mesh_builder.apply_local_bone_selection_visual(oid, armature_mgr.active_bone_name, bp)
+					network.send_command("select_bone", oid, {"bone_name": armature_mgr.active_bone_name, "part": bp})
+					if workspace_palette != null:
+						workspace_palette.sync_armature_dock_state(bp, armature_mgr.is_armature_x_mirror(oid))
+				return
+			# Route Blender Edit-Armature hotkeys (E, Subdivide, X, Shift+D) to bone ops when editing an Armature!
+			if _is_selected_object_armature() and _in_edit_mode:
+				if action_id == "extrude":
+					_handle_v2_action("extrude_bone")
+					return
+				if action_id == "subdivide":
+					_handle_v2_action("subdivide_bone")
+					return
+				if action_id == "delete":
+					_handle_v2_action("delete_bone")
+					return
+				if action_id == "duplicate":
+					_handle_v2_action("duplicate_bone")
+					return
+			_handle_quick_action(action_id)
+
+
+func _sync_uv_paint_symmetry() -> void:
+	if uv_paint == null or transform_gizmo == null:
+		return
+	var axes: Array[String] = []
+	if transform_gizmo.symmetry_x:
+		axes.append("x")
+	if transform_gizmo.symmetry_y:
+		axes.append("y")
+	if transform_gizmo.symmetry_z:
+		axes.append("z")
+	uv_paint.symmetry_axes = axes
+
+
+func _is_selected_object_armature() -> bool:
+	if _selected_object_id.is_empty() or mesh_builder == null:
+		return false
+	return str(mesh_builder.get_object_meta(_selected_object_id).get("obj_type", "")).to_upper() == "ARMATURE"
+
+
+func _on_bone_selected(arm_id: String, bone_name: String, part: String, additive: bool) -> void:
+	if arm_id.is_empty() or bone_name.is_empty():
+		return
+	armature_mgr.set_active_bone(arm_id, bone_name, part)
+	if mesh_builder != null:
+		mesh_builder.apply_local_bone_selection_visual(arm_id, bone_name, part)
+	if network.is_connected_and_ready():
+		network.send_command("select_bone", arm_id, {
+			"bone_name": bone_name,
+			"part": part,
+			"additive": additive,
+		})
+	if workspace_palette != null:
+		workspace_palette.sync_armature_dock_state(part, armature_mgr.is_armature_x_mirror(arm_id))
+	_show_toast("Bone: %s (%s)" % [bone_name, part.to_upper()], Color(1.0, 0.86, 0.28) if _in_edit_mode else Color(0.28, 0.94, 1.0))
+
+
+func _resolve_active_radial_context_kind() -> String:
+	if node_graph != null and node_graph.visible:
+		return "nodes"
+	if _active_blender_ui_mode == "weight_paint" or (uv_paint != null and uv_paint.active_mode == "weight_paint"):
+		return "weight_paint"
+	# Keep full Edit / Armature radial actions available even while Orb Brush is active!
+	if _is_selected_object_armature() and (_in_edit_mode or _active_blender_ui_mode == "edit"):
+		return "armature_edit"
+	if _is_selected_object_armature() and (_active_blender_ui_mode == "pose" or _active_tool == "pose"):
+		return "armature_pose"
+	if _in_edit_mode or _active_blender_ui_mode == "edit":
+		return "edit"
+	if _active_tool == "orb_select":
+		return "orb_select"
+	if _active_blender_ui_mode == "animation" or (spatial_timeline != null and spatial_timeline.visible) or _active_tool == "pose":
+		return "animation"
+	if not _selected_object_id.is_empty():
+		return "object"
+	return vr_rig.get_hovered_context_kind()
+
+
+func _apply_blender_context(ctx: Dictionary) -> void:
+	var aobj: String = str(ctx.get("active_object", ""))
+	var ui_mode: String = str(ctx.get("ui_context_mode", "object")).to_lower()
+	var sel_type: String = str(ctx.get("selection_type", "MESH")).to_upper()
+	var edit_comp: String = str(ctx.get("edit_select_mode", "vertex")).to_lower()
+	var has_anim: bool = bool(ctx.get("has_animation", false))
+	var sig: String = "%s|%s|%s|%s|%s" % [aobj, ui_mode, sel_type, edit_comp, str(has_anim)]
+	if sig == _last_blender_ctx_sig:
+		return
+	_last_blender_ctx_sig = sig
+
+	var aobj_changed_in_blender: bool = (aobj != _last_blender_active_obj)
+	_last_blender_active_obj = aobj
+	if not aobj.is_empty() and aobj != _selected_object_id and not _selection_explicitly_cleared and (_selected_object_id.is_empty() or (aobj_changed_in_blender and not (aobj in _selected_object_ids))):
+		_on_local_object_selected(aobj, false)
+
+	if ui_mode == "object" and has_anim and spatial_timeline != null and spatial_timeline.visible:
+		ui_mode = "animation"
+	if node_graph != null and node_graph.visible:
+		ui_mode = "nodes"
+
+	_active_blender_ui_mode = ui_mode
+	_in_edit_mode = (ui_mode == "edit")
+	if ui_mode == "edit" and sel_type != "ARMATURE":
+		if _selection_mode != edit_comp:
+			_set_selection_mode(edit_comp)
+			topo_overlay.set_selection_mode(edit_comp)
+	elif _selection_mode != "object" and ui_mode != "weight_paint":
+		_set_selection_mode("object")
+
+	var is_wp: bool = (ui_mode == "weight_paint")
+	topo_overlay.set_weight_overlay_enabled(is_wp)
+	mesh_builder.set_active_bone_highlight(is_wp or ui_mode == "animation")
+	if transform_gizmo != null:
+		transform_gizmo.set_context_mode(ui_mode)
+	if workspace_palette != null:
+		var bound_arm_ctx: String = str(ctx.get("bound_armature", ""))
+		workspace_palette.set_has_bound_armature(not bound_arm_ctx.is_empty() or sel_type == "ARMATURE")
+		if ui_mode == "pose":
+			workspace_palette.set_enter_pose_prompt(false)
+		workspace_palette.set_blender_context_mode(ui_mode, sel_type, edit_comp)
+	_sync_context_dock_ui()
+	if (ui_mode == "animation" or has_anim) and not aobj.is_empty() and network.is_connected_and_ready():
+		network.send_command("get_motion_path", aobj, {})
+
+
+func _sync_context_dock_ui() -> void:
+	if workspace_palette == null:
+		return
+	workspace_palette.sync_dock_state(
+		transform_gizmo != null and transform_gizmo.orientation == "local",
+		spatial_palette != null and spatial_palette.is_proportional_enabled(),
+		vr_rig.get_proportional_radius() if vr_rig != null else 0.45,
+		uv_paint.weight_mode if uv_paint != null else "MIX",
+		uv_paint.weight_target_value if uv_paint != null else 1.0,
+		uv_paint.brush_radius_world if uv_paint != null else 0.25,
+		uv_paint.brush_strength if uv_paint != null else 0.85,
+		spatial_timeline.frame_current if spatial_timeline != null else 1,
+		spatial_timeline.frame_end if spatial_timeline != null else 120,
+		spatial_timeline.auto_key if spatial_timeline != null else false
+	)
+
+
+func _on_dock_slider_changed(slider_id: String, value: float) -> void:
+	match slider_id:
+		"prop_radius":
+			if vr_rig != null:
+				vr_rig._proportional_radius = clampf(value, 0.08, 2.50)
+				if mesh_builder != null and spatial_palette != null:
+					var has_sub_pr: bool = _get_active_subobject_selection_count(_selected_object_id) > 0
+					mesh_builder.set_proportional_visual(spatial_palette.is_proportional_enabled() and (_active_tool in ["move", "rotate", "scale"]), value, has_sub_pr)
+		"weight_value":
+			if uv_paint != null:
+				uv_paint.weight_target_value = clampf(value, 0.0, 1.0)
+		"weight_radius":
+			if uv_paint != null:
+				uv_paint.brush_radius_world = clampf(value, 0.05, 0.80)
+		"weight_strength":
+			if uv_paint != null:
+				uv_paint.brush_strength = clampf(value, 0.05, 1.0)
+		"anim_frame":
+			var fr: int = int(round(value))
+			if spatial_timeline != null:
+				spatial_timeline.frame_current = fr
+				spatial_timeline.command_requested.emit("set_frame", "", {"frame": fr})
+
+
+func _on_palette_setting_changed(setting_key: String, value: Variant) -> void:
+	match setting_key:
+		"radial_tap_toggle_mode":
+			if vr_rig != null and vr_rig.input_router != null:
+				vr_rig.input_router.set_radial_tap_toggle_mode(bool(value))
+			_show_toast("Radial Mode: %s" % ("Tap-Toggle" if bool(value) else "Spring Hold-Flick"), Color(0.36, 0.90, 1.0))
+		"lap_rest_offset_enabled":
+			if vr_rig != null:
+				vr_rig.lap_rest_offset_enabled = bool(value)
+			_show_toast("Lap-Rest Aim Offset: %s" % ("ON" if bool(value) else "OFF"), Color(0.36, 0.92, 0.78))
+		"lap_rest_pitch_deg":
+			if vr_rig != null:
+				vr_rig.lap_rest_pitch_deg = float(value)
+		"lap_rest_height_m":
+			if vr_rig != null:
+				vr_rig.lap_rest_height_m = float(value)
+
+
+func _compute_frame_target_aabb() -> AABB:
+	var oid: String = _get_target_object_id()
+	if not oid.is_empty() and mesh_builder != null:
+		var a: AABB = mesh_builder.get_object_aabb_world(oid)
+		if a.size.length_squared() > 1e-6:
+			return a
+	if mesh_builder != null:
+		var ids: PackedStringArray = mesh_builder.get_object_ids()
+		if not ids.is_empty():
+			var merged: AABB = mesh_builder.get_object_aabb_world(ids[0])
+			for i in range(1, ids.size()):
+				merged = merged.merge(mesh_builder.get_object_aabb_world(ids[i]))
+			if merged.size.length_squared() > 1e-6:
+				return merged
+	return AABB(Vector3(-0.5, 0.4, -0.5), Vector3.ONE)
+
+
+## Procedural 12ms audio hover tick (pairs with haptic pulse on every radial wedge & dock button!).
+func _play_ui_tick_sound(freq_hz: float = 820.0) -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	if _ui_tick_player == null:
+		_ui_tick_player = AudioStreamPlayer.new()
+		_ui_tick_player.name = "UITickAudio"
+		_ui_tick_player.volume_db = -18.0
+		var gen := AudioStreamGenerator.new()
+		gen.mix_rate = 22050.0
+		gen.buffer_length = 0.05
+		_ui_tick_player.stream = gen
+		add_child(_ui_tick_player)
+		_ui_tick_player.play()
+		_ui_tick_playback = _ui_tick_player.get_stream_playback() as AudioStreamGeneratorPlayback
+	if _ui_tick_playback == null:
+		return
+	var frames: int = mini(_ui_tick_playback.get_frames_available(), 240)
+	for i in range(frames):
+		var t: float = float(i) / 22050.0
+		var env: float = exp(-t * 280.0)
+		var s: float = sin(TAU * freq_hz * t) * env * 0.45
+		_ui_tick_playback.push_frame(Vector2(s, s))
+
+
+## Flatscreen Closed-Loop Self-Verification Helper (No Headset Required!):
+## Docks the tilted Non-Dominant Palm Context Dock + Dominant Radial Ring in front of Desktop Camera
+## for visual inspection & hitbox verification across Object, Edit, Weight Paint, Animation, and Nodes!
+func open_flatscreen_vr_audit_view(mode_name: String, edit_comp: String = "face", hover_slice_idx: int = 0) -> Dictionary:
+	var m: String = mode_name.to_lower().strip_edges()
+	_active_blender_ui_mode = m
+	_in_edit_mode = (m == "edit")
+	if m == "edit":
+		_set_selection_mode(edit_comp)
+		topo_overlay.set_selection_mode(edit_comp)
+	else:
+		_set_selection_mode("object")
+	topo_overlay.set_weight_overlay_enabled(m == "weight_paint")
+	mesh_builder.set_active_bone_highlight(m == "weight_paint" or m == "animation")
+	if transform_gizmo != null:
+		transform_gizmo.set_context_mode(m)
+	workspace_palette.set_blender_context_mode(m, "ARMATURE" if m == "weight_paint" else "MESH", edit_comp)
+	_sync_context_dock_ui()
+
+	var cam_xf: Transform3D = desktop_ctrl.get_camera_world_transform()
+	var fwd: Vector3 = (-cam_xf.basis.z).normalized()
+	var right_v: Vector3 = cam_xf.basis.x.normalized()
+	var up_v: Vector3 = cam_xf.basis.y.normalized()
+
+	# Place Non-Dominant Hand Context Dock on lower-left, tilted 36° toward the user!
+	var dock_pos: Vector3 = cam_xf.origin + fwd * 0.92 - right_v * 0.34 - up_v * 0.14
+	var dock_xf := Transform3D(Basis.IDENTITY, dock_pos)
+	var look_dir: Vector3 = (cam_xf.origin - dock_pos).normalized()
+	var dock_z: Vector3 = look_dir
+	var dock_x: Vector3 = Vector3.UP.cross(dock_z).normalized()
+	var dock_y: Vector3 = dock_z.cross(dock_x).normalized()
+	dock_xf.basis = Basis(dock_x, dock_y, dock_z) * Basis.from_euler(Vector3(deg_to_rad(-16.0), deg_to_rad(10.0), 0.0))
+	window_mgr.pin_panel_in_world("workspace_palette", dock_xf)
+	window_mgr.set_panel_visible("workspace_palette", true)
+	window_mgr.bring_panel_to_front("workspace_palette")
+
+	# Place Dominant Hand Context Radial Ring cleanly framed on right side (header 100% visible below HUD bar!)
+	var rad_anchor := Transform3D(cam_xf.basis, cam_xf.origin + fwd * 1.05 + right_v * 0.28 - up_v * 0.08)
+	workspace_palette.open_context_radial(rad_anchor, m, cam_xf.origin)
+	workspace_palette.hover_radial_slice_by_index(hover_slice_idx)
+
+	var items: Array[Dictionary] = workspace_palette.get_active_radial_items()
+	return {
+		"mode": m,
+		"edit_comp": edit_comp,
+		"slice_count": items.size(),
+		"hovered_slice": hover_slice_idx,
+		"slices": items,
+	}
+
+
+# ---------------------------------------------------------------------------
+# Selection Mode, Tools, Materials, Sub-Objects, & Scene Pipeline Actions
+# ---------------------------------------------------------------------------
+
+func _set_selection_mode(mode_name: String) -> void:
+	_selection_mode = mode_name
+	mesh_builder.set_selection_mode(mode_name)
+	spatial_palette.set_selection_mode(mode_name)
+	for sid in _sel_mode_buttons.keys():
+		var btn: Button = _sel_mode_buttons[sid]
+		btn.set_pressed_no_signal(str(sid) == mode_name)
+	_refresh_selection_ui_state()
+	_show_toast("Selection Mode: %s" % mode_name.to_upper(), Color(0.32, 0.86, 1.0))
+
+
+func _get_active_subobject_selection_count(oid: String) -> int:
+	var local_cnt: int = mesh_builder.get_subobject_selection_count()
+	var sbtp_cnt: int = topo_overlay.get_selected_count(oid, _selection_mode) if (topo_overlay != null and not oid.is_empty()) else 0
+	return maxi(local_cnt, sbtp_cnt)
+
+
+func _refresh_selection_ui_state() -> void:
+	var has_obj: bool = (not _selected_object_id.is_empty()) and (
+		mesh_builder.get_object_node(_selected_object_id) != null
+		or not mesh_builder.get_object_meta(_selected_object_id).is_empty()
+	)
+	var sub_cnt: int = _get_active_subobject_selection_count(_selected_object_id) if has_obj else 0
+	if not has_obj:
+		_selected_object_id = ""
+		_selected_object_ids.clear()
+	spatial_palette.update_selection_availability(has_obj, _selection_mode, sub_cnt)
+	if workspace_palette != null:
+		var obj_meta: Dictionary = mesh_builder.get_object_meta(_selected_object_id) if has_obj else {}
+		var obj_type: String = str(obj_meta.get("obj_type", "MESH"))
+		var has_bound_arm: bool = has_obj and (not mesh_builder.get_bound_armature_id(_selected_object_id).is_empty())
+		workspace_palette.set_has_bound_armature(has_bound_arm)
+		workspace_palette.set_multi_selection_names(_selected_object_ids)
+		workspace_palette.update_selection_availability(has_obj, _selection_mode, sub_cnt, _selected_object_id, obj_type)
+
+
+func _cycle_selection_mode() -> void:
+	var idx: int = SELECTION_MODES.find(_selection_mode)
+	var next_mode: String = SELECTION_MODES[(idx + 1) % SELECTION_MODES.size()]
+	_set_selection_mode(next_mode)
+
+
+func _on_hand_swap_requested() -> void:
+	vr_rig.swap_hands()
+	var on_right: bool = vr_rig.is_palette_on_right()
+	if window_mgr != null:
+		window_mgr.set_dock_hand(vr_rig.get_palette_controller(), on_right)
+	if vr_rig.input_router != null:
+		vr_rig.input_router.set_left_handed(on_right)
+	var dom_side: String = "Left" if on_right else "Right"
+	var sup_side: String = "Right" if on_right else "Left"
+	_show_toast("Swapped Hands: Dominant = %s • Palette/Support = %s" % [dom_side, sup_side], Color(0.36, 0.88, 1.0))
+
+
+func _set_active_tool(tool_name: String) -> void:
+	_active_tool = tool_name
+	vr_rig.set_active_tool(tool_name)
+	desktop_ctrl.set_active_tool(tool_name)
+	spatial_palette.set_active_tool(tool_name)
+	if workspace_palette != null:
+		workspace_palette.set_active_tool(tool_name)
+	for tid in _tool_buttons.keys():
+		var btn: Button = _tool_buttons[tid]
+		btn.set_pressed_no_signal(str(tid) == tool_name)
+	_refresh_param_hud_label()
+
+
+func _refresh_param_hud_label() -> void:
+	if _param_label == null:
+		return
+	var mapped: float = spatial_palette.get_tool_mapped_amount()
+	match _active_tool:
+		"extrude":
+			_param_label.text = "Ext: %.2fm" % mapped
+		"inset":
+			_param_label.text = "Ins: %.3fm" % mapped
+		"bevel":
+			_param_label.text = "Bev: %.3fm" % mapped
+		"smooth":
+			_param_label.text = "Smo: %.2f" % mapped
+		"subdivide":
+			_param_label.text = "Cuts: %d" % int(mapped)
+		"scale":
+			_param_label.text = "Scl: %.2fx" % mapped
+		_:
+			_param_label.text = "Amt: %.2f" % spatial_palette.get_parameter_value()
+
+
+func _on_local_object_selected(object_id: String, additive: bool = false) -> void:
+	var use_add: bool = additive and (not _in_edit_mode) and (_selection_mode == "object")
+	if object_id.is_empty():
+		_selected_object_id = ""
+		_selected_object_ids.clear()
+	elif use_add:
+		_selection_explicitly_cleared = false
+		if object_id in _selected_object_ids:
+			_selected_object_ids.erase(object_id)
+			_selected_object_id = _selected_object_ids[_selected_object_ids.size() - 1] if not _selected_object_ids.is_empty() else ""
+		else:
+			_selected_object_ids.append(object_id)
+			_selected_object_id = object_id
+	else:
+		_selection_explicitly_cleared = false
+		_selected_object_id = object_id
+		_selected_object_ids = [object_id]
+
+	var active_id: String = _selected_object_id
+	mesh_builder.set_selected_objects(active_id, _selected_object_ids)
+	vr_rig.set_selected_object(active_id)
+	desktop_ctrl.set_selected_object(active_id)
+	if transform_gizmo != null:
+		transform_gizmo.attach_to(mesh_builder.get_object_node(active_id) if not active_id.is_empty() else null, active_id)
+	if properties_panel != null:
+		properties_panel.refresh_for_object(mesh_builder.get_object_meta(active_id))
+	if uv_editor != null:
+		uv_editor.set_active_object(active_id)
+	if uv_paint != null and not uv_paint.active_mode.is_empty():
+		uv_paint.target_object_id = active_id
+	if outliner_panel != null:
+		outliner_panel.refresh(mesh_builder.get_outliner_entries(), mesh_builder.get_collections(), active_id)
+	var sel_meta: Dictionary = mesh_builder.get_object_meta(active_id) if not active_id.is_empty() else {}
+	var sel_otype: String = str(sel_meta.get("obj_type", "MESH")).to_upper()
+	if sel_otype == "ARMATURE":
+		var ab: String = str(sel_meta.get("active_bone", ""))
+		var bp: String = str(sel_meta.get("selected_part", "body"))
+		if armature_mgr != null:
+			armature_mgr.set_active_bone(active_id, ab, bp)
+	_refresh_selection_ui_state()
+	if workspace_palette != null and not active_id.is_empty():
+		workspace_palette.set_blender_context_mode(_active_blender_ui_mode, sel_otype, _selection_mode if _selection_mode != "object" else "vertex")
+		if sel_otype == "ARMATURE":
+			workspace_palette.sync_armature_dock_state(armature_mgr.active_bone_part, armature_mgr.is_armature_x_mirror(active_id))
+	if not _in_edit_mode and _selection_mode == "object" and not active_id.is_empty() and network.is_connected_and_ready():
+		network.send_command("select_objects", active_id, {"selected_objects": _selected_object_ids})
+	if _selected_object_ids.size() > 1:
+		_show_toast("Selected: %s (%d Objects)" % [" + ".join(_selected_object_ids), _selected_object_ids.size()], Color(1.0, 0.72, 0.16))
+
+
+func _on_subobject_picked(oid: String, smode: String, count: int) -> void:
+	if not oid.is_empty() and network.is_connected_and_ready():
+		if count == 0:
+			network.send_command("select_elements", oid, {"selection_mode": smode, "action": "clear"})
+		else:
+			var sp: Dictionary = mesh_builder.get_selection_params()
+			sp["action"] = "replace"
+			network.send_command("select_elements", oid, sp)
+	_refresh_selection_ui_state()
+
+
+func _execute_explicit_selection_op(op: String, object_id: String) -> void:
+	if not network.is_connected_and_ready():
+		_show_toast("Not connected to relay_server", Color(1.0, 0.70, 0.28))
+		return
+	var params: Dictionary = mesh_builder.get_selection_params()
+	var pval: float = spatial_palette.get_parameter_value()
+	match op:
+		"extrude":
+			params["amount"] = lerpf(0.05, 1.20, pval)
+		"inset":
+			params["thickness"] = lerpf(0.01, 0.35, pval)
+			params["depth"] = 0.0
+		"bevel":
+			params["offset"] = lerpf(0.01, 0.25, pval)
+			params["segments"] = 2
+		"subdivide", "loop_cut":
+			params["cuts"] = clampi(int(round(lerpf(1.0, 4.0, pval))), 1, 4)
+			params["smoothness"] = 0.2
+		"smooth":
+			params["factor"] = lerpf(0.10, 1.00, pval)
+			params["iterations"] = 2
+	network.send_command(op, object_id, params)
+	if _selection_mode != "object" and op in ["extrude", "delete", "bevel", "subdivide", "loop_cut", "inset"]:
+		mesh_builder.clear_subobject_selection()
+		_refresh_selection_ui_state()
+
+
+func _on_tool_applied(op: String, object_id: String, hit_point_local: Vector3, hit_normal_local: Vector3) -> void:
+	if not network.is_connected_and_ready():
+		_show_toast("Not connected to relay_server", Color(1.0, 0.70, 0.28))
+		return
+
+	var params: Dictionary = mesh_builder.get_selection_params()
+	if hit_point_local != Vector3.ZERO or hit_normal_local != Vector3.UP:
+		params["hit_point"] = [hit_point_local.x, hit_point_local.y, hit_point_local.z]
+		params["hit_normal"] = [hit_normal_local.x, hit_normal_local.y, hit_normal_local.z]
+
+	match op:
+		"extrude":
+			params["amount"] = spatial_palette.get_tool_mapped_amount()
+		"inset":
+			params["thickness"] = spatial_palette.get_tool_mapped_amount()
+			params["depth"] = 0.0
+		"bevel":
+			params["offset"] = spatial_palette.get_tool_mapped_amount()
+			params["segments"] = 2
+		"subdivide", "loop_cut":
+			params["cuts"] = int(spatial_palette.get_tool_mapped_amount())
+			params["smoothness"] = 0.2
+		"smooth":
+			params["factor"] = spatial_palette.get_tool_mapped_amount()
+			params["iterations"] = 2
+
+	network.send_command(op, object_id, params)
+
+
+func _on_subobject_move_requested(object_id: String, delta_world_root: Vector3, record_undo: bool) -> void:
+	if not network.is_connected_and_ready():
+		return
+	var params: Dictionary = mesh_builder.get_selection_params()
+	params["delta_pos"] = [delta_world_root.x, delta_world_root.y, delta_world_root.z]
+	params["space"] = "world"
+	params["record_undo"] = record_undo
+	params["proportional"] = spatial_palette.is_proportional_enabled()
+	params["proportional_radius"] = vr_rig.get_proportional_radius()
+	network.send_command("move_elements", object_id, params)
+	mesh_builder.offset_selected_faces_local(object_id, delta_world_root)
+
+
+func _on_subobject_scale_requested(object_id: String, scale_factor: float, record_undo: bool) -> void:
+	if not network.is_connected_and_ready():
+		return
+	var params: Dictionary = mesh_builder.get_selection_params()
+	params["scale_factor"] = scale_factor
+	params["record_undo"] = record_undo
+	params["proportional"] = spatial_palette.is_proportional_enabled()
+	params["proportional_radius"] = vr_rig.get_proportional_radius()
+	network.send_command("scale_elements", object_id, params)
+
+
+func _on_subobject_scale_vec_requested(object_id: String, scale_vec: Vector3, record_undo: bool) -> void:
+	if not network.is_connected_and_ready():
+		return
+	var params: Dictionary = mesh_builder.get_selection_params()
+	params["scale_vec"] = [scale_vec.x, scale_vec.y, scale_vec.z]
+	params["scale_factor"] = (scale_vec.x + scale_vec.y + scale_vec.z) / 3.0
+	params["record_undo"] = record_undo
+	params["proportional"] = spatial_palette.is_proportional_enabled()
+	params["proportional_radius"] = vr_rig.get_proportional_radius()
+	network.send_command("scale_elements", object_id, params)
+
+
+func _on_subobject_rotate_requested(object_id: String, delta_rot: Quaternion, record_undo: bool) -> void:
+	if not network.is_connected_and_ready():
+		return
+	var q: Quaternion = delta_rot.normalized()
+	var params: Dictionary = mesh_builder.get_selection_params()
+	params["delta_rot"] = [q.x, q.y, q.z, q.w]
+	params["record_undo"] = record_undo
+	params["proportional"] = spatial_palette.is_proportional_enabled()
+	params["proportional_radius"] = vr_rig.get_proportional_radius()
+	network.send_command("rotate_elements", object_id, params)
+
+
+func _on_object_transform_committed(
+	object_id: String,
+	local_pos: Vector3,
+	local_rot: Quaternion,
+	local_scale: Vector3,
+	record_undo: bool
+) -> void:
+	if not network.is_connected_and_ready():
+		return
+	var q: Quaternion = local_rot.normalized()
+	network.send_command("transform", object_id, {
+		"pos": [local_pos.x, local_pos.y, local_pos.z],
+		"rot": [q.x, q.y, q.z, q.w],
+		"scale": [local_scale.x, local_scale.y, local_scale.z],
+		"record_undo": record_undo,
+	})
+
+
+func _on_objects_transform_committed(transforms: Array, record_undo: bool) -> void:
+	if not network.is_connected_and_ready() or transforms.is_empty():
+		return
+	var payload: Array = []
+	for rec in transforms:
+		if not (rec is Dictionary):
+			continue
+		var oid: String = str(rec.get("object_id", ""))
+		if oid.is_empty():
+			continue
+		var p: Vector3 = rec.get("pos", Vector3.ZERO) as Vector3
+		var q: Quaternion = (rec.get("rot", Quaternion.IDENTITY) as Quaternion).normalized()
+		var s: Vector3 = rec.get("scale", Vector3.ONE) as Vector3
+		payload.append({
+			"object_id": oid,
+			"pos": [p.x, p.y, p.z],
+			"rot": [q.x, q.y, q.z, q.w],
+			"scale": [s.x, s.y, s.z],
+		})
+	if payload.is_empty():
+		return
+	network.send_command("transform_multi", str(payload[0]["object_id"]), {
+		"transforms": payload,
+		"record_undo": record_undo,
+	})
+
+
+func _on_material_changed(mat_params: Dictionary) -> void:
+	if not network.is_connected_and_ready():
+		return
+	var oid: String = _get_target_object_id()
+	if oid.is_empty():
+		_show_toast("Select an object first to change its material", Color(1.0, 0.72, 0.28))
+		return
+	network.send_command("set_material", oid, mat_params)
+
+
+func _get_target_object_id() -> String:
+	if not _selected_object_id.is_empty():
+		return _selected_object_id
+	if _selection_explicitly_cleared:
+		return ""
+	var ids: PackedStringArray = mesh_builder.get_object_ids()
+	return ids[0] if not ids.is_empty() else ""
+
+
+func _get_view_pose_in_world_root() -> Dictionary:
+	var cam_xform: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+	var local_xform: Transform3D = world_root.global_transform.affine_inverse() * cam_xform
+	var q: Quaternion = local_xform.basis.orthonormalized().get_rotation_quaternion()
+	var forward: Vector3 = (-local_xform.basis.z).normalized()
+	return {
+		"pos": local_xform.origin,
+		"rot": q,
+		"spawn": local_xform.origin + forward * 1.4,
+	}
+
+
+func _request_add_primitive(primitive_name: String) -> void:
+	if not network.is_connected_and_ready():
+		_show_toast("Not connected to relay_server (%s)" % _url_edit.text, Color(1.0, 0.70, 0.28))
+		return
+	_selection_explicitly_cleared = false
+	var vp: Dictionary = _get_view_pose_in_world_root()
+	var sp: Vector3 = vp["spawn"]
+	sp.y = maxf(sp.y, 0.45)
+	network.send_command("add_primitive", "", {
+		"primitive": primitive_name,
+		"pos": [sp.x, sp.y, sp.z],
+		"size": 0.6,
+	})
+
+
+func _handle_quick_action(action_name: String) -> void:
+	var oid: String = _get_target_object_id()
+	var vp: Dictionary = _get_view_pose_in_world_root()
+	var cam_pos: Vector3 = vp["pos"]
+	var cam_rot: Quaternion = vp["rot"]
+	var spawn_pt: Vector3 = vp["spawn"]
+
+	match action_name:
+		"undo", "redo":
+			network.send_command(action_name)
+		"sync":
+			network.send_command("sync_all")
+		"toggle_wireframe":
+			var mode_lbl: String = mesh_builder.cycle_shading_mode()
+			spatial_palette.set_shading_button_label(mode_lbl)
+			workspace_palette.set_active_shading_mode(mesh_builder.get_viewport_shading())
+			_show_toast("Viewport Shading: %s" % mode_lbl, Color(0.36, 0.88, 1.0))
+		"toggle_pin":
+			spatial_palette.set_pinned(not spatial_palette.is_pinned, self)
+			spatial_palette.visible = (_is_vr_mode or spatial_palette.is_pinned) and spatial_palette.is_menu_open
+		"focus_blender":
+			_flip_to_blender()
+		"toggle_portal":
+			if blender_portal.is_portal_open:
+				blender_portal.close_portal()
+				network.send_command("portal_stop")
+				_show_toast("Closed Live Blender Window Portal", Color(0.68, 0.78, 0.88))
+			else:
+				var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+				blender_portal.open_in_front_of(cam_xf)
+				network.send_command("portal_start", "", {"fps": 10.0, "max_width": 1280})
+				_show_toast("Opening Live Blender Window Portal beside you in VR...", Color(0.32, 0.92, 0.84))
+		"clear_selection":
+			if mesh_builder != null:
+				mesh_builder.set_proportional_visual(false, 0.0)
+			if vr_rig != null:
+				vr_rig.hide_orb_select_visual()
+			if _is_selected_object_armature() and (_in_edit_mode or _active_blender_ui_mode == "pose"):
+				if armature_mgr != null:
+					armature_mgr.clear_bone_selection(oid)
+				if mesh_builder != null:
+					mesh_builder.apply_local_bone_selection_visual(oid, "", "body")
+				if not oid.is_empty() and network.is_connected_and_ready():
+					network.send_command("select_bone", oid, {"clear": true})
+				if transform_gizmo != null:
+					transform_gizmo.visible = false
+					transform_gizmo._sync_handle_colliders()
+				_refresh_selection_ui_state()
+				_show_toast("Cleared Bone selection [Alt+A]", Color(0.42, 0.90, 1.0))
+			elif _in_edit_mode or _selection_mode != "object":
+				mesh_builder.clear_subobject_selection()
+				if not oid.is_empty() and network.is_connected_and_ready():
+					network.send_command("select_all", oid, {"select": false, "action": "DESELECT", "selection_mode": _selection_mode})
+					network.send_command("select_elements", oid, {"selection_mode": _selection_mode, "action": "clear"})
+				if transform_gizmo != null:
+					transform_gizmo.visible = false
+					transform_gizmo._sync_handle_colliders()
+				_refresh_selection_ui_state()
+				_show_toast("Cleared %s selection [Alt+A]" % _selection_mode.capitalize(), Color(0.42, 0.90, 1.0))
+			else:
+				_selection_explicitly_cleared = true
+				mesh_builder.clear_subobject_selection()
+				_on_local_object_selected("")
+				if transform_gizmo != null:
+					transform_gizmo.visible = false
+					transform_gizmo._sync_handle_colliders()
+				if network.is_connected_and_ready():
+					network.send_command("select_all", "", {"select": false, "action": "DESELECT", "selection_mode": "object"})
+				_show_toast("Cleared Object selection [Alt+A]", Color(0.42, 0.90, 1.0))
+		"extrude", "inset", "bevel", "loop_cut", "subdivide", "smooth", "delete":
+			if oid.is_empty():
+				_show_toast("Select an object first", Color(1.0, 0.72, 0.28))
+				return
+			var in_edit_act: bool = _in_edit_mode or _selection_mode != "object"
+			if action_name == "delete" and not in_edit_act:
+				vr_rig.cancel_active_grab()
+			if in_edit_act and _get_active_subobject_selection_count(oid) == 0 and action_name != "loop_cut":
+				_show_toast("Explicitly select at least 1 %s first" % _selection_mode, Color(1.0, 0.72, 0.28))
+				return
+			_execute_explicit_selection_op(action_name, oid)
+		"select_edge_loop", "fill_face", "dissolve_elements", "merge_verts":
+			if not oid.is_empty() and _get_active_subobject_selection_count(oid) > 0:
+				network.send_command(action_name, oid, mesh_builder.get_selection_params())
+				if action_name in ["dissolve_elements", "merge_verts"]:
+					mesh_builder.clear_subobject_selection()
+					_refresh_selection_ui_state()
+			else:
+				_show_toast("Explicitly select %s(s) first" % _selection_mode, Color(1.0, 0.72, 0.28))
+		"add_bool_cyl":
+			if not oid.is_empty():
+				network.send_command("add_boolean_cutter", oid, {"primitive": "cylinder", "operation": "DIFFERENCE"})
+		"voxel_remesh":
+			if not oid.is_empty():
+				network.send_command("voxel_remesh", oid, {"voxel_size": 0.06})
+		"reset_pose":
+			var arm_rp: String = mesh_builder.get_bound_armature_id(oid) if mesh_builder != null else oid
+			network.send_command("reset_pose", arm_rp)
+		"add_shape_key":
+			if not oid.is_empty():
+				network.send_command("add_shape_key", oid, {"name": "Expression_%02d" % (randi() % 90 + 10), "value": 1.0})
+		"solo_object":
+			if not oid.is_empty():
+				network.send_command("solo_object", oid)
+		"unhide_all":
+			if (_in_edit_mode or _selection_mode != "object") and not oid.is_empty():
+				network.send_command("unhide_elements", oid, {"selection_mode": _selection_mode})
+			else:
+				network.send_command("set_visibility", "", {"unhide_all": true})
+		"save_blend":
+			network.send_command("save_blend", "")
+		"export_glb":
+			network.send_command("export_glb", "")
+		"duplicate":
+			if oid.is_empty():
+				_show_toast("Select an object first", Color(1.0, 0.72, 0.28))
+				return
+			if _in_edit_mode or _selection_mode != "object":
+				if _get_active_subobject_selection_count(oid) == 0:
+					_show_toast("Select at least 1 %s to duplicate" % _selection_mode, Color(1.0, 0.72, 0.28))
+					return
+				var dup_p: Dictionary = mesh_builder.get_selection_params()
+				dup_p["nudge_normal"] = true
+				network.send_command("duplicate_elements", oid, dup_p)
+				mesh_builder.clear_subobject_selection()
+				_refresh_selection_ui_state()
+			else:
+				network.send_command("duplicate", oid, {"selection_mode": "object"})
+		"shade_smooth", "shade_flat":
+			if not oid.is_empty():
+				network.send_command(action_name, oid, mesh_builder.get_selection_params())
+			else:
+				_show_toast("Select an object first", Color(1.0, 0.72, 0.28))
+		"mirror_x", "subsurf", "parent_to_armature":
+			if not oid.is_empty():
+				network.send_command(action_name, oid)
+			else:
+				_show_toast("Select an object first", Color(1.0, 0.72, 0.28))
+		"place_camera":
+			network.send_command("place_camera", "", {
+				"name": "RenderCamera",
+				"pos": [cam_pos.x, cam_pos.y, cam_pos.z],
+				"rot": [cam_rot.x, cam_rot.y, cam_rot.z, cam_rot.w],
+				"lens": 35.0,
+			})
+		"add_point_light":
+			network.send_command("add_light", "", {
+				"light_type": "POINT",
+				"pos": [spawn_pt.x, maxf(spawn_pt.y, 1.2), spawn_pt.z],
+				"energy": 140.0,
+			})
+		"add_area_light":
+			network.send_command("add_light", "", {
+				"light_type": "AREA",
+				"pos": [spawn_pt.x, maxf(spawn_pt.y + 0.4, 1.8), spawn_pt.z],
+				"rot": [cam_rot.x, cam_rot.y, cam_rot.z, cam_rot.w],
+				"energy": 200.0,
+				"size": 1.2,
+			})
+		"add_sun_light":
+			network.send_command("add_light", "", {
+				"light_type": "SUN",
+				"pos": [0.0, 3.5, 0.0],
+				"energy": 3.5,
+			})
+		"add_armature":
+			network.send_command("add_armature", "", {
+				"name": "AvatarRig",
+				"pos": [spawn_pt.x, 0.0, spawn_pt.z],
+				"height": 1.72,
+			})
+		"render_still", "render_eevee", "render_cycles":
+			var eng: String = "CYCLES" if action_name == "render_cycles" else "EEVEE"
+			_show_toast("Rendering %s still in Blender..." % eng, Color(0.45, 0.88, 1.0))
+			spatial_palette.set_status_text("Rendering %s still..." % eng)
+			if render_lookdev != null:
+				var r_cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+				render_lookdev.show_rendering_placeholder(r_cam_xf, eng)
+			network.send_command("render_still", "", {
+				"engine": eng,
+				"width": 640,
+				"height": 360,
+				"cam_pos": [cam_pos.x, cam_pos.y, cam_pos.z],
+				"cam_rot": [cam_rot.x, cam_rot.y, cam_rot.z, cam_rot.w],
+			})
+		_:
+			push_warning("[SpatialBlend] Unknown quick action: '%s'" % action_name)
+			_show_toast("Unknown action: %s" % action_name, Color(1.0, 0.56, 0.32))
+
+
+# ---------------------------------------------------------------------------
+# Network Callbacks
+# ---------------------------------------------------------------------------
+
+func _on_connect_button_pressed() -> void:
+	if network.is_connected_and_ready():
+		network.disconnect_from_relay()
+		_connect_btn.text = "Connect"
+		peer_presence.clear_all()
+		return
+	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text)
+	if err == OK:
+		_connect_btn.text = "Disconnect"
+
+
+func _on_connection_state_changed(label: String) -> void:
+	if _status_pill == null:
+		return
+	var host_tag: String = " • Host Online" if network.host_connected else " • No Host"
+	_status_pill.text = label + (host_tag if network.is_connected_and_ready() else "")
+	_status_pill.add_theme_color_override(
+		&"font_color",
+		Color(0.32, 0.94, 0.68) if network.is_connected_and_ready() else Color(0.95, 0.72, 0.30)
+	)
+	spatial_palette.set_status_text(_status_pill.text)
+
+
+func _on_connected_to_relay(welcome: Dictionary) -> void:
+	peer_presence.clear_all()
+	var peers: Variant = welcome.get("peers", [])
+	if peers is Array:
+		for p in peers:
+			if p is Dictionary:
+				peer_presence.upsert_peer_info(p)
+
+	var leases: Variant = welcome.get("leases", {})
+	if leases is Dictionary:
+		for oid in leases.keys():
+			var l: Variant = leases[oid]
+			if l is Dictionary:
+				mesh_builder.set_lease_visual(
+					str(oid), str(l.get("owner_id", "")), str(l.get("owner_name", "")),
+					str(l.get("owner_color", "#FFFFFF")), network.peer_id
+				)
+
+	_connect_btn.text = "Disconnect"
+	_connect_card.visible = false
+	_on_connection_state_changed("Connected (%s)" % network.room_name)
+	print("[SpatialBlend] Joined room '%s' as '%s' (host_connected=%s)" % [
+		network.room_name, network.display_name, str(network.host_connected)
+	])
+	_show_toast("Joined room '%s' as %s" % [network.room_name, network.display_name], Color(0.30, 0.92, 0.68))
+
+
+func _on_disconnected_from_relay(reason: String) -> void:
+	peer_presence.clear_all()
+	_show_toast("Disconnected: %s" % reason, Color(1.0, 0.62, 0.28))
+
+
+func _on_peer_joined(peer_info: Dictionary) -> void:
+	var role: String = str(peer_info.get("role", "client"))
+	var pname: String = str(peer_info.get("name", "Peer"))
+	if role == "host":
+		_on_connection_state_changed("Connected (%s)" % network.room_name)
+		_show_toast("Blender host '%s' connected" % pname, Color(0.30, 0.92, 0.68))
+	else:
+		peer_presence.upsert_peer_info(peer_info)
+		_show_toast("%s joined the studio" % pname, Color.from_string(str(peer_info.get("color", "#4CC9F0")), Color.CYAN))
+
+
+func _on_peer_left(left_id: String, _host_connected: bool) -> void:
+	if peer_presence.has_peer(left_id):
+		var pname: String = peer_presence.get_peer_name(left_id)
+		peer_presence.remove_peer(left_id)
+		_show_toast("%s left the studio" % pname, Color(0.70, 0.76, 0.85))
+	_on_connection_state_changed("Connected (%s)" % network.room_name if network.is_connected_and_ready() else "Offline")
+
+
+func _on_mesh_packet_received(packet: PackedByteArray) -> void:
+	var oid: String = mesh_builder.apply_binary_mesh(packet)
+	if not oid.is_empty() and _selected_object_id.is_empty() and not _selection_explicitly_cleared:
+		_on_local_object_selected(oid)
+	else:
+		_refresh_selection_ui_state()
+
+
+func _on_lease_updated(object_id: String, owner_id: String, owner_name: String, owner_color: String, _expires_at: float) -> void:
+	mesh_builder.set_lease_visual(object_id, owner_id, owner_name, owner_color, network.peer_id)
+
+
+func _on_lease_denied(object_id: String, owner_name: String) -> void:
+	_show_toast("'%s' is currently being edited by %s" % [object_id, owner_name], Color(1.0, 0.52, 0.32))
+
+
+func _on_cmd_ack(ack: Dictionary) -> void:
+	var ok: bool = bool(ack.get("ok", false))
+	var op_name: String = str(ack.get("op", ""))
+	var msg: String = str(ack.get("message", ""))
+	if not ok:
+		_show_toast(msg, Color(1.0, 0.44, 0.36))
+	elif str(ack.get("sender_id", "")) == network.peer_id and not msg.is_empty():
+		if op_name == "parent_to_armature":
+			var bound_arm_id: String = str(ack.get("object_id", ""))
+			if not bound_arm_id.is_empty() and bound_arm_id != _selected_object_id:
+				_on_local_object_selected(bound_arm_id, false)
+			if workspace_palette != null:
+				workspace_palette.set_has_bound_armature(true)
+				workspace_palette.set_enter_pose_prompt(false)
+			_handle_v2_action("mode:pose")
+			_show_toast("%s — Pose Mode active!" % msg, Color(0.28, 0.96, 0.78))
+		else:
+			_show_toast(msg, Color(0.64, 0.90, 1.0))
+
+
+func _on_render_result(result: Dictionary) -> void:
+	var png_b64: String = str(result.get("png_base64", ""))
+	var saved_path: String = str(result.get("path", ""))
+	spatial_palette.display_render_preview(png_b64, saved_path)
+	spatial_palette.set_status_text("Render complete!")
+	if render_lookdev != null:
+		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		render_lookdev.display_base64_preview(png_b64, saved_path, cam_xf)
+	_show_toast("Render ready: %s" % saved_path.get_file(), Color(0.28, 0.96, 0.68))
+
+
+func _on_peer_frustum_clicked(target_peer_id: String) -> void:
+	if not peer_presence.has_peer(target_peer_id):
+		return
+	var peer_xform: Transform3D = peer_presence.get_peer_camera_world_transform(target_peer_id)
+	var pname: String = peer_presence.get_peer_name(target_peer_id)
+	if _is_vr_mode:
+		vr_rig.align_rig_to_camera_transform(peer_xform)
+	else:
+		desktop_ctrl.snap_to_world_transform(peer_xform)
+	_show_toast("Snapped view to %s" % pname, Color(0.45, 0.88, 1.0))
+
+
+func _publish_local_presence() -> void:
+	if not network.is_connected_and_ready():
+		return
+	var snap: Dictionary = (
+		vr_rig.get_presence_snapshot(world_root)
+		if _is_vr_mode
+		else desktop_ctrl.get_presence_snapshot(world_root)
+	)
+	network.send_presence(
+		"vr" if _is_vr_mode else "desktop",
+		"%s:%s" % [_selection_mode.substr(0, 3), _active_tool],
+		snap["cam_pos"],
+		snap["cam_rot"],
+		float(snap["fov"]),
+		float(snap["aspect"]),
+		snap["cursor_pos"],
+		snap["ray_origin"],
+		snap["ray_dir"],
+		bool(snap["cursor_active"])
+	)
+
+
+func _update_stats_readout() -> void:
+	if _stats_label == null:
+		return
+	var st: Dictionary = mesh_builder.get_stats()
+	_stats_label.text = "%s • %d obj • %d tris • %d FPS" % [
+		_selection_mode.to_upper(),
+		int(st["objects"]),
+		int(st["triangles"]),
+		Engine.get_frames_per_second(),
+	]
+
+
+func _show_toast(message: String, color: Color) -> void:
+	if workspace_palette != null and not message.is_empty():
+		workspace_palette.set_status_text(message)
+	if spatial_env != null and _is_vr_mode:
+		spatial_env.show_vr_toast(message, color)
+	if _toast_box == null:
+		return
+	var panel := PanelContainer.new()
+	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.06, 0.08, 0.13, 0.90)
+	style.border_color = color
+	style.border_width_left = 4
+	style.set_corner_radius_all(6)
+	style.content_margin_left = 10
+	style.content_margin_right = 10
+	style.content_margin_top = 6
+	style.content_margin_bottom = 6
+	panel.add_theme_stylebox_override(&"panel", style)
+
+	var lbl := Label.new()
+	lbl.text = message
+	lbl.add_theme_font_size_override(&"font_size", 13)
+	lbl.add_theme_color_override(&"font_color", Color(0.92, 0.96, 1.0))
+	panel.add_child(lbl)
+
+	_toast_box.add_child(panel)
+	if _toast_box.get_child_count() > 5:
+		_toast_box.get_child(0).queue_free()
+
+	var tween: Tween = create_tween()
+	tween.tween_interval(3.4)
+	tween.tween_property(panel, "modulate:a", 0.0, 0.45)
+	tween.tween_callback(panel.queue_free)

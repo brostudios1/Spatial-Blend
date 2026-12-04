@@ -1,0 +1,404 @@
+class_name SpatialNetworkClient
+extends Node
+
+## Binary + JSON WebSocket client for SpatialBlend.
+## Supports any LAN, Tailscale, or VPS ws:// / wss:// relay_server URL.
+## Never blocks the 90-120Hz render loop: polls WebSocketPeer non-blockingly each frame.
+
+signal connected_to_relay(welcome_data: Dictionary)
+signal disconnected_from_relay(reason: String)
+signal connection_state_changed(state_label: String)
+signal peer_joined(peer_info: Dictionary)
+signal peer_left(peer_id: String, host_connected: bool)
+signal presence_received(presence: Dictionary)
+signal scene_state_received(state: Dictionary)
+signal mesh_packet_received(packet: PackedByteArray)
+signal topology_packet_received(packet: PackedByteArray)
+signal texture_packet_received(packet: PackedByteArray)
+signal lease_updated(object_id: String, owner_id: String, owner_name: String, owner_color: String, expires_at: float)
+signal lease_denied(object_id: String, owner_name: String)
+signal cmd_ack_received(ack: Dictionary)
+signal render_result_received(result: Dictionary)
+signal edge_loop_result_received(result: Dictionary)
+signal portal_frame_received(packet: PackedByteArray)
+signal node_tree_state_received(state: Dictionary)
+signal node_catalog_received(catalog: Dictionary)
+signal timeline_state_received(state: Dictionary)
+signal onion_skin_received(state: Dictionary)
+signal motion_path_received(state: Dictionary)
+signal camera_preview_received(preview: Dictionary)
+signal file_list_received(listing: Dictionary)
+signal file_saved_received(info: Dictionary)
+signal file_exported_received(info: Dictionary)
+signal reference_image_received(ref_data: Dictionary)
+signal sbtx_meta_received(meta: Dictionary)
+signal uv_layout_received(layout: Dictionary)
+signal physics_progress_received(progress: Dictionary)
+signal render_progress_received(progress: Dictionary)
+signal world_state_received(world_data: Dictionary)
+signal compositor_state_received(comp_data: Dictionary)
+signal error_received(code: String, message: String)
+
+const PROTOCOL_VERSION: int = 1
+const WS_BUFFER_BYTES: int = 16 * 1024 * 1024 # 16 MiB for high-density SBMS binary meshes
+const PRESENCE_INTERVAL_SEC: float = 0.04 # 25 Hz presence updates
+const PING_INTERVAL_SEC: float = 15.0
+const MAX_PACKETS_PER_FRAME: int = 32
+
+var peer_id: String = ""
+var room_name: String = "studio-1"
+var display_name: String = "Guest"
+var peer_color: String = "#4CC9F0"
+var host_connected: bool = false
+var relay_url: String = "ws://127.0.0.1:8765"
+
+var _ws: WebSocketPeer = WebSocketPeer.new()
+var _want_connected: bool = false
+var _handshake_sent: bool = false
+var _welcome_received: bool = false
+var _reconnect_timer: float = 0.0
+var _reconnect_delay: float = 1.5
+var _presence_accum: float = 0.0
+var _ping_accum: float = 0.0
+var _req_counter: int = 0
+var _last_state: int = WebSocketPeer.STATE_CLOSED
+
+
+func _ready() -> void:
+	_configure_ws_buffers()
+
+
+func _configure_ws_buffers() -> void:
+	_ws.inbound_buffer_size = WS_BUFFER_BYTES
+	_ws.outbound_buffer_size = WS_BUFFER_BYTES
+	_ws.max_queued_packets = 2048
+
+
+func connect_to_room(
+	url: String,
+	room: String,
+	user_name: String,
+	preferred_color: String = ""
+) -> Error:
+	disconnect_from_relay()
+
+	relay_url = url.strip_edges()
+	room_name = room.strip_edges()
+	if room_name.is_empty():
+		room_name = "studio-1"
+	display_name = user_name.strip_edges()
+	if display_name.is_empty():
+		display_name = "Artist"
+	peer_color = preferred_color
+
+	_want_connected = true
+	_reconnect_delay = 1.5
+	return _begin_connect()
+
+
+func disconnect_from_relay() -> void:
+	_want_connected = false
+	_handshake_sent = false
+	_welcome_received = false
+	_reconnect_timer = 0.0
+	host_connected = false
+	peer_id = ""
+	if _ws.get_ready_state() != WebSocketPeer.STATE_CLOSED:
+		_ws.close(1000, "Client disconnect")
+	_last_state = WebSocketPeer.STATE_CLOSED
+	connection_state_changed.emit("Disconnected")
+
+
+func is_connected_and_ready() -> bool:
+	return _welcome_received and _ws.get_ready_state() == WebSocketPeer.STATE_OPEN
+
+
+func _begin_connect() -> Error:
+	_ws = WebSocketPeer.new()
+	_configure_ws_buffers()
+	_handshake_sent = false
+	_welcome_received = false
+	_ping_accum = 0.0
+
+	var err: Error = _ws.connect_to_url(relay_url)
+	if err != OK:
+		print("[SpatialBlend] WebSocket connect_to_url('%s') failed: %s" % [relay_url, error_string(err)])
+		connection_state_changed.emit("Connect Failed (%s)" % error_string(err))
+		_schedule_reconnect()
+		return err
+
+	print("[SpatialBlend] Connecting WebSocket to %s (room='%s')..." % [relay_url, room_name])
+	connection_state_changed.emit("Connecting...")
+	return OK
+
+
+func _schedule_reconnect() -> void:
+	if not _want_connected:
+		return
+	_reconnect_timer = _reconnect_delay
+	_reconnect_delay = minf(_reconnect_delay * 1.6, 12.0)
+
+
+func _process(delta: float) -> void:
+	if _reconnect_timer > 0.0:
+		_reconnect_timer -= delta
+		if _reconnect_timer <= 0.0 and _want_connected:
+			_begin_connect()
+		return
+
+	if not _want_connected and _ws.get_ready_state() == WebSocketPeer.STATE_CLOSED:
+		return
+
+	_ws.poll()
+	var state: int = _ws.get_ready_state()
+
+	if state == WebSocketPeer.STATE_OPEN:
+		if not _handshake_sent:
+			_send_hello()
+			_handshake_sent = true
+
+		# Drain incoming packets with a per-frame cap so VR frame pacing stays rock-solid.
+		var processed: int = 0
+		while _ws.get_available_packet_count() > 0 and processed < MAX_PACKETS_PER_FRAME:
+			var pkt: PackedByteArray = _ws.get_packet()
+			if _ws.was_string_packet():
+				_handle_text_packet(pkt.get_string_from_utf8())
+			elif pkt.size() >= 4 and pkt[0] == 0x53 and pkt[1] == 0x42 and pkt[2] == 0x56 and pkt[3] == 0x50:
+				portal_frame_received.emit(pkt)
+			elif pkt.size() >= 4 and pkt[0] == 0x53 and pkt[1] == 0x42 and pkt[2] == 0x54 and pkt[3] == 0x50:
+				topology_packet_received.emit(pkt)
+			elif pkt.size() >= 4 and pkt[0] == 0x53 and pkt[1] == 0x42 and pkt[2] == 0x54 and pkt[3] == 0x58:
+				texture_packet_received.emit(pkt)
+			else:
+				mesh_packet_received.emit(pkt)
+			processed += 1
+
+		_presence_accum += delta
+		_ping_accum += delta
+		if _ping_accum >= PING_INTERVAL_SEC:
+			_ping_accum = 0.0
+			_send_json({"type": "ping", "t": Time.get_unix_time_from_system()})
+
+	elif state == WebSocketPeer.STATE_CLOSED and _last_state != WebSocketPeer.STATE_CLOSED:
+		var reason: String = _ws.get_close_reason()
+		if reason.is_empty():
+			reason = "Connection closed (code %d)" % _ws.get_close_code()
+		_welcome_received = false
+		_handshake_sent = false
+		host_connected = false
+		disconnected_from_relay.emit(reason)
+		if _want_connected:
+			connection_state_changed.emit("Reconnecting...")
+			_schedule_reconnect()
+		else:
+			connection_state_changed.emit("Disconnected")
+
+	_last_state = state
+
+
+func _send_hello() -> void:
+	var msg: Dictionary = {
+		"type": "hello",
+		"protocol_version": PROTOCOL_VERSION,
+		"role": "client",
+		"room": room_name,
+		"name": display_name,
+	}
+	if not peer_color.is_empty():
+		msg["color"] = peer_color
+	_send_json(msg)
+
+
+func _send_json(payload: Dictionary) -> void:
+	if _ws.get_ready_state() != WebSocketPeer.STATE_OPEN:
+		return
+	var text: String = JSON.stringify(payload)
+	_ws.send_text(text)
+
+
+func _handle_text_packet(raw_text: String) -> void:
+	var parsed: Variant = JSON.parse_string(raw_text)
+	if not (parsed is Dictionary):
+		return
+	var msg: Dictionary = parsed
+	var mtype: String = str(msg.get("type", ""))
+
+	match mtype:
+		"welcome":
+			peer_id = str(msg.get("peer_id", ""))
+			room_name = str(msg.get("room", room_name))
+			display_name = str(msg.get("name", display_name))
+			peer_color = str(msg.get("color", "#4CC9F0"))
+			host_connected = bool(msg.get("host_connected", false))
+			_welcome_received = true
+			_reconnect_delay = 1.5
+			connection_state_changed.emit("Connected (%s)" % room_name)
+			connected_to_relay.emit(msg)
+
+		"peer_joined":
+			var pinfo: Variant = msg.get("peer", {})
+			if pinfo is Dictionary:
+				if str(pinfo.get("role", "")) == "host":
+					host_connected = true
+				peer_joined.emit(pinfo)
+
+		"peer_left":
+			var left_id: String = str(msg.get("peer_id", ""))
+			host_connected = bool(msg.get("host_connected", host_connected))
+			peer_left.emit(left_id, host_connected)
+
+		"presence":
+			presence_received.emit(msg)
+
+		"scene_state":
+			scene_state_received.emit(msg)
+
+		"lease_update":
+			var oid: String = str(msg.get("object_id", ""))
+			var owner_id: String = "" if msg.get("owner_id") == null else str(msg.get("owner_id"))
+			var owner_name: String = "" if msg.get("owner_name") == null else str(msg.get("owner_name"))
+			var owner_color: String = "#FFFFFF" if msg.get("owner_color") == null else str(msg.get("owner_color"))
+			var expires_at: float = float(msg.get("expires_at", 0.0))
+			lease_updated.emit(oid, owner_id, owner_name, owner_color, expires_at)
+
+		"lease_denied":
+			lease_denied.emit(str(msg.get("object_id", "")), str(msg.get("owner_name", "another peer")))
+
+		"cmd_ack":
+			cmd_ack_received.emit(msg)
+
+		"render_result":
+			render_result_received.emit(msg)
+
+		"edge_loop_result":
+			edge_loop_result_received.emit(msg)
+
+		"node_tree_state":
+			node_tree_state_received.emit(msg)
+
+		"node_catalog_result":
+			node_catalog_received.emit(msg)
+
+		"timeline_state":
+			timeline_state_received.emit(msg)
+
+		"onion_skin_state":
+			onion_skin_received.emit(msg)
+
+		"motion_path_state":
+			motion_path_received.emit(msg)
+
+		"camera_preview_result":
+			camera_preview_received.emit(msg)
+
+		"file_list_result":
+			file_list_received.emit(msg)
+
+		"file_saved":
+			file_saved_received.emit(msg)
+
+		"file_exported":
+			file_exported_received.emit(msg)
+
+		"reference_image_result":
+			reference_image_received.emit(msg)
+
+		"sbtx_meta":
+			sbtx_meta_received.emit(msg)
+
+		"uv_layout_result":
+			uv_layout_received.emit(msg)
+
+		"physics_progress":
+			physics_progress_received.emit(msg)
+
+		"render_progress":
+			render_progress_received.emit(msg)
+
+		"world_state":
+			world_state_received.emit(msg)
+
+		"compositor_state":
+			compositor_state_received.emit(msg)
+
+		"error":
+			error_received.emit(str(msg.get("code", "error")), str(msg.get("message", "Unknown error")))
+
+		"pong":
+			pass
+
+
+# ---------------------------------------------------------------------------
+# High-Level Outbound API
+# ---------------------------------------------------------------------------
+
+func send_presence(
+	mode: String,
+	tool: String,
+	cam_pos: Vector3,
+	cam_rot: Quaternion,
+	fov: float,
+	aspect: float,
+	cursor_pos: Vector3,
+	ray_origin: Vector3,
+	ray_dir: Vector3,
+	cursor_active: bool,
+	force: bool = false
+) -> void:
+	if not is_connected_and_ready():
+		return
+	if not force and _presence_accum < PRESENCE_INTERVAL_SEC:
+		return
+	_presence_accum = 0.0
+
+	var q: Quaternion = cam_rot.normalized()
+	_send_json({
+		"type": "presence",
+		"mode": mode,
+		"tool": tool,
+		"camera": {
+			"pos": [cam_pos.x, cam_pos.y, cam_pos.z],
+			"rot": [q.x, q.y, q.z, q.w],
+			"fov": fov,
+			"aspect": aspect,
+		},
+		"cursor": {
+			"pos": [cursor_pos.x, cursor_pos.y, cursor_pos.z],
+			"ray_origin": [ray_origin.x, ray_origin.y, ray_origin.z],
+			"ray_dir": [ray_dir.x, ray_dir.y, ray_dir.z],
+			"active": cursor_active,
+		},
+	})
+
+
+func send_command(op: String, object_id: String = "", params: Dictionary = {}) -> String:
+	if not is_connected_and_ready():
+		return ""
+	_req_counter += 1
+	var req_id: String = "c_%04d" % _req_counter
+	_send_json({
+		"type": "cmd",
+		"req_id": req_id,
+		"op": op,
+		"object_id": object_id,
+		"params": params,
+	})
+	return req_id
+
+
+func acquire_lease(object_id: String) -> void:
+	if not is_connected_and_ready() or object_id.is_empty():
+		return
+	_send_json({
+		"type": "lease_acquire",
+		"object_id": object_id,
+	})
+
+
+func release_lease(object_id: String) -> void:
+	if not is_connected_and_ready() or object_id.is_empty():
+		return
+	_send_json({
+		"type": "lease_release",
+		"object_id": object_id,
+	})

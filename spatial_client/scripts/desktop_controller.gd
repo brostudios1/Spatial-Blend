@@ -1,0 +1,1149 @@
+class_name DesktopController
+extends Node3D
+
+## Blender-Style Desktop (Flat-Screen) Viewport & Modeling Controller.
+## Programmatically constructs DesktopCamera3D and a Tab-hold Radial Pie Menu.
+##
+## Controls:
+##   - MMB Drag (or Alt + LMB): Orbit around pivot
+##   - Shift + MMB Drag (or Alt + Shift + LMB): Pan camera & pivot
+##   - Mouse Wheel: Smooth zoom toward pivot
+##   - LMB Click: Select mesh, apply active modeling tool at clicked face, or snap to peer frustum
+##   - Tab (Hold & Release): Open Blender-style 8-slice Radial Pie Menu at cursor
+##   - G / R / S (+ optional X / Y / Z axis lock): Modal Grab / Rotate / Scale selected object
+##   - F / Numpad . : Frame selected object
+##   - Numpad 1 / 3 / 7 : Front / Right / Top orthographic-style viewpoints
+##   - Ctrl+Z / Ctrl+Shift+Z : Undo / Redo
+
+signal object_selected(object_id: String)
+signal object_multi_selected(object_id: String, additive: bool)
+signal bone_selected(armature_id: String, bone_name: String, part: String, additive: bool)
+signal subobject_picked(object_id: String, mode: String, count: int)
+signal tool_applied(op: String, object_id: String, hit_point_local: Vector3, hit_normal_local: Vector3)
+signal object_transform_committed(object_id: String, local_pos: Vector3, local_rot: Quaternion, local_scale: Vector3, record_undo: bool)
+signal objects_transform_committed(transforms: Array, record_undo: bool)
+signal subobject_move_requested(object_id: String, delta_world_root: Vector3, record_undo: bool)
+signal subobject_rotate_requested(object_id: String, delta_rot: Quaternion, record_undo: bool)
+signal subobject_scale_vec_requested(object_id: String, scale_vec: Vector3, record_undo: bool)
+signal bone_joint_moved(armature_id: String, bone_name: String, part: String, delta_world_root: Vector3, record_undo: bool)
+signal bone_pose_transform_requested(armature_id: String, bone_name: String, delta_pos: Vector3, delta_rot: Quaternion, delta_scale: Vector3, insert_keyframe: bool, record_undo: bool)
+signal object_lease_requested(object_id: String)
+signal object_lease_released(object_id: String)
+signal peer_frustum_clicked(peer_id: String)
+signal tool_selected_from_pie(tool_name: String)
+signal primitive_requested(primitive_name: String)
+signal quick_action_requested(action_name: String)
+signal modal_hint_changed(hint_text: String)
+
+# ---------------------------------------------------------------------------
+# Custom Tab-Hold Radial Pie Menu Overlay
+# ---------------------------------------------------------------------------
+
+class RadialPieOverlay:
+	extends Control
+
+	signal slice_activated(slice_id: String)
+
+	const OUTER_RADIUS: float = 152.0
+	const INNER_RADIUS: float = 42.0
+
+	var slices: Array[Dictionary] = [
+		{"id": "select", "label": "Select", "color": Color(0.32, 0.78, 1.0)},
+		{"id": "move", "label": "Move (G)", "color": Color(0.24, 0.86, 0.68)},
+		{"id": "extrude", "label": "Extrude", "color": Color(1.0, 0.68, 0.20)},
+		{"id": "bevel", "label": "Bevel", "color": Color(0.96, 0.44, 0.62)},
+		{"id": "subdivide", "label": "Subdiv", "color": Color(0.70, 0.54, 1.0)},
+		{"id": "smooth", "label": "Smooth", "color": Color(0.42, 0.90, 0.54)},
+		{"id": "add_cube", "label": "+ Cube", "color": Color(0.95, 0.82, 0.30)},
+		{"id": "delete", "label": "Delete", "color": Color(0.96, 0.32, 0.34)},
+	]
+
+	var center_pos: Vector2 = Vector2.ZERO
+	var hovered_index: int = -1
+	var is_open: bool = false
+
+	func _ready() -> void:
+		set_anchors_preset(Control.PRESET_FULL_RECT)
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		visible = false
+
+	func open_at(pos: Vector2) -> void:
+		center_pos = pos
+		hovered_index = -1
+		is_open = true
+		visible = true
+		queue_redraw()
+
+	func update_mouse(pos: Vector2) -> void:
+		if not is_open:
+			return
+		var delta_v: Vector2 = pos - center_pos
+		if delta_v.length() < INNER_RADIUS * 0.75:
+			hovered_index = -1
+		else:
+			var angle: float = fposmod(atan2(delta_v.y, delta_v.x) + PI / float(slices.size()), TAU)
+			hovered_index = int(floor(angle / (TAU / float(slices.size())))) % slices.size()
+		queue_redraw()
+
+	func close_and_commit() -> void:
+		if not is_open:
+			return
+		is_open = false
+		visible = false
+		if hovered_index >= 0 and hovered_index < slices.size():
+			slice_activated.emit(str(slices[hovered_index]["id"]))
+
+	func _draw() -> void:
+		if not is_open:
+			return
+		var count: int = slices.size()
+		var step: float = TAU / float(count)
+		var font: Font = ThemeDB.fallback_font
+
+		# Soft backdrop disc
+		draw_circle(center_pos, OUTER_RADIUS + 8.0, Color(0.05, 0.07, 0.11, 0.72))
+
+		for i in range(count):
+			var a0: float = float(i) * step - step * 0.5 + 0.03
+			var a1: float = float(i + 1) * step - step * 0.5 - 0.03
+			var hovered: bool = (i == hovered_index)
+			var accent: Color = slices[i]["color"]
+			var fill: Color = Color(accent.r, accent.g, accent.b, 0.85) if hovered else Color(0.11, 0.14, 0.21, 0.88)
+			var r_out: float = OUTER_RADIUS + (10.0 if hovered else 0.0)
+
+			var pts := PackedVector2Array()
+			var segs: int = 12
+			for s in range(segs + 1):
+				var a: float = lerpf(a0, a1, float(s) / float(segs))
+				pts.append(center_pos + Vector2(cos(a), sin(a)) * r_out)
+			for s in range(segs, -1, -1):
+				var a: float = lerpf(a0, a1, float(s) / float(segs))
+				pts.append(center_pos + Vector2(cos(a), sin(a)) * INNER_RADIUS)
+
+			draw_colored_polygon(pts, fill)
+			draw_arc(center_pos, r_out, a0, a1, 14, accent, 2.5 if hovered else 1.5, true)
+
+			var mid_a: float = (a0 + a1) * 0.5
+			var label_r: float = (INNER_RADIUS + r_out) * 0.52
+			var label_pos: Vector2 = center_pos + Vector2(cos(mid_a), sin(mid_a)) * label_r
+			var txt: String = str(slices[i]["label"])
+			var txt_size: Vector2 = font.get_string_size(txt, HORIZONTAL_ALIGNMENT_CENTER, -1, 14)
+			var txt_color: Color = Color(0.04, 0.06, 0.09) if hovered else Color(0.92, 0.96, 1.0)
+			draw_string(font, label_pos - Vector2(txt_size.x * 0.5, -5.0), txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 14, txt_color)
+
+		# Center cancel ring
+		draw_circle(center_pos, INNER_RADIUS - 3.0, Color(0.08, 0.10, 0.15, 0.95))
+		draw_arc(center_pos, INNER_RADIUS - 3.0, 0.0, TAU, 32, Color(0.45, 0.60, 0.78, 0.8), 2.0, true)
+		var center_txt: String = "TOOLS"
+		var csize: Vector2 = font.get_string_size(center_txt, HORIZONTAL_ALIGNMENT_CENTER, -1, 12)
+		draw_string(font, center_pos - Vector2(csize.x * 0.5, -4.0), center_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(0.75, 0.85, 0.95))
+
+
+# ---------------------------------------------------------------------------
+# Desktop Controller State
+# ---------------------------------------------------------------------------
+
+var camera: Camera3D
+
+var _world_root: Node3D
+var _mesh_builder: SpatialMeshBuilder
+var _pie_menu: RadialPieOverlay
+var _active: bool = true
+var _active_tool: String = "select"
+var _selected_object_id: String = ""
+
+# Orbital camera parameters
+var _pivot: Vector3 = Vector3(0.0, 1.0, 0.0)
+var _distance: float = 3.6
+var _yaw: float = 0.62
+var _pitch: float = -0.34
+
+# Smooth snap-to-peer transition
+var _snapping: bool = false
+var _snap_target_pivot: Vector3 = Vector3.ZERO
+var _snap_target_yaw: float = 0.0
+var _snap_target_pitch: float = 0.0
+var _snap_target_distance: float = 2.5
+
+# Navigation drag flags
+var _orbiting: bool = false
+var _panning: bool = false
+
+# Blender modal transform (G / R / S) + Plane Locks (Shift+X/Y/Z) + Numeric Typing
+var _modal_mode: String = "" # "", "grab", "rotate", "scale"
+var _modal_axis: String = "" # "", "x", "y", "z", "yz", "xz", "xy"
+var _modal_axis_local: bool = false
+var _modal_numeric: String = ""
+var _modal_node: Node3D = null
+var _modal_is_subobject: bool = false
+var _modal_armature_mode: String = "" # "" | "EDIT" | "POSE"
+var _armature_mgr: SpatialArmatureManager = null
+var _modal_sub_delta: Vector3 = Vector3.ZERO
+var _modal_sub_rot: Quaternion = Quaternion.IDENTITY
+var _modal_sub_scale_vec: Vector3 = Vector3.ONE
+var _modal_start_mouse: Vector2 = Vector2.ZERO
+var _modal_start_pos: Vector3 = Vector3.ZERO
+var _modal_start_pivot_world: Vector3 = Vector3.ZERO
+var _modal_start_pivot_wr: Vector3 = Vector3.ZERO
+var _modal_start_rot: Quaternion = Quaternion.IDENTITY
+var _modal_start_scale: Vector3 = Vector3.ONE
+var _modal_multi_start: Dictionary = {} # oid -> {node, pos, rot, scale}
+var _pie_context: String = "tools" # "tools" | "mode" | "shading" | "add"
+
+# Presence cursor telemetry
+var _last_cursor_world: Vector3 = Vector3(0.0, 1.0, 0.0)
+var _last_ray_origin_world: Vector3 = Vector3.ZERO
+var _last_ray_dir_world: Vector3 = Vector3.FORWARD
+var _last_cursor_active: bool = false
+
+
+func _ready() -> void:
+	camera = Camera3D.new()
+	camera.name = "DesktopCamera3D"
+	camera.fov = 65.0
+	camera.near = 0.03
+	camera.far = 300.0
+	add_child(camera)
+	_apply_orbit_transform()
+
+
+func setup(world_root: Node3D, mesh_builder: SpatialMeshBuilder, ui_layer: CanvasLayer) -> void:
+	_world_root = world_root
+	_mesh_builder = mesh_builder
+
+	_pie_menu = RadialPieOverlay.new()
+	_pie_menu.name = "RadialPieMenu"
+	_pie_menu.slice_activated.connect(_on_pie_slice_activated)
+	ui_layer.add_child(_pie_menu)
+
+
+func set_active(enabled: bool) -> void:
+	_active = enabled
+	if camera != null:
+		camera.current = enabled
+	if not enabled:
+		_cancel_modal_transform()
+		if _pie_menu != null and _pie_menu.is_open:
+			_pie_menu.is_open = false
+			_pie_menu.visible = false
+
+
+func set_active_tool(tool_name: String) -> void:
+	_active_tool = tool_name
+
+
+func set_selected_object(object_id: String) -> void:
+	_selected_object_id = object_id
+
+
+func set_armature_manager(mgr: SpatialArmatureManager) -> void:
+	_armature_mgr = mgr
+
+
+func get_camera_world_transform() -> Transform3D:
+	if camera != null:
+		return camera.global_transform
+	return global_transform
+
+
+func align_to_camera_transform(target_world_xform: Transform3D) -> void:
+	_snapping = false
+	var forward: Vector3 = (-target_world_xform.basis.z).normalized()
+	_distance = clampf(_distance, 1.2, 8.0)
+	_pivot = target_world_xform.origin + forward * _distance
+	var offset: Vector3 = target_world_xform.origin - _pivot
+	_yaw = atan2(offset.x, offset.z)
+	_pitch = clampf(-asin(clampf(offset.y / maxf(offset.length(), 0.001), -0.99, 0.99)), -1.48, 1.48)
+	_apply_orbit_transform()
+
+
+func snap_to_world_transform(target_world_xform: Transform3D) -> void:
+	var forward: Vector3 = (-target_world_xform.basis.z).normalized()
+	_snap_target_distance = 2.4
+	_snap_target_pivot = target_world_xform.origin + forward * _snap_target_distance
+	var offset: Vector3 = target_world_xform.origin - _snap_target_pivot
+	_snap_target_yaw = atan2(offset.x, offset.z)
+	_snap_target_pitch = clampf(-asin(clampf(offset.y / maxf(offset.length(), 0.001), -0.99, 0.99)), -1.48, 1.48)
+	_snapping = true
+
+
+func focus_aabb(aabb: AABB) -> void:
+	_snap_target_pivot = aabb.get_center()
+	_snap_target_distance = clampf(aabb.size.length() * 1.6, 1.2, 18.0)
+	_snap_target_yaw = _yaw
+	_snap_target_pitch = _pitch
+	_snapping = true
+
+
+func get_presence_snapshot(world_root: Node3D) -> Dictionary:
+	var inv_world: Transform3D = world_root.global_transform.affine_inverse()
+	var cam_xform: Transform3D = inv_world * get_camera_world_transform()
+	var cam_rot: Quaternion = cam_xform.basis.orthonormalized().get_rotation_quaternion()
+	var vp_size: Vector2 = get_viewport().get_visible_rect().size
+	var aspect: float = vp_size.x / maxf(vp_size.y, 1.0)
+	return {
+		"cam_pos": cam_xform.origin,
+		"cam_rot": cam_rot,
+		"fov": camera.fov,
+		"aspect": aspect,
+		"cursor_pos": inv_world * _last_cursor_world,
+		"ray_origin": inv_world * _last_ray_origin_world,
+		"ray_dir": (inv_world.basis * _last_ray_dir_world).normalized(),
+		"cursor_active": _last_cursor_active,
+	}
+
+
+func _process(delta: float) -> void:
+	if not _active:
+		return
+
+	if _snapping:
+		var w: float = 1.0 - exp(-10.0 * delta)
+		_pivot = _pivot.lerp(_snap_target_pivot, w)
+		_distance = lerpf(_distance, _snap_target_distance, w)
+		_yaw = lerp_angle(_yaw, _snap_target_yaw, w)
+		_pitch = lerpf(_pitch, _snap_target_pitch, w)
+		_apply_orbit_transform()
+		if _pivot.distance_to(_snap_target_pivot) < 0.01 and absf(_distance - _snap_target_distance) < 0.02:
+			_snapping = false
+
+	_update_hover_cursor()
+
+
+func _input(event: InputEvent) -> void:
+	if not _active:
+		return
+	if event is InputEventKey:
+		var kev: InputEventKey = event
+		var focus_owner: Control = get_viewport().gui_get_focus_owner()
+		if focus_owner is LineEdit or focus_owner is TextEdit:
+			return
+		# Tab: Object <-> Edit Mode toggle; Ctrl+Tab: Mode Pie (Object / Edit / Sculpt / Pose / Draw); Shift+Tab: Snap Toggle!
+		if kev.keycode == KEY_TAB and not kev.echo:
+			if kev.ctrl_pressed:
+				if kev.pressed:
+					_open_context_pie("mode")
+				else:
+					_pie_menu.close_and_commit()
+			elif kev.shift_pressed:
+				if kev.pressed:
+					quick_action_requested.emit("toggle_snap")
+			elif kev.pressed:
+				quick_action_requested.emit("toggle_edit_mode")
+			get_viewport().set_input_as_handled()
+		elif kev.keycode == KEY_Z and not kev.ctrl_pressed and not kev.alt_pressed and not kev.echo and _modal_mode.is_empty():
+			if kev.pressed:
+				_open_context_pie("shading")
+			else:
+				_pie_menu.close_and_commit()
+			get_viewport().set_input_as_handled()
+
+
+func _open_context_pie(kind: String) -> void:
+	_pie_context = kind
+	match kind:
+		"mode":
+			_pie_menu.slices = [
+				{"id": "mode:object", "label": "Object Mode", "color": Color(0.32, 0.78, 1.0)},
+				{"id": "mode:edit", "label": "Edit Mode", "color": Color(1.0, 0.64, 0.18)},
+				{"id": "mode:sculpt", "label": "Sculpt Mode", "color": Color(0.96, 0.36, 0.48)},
+				{"id": "mode:pose", "label": "Pose Mode", "color": Color(0.24, 0.90, 0.64)},
+				{"id": "mode:draw", "label": "Draw GP3", "color": Color(0.76, 0.56, 1.0)},
+			]
+		"shading":
+			_pie_menu.slices = [
+				{"id": "shade:material", "label": "Material (Tex)", "color": Color(0.28, 0.90, 0.62)},
+				{"id": "shade:solid", "label": "Clay (No Tex)", "color": Color(0.76, 0.72, 0.68)},
+				{"id": "shade:solid_wire", "label": "Faces + Wire", "color": Color(0.96, 0.72, 0.24)},
+				{"id": "shade:wireframe", "label": "Wireframe", "color": Color(0.32, 0.84, 1.0)},
+				{"id": "shade:xray", "label": "X-Ray [Alt+Z]", "color": Color(0.68, 0.56, 1.0)},
+				{"id": "shade:face_orientation", "label": "Face Normals", "color": Color(0.96, 0.32, 0.36)},
+				{"id": "shade:uv_grid", "label": "UV Map Grid", "color": Color(0.94, 0.44, 0.78)},
+			]
+		"add":
+			_pie_menu.slices = [
+				{"id": "prim:cube", "label": "+ Cube", "color": Color(0.32, 0.78, 1.0)},
+				{"id": "prim:quad_sphere", "label": "+ QuadSphere", "color": Color(0.24, 0.90, 0.68)},
+				{"id": "prim:cylinder", "label": "+ Cylinder", "color": Color(1.0, 0.68, 0.22)},
+				{"id": "prim:torus", "label": "+ Torus", "color": Color(0.96, 0.44, 0.62)},
+				{"id": "prim:monkey", "label": "+ Suzanne", "color": Color(0.74, 0.54, 1.0)},
+				{"id": "prim:gaussian_splat", "label": "+ 3DGS Splat", "color": Color(0.36, 0.92, 0.98)},
+				{"id": "act:add_area_light", "label": "+ Area Light", "color": Color(1.0, 0.90, 0.42)},
+				{"id": "act:add_armature", "label": "+ Armature", "color": Color(0.42, 0.94, 0.56)},
+			]
+	_pie_menu.open_at(get_viewport().get_mouse_position())
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if not _active:
+		return
+
+	if event is InputEventKey:
+		var kev: InputEventKey = event
+		var focus_owner: Control = get_viewport().gui_get_focus_owner()
+		if focus_owner is LineEdit or focus_owner is TextEdit:
+			return
+
+		if kev.pressed and not kev.echo:
+			_handle_hotkey(kev)
+			return
+
+	if event is InputEventMouseMotion:
+		var mev: InputEventMouseMotion = event
+		if _pie_menu != null and _pie_menu.is_open:
+			_pie_menu.update_mouse(mev.position)
+			return
+
+		if not _modal_mode.is_empty():
+			_update_modal_transform(mev.position)
+			return
+
+		if _orbiting:
+			_snapping = false
+			_yaw -= mev.relative.x * 0.0065
+			_pitch = clampf(_pitch - mev.relative.y * 0.0065, -1.48, 1.48)
+			_apply_orbit_transform()
+			return
+
+		if _panning:
+			_snapping = false
+			var pan_scale: float = _distance * 0.0014
+			var right_v: Vector3 = camera.global_transform.basis.x
+			var up_v: Vector3 = camera.global_transform.basis.y
+			_pivot += (-right_v * mev.relative.x + up_v * mev.relative.y) * pan_scale
+			_apply_orbit_transform()
+			return
+
+	if event is InputEventMouseButton:
+		var bev: InputEventMouseButton = event
+		if _pie_menu != null and _pie_menu.is_open:
+			return
+
+		# Confirm or cancel modal transform with LMB / RMB.
+		if not _modal_mode.is_empty():
+			if bev.pressed and bev.button_index == MOUSE_BUTTON_LEFT:
+				_commit_modal_transform()
+				get_viewport().set_input_as_handled()
+			elif bev.pressed and bev.button_index == MOUSE_BUTTON_RIGHT:
+				_cancel_modal_transform()
+				get_viewport().set_input_as_handled()
+			return
+
+		# Blender navigation: MMB (or Alt+LMB) orbit, Shift+MMB pan, Wheel zoom.
+		if bev.button_index == MOUSE_BUTTON_MIDDLE or (bev.button_index == MOUSE_BUTTON_LEFT and bev.alt_pressed):
+			if bev.pressed:
+				_panning = bev.shift_pressed
+				_orbiting = not bev.shift_pressed
+			else:
+				_orbiting = false
+				_panning = false
+			return
+
+		if bev.button_index == MOUSE_BUTTON_WHEEL_UP and bev.pressed:
+			_snapping = false
+			_distance = clampf(_distance * 0.88, 0.35, 60.0)
+			_apply_orbit_transform()
+			return
+
+		if bev.button_index == MOUSE_BUTTON_WHEEL_DOWN and bev.pressed:
+			_snapping = false
+			_distance = clampf(_distance * 1.13, 0.35, 60.0)
+			_apply_orbit_transform()
+			return
+
+		if bev.button_index == MOUSE_BUTTON_LEFT and bev.pressed and not bev.alt_pressed:
+			_handle_viewport_click(bev.position)
+
+
+# ---------------------------------------------------------------------------
+# Hotkeys & Modal G / R / S Transform
+# ---------------------------------------------------------------------------
+
+func _handle_hotkey(kev: InputEventKey) -> void:
+	# Undo / Redo / Save
+	if kev.ctrl_pressed and kev.keycode == KEY_Z:
+		quick_action_requested.emit("redo" if kev.shift_pressed else "undo")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.ctrl_pressed and kev.keycode == KEY_S:
+		quick_action_requested.emit("save_blend")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.ctrl_pressed and kev.keycode == KEY_B:
+		quick_action_requested.emit("bevel")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.ctrl_pressed and kev.keycode == KEY_R:
+		quick_action_requested.emit("loop_cut")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.ctrl_pressed and kev.keycode == KEY_E:
+		quick_action_requested.emit("uv_clear_seam" if kev.shift_pressed else "uv_mark_seam")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.ctrl_pressed and kev.keycode == KEY_U:
+		quick_action_requested.emit("uv_smart_unwrap")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.ctrl_pressed and kev.keycode == KEY_J:
+		quick_action_requested.emit("join_objects")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.ctrl_pressed and kev.keycode == KEY_A:
+		quick_action_requested.emit("apply_transforms")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.ctrl_pressed and kev.keycode == KEY_P:
+		var arm_m: String = _get_active_armature_mode()
+		if arm_m == "EDIT":
+			quick_action_requested.emit("parent_bone_edit")
+		else:
+			quick_action_requested.emit("bind_auto_weights")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.shift_pressed and kev.keycode == KEY_D:
+		var in_sub: bool = _mesh_builder != null and _mesh_builder.get_selection_mode() != "object"
+		quick_action_requested.emit("duplicate_elements" if in_sub else "duplicate")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.alt_pressed and kev.keycode == KEY_D:
+		quick_action_requested.emit("linked_duplicate")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.shift_pressed and kev.keycode == KEY_A:
+		_open_context_pie("add")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.alt_pressed and kev.keycode == KEY_Z:
+		quick_action_requested.emit("toggle_xray")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.alt_pressed and kev.keycode == KEY_A:
+		quick_action_requested.emit("clear_selection")
+		get_viewport().set_input_as_handled()
+		return
+	if kev.alt_pressed and kev.keycode == KEY_H:
+		quick_action_requested.emit("unhide_all")
+		get_viewport().set_input_as_handled()
+		return
+
+	# Modal cancel / confirm / axis & plane locks / numeric typing!
+	if not _modal_mode.is_empty():
+		var handled_num: bool = false
+		if kev.keycode >= KEY_0 and kev.keycode <= KEY_9:
+			_modal_numeric += str(kev.keycode - KEY_0)
+			handled_num = true
+		elif kev.keycode >= KEY_KP_0 and kev.keycode <= KEY_KP_9:
+			_modal_numeric += str(kev.keycode - KEY_KP_0)
+			handled_num = true
+		elif kev.keycode == KEY_MINUS or kev.keycode == KEY_KP_SUBTRACT:
+			_modal_numeric = _modal_numeric.substr(1) if _modal_numeric.begins_with("-") else ("-" + _modal_numeric)
+			handled_num = true
+		elif kev.keycode == KEY_PERIOD or kev.keycode == KEY_KP_PERIOD:
+			if not ("." in _modal_numeric):
+				_modal_numeric += "."
+			handled_num = true
+		elif kev.keycode == KEY_BACKSPACE and not _modal_numeric.is_empty():
+			_modal_numeric = _modal_numeric.substr(0, _modal_numeric.length() - 1)
+			handled_num = true
+
+		if handled_num:
+			_apply_modal_numeric_value()
+			_emit_modal_hint()
+			get_viewport().set_input_as_handled()
+			return
+
+		match kev.keycode:
+			KEY_ESCAPE:
+				_cancel_modal_transform()
+			KEY_ENTER, KEY_KP_ENTER:
+				_commit_modal_transform()
+			KEY_X:
+				var want_x: String = "yz" if kev.shift_pressed else "x"
+				if _modal_axis == want_x and not _modal_axis_local:
+					_modal_axis_local = true
+				elif _modal_axis == want_x and _modal_axis_local:
+					_modal_axis = ""
+					_modal_axis_local = false
+				else:
+					_modal_axis = want_x
+					_modal_axis_local = false
+				_emit_modal_hint()
+			KEY_Y:
+				var want_y: String = "xz" if kev.shift_pressed else "y"
+				if _modal_axis == want_y and not _modal_axis_local:
+					_modal_axis_local = true
+				elif _modal_axis == want_y and _modal_axis_local:
+					_modal_axis = ""
+					_modal_axis_local = false
+				else:
+					_modal_axis = want_y
+					_modal_axis_local = false
+				_emit_modal_hint()
+			KEY_Z:
+				var want_z: String = "xy" if kev.shift_pressed else "z"
+				if _modal_axis == want_z and not _modal_axis_local:
+					_modal_axis_local = true
+				elif _modal_axis == want_z and _modal_axis_local:
+					_modal_axis = ""
+					_modal_axis_local = false
+				else:
+					_modal_axis = want_z
+					_modal_axis_local = false
+				_emit_modal_hint()
+		get_viewport().set_input_as_handled()
+		return
+
+	match kev.keycode:
+		KEY_G:
+			_begin_modal_transform("grab")
+		KEY_R:
+			_begin_modal_transform("rotate")
+		KEY_S:
+			_begin_modal_transform("scale")
+		KEY_1:
+			quick_action_requested.emit("sel_vert")
+			get_viewport().set_input_as_handled()
+		KEY_2:
+			quick_action_requested.emit("sel_edge")
+			get_viewport().set_input_as_handled()
+		KEY_3:
+			quick_action_requested.emit("sel_face")
+			get_viewport().set_input_as_handled()
+		KEY_A:
+			quick_action_requested.emit("select_all")
+			get_viewport().set_input_as_handled()
+		KEY_H:
+			quick_action_requested.emit("hide_selected")
+			get_viewport().set_input_as_handled()
+		KEY_L:
+			quick_action_requested.emit("select_linked")
+			get_viewport().set_input_as_handled()
+		KEY_E:
+			quick_action_requested.emit("extrude")
+			get_viewport().set_input_as_handled()
+		KEY_I:
+			var in_mesh_edit: bool = (_mesh_builder != null and _mesh_builder.get_selection_mode() != "object")
+			quick_action_requested.emit("inset" if in_mesh_edit else "insert_keyframe")
+			get_viewport().set_input_as_handled()
+		KEY_M:
+			quick_action_requested.emit("merge_verts")
+			get_viewport().set_input_as_handled()
+		KEY_F:
+			if kev.shift_pressed or _selected_object_id.is_empty():
+				focus_aabb(AABB(Vector3(-0.8, 0.2, -0.8), Vector3(1.6, 1.6, 1.6)))
+			elif _mesh_builder != null and _mesh_builder.get_selection_mode() != "object":
+				quick_action_requested.emit("fill_face")
+			else:
+				focus_aabb(_mesh_builder.get_object_aabb_world(_selected_object_id))
+		KEY_O:
+			quick_action_requested.emit("toggle_proportional")
+		KEY_P:
+			quick_action_requested.emit("separate_selection")
+		KEY_KP_DIVIDE:
+			quick_action_requested.emit("toggle_scope")
+		KEY_X, KEY_DELETE, KEY_BACKSPACE:
+			quick_action_requested.emit("delete")
+		KEY_T:
+			quick_action_requested.emit("toggle_toolbar")
+		KEY_N:
+			quick_action_requested.emit("toggle_properties")
+		KEY_F3:
+			quick_action_requested.emit("open_search")
+		KEY_F9:
+			if not kev.shift_pressed:
+				quick_action_requested.emit("open_f9")
+				get_viewport().set_input_as_handled()
+		KEY_SPACE:
+			quick_action_requested.emit("play_pause")
+		KEY_KP_PERIOD:
+			if not _selected_object_id.is_empty():
+				focus_aabb(_mesh_builder.get_object_aabb_world(_selected_object_id))
+			else:
+				focus_aabb(AABB(Vector3(-0.8, 0.2, -0.8), Vector3(1.6, 1.6, 1.6)))
+		KEY_KP_1:
+			_yaw = 0.0
+			_pitch = 0.0
+			_apply_orbit_transform()
+		KEY_KP_3:
+			_yaw = PI * 0.5
+			_pitch = 0.0
+			_apply_orbit_transform()
+		KEY_KP_7:
+			_yaw = 0.0
+			_pitch = -1.46
+			_apply_orbit_transform()
+		KEY_KP_0:
+			quick_action_requested.emit("snap_to_camera")
+
+
+func _apply_modal_numeric_value() -> void:
+	if _modal_node == null or not _modal_numeric.is_valid_float():
+		return
+	var v: float = _modal_numeric.to_float()
+	match _modal_mode:
+		"grab":
+			var constraint_basis: Basis = Basis(_modal_start_rot) if _modal_axis_local else Basis.IDENTITY
+			var vec := constraint_basis * Vector3(v, 0.0, 0.0)
+			if _modal_axis == "y":
+				vec = constraint_basis * Vector3(0.0, v, 0.0)
+			elif _modal_axis == "z":
+				vec = constraint_basis * Vector3(0.0, 0.0, v)
+			elif _modal_axis == "xy":
+				vec = constraint_basis * Vector3(v, v, 0.0)
+			elif _modal_axis == "xz":
+				vec = constraint_basis * Vector3(v, 0.0, v)
+			elif _modal_axis == "yz":
+				vec = constraint_basis * Vector3(0.0, v, v)
+			if _modal_is_subobject:
+				_modal_sub_delta = vec
+			elif _modal_multi_start.size() > 1:
+				for mid in _modal_multi_start.keys():
+					var mrec: Dictionary = _modal_multi_start[mid]
+					var mn: Node3D = mrec["node"] as Node3D
+					if mn != null and is_instance_valid(mn):
+						mn.position = (mrec["pos"] as Vector3) + vec
+			else:
+				_modal_node.position = _modal_start_pos + vec
+		"rotate":
+			var rot_basis: Basis = Basis(_modal_start_rot) if _modal_axis_local else Basis.IDENTITY
+			var axis := rot_basis.y
+			if _modal_axis == "x":
+				axis = rot_basis.x
+			elif _modal_axis == "z":
+				axis = rot_basis.z
+			var dq := Quaternion(axis.normalized(), deg_to_rad(v)).normalized()
+			if _modal_is_subobject:
+				_modal_sub_rot = dq
+			elif _modal_multi_start.size() > 1:
+				for rid in _modal_multi_start.keys():
+					var rrec: Dictionary = _modal_multi_start[rid]
+					var rn: Node3D = rrec["node"] as Node3D
+					if rn != null and is_instance_valid(rn):
+						rn.position = _modal_start_pivot_wr + (dq * ((rrec["pos"] as Vector3) - _modal_start_pivot_wr))
+						rn.quaternion = (dq * (rrec["rot"] as Quaternion)).normalized()
+			else:
+				_modal_node.quaternion = (dq * _modal_start_rot).normalized()
+		"scale":
+			var sf: float = clampf(v, 0.05, 20.0)
+			var svec := Vector3(sf, sf, sf)
+			if _modal_axis == "x":
+				svec = Vector3(sf, 1.0, 1.0)
+			elif _modal_axis == "y":
+				svec = Vector3(1.0, sf, 1.0)
+			elif _modal_axis == "z":
+				svec = Vector3(1.0, 1.0, sf)
+			if _modal_is_subobject:
+				_modal_sub_scale_vec = svec
+			elif _modal_multi_start.size() > 1:
+				for sid in _modal_multi_start.keys():
+					var srec: Dictionary = _modal_multi_start[sid]
+					var sn: Node3D = srec["node"] as Node3D
+					if sn != null and is_instance_valid(sn):
+						sn.scale = (srec["scale"] as Vector3) * svec
+						var rel_p: Vector3 = (srec["pos"] as Vector3) - _modal_start_pivot_wr
+						sn.position = _modal_start_pivot_wr + Vector3(rel_p.x * svec.x, rel_p.y * svec.y, rel_p.z * svec.z)
+			else:
+				_modal_node.scale = _modal_start_scale * svec
+				_keep_modal_scale_centered_on_pivot()
+
+
+func _keep_modal_scale_centered_on_pivot() -> void:
+	if _modal_node == null or _mesh_builder == null or _world_root == null or _selected_object_id.is_empty():
+		return
+	var new_ctr_w: Vector3 = _mesh_builder.get_object_aabb_world(_selected_object_id).get_center()
+	var drift_w: Vector3 = _modal_start_pivot_world - new_ctr_w
+	if drift_w.length_squared() > 1e-8:
+		_modal_node.position += _world_root.global_transform.basis.inverse() * drift_w
+
+
+func _get_active_armature_mode() -> String:
+	if _mesh_builder == null or _selected_object_id.is_empty():
+		return ""
+	var meta: Dictionary = _mesh_builder.get_object_meta(_selected_object_id)
+	if str(meta.get("obj_type", "")).to_upper() != "ARMATURE":
+		return ""
+	if _armature_mgr != null:
+		var st: Dictionary = _armature_mgr.get_armature_state(_selected_object_id)
+		var m: String = str(st.get("mode", "")).to_upper()
+		if m in ["EDIT", "POSE"]:
+			return m
+	var mm: String = str(meta.get("mode", "")).to_upper()
+	return mm if mm in ["EDIT", "POSE"] else ""
+
+
+func _begin_modal_transform(mode: String) -> void:
+	if _selected_object_id.is_empty() or _mesh_builder == null:
+		return
+	var node: Node3D = _mesh_builder.get_object_node(_selected_object_id)
+	if node == null:
+		return
+
+	var sel_mode: String = _mesh_builder.get_selection_mode()
+	_modal_armature_mode = _get_active_armature_mode()
+	_modal_is_subobject = (sel_mode != "object") or (not _modal_armature_mode.is_empty())
+	_modal_sub_delta = Vector3.ZERO
+	_modal_sub_rot = Quaternion.IDENTITY
+	_modal_sub_scale_vec = Vector3.ONE
+	_modal_mode = mode
+	_modal_axis = ""
+	_modal_axis_local = false
+	_modal_numeric = ""
+	_modal_node = node
+	_modal_start_mouse = get_viewport().get_mouse_position()
+	_modal_start_pos = node.position
+	_modal_start_pivot_world = _mesh_builder.get_object_aabb_world(_selected_object_id).get_center()
+	_modal_start_rot = node.quaternion
+	_modal_start_scale = node.scale
+	_modal_multi_start.clear()
+	if not _modal_is_subobject:
+		var sel_ids: Array[String] = _mesh_builder.get_selected_object_ids()
+		if sel_ids.is_empty():
+			sel_ids = [_selected_object_id]
+		var piv_acc := Vector3.ZERO
+		var piv_cnt: int = 0
+		for sid in sel_ids:
+			var sn: Node3D = _mesh_builder.get_object_node(sid)
+			if sn != null:
+				_modal_multi_start[sid] = {"node": sn, "pos": sn.position, "rot": sn.quaternion.normalized(), "scale": sn.scale}
+				piv_acc += sn.position
+				piv_cnt += 1
+				object_lease_requested.emit(sid)
+		_modal_start_pivot_wr = (piv_acc / float(piv_cnt)) if piv_cnt > 0 else node.position
+		_mesh_builder.set_active_grab_ids(sel_ids)
+	else:
+		object_lease_requested.emit(_selected_object_id)
+	_emit_modal_hint()
+
+
+func _update_modal_transform(mouse_pos: Vector2) -> void:
+	if not is_instance_valid(_modal_node):
+		_cancel_modal_transform()
+		return
+
+	var delta_px: Vector2 = mouse_pos - _modal_start_mouse
+	var cam_basis: Basis = camera.global_transform.basis
+
+	match _modal_mode:
+		"grab":
+			var world_delta: Vector3 = (
+				cam_basis.x * delta_px.x - cam_basis.y * delta_px.y
+			) * (_distance * 0.0022)
+			var local_delta: Vector3 = _world_root.global_transform.basis.inverse() * world_delta
+			if not _modal_axis.is_empty():
+				var cb: Basis = Basis(_modal_start_rot) if _modal_axis_local else Basis.IDENTITY
+				var c_delta: Vector3 = cb.inverse() * local_delta
+				if _modal_axis == "x":
+					c_delta = Vector3(c_delta.x, 0.0, 0.0)
+				elif _modal_axis == "y":
+					c_delta = Vector3(0.0, c_delta.y, 0.0)
+				elif _modal_axis == "z":
+					c_delta = Vector3(0.0, 0.0, c_delta.z)
+				elif _modal_axis == "yz":
+					c_delta = Vector3(0.0, c_delta.y, c_delta.z)
+				elif _modal_axis == "xz":
+					c_delta = Vector3(c_delta.x, 0.0, c_delta.z)
+				elif _modal_axis == "xy":
+					c_delta = Vector3(c_delta.x, c_delta.y, 0.0)
+				local_delta = cb * c_delta
+			if _modal_is_subobject:
+				_modal_sub_delta = local_delta
+			elif _modal_multi_start.size() > 1:
+				for mid in _modal_multi_start.keys():
+					var mrec: Dictionary = _modal_multi_start[mid]
+					var mn: Node3D = mrec["node"] as Node3D
+					if mn != null and is_instance_valid(mn):
+						mn.position = (mrec["pos"] as Vector3) + local_delta
+			else:
+				_modal_node.position = _modal_start_pos + local_delta
+
+		"rotate":
+			var angle: float = (delta_px.x - delta_px.y) * 0.012
+			var rb: Basis = Basis(_modal_start_rot) if _modal_axis_local else Basis.IDENTITY
+			var axis: Vector3 = Vector3.UP
+			if _modal_axis == "x":
+				axis = rb.x
+			elif _modal_axis == "y":
+				axis = rb.y
+			elif _modal_axis == "z":
+				axis = rb.z
+			else:
+				axis = (_world_root.global_transform.basis.inverse() * (-cam_basis.z)).normalized()
+			var dq := Quaternion(axis.normalized(), angle).normalized()
+			if _modal_is_subobject:
+				_modal_sub_rot = dq
+			elif _modal_multi_start.size() > 1:
+				for rid in _modal_multi_start.keys():
+					var rrec: Dictionary = _modal_multi_start[rid]
+					var rn: Node3D = rrec["node"] as Node3D
+					if rn != null and is_instance_valid(rn):
+						rn.position = _modal_start_pivot_wr + (dq * ((rrec["pos"] as Vector3) - _modal_start_pivot_wr))
+						rn.quaternion = (dq * (rrec["rot"] as Quaternion)).normalized()
+			else:
+				_modal_node.quaternion = (dq * _modal_start_rot).normalized()
+
+		"scale":
+			var factor: float = clampf(1.0 + (delta_px.x - delta_px.y) * 0.005, 0.08, 8.0)
+			var svec := Vector3(factor, factor, factor)
+			if _modal_axis == "x":
+				svec = Vector3(factor, 1.0, 1.0)
+			elif _modal_axis == "y":
+				svec = Vector3(1.0, factor, 1.0)
+			elif _modal_axis == "z":
+				svec = Vector3(1.0, 1.0, factor)
+			if _modal_is_subobject:
+				_modal_sub_scale_vec = svec
+			elif _modal_multi_start.size() > 1:
+				for sid in _modal_multi_start.keys():
+					var srec: Dictionary = _modal_multi_start[sid]
+					var sn: Node3D = srec["node"] as Node3D
+					if sn != null and is_instance_valid(sn):
+						sn.scale = (srec["scale"] as Vector3) * svec
+						var rel_p: Vector3 = (srec["pos"] as Vector3) - _modal_start_pivot_wr
+						sn.position = _modal_start_pivot_wr + Vector3(rel_p.x * svec.x, rel_p.y * svec.y, rel_p.z * svec.z)
+			else:
+				_modal_node.scale = _modal_start_scale * svec
+				_keep_modal_scale_centered_on_pivot()
+
+
+func _commit_modal_transform() -> void:
+	if is_instance_valid(_modal_node) and not _selected_object_id.is_empty():
+		if not _modal_armature_mode.is_empty():
+			var bname: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+			var bpart: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
+			if _modal_armature_mode == "EDIT" and _modal_mode == "grab" and _modal_sub_delta.length_squared() > 1e-8:
+				bone_joint_moved.emit(_selected_object_id, bname, bpart, _modal_sub_delta, true)
+			elif _modal_armature_mode == "POSE" and not bname.is_empty():
+				bone_pose_transform_requested.emit(
+					_selected_object_id,
+					bname,
+					_modal_sub_delta if _modal_mode == "grab" else Vector3.ZERO,
+					_modal_sub_rot if _modal_mode == "rotate" else Quaternion.IDENTITY,
+					_modal_sub_scale_vec if _modal_mode == "scale" else Vector3.ONE,
+					false,
+					true
+				)
+		elif _modal_is_subobject:
+			match _modal_mode:
+				"grab":
+					if _modal_sub_delta.length_squared() > 1e-8:
+						subobject_move_requested.emit(_selected_object_id, _modal_sub_delta, true)
+				"rotate":
+					if absf(_modal_sub_rot.get_angle()) > 1e-4:
+						subobject_rotate_requested.emit(_selected_object_id, _modal_sub_rot, true)
+				"scale":
+					if _modal_sub_scale_vec.distance_to(Vector3.ONE) > 1e-4:
+						subobject_scale_vec_requested.emit(_selected_object_id, _modal_sub_scale_vec, true)
+		elif _modal_multi_start.size() > 1:
+			var batch: Array = []
+			for oid in _modal_multi_start.keys():
+				var n: Node3D = (_modal_multi_start[oid] as Dictionary)["node"] as Node3D
+				if n != null and is_instance_valid(n):
+					batch.append({"object_id": str(oid), "pos": n.position, "rot": n.quaternion, "scale": n.scale})
+			if not batch.is_empty():
+				objects_transform_committed.emit(batch, true)
+		else:
+			object_transform_committed.emit(
+				_selected_object_id,
+				_modal_node.position,
+				_modal_node.quaternion,
+				_modal_node.scale,
+				true
+			)
+		for rel_id in _modal_multi_start.keys():
+			object_lease_released.emit(str(rel_id))
+		if not _modal_multi_start.has(_selected_object_id):
+			object_lease_released.emit(_selected_object_id)
+	if _mesh_builder != null:
+		_mesh_builder.set_active_grab_id("")
+	_modal_multi_start.clear()
+	_modal_mode = ""
+	_modal_axis = ""
+	_modal_axis_local = false
+	_modal_is_subobject = false
+	_modal_armature_mode = ""
+	_modal_sub_delta = Vector3.ZERO
+	_modal_sub_rot = Quaternion.IDENTITY
+	_modal_sub_scale_vec = Vector3.ONE
+	_modal_node = null
+	modal_hint_changed.emit("")
+
+
+func _cancel_modal_transform() -> void:
+	if not _modal_is_subobject:
+		if _modal_multi_start.size() > 1:
+			for oid in _modal_multi_start.keys():
+				var rec: Dictionary = _modal_multi_start[oid]
+				var n: Node3D = rec["node"] as Node3D
+				if n != null and is_instance_valid(n):
+					n.position = rec["pos"] as Vector3
+					n.quaternion = rec["rot"] as Quaternion
+					n.scale = rec["scale"] as Vector3
+		elif is_instance_valid(_modal_node):
+			_modal_node.position = _modal_start_pos
+			_modal_node.quaternion = _modal_start_rot
+			_modal_node.scale = _modal_start_scale
+	if not _modal_mode.is_empty():
+		for rel_id in _modal_multi_start.keys():
+			object_lease_released.emit(str(rel_id))
+		if not _selected_object_id.is_empty() and not _modal_multi_start.has(_selected_object_id):
+			object_lease_released.emit(_selected_object_id)
+	if _mesh_builder != null:
+		_mesh_builder.set_active_grab_id("")
+	_modal_multi_start.clear()
+	_modal_mode = ""
+	_modal_axis = ""
+	_modal_axis_local = false
+	_modal_is_subobject = false
+	_modal_armature_mode = ""
+	_modal_sub_delta = Vector3.ZERO
+	_modal_sub_rot = Quaternion.IDENTITY
+	_modal_sub_scale_vec = Vector3.ONE
+	_modal_node = null
+	modal_hint_changed.emit("")
+
+
+func _emit_modal_hint() -> void:
+	var scope_tag: String = "EDIT %s " % _mesh_builder.get_selection_mode().to_upper() if (_modal_is_subobject and _mesh_builder != null) else ""
+	var space_tag: String = " Local" if _modal_axis_local else ""
+	var axis_txt: String = " [Axis: %s%s]" % [_modal_axis.to_upper(), space_tag] if not _modal_axis.is_empty() else " [X/Y/Z or XX/YY/ZZ Local]"
+	var num_txt: String = " [Val: %s]" % _modal_numeric if not _modal_numeric.is_empty() else ""
+	modal_hint_changed.emit("%s%s MODE%s%s — Type # or Drag • LMB/Enter Confirm • RMB/Esc Cancel" % [scope_tag, _modal_mode.to_upper(), axis_txt, num_txt])
+
+
+# ---------------------------------------------------------------------------
+# Raycasting & Pie Menu Callbacks
+# ---------------------------------------------------------------------------
+
+func _handle_viewport_click(screen_pos: Vector2) -> void:
+	var sel_mode: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
+	# In Armature Edit / Pose Mode, check analytical ray-to-bone joint picker FIRST so Head/Tail spheres never miss!
+	if not _selected_object_id.is_empty() and _mesh_builder != null and camera != null:
+		var ometa: Dictionary = _mesh_builder.get_object_meta(_selected_object_id)
+		var arm_m: String = str(ometa.get("mode", "OBJECT")).to_upper()
+		if str(ometa.get("obj_type", "")).to_upper() == "ARMATURE" and (arm_m == "EDIT" or arm_m == "POSE"):
+			var r_oa: Vector3 = camera.project_ray_origin(screen_pos)
+			var r_da: Vector3 = camera.project_ray_normal(screen_pos)
+			var bpick: Dictionary = _mesh_builder.pick_armature_bone_by_ray(_selected_object_id, r_oa, r_da)
+			if bool(bpick.get("hit", false)):
+				bone_selected.emit(_selected_object_id, str(bpick.get("bone_name", "")), str(bpick.get("part", "body")), Input.is_key_pressed(KEY_SHIFT))
+				return
+	# In Edit Mode Vertex/Edge select, check direct world-space ray-to-vertex/edge hit FIRST so corner vertices never miss!
+	if sel_mode in ["vertex", "edge"] and not _selected_object_id.is_empty() and _mesh_builder != null and camera != null:
+		var r_o: Vector3 = camera.project_ray_origin(screen_pos)
+		var r_d: Vector3 = camera.project_ray_normal(screen_pos)
+		var rpick: Dictionary = _mesh_builder.pick_subobject_by_ray(_selected_object_id, r_o, r_d, Input.is_key_pressed(KEY_SHIFT), 0.052)
+		if bool(rpick.get("hit", false)):
+			subobject_picked.emit(_selected_object_id, sel_mode, _mesh_builder.get_subobject_selection_count())
+			return
+
+	var hit: Dictionary = _raycast_screen(screen_pos)
+	if hit.is_empty():
+		quick_action_requested.emit("clear_selection")
+		return
+
+	var collider: Object = hit.get("collider", null)
+	if collider == null:
+		return
+
+	if collider.has_meta(&"sb_peer_frustum_id"):
+		var target_peer: String = str(collider.get_meta(&"sb_peer_frustum_id"))
+		peer_frustum_clicked.emit(target_peer)
+		return
+
+	if collider.has_meta(&"sb_object_id"):
+		var oid: String = str(collider.get_meta(&"sb_object_id"))
+		var shift_add: bool = Input.is_key_pressed(KEY_SHIFT)
+		var arm_mode_click: String = _get_active_armature_mode()
+		var is_bone_click: bool = collider.has_meta(&"sb_bone_name")
+		# In Armature Pose/Edit Bones mode, never let a stray click on a skinned child mesh drop out of Pose/Edit!
+		if not arm_mode_click.is_empty() and not is_bone_click and oid != _selected_object_id:
+			if _mesh_builder != null and _mesh_builder.get_bound_armature_id(oid) == _selected_object_id:
+				return
+		if sel_mode == "object" and shift_add and arm_mode_click.is_empty():
+			_selected_object_id = oid
+			object_multi_selected.emit(oid, true)
+		elif oid != _selected_object_id and arm_mode_click.is_empty():
+			_selected_object_id = oid
+			object_selected.emit(oid)
+
+		if is_bone_click:
+			bone_selected.emit(oid, str(collider.get_meta(&"sb_bone_name")), str(collider.get_meta(&"sb_bone_part", "body")), Input.is_key_pressed(KEY_SHIFT))
+
+		var hit_w: Vector3 = hit.get("position", Vector3.ZERO) as Vector3
+		var norm_w: Vector3 = hit.get("normal", Vector3.UP) as Vector3
+		if sel_mode != "object":
+			if _mesh_builder.pick_subobject_at_world_point(oid, hit_w, norm_w, Input.is_key_pressed(KEY_SHIFT)):
+				subobject_picked.emit(oid, sel_mode, _mesh_builder.get_subobject_selection_count())
+
+		if _active_tool == "move" and sel_mode == "object":
+			_begin_modal_transform("grab")
+
+
+func _update_hover_cursor() -> void:
+	if camera == null:
+		return
+	var mouse_pos: Vector2 = get_viewport().get_mouse_position()
+	var origin: Vector3 = camera.project_ray_origin(mouse_pos)
+	var dir: Vector3 = camera.project_ray_normal(mouse_pos)
+	_last_ray_origin_world = origin
+	_last_ray_dir_world = dir
+
+	var hit: Dictionary = _raycast_screen(mouse_pos)
+	if not hit.is_empty():
+		_last_cursor_world = hit.get("position", origin + dir * 2.5)
+		_last_cursor_active = true
+	else:
+		# Intersect horizontal workplane y = pivot.y so remote peers see a smooth 3D cursor.
+		if absf(dir.y) > 0.001:
+			var t: float = (_pivot.y - origin.y) / dir.y
+			if t > 0.1 and t < 40.0:
+				_last_cursor_world = origin + dir * t
+				_last_cursor_active = true
+				return
+		_last_cursor_world = origin + dir * _distance
+		_last_cursor_active = true
+
+
+func _raycast_screen(screen_pos: Vector2) -> Dictionary:
+	var origin: Vector3 = camera.project_ray_origin(screen_pos)
+	var dir: Vector3 = camera.project_ray_normal(screen_pos)
+	var space_state: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state
+	var query := PhysicsRayQueryParameters3D.create(origin, origin + dir * 120.0, 1 | 2)
+	return space_state.intersect_ray(query)
+
+
+func _apply_orbit_transform() -> void:
+	if camera == null:
+		return
+	var cos_p: float = cos(_pitch)
+	var offset := Vector3(
+		sin(_yaw) * cos_p,
+		-sin(_pitch),
+		cos(_yaw) * cos_p
+	) * _distance
+	camera.global_position = _pivot + offset
+	camera.look_at(_pivot, Vector3.UP)
+
+
+func _on_pie_slice_activated(slice_id: String) -> void:
+	if slice_id.begins_with("prim:"):
+		primitive_requested.emit(slice_id.substr(5))
+		return
+	if slice_id.begins_with("mode:") or slice_id.begins_with("shade:"):
+		quick_action_requested.emit(slice_id)
+		return
+	if slice_id.begins_with("act:"):
+		quick_action_requested.emit(slice_id.substr(4))
+		return
+	if slice_id == "add_cube":
+		primitive_requested.emit("cube")
+		return
+	if slice_id == "move" and not _selected_object_id.is_empty():
+		tool_selected_from_pie.emit("move")
+		_begin_modal_transform("grab")
+		return
+	if slice_id == "delete" and not _selected_object_id.is_empty():
+		tool_applied.emit("delete", _selected_object_id, Vector3.ZERO, Vector3.UP)
+		return
+	tool_selected_from_pie.emit(slice_id)
