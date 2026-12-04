@@ -4,6 +4,17 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.2] — 2026-12-04
+
+### Added
+- **Host Password Authentication (HMAC-SHA256 Challenge-Response):**
+  - `relay_server/relay.py` supports `--password` / `SPATIALBLEND_PASSWORD` with per-session random nonces (`auth_required` → `auth`), preventing plaintext password transmission and rejecting unauthenticated hosts/guests (`4001` close code).
+  - `blender_host/host_worker.py` (`--password` / `SPATIALBLEND_PASSWORD`) and `SpatialNetworkClient` authenticate automatically via HMAC-SHA256.
+  - Added **Host Password** input, **Show/Hide**, **Generate** (16-char CSPRNG password), and **Copy** controls to the Studio connection panel, plus automatic random password generation for standalone local sessions.
+- **Encrypted Traffic (`wss://` TLS):**
+  - `relay_server/relay.py` supports `--tls-cert` and `--tls-key` (TLS 1.2+) to encrypt all WebSocket JSON and binary (`SBMS`/`SBTP`/`SBTX`/`SBVP`) traffic.
+  - `LocalStackManager` automatically generates a local 2048-bit RSA key & X.509 certificate (`user://tls/server.crt` & `server.key`) and enables `wss://` encryption by default for local studios, with pinned certificate verification in both `host_worker.py` and `SpatialNetworkClient`.
+
 ## [0.1.0-alpha.1] — 2026-12-04
 
 ### Added

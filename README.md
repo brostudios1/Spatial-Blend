@@ -33,11 +33,11 @@ No Godot or separate Python installation is required—only **Blender 5.3+** (Sp
 
 1. **Install Blender 5.3+** from [blender.org/download](https://www.blender.org/download/) *(or `flatpak install flathub org.blender.Blender` on Linux / `winget install BlenderFoundation.Blender` on Windows)*.
 2. **Download the latest alpha package** from **[GitHub Releases](https://github.com/brostudios1/Spatial-Blend/releases)**:
-   - **Windows (x64):** Extract `SpatialBlend-v0.1.0-alpha.1-windows-x64.zip` and double-click **`SpatialBlend.exe`**
-   - **Linux (x64):** Extract `SpatialBlend-v0.1.0-alpha.1-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
-3. **Automatic Local Studio Startup:** SpatialBlend automatically detects Blender, launches the local WebSocket Relay and Blender Host in the background, and connects. If Blender isn't detected automatically, click **Install Blender** or **Locate...** right in the startup panel.
+   - **Windows (x64):** Extract `SpatialBlend-v0.1.0-alpha.2-windows-x64.zip` and double-click **`SpatialBlend.exe`**
+   - **Linux (x64):** Extract `SpatialBlend-v0.1.0-alpha.2-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
+3. **Automatic Local Studio Startup:** SpatialBlend automatically detects Blender, launches the local WebSocket Relay and Blender Host in the background with **TLS (`wss://`) encryption** and an **auto-generated session password**, and connects. If Blender isn't detected automatically, click **Install Blender** or **Locate...** right in the startup panel.
    - All background processes stop automatically when you close SpatialBlend.
-   - For **multiplayer / remote LAN**, click **Room...** in the top bar and enter the host's `ws://<ip>:8765` address.
+   - For **multiplayer / remote LAN**, click **Room...** in the top bar, set or **Generate** a host password, and share your `wss://<ip>:8765` URL and password with collaborators.
 
 ---
 
@@ -67,8 +67,8 @@ docker build -t spatialblend-relay relay_server/ && docker run -p 8765:8765 spat
 # Linux / macOS helper (add --gui to keep Blender's desktop window open):
 ./blender_host/start_host.sh --relay ws://127.0.0.1:8765 --room studio-1 --gui
 
-# Any OS direct command:
-blender --python blender_host/host_worker.py -- --relay ws://127.0.0.1:8765 --room studio-1
+# Any OS direct command (with optional password & TLS):
+blender --python blender_host/host_worker.py -- --relay wss://127.0.0.1:8765 --room studio-1 --password "$SPATIALBLEND_PASSWORD"
 ```
 
 **3. Godot Client:**

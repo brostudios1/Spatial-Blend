@@ -1,6 +1,8 @@
 # SpatialBlend v2 — Wire Protocol Specification
 
-SpatialBlend communicates over standard RFC-6455 WebSockets (`ws://` or `wss://`), combining **JSON text frames** for state/commands/presence with **4-byte-aligned binary frames** for high-throughput geometry, topology, and window streaming.
+SpatialBlend communicates over standard RFC-6455 WebSockets (`ws://` or TLS-encrypted `wss://`), combining **JSON text frames** for state/commands/presence with **4-byte-aligned binary frames** for high-throughput geometry, topology, and window streaming.
+
+When a host password is configured (`--password` / `SPATIALBLEND_PASSWORD`), the relay issues `{"type": "auth_required", "nonce": "..."}` after `hello` and verifies `{"type": "auth", "proof": "<hmac_sha256(password, nonce:room:role)>"}` before admitting the peer or returning `welcome`.
 
 ---
 

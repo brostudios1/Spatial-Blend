@@ -20,10 +20,13 @@ import asyncio
 import base64
 from dataclasses import dataclass, field
 import hashlib
+import hmac
 import json
 import logging
+import os
 import secrets
 import signal
+import ssl
 import struct
 import time
 from typing import Any
@@ -578,10 +581,16 @@ class SpatialBlendRelay:
         host: str = "0.0.0.0",
         port: int = 8765,
         lease_ttl: float = DEFAULT_LEASE_TTL,
+        password: str = "",
+        tls_cert: str = "",
+        tls_key: str = "",
     ) -> None:
         self.host = host
         self.port = port
         self.lease_ttl = lease_ttl
+        self._password_bytes: bytes = password.encode("utf-8") if password else b""
+        self.tls_cert = tls_cert.strip()
+        self.tls_key = tls_key.strip()
         self.rooms: dict[str, Room] = {}
         self.started_at = time.time()
         self._server: asyncio.AbstractServer | None = None
@@ -602,12 +611,26 @@ class SpatialBlendRelay:
             logger.info("Removed empty room '%s'", room_name)
 
     async def start(self) -> None:
+        ssl_ctx: ssl.SSLContext | None = None
+        if self.tls_cert and self.tls_key:
+            ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ssl_ctx.load_cert_chain(certfile=self.tls_cert, keyfile=self.tls_key)
+
         self._server = await asyncio.start_server(
-            self._handle_tcp_client, self.host, self.port
+            self._handle_tcp_client, self.host, self.port, ssl=ssl_ctx
         )
         self._janitor_task = asyncio.create_task(self._lease_janitor_loop())
         addrs = ", ".join(str(sock.getsockname()) for sock in (self._server.sockets or []))
-        logger.info("SpatialBlend Relay listening on %s (protocol v%d)", addrs, PROTOCOL_VERSION)
+        proto_tag = "wss:// TLS" if ssl_ctx is not None else "ws:// plaintext"
+        auth_tag = "password-protected" if self._password_bytes else "open"
+        logger.info(
+            "SpatialBlend Relay listening on %s (%s, %s, protocol v%d)",
+            addrs,
+            proto_tag,
+            auth_tag,
+            PROTOCOL_VERSION,
+        )
 
     async def stop(self) -> None:
         if self._janitor_task:
@@ -667,6 +690,8 @@ class SpatialBlendRelay:
             body = json.dumps({
                 "status": "ok",
                 "protocol_version": PROTOCOL_VERSION,
+                "tls_enabled": bool(self.tls_cert and self.tls_key),
+                "auth_required": bool(self._password_bytes),
                 "uptime_sec": round(time.time() - self.started_at, 2),
                 "rooms": {
                     rname: {
@@ -736,6 +761,35 @@ class SpatialBlendRelay:
                 return
 
             room_name = str(hello.get("room") or default_room).strip()[:64] or "default"
+
+            # Optional HMAC-SHA256 challenge-response authentication (never sends password in plaintext).
+            if self._password_bytes:
+                nonce = secrets.token_hex(32)
+                conn.send_json({"type": "auth_required", "nonce": nonce})
+                try:
+                    auth_op, auth_raw = await asyncio.wait_for(conn.recv_message(), timeout=12.0)
+                    auth_msg = json.loads(auth_raw.decode("utf-8")) if auth_op == OP_TEXT else {}
+                except Exception:
+                    await conn.close(4001, "Authentication timed out")
+                    return
+                if not isinstance(auth_msg, dict) or auth_msg.get("type") != "auth":
+                    await asyncio.sleep(0.35)
+                    conn.send_json({"type": "error", "code": "auth_failed", "message": "Authentication required"})
+                    await conn.close(4001, "Authentication required")
+                    return
+                proof = str(auth_msg.get("proof", "")).strip().lower()
+                expected = hmac.new(
+                    self._password_bytes,
+                    f"{nonce}:{room_name}:{role}".encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest()
+                if not proof or not hmac.compare_digest(expected, proof):
+                    logger.warning("Rejected unauthenticated %s from %s (room='%s')", role, conn.remote_addr, room_name)
+                    await asyncio.sleep(0.35)
+                    conn.send_json({"type": "error", "code": "auth_failed", "message": "Invalid host password"})
+                    await conn.close(4001, "Invalid host password")
+                    return
+
             room = self.get_or_create_room(room_name)
 
             # Enforce single active host per room (allow takeover if previous host closed).
@@ -1043,8 +1097,22 @@ class SpatialBlendRelay:
 # CLI Entry Point
 # ---------------------------------------------------------------------------
 
-async def _run_server(host: str, port: int, lease_ttl: float) -> None:
-    relay = SpatialBlendRelay(host=host, port=port, lease_ttl=lease_ttl)
+async def _run_server(
+    host: str,
+    port: int,
+    lease_ttl: float,
+    password: str = "",
+    tls_cert: str = "",
+    tls_key: str = "",
+) -> None:
+    relay = SpatialBlendRelay(
+        host=host,
+        port=port,
+        lease_ttl=lease_ttl,
+        password=password,
+        tls_cert=tls_cert,
+        tls_key=tls_key,
+    )
     await relay.start()
 
     stop_event = asyncio.Event()
@@ -1079,6 +1147,21 @@ def main() -> None:
         help=f"Soft object lease TTL in seconds (default: {DEFAULT_LEASE_TTL})",
     )
     parser.add_argument(
+        "--password",
+        default=os.environ.get("SPATIALBLEND_PASSWORD", ""),
+        help="Optional host password for HMAC-SHA256 peer authentication (or set SPATIALBLEND_PASSWORD)",
+    )
+    parser.add_argument(
+        "--tls-cert",
+        default=os.environ.get("SPATIALBLEND_TLS_CERT", ""),
+        help="Path to PEM TLS certificate to enable wss:// encryption",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default=os.environ.get("SPATIALBLEND_TLS_KEY", ""),
+        help="Path to PEM TLS private key to enable wss:// encryption",
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -1087,8 +1170,20 @@ def main() -> None:
     args = parser.parse_args()
     logging.getLogger().setLevel(getattr(logging, args.log_level))
 
+    if bool(args.tls_cert) != bool(args.tls_key):
+        parser.error("Both --tls-cert and --tls-key must be provided together.")
+
     try:
-        asyncio.run(_run_server(args.host, args.port, args.lease_ttl))
+        asyncio.run(
+            _run_server(
+                args.host,
+                args.port,
+                args.lease_ttl,
+                password=args.password,
+                tls_cert=args.tls_cert,
+                tls_key=args.tls_key,
+            )
+        )
     except KeyboardInterrupt:
         pass
 

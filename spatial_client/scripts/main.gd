@@ -77,6 +77,10 @@ var _connect_card: PanelContainer
 var _url_edit: LineEdit
 var _room_edit: LineEdit
 var _name_edit: LineEdit
+var _password_edit: LineEdit
+var _tls_encrypt_check: CheckBox
+var _tls_self_signed_check: CheckBox
+var _active_tls_cert_path: String = ""
 var _connect_btn: Button
 var _local_start_btn: Button
 var _local_gui_check: CheckBox
@@ -122,6 +126,9 @@ func _ready() -> void:
 	var env_room: String = OS.get_environment("SB_ROOM").strip_edges()
 	if not env_room.is_empty():
 		_room_edit.text = env_room
+	var env_pw: String = OS.get_environment("SB_PASSWORD").strip_edges()
+	if not env_pw.is_empty() and _password_edit != null:
+		_password_edit.text = env_pw
 
 	# Standalone release auto-boot: if launched from a packaged binary without a custom remote URL,
 	# automatically spin up local Relay + Blender Host (or prompt to install Blender if missing!).
@@ -131,6 +138,8 @@ func _ready() -> void:
 	_refresh_local_stack_ui(deps)
 	if allow_autostart:
 		if bool(deps.get("ready", false)):
+			if _password_edit != null and _password_edit.text.strip_edges().is_empty():
+				_password_edit.text = LocalStackManager.generate_random_password()
 			_on_start_local_studio_pressed()
 			return
 		else:
@@ -139,7 +148,9 @@ func _ready() -> void:
 			return
 
 	# Auto-connect to local relay_server on startup for immediate Blender sync.
-	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text)
+	var start_pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
+	var allow_ss: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
+	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", start_pw, _active_tls_cert_path, allow_ss)
 	if err == OK:
 		_connect_btn.text = "Disconnect"
 
@@ -874,7 +885,7 @@ func _build_hud_overlay() -> void:
 
 	_url_edit = LineEdit.new()
 	_url_edit.text = DEFAULT_RELAY_URL
-	_url_edit.placeholder_text = "ws://127.0.0.1:8765 or wss://..."
+	_url_edit.placeholder_text = "wss://127.0.0.1:8765 or ws://..."
 	cvbox.add_child(_url_edit)
 
 	var row_rm := HBoxContainer.new()
@@ -892,6 +903,68 @@ func _build_hud_overlay() -> void:
 	_name_edit.placeholder_text = "Display Name"
 	_name_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	row_rm.add_child(_name_edit)
+
+	# Host Password + Random Generator + Show/Copy controls
+	var pw_row := HBoxContainer.new()
+	pw_row.add_theme_constant_override(&"separation", 6)
+	cvbox.add_child(pw_row)
+
+	_password_edit = LineEdit.new()
+	_password_edit.secret = true
+	_password_edit.placeholder_text = "Host Password (optional locally, recommended for LAN)"
+	_password_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	pw_row.add_child(_password_edit)
+
+	var pw_eye_btn := Button.new()
+	pw_eye_btn.text = "Show"
+	pw_eye_btn.toggle_mode = true
+	pw_eye_btn.toggled.connect(func(on: bool) -> void:
+		_password_edit.secret = not on
+		pw_eye_btn.text = "Hide" if on else "Show"
+	)
+	pw_row.add_child(pw_eye_btn)
+
+	var pw_gen_btn := Button.new()
+	pw_gen_btn.text = "Generate"
+	pw_gen_btn.tooltip_text = "Generate a strong random host password"
+	pw_gen_btn.pressed.connect(func() -> void:
+		_password_edit.text = LocalStackManager.generate_random_password()
+		_password_edit.secret = false
+		pw_eye_btn.set_pressed_no_signal(true)
+		pw_eye_btn.text = "Hide"
+		DisplayServer.clipboard_set(_password_edit.text)
+		_show_toast("Generated random host password & copied to clipboard!", Color(0.28, 0.94, 0.68))
+	)
+	pw_row.add_child(pw_gen_btn)
+
+	var pw_copy_btn := Button.new()
+	pw_copy_btn.text = "Copy"
+	pw_copy_btn.pressed.connect(func() -> void:
+		var ptxt: String = _password_edit.text.strip_edges()
+		if ptxt.is_empty():
+			_show_toast("No password set — click Generate first", Color(1.0, 0.72, 0.25))
+		else:
+			DisplayServer.clipboard_set(ptxt)
+			_show_toast("Copied host password to clipboard", Color(0.36, 0.88, 1.0))
+	)
+	pw_row.add_child(pw_copy_btn)
+
+	# TLS Encryption toggles
+	var tls_row := HBoxContainer.new()
+	tls_row.add_theme_constant_override(&"separation", 10)
+	cvbox.add_child(tls_row)
+
+	_tls_encrypt_check = CheckBox.new()
+	_tls_encrypt_check.text = "Encrypt Traffic (TLS wss://)"
+	_tls_encrypt_check.button_pressed = true
+	_tls_encrypt_check.tooltip_text = "Generates a local TLS certificate and encrypts all WebSocket & binary mesh traffic."
+	tls_row.add_child(_tls_encrypt_check)
+
+	_tls_self_signed_check = CheckBox.new()
+	_tls_self_signed_check.text = "Self-Signed Cert"
+	_tls_self_signed_check.button_pressed = true
+	_tls_self_signed_check.tooltip_text = "Allow connecting to remote LAN hosts using self-signed wss:// certificates."
+	tls_row.add_child(_tls_self_signed_check)
 
 	var btn_row := HBoxContainer.new()
 	btn_row.add_theme_constant_override(&"separation", 8)
@@ -937,6 +1010,15 @@ func _wire_signals() -> void:
 	network.connection_state_changed.connect(_on_connection_state_changed)
 	network.connected_to_relay.connect(_on_connected_to_relay)
 	network.disconnected_from_relay.connect(_on_disconnected_from_relay)
+	network.auth_failed.connect(func(reason: String) -> void:
+		if _connect_btn != null:
+			_connect_btn.text = "Connect"
+		if _connect_card != null:
+			_connect_card.visible = true
+		if _password_edit != null:
+			_password_edit.grab_focus()
+		_show_toast("Auth failed: %s — enter the host password and click Connect" % reason, Color(1.0, 0.42, 0.36))
+	)
 	network.peer_joined.connect(_on_peer_joined)
 	network.peer_left.connect(_on_peer_left)
 	if local_stack != null:
@@ -3009,17 +3091,21 @@ func _on_start_local_studio_pressed() -> void:
 		local_stack.stop_local_stack()
 		return
 	var show_gui: bool = _local_gui_check != null and _local_gui_check.button_pressed
-	var res: Dictionary = local_stack.start_local_stack(_url_edit.text, _room_edit.text, show_gui)
+	var use_tls: bool = _tls_encrypt_check == null or _tls_encrypt_check.button_pressed
+	var pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
+	var res: Dictionary = local_stack.start_local_stack(_url_edit.text, _room_edit.text, show_gui, pw, use_tls)
 	if not bool(res.get("ok", false)):
 		_refresh_local_stack_ui(local_stack.get_last_dependencies())
 		return
 	var target_ws: String = str(res.get("relay_url", DEFAULT_RELAY_URL))
+	_active_tls_cert_path = str(res.get("tls_cert", ""))
 	_url_edit.text = target_ws
 	# Wait briefly for relay_server socket to bind before connecting cleanly.
 	var timer: SceneTreeTimer = get_tree().create_timer(1.1)
 	timer.timeout.connect(func() -> void:
 		if not network.is_connected_and_ready():
-			var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text)
+			var allow_ss: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
+			var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", pw, _active_tls_cert_path, allow_ss)
 			if err == OK:
 				_connect_btn.text = "Disconnect"
 	)
@@ -3031,7 +3117,9 @@ func _on_connect_button_pressed() -> void:
 		_connect_btn.text = "Connect"
 		peer_presence.clear_all()
 		return
-	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text)
+	var pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
+	var allow_ss: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
+	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", pw, _active_tls_cert_path, allow_ss)
 	if err == OK:
 		_connect_btn.text = "Disconnect"
 

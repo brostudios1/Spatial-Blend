@@ -324,6 +324,12 @@ func _run_assertions(main_node: Node) -> void:
 		_check(lsm.parse_port_from_url("ws://127.0.0.1:9123/room") == 9123, "Launcher: parse_port_from_url parses custom port")
 		_check(lsm.parse_port_from_url("ws://localhost") == 8765, "Launcher: parse_port_from_url defaults to 8765")
 		_check(main_node._local_start_btn != null and main_node._dep_status_lbl != null, "Launcher: Startup panel Local Studio controls mounted")
+		var gen_pw: String = LocalStackManager.generate_random_password(16)
+		_check(gen_pw.length() == 16 and gen_pw != LocalStackManager.generate_random_password(16), "Security: CSPRNG random host password generator produces unique 16-char passwords")
+		var proof_a: String = SpatialNetworkClient.compute_auth_proof("MySecret!", "abc123", "studio-1", "client")
+		var proof_b: String = SpatialNetworkClient.compute_auth_proof("WrongSecret", "abc123", "studio-1", "client")
+		_check(proof_a.length() == 64 and proof_a != proof_b, "Security: HMAC-SHA256 challenge-response auth proof computed cleanly")
+		_check(main_node._password_edit != null and main_node._tls_encrypt_check != null and main_node._tls_encrypt_check.button_pressed, "Security: Host password field and TLS wss:// toggle mounted (TLS ON by default)")
 
 	# First-party naming hygiene check across visible UI labels and scene node names
 	var forbidden: Array[String] = [

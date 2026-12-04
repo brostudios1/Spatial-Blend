@@ -22,6 +22,7 @@ import asyncio
 import base64
 import ctypes
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -132,8 +133,10 @@ def encode_client_frame(opcode: int, payload: bytes) -> bytes:
 class AsyncWebSocketClient:
     """Minimal RFC-6455 async WebSocket client with zero third-party deps."""
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, url: str, tls_cert: str = "", tls_insecure: bool = False) -> None:
         self.url = url
+        self.tls_cert = tls_cert.strip()
+        self.tls_insecure = tls_insecure
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
         self.closed = True
@@ -151,7 +154,15 @@ class AsyncWebSocketClient:
         if parsed.query:
             path = f"{path}?{parsed.query}"
 
-        ssl_ctx = ssl.create_default_context() if scheme == "wss" else None
+        ssl_ctx: ssl.SSLContext | None = None
+        if scheme == "wss":
+            ssl_ctx = ssl.create_default_context()
+            if self.tls_cert:
+                ssl_ctx.load_verify_locations(cafile=self.tls_cert)
+                ssl_ctx.check_hostname = False
+            elif self.tls_insecure:
+                ssl_ctx.check_hostname = False
+                ssl_ctx.verify_mode = ssl.CERT_NONE
         self.reader, self.writer = await asyncio.wait_for(
             asyncio.open_connection(host, port, ssl=ssl_ctx),
             timeout=10.0,
@@ -282,10 +293,16 @@ class BlenderHostBridge:
         room: str,
         name: str,
         keep_scene: bool = False,
+        password: str = "",
+        tls_cert: str = "",
+        tls_insecure: bool = False,
     ) -> None:
         self.relay_url = relay_url
         self.room = room
         self.name = name
+        self.password = password
+        self.tls_cert = tls_cert.strip()
+        self.tls_insecure = tls_insecure
         self.engine = BlenderMeshEngine(keep_default_scene=keep_scene)
 
         self._inbound_queue: queue.Queue[dict[str, Any]] = queue.Queue()
@@ -355,7 +372,11 @@ class BlenderHostBridge:
     async def _network_supervisor(self) -> None:
         backoff = 1.0
         while not self._stop_event.is_set():
-            client = AsyncWebSocketClient(self.relay_url)
+            client = AsyncWebSocketClient(
+                self.relay_url,
+                tls_cert=self.tls_cert,
+                tls_insecure=self.tls_insecure,
+            )
             self._outbound_queue = asyncio.Queue()
             try:
                 logger.info("Connecting Blender host to %s (room='%s')...", self.relay_url, self.room)
@@ -369,8 +390,6 @@ class BlenderHostBridge:
                     "room": self.room,
                     "name": self.name,
                 })
-
-                self._inbound_queue.put({"type": "sync_request", "reason": "initial_connect"})
 
                 sender_task = asyncio.create_task(self._sender_loop(client))
                 heartbeat_task = asyncio.create_task(self._heartbeat_loop(client))
@@ -411,13 +430,24 @@ class BlenderHostBridge:
                 continue
 
             mtype = msg.get("type")
-            if mtype == "welcome":
+            if mtype == "auth_required":
+                nonce = str(msg.get("nonce", ""))
+                if not self.password:
+                    logger.error("Relay requires a host password (--password / SPATIALBLEND_PASSWORD)")
+                proof = hmac.new(
+                    self.password.encode("utf-8"),
+                    f"{nonce}:{self.room}:host".encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest()
+                await client.send_json({"type": "auth", "proof": proof})
+            elif mtype == "welcome":
                 logger.info(
                     "Connected to room '%s' as host id=%s (peers=%d)",
                     msg.get("room"),
                     msg.get("peer_id"),
                     len(msg.get("peers") or []),
                 )
+                self._inbound_queue.put({"type": "sync_request", "reason": "initial_connect"})
             elif mtype in ("cmd", "sync_request"):
                 self._inbound_queue.put(msg)
             elif mtype == "error":
@@ -771,6 +801,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--relay", default=os.environ.get("SPATIALBLEND_RELAY", "ws://127.0.0.1:8765"))
     parser.add_argument("--room", default=os.environ.get("SPATIALBLEND_ROOM", "studio-1"))
     parser.add_argument("--name", default=os.environ.get("SPATIALBLEND_HOST_NAME", "BlenderHost"))
+    parser.add_argument("--password", default=os.environ.get("SPATIALBLEND_PASSWORD", ""))
+    parser.add_argument("--tls-cert", default=os.environ.get("SPATIALBLEND_TLS_CERT", ""))
+    parser.add_argument(
+        "--tls-insecure",
+        action="store_true",
+        default=os.environ.get("SPATIALBLEND_TLS_INSECURE", "").strip().lower() in ("1", "true", "yes"),
+    )
     parser.add_argument("--keep-scene", action="store_true")
     parser.add_argument("--log-level", default=os.environ.get("SPATIALBLEND_LOG_LEVEL", "INFO"), choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return parser.parse_args(user_argv)
@@ -788,7 +825,15 @@ def main() -> None:
         logger.error("bpy module not found. Launch via Blender:\n  blender --python blender_host/host_worker.py -- --relay ws://127.0.0.1:8765 --room studio-1")
         sys.exit(1)
 
-    bridge = BlenderHostBridge(relay_url=args.relay, room=args.room, name=args.name, keep_scene=args.keep_scene)
+    bridge = BlenderHostBridge(
+        relay_url=args.relay,
+        room=args.room,
+        name=args.name,
+        keep_scene=args.keep_scene,
+        password=args.password,
+        tls_cert=args.tls_cert,
+        tls_insecure=args.tls_insecure,
+    )
     _ACTIVE_BRIDGE = bridge
     bridge.start_network_thread()
 

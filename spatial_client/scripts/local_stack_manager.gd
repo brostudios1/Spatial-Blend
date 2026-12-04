@@ -16,8 +16,10 @@ signal dependencies_updated(info: Dictionary)
 signal stack_status_changed(status_text: String, is_running: bool)
 
 const CONFIG_PATH: String = "user://spatialblend_launcher.cfg"
+const TLS_DIR_USER: String = "user://tls"
 const BLENDER_DOWNLOAD_URL: String = "https://www.blender.org/download/"
-const APP_VERSION: String = "0.1.0-alpha.1"
+const APP_VERSION: String = "0.1.0-alpha.2"
+const PASSWORD_ALPHABET: String = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%"
 
 var _relay_pid: int = -1
 var _blender_pid: int = -1
@@ -53,6 +55,46 @@ func save_custom_blender_path(path: String) -> Dictionary:
 	cfg.set_value("paths", "blender_bin", _custom_blender_path)
 	cfg.save(CONFIG_PATH)
 	return detect_dependencies()
+
+
+## Generate a cryptographically random host password using Godot's OS CSPRNG.
+static func generate_random_password(length: int = 16) -> String:
+	var n: int = maxi(8, length)
+	var crypto := Crypto.new()
+	var rnd: PackedByteArray = crypto.generate_random_bytes(n)
+	var alpha_len: int = PASSWORD_ALPHABET.length()
+	var out: String = ""
+	for i in range(n):
+		var idx: int = int(rnd[i]) % alpha_len
+		out += PASSWORD_ALPHABET[idx]
+	return out
+
+
+## Ensure a local 2048-bit RSA key & self-signed X509 certificate exist for wss:// TLS encryption.
+func ensure_local_tls_cert() -> Dictionary:
+	var abs_dir: String = ProjectSettings.globalize_path(TLS_DIR_USER)
+	if DirAccess.make_dir_recursive_absolute(abs_dir) != OK:
+		return {"ok": false, "cert_path": "", "key_path": ""}
+	var cert_user: String = TLS_DIR_USER.path_join("server.crt")
+	var key_user: String = TLS_DIR_USER.path_join("server.key")
+	var cert_abs: String = abs_dir.path_join("server.crt")
+	var key_abs: String = abs_dir.path_join("server.key")
+	if not (FileAccess.file_exists(cert_user) and FileAccess.file_exists(key_user)):
+		var crypto := Crypto.new()
+		var key: CryptoKey = crypto.generate_rsa(2048)
+		if key == null:
+			return {"ok": false, "cert_path": "", "key_path": ""}
+		var cert: X509Certificate = crypto.generate_self_signed_certificate(
+			key,
+			"CN=SpatialBlend,O=SpatialBlend,C=US",
+			"20240101000000",
+			"20350101000000"
+		)
+		if cert == null:
+			return {"ok": false, "cert_path": "", "key_path": ""}
+		if key.save(key_user) != OK or cert.save(cert_user) != OK:
+			return {"ok": false, "cert_path": "", "key_path": ""}
+	return {"ok": true, "cert_path": cert_abs, "key_path": key_abs}
 
 
 func resolve_bundle_root() -> String:
@@ -133,7 +175,13 @@ func parse_port_from_url(relay_url: String) -> int:
 	return 8765
 
 
-func start_local_stack(relay_url: String, room: String, show_blender_gui: bool = true) -> Dictionary:
+func start_local_stack(
+	relay_url: String,
+	room: String,
+	show_blender_gui: bool = true,
+	password: String = "",
+	use_tls: bool = true
+) -> Dictionary:
 	var deps: Dictionary = detect_dependencies()
 	if not bool(deps.get("scripts_found", false)):
 		var msg_s: String = "Backend scripts (relay_server/ & blender_host/) not found beside SpatialBlend."
@@ -149,7 +197,19 @@ func start_local_stack(relay_url: String, room: String, show_blender_gui: bool =
 		return {"ok": false, "message": msg_p}
 
 	var port: int = parse_port_from_url(relay_url)
-	var local_ws: String = "ws://127.0.0.1:%d" % port
+	var clean_pw: String = password.strip_edges()
+	var tls_cert: String = ""
+	var tls_key: String = ""
+	var tls_active: bool = false
+	if use_tls:
+		var tls_info: Dictionary = ensure_local_tls_cert()
+		if bool(tls_info.get("ok", false)):
+			tls_cert = str(tls_info.get("cert_path", ""))
+			tls_key = str(tls_info.get("key_path", ""))
+			tls_active = not tls_cert.is_empty() and not tls_key.is_empty()
+
+	var scheme: String = "wss" if tls_active else "ws"
+	var local_ws: String = "%s://127.0.0.1:%d" % [scheme, port]
 	var clean_room: String = room.strip_edges()
 	if clean_room.is_empty():
 		clean_room = "studio-1"
@@ -163,6 +223,14 @@ func start_local_stack(relay_url: String, room: String, show_blender_gui: bool =
 				"--host", "0.0.0.0",
 				"--port", str(port),
 			])
+			if not clean_pw.is_empty():
+				py_args.append("--password")
+				py_args.append(clean_pw)
+			if tls_active:
+				py_args.append("--tls-cert")
+				py_args.append(tls_cert)
+				py_args.append("--tls-key")
+				py_args.append(tls_key)
 			_relay_pid = OS.create_process(str(deps["python_path"]), py_args, false)
 			if _relay_pid <= 0:
 				var err_r: String = "Failed to launch Relay Server (%s)" % str(deps["python_path"])
@@ -187,6 +255,12 @@ func start_local_stack(relay_url: String, room: String, show_blender_gui: bool =
 		b_args.append(local_ws)
 		b_args.append("--room")
 		b_args.append(clean_room)
+		if not clean_pw.is_empty():
+			b_args.append("--password")
+			b_args.append(clean_pw)
+		if tls_active:
+			b_args.append("--tls-cert")
+			b_args.append(tls_cert)
 
 		_blender_pid = OS.create_process(b_exec, b_args, false)
 		if _blender_pid <= 0:
@@ -195,9 +269,20 @@ func start_local_stack(relay_url: String, room: String, show_blender_gui: bool =
 			return {"ok": false, "message": err_b}
 
 	var mode_tag: String = "GUI" if show_blender_gui else "Headless"
-	var ok_msg: String = "Local Studio Running (%s • Blender %s)" % [relay_msg, mode_tag]
+	var sec_tag: String = "TLS" if tls_active else "Plain"
+	if not clean_pw.is_empty():
+		sec_tag += "+Auth"
+	var ok_msg: String = "Local Studio Running (%s • Blender %s • %s)" % [relay_msg, mode_tag, sec_tag]
 	stack_status_changed.emit(ok_msg, true)
-	return {"ok": true, "message": ok_msg, "relay_url": local_ws, "port": port}
+	return {
+		"ok": true,
+		"message": ok_msg,
+		"relay_url": local_ws,
+		"port": port,
+		"tls_cert": tls_cert,
+		"tls_enabled": tls_active,
+		"password": clean_pw,
+	}
 
 
 func stop_local_stack() -> void:

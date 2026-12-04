@@ -25,9 +25,10 @@ jobs:
         run: |
           python3 -m py_compile relay_server/relay.py blender_host/*.py scripts/build_release.py tests/_paths.py
 
-      - name: Verify window_portal imports cleanly on Linux
+      - name: Verify window_portal & relay auth tests on Linux
         run: |
           PYTHONPATH=blender_host python3 -c "import window_portal; assert window_portal.find_blender_hwnds() == []"
+          python3 tests/test_relay_auth_tls.py
 
       - name: Cache Godot 4.7.2 Linux binary
         id: cache-godot

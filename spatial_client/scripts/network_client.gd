@@ -7,6 +7,7 @@ extends Node
 
 signal connected_to_relay(welcome_data: Dictionary)
 signal disconnected_from_relay(reason: String)
+signal auth_failed(message: String)
 signal connection_state_changed(state_label: String)
 signal peer_joined(peer_info: Dictionary)
 signal peer_left(peer_id: String, host_connected: bool)
@@ -51,6 +52,9 @@ var display_name: String = "Guest"
 var peer_color: String = "#4CC9F0"
 var host_connected: bool = false
 var relay_url: String = "ws://127.0.0.1:8765"
+var auth_password: String = ""
+var tls_cert_path: String = ""
+var allow_self_signed_tls: bool = false
 
 var _ws: WebSocketPeer = WebSocketPeer.new()
 var _want_connected: bool = false
@@ -78,7 +82,10 @@ func connect_to_room(
 	url: String,
 	room: String,
 	user_name: String,
-	preferred_color: String = ""
+	preferred_color: String = "",
+	password: String = "",
+	cert_path: String = "",
+	allow_self_signed: bool = false
 ) -> Error:
 	disconnect_from_relay()
 
@@ -90,6 +97,9 @@ func connect_to_room(
 	if display_name.is_empty():
 		display_name = "Artist"
 	peer_color = preferred_color
+	auth_password = password
+	tls_cert_path = cert_path.strip_edges()
+	allow_self_signed_tls = allow_self_signed
 
 	_want_connected = true
 	_reconnect_delay = 1.5
@@ -113,6 +123,15 @@ func is_connected_and_ready() -> bool:
 	return _welcome_received and _ws.get_ready_state() == WebSocketPeer.STATE_OPEN
 
 
+static func compute_auth_proof(password: String, nonce: String, room: String, role: String = "client") -> String:
+	var hmac := HMACContext.new()
+	if hmac.start(HashingContext.HASH_SHA256, password.to_utf8_buffer()) != OK:
+		return ""
+	var challenge: String = "%s:%s:%s" % [nonce, room, role]
+	hmac.update(challenge.to_utf8_buffer())
+	return hmac.finish().hex_encode()
+
+
 func _begin_connect() -> Error:
 	_ws = WebSocketPeer.new()
 	_configure_ws_buffers()
@@ -120,7 +139,18 @@ func _begin_connect() -> Error:
 	_welcome_received = false
 	_ping_accum = 0.0
 
-	var err: Error = _ws.connect_to_url(relay_url)
+	var err: Error = OK
+	if relay_url.to_lower().begins_with("wss://"):
+		var tls_opts: TLSOptions = null
+		if not tls_cert_path.is_empty() and FileAccess.file_exists(tls_cert_path):
+			var cert := X509Certificate.new()
+			if cert.load(tls_cert_path) == OK:
+				tls_opts = TLSOptions.client(cert, "SpatialBlend")
+		if tls_opts == null:
+			tls_opts = TLSOptions.client_unsafe() if allow_self_signed_tls else TLSOptions.client()
+		err = _ws.connect_to_url(relay_url, tls_opts)
+	else:
+		err = _ws.connect_to_url(relay_url)
 	if err != OK:
 		print("[SpatialBlend] WebSocket connect_to_url('%s') failed: %s" % [relay_url, error_string(err)])
 		connection_state_changed.emit("Connect Failed (%s)" % error_string(err))
@@ -180,18 +210,23 @@ func _process(delta: float) -> void:
 			_send_json({"type": "ping", "t": Time.get_unix_time_from_system()})
 
 	elif state == WebSocketPeer.STATE_CLOSED and _last_state != WebSocketPeer.STATE_CLOSED:
+		var close_code: int = _ws.get_close_code()
 		var reason: String = _ws.get_close_reason()
 		if reason.is_empty():
-			reason = "Connection closed (code %d)" % _ws.get_close_code()
+			reason = "Connection closed (code %d)" % close_code
 		_welcome_received = false
 		_handshake_sent = false
 		host_connected = false
+		if close_code == 4001:
+			_want_connected = false
+			connection_state_changed.emit("Auth Failed")
+			auth_failed.emit(reason)
 		disconnected_from_relay.emit(reason)
 		if _want_connected:
 			connection_state_changed.emit("Reconnecting...")
 			_schedule_reconnect()
 		else:
-			connection_state_changed.emit("Disconnected")
+			connection_state_changed.emit("Disconnected" if close_code != 4001 else "Auth Failed")
 
 	_last_state = state
 
@@ -224,6 +259,11 @@ func _handle_text_packet(raw_text: String) -> void:
 	var mtype: String = str(msg.get("type", ""))
 
 	match mtype:
+		"auth_required":
+			var nonce: String = str(msg.get("nonce", ""))
+			var proof: String = compute_auth_proof(auth_password, nonce, room_name, "client")
+			_send_json({"type": "auth", "proof": proof})
+
 		"welcome":
 			peer_id = str(msg.get("peer_id", ""))
 			room_name = str(msg.get("room", room_name))
@@ -322,7 +362,13 @@ func _handle_text_packet(raw_text: String) -> void:
 			compositor_state_received.emit(msg)
 
 		"error":
-			error_received.emit(str(msg.get("code", "error")), str(msg.get("message", "Unknown error")))
+			var ecode: String = str(msg.get("code", "error"))
+			var emsg: String = str(msg.get("message", "Unknown error"))
+			if ecode == "auth_failed":
+				_want_connected = false
+				connection_state_changed.emit("Auth Failed")
+				auth_failed.emit(emsg)
+			error_received.emit(ecode, emsg)
 
 		"pong":
 			pass
