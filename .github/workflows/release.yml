@@ -34,13 +34,8 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           VER="${TAG#v}"
-          IS_PRE="false"
-          if [[ "$VER" == *"-"* ]]; then
-            IS_PRE="true"
-          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
@@ -85,7 +80,8 @@ jobs:
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: SpatialBlend ${{ steps.meta.outputs.tag }}
-          prerelease: ${{ steps.meta.outputs.prerelease }}
+          prerelease: false
+          make_latest: true
           generate_release_notes: true
           body: |
             > **Alpha Pre-Release (`${{ steps.meta.outputs.tag }}`)** — SpatialBlend is in active alpha development (primarily developed with Gemini) and bugs are still being worked out.
