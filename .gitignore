@@ -20,6 +20,9 @@ WORKFLOW_AUDIT.md
 .agents/
 .sb_docs/
 .rag_index.db
+.rag_index.db-journal
+.rag_index.db-wal
+.rag_index.db-shm
 rag_search.py
 spatialblend_local_mcp.py
 launch_spatialblend_mcp_dev.ps1
