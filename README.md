@@ -2,6 +2,9 @@
 
 **SpatialBlend** is a cross-platform, multiplayer VR & Desktop spatial studio for **Blender 5.3+**, built on **Godot 4.7+ (OpenXR)** and a zero-dependency Python WebSocket relay.
 
+![SpatialBlend in VR — floating Workspace Palette, Context Radial Menu, and live Blender scene](docs/images/vr_preview.jpg)
+*Live OpenXR VR session showing the floating 3-band Workspace Palette, Hold-Flick Context Radial Menu, diegetic hand HUD, and real-time Blender mesh sync.*
+
 Its decoupled 3-tier architecture keeps the Godot client locked at 90–120 Hz for comfortable OpenXR interaction while Blender remains the authoritative engine for BMesh modeling, sculpting, Grease Pencil 3, Geometry/Shader Nodes, Slotted Actions animation, rigging, physics, and EEVEE/Cycles rendering.
 
 ---
