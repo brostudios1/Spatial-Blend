@@ -1,0 +1,21 @@
+# Changelog
+
+All notable changes to **SpatialBlend** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
+
+## [0.1.0-alpha.1] — 2026-12-04
+
+### Added
+- **Standalone Windows & Linux Releases:** Self-contained `.zip` (Windows x64) and `.tar.gz` (Linux x64) packages bundling the exported Godot 4.7 client alongside `relay_server/` and `blender_host/`.
+- **In-Client Local Studio Manager (`LocalStackManager`):**
+  - Automatically discovers Blender 5.3+ across Windows, Linux (native, Snap, Flatpak), and macOS.
+  - Uses Blender's bundled Python automatically when system Python is not installed — zero separate Python or Godot installation required.
+  - One-click **Start Local Studio (Relay + Blender)** from inside SpatialBlend, with automatic startup on standalone builds and clean child-process teardown on exit.
+  - Guided **Install Blender** and **Locate...** dependency prompt if Blender is missing.
+- **Core SpatialBlend Studio Features:**
+  - 3-tier decoupled architecture (`blender_host` ↔ `relay_server` ↔ `spatial_client`) with binary mesh (`SBMS`), BMesh topology (`SBTP`), texture/render (`SBTX`), and window portal (`SBVP`) streaming.
+  - OpenXR VR & full Desktop Blender hotkey parity (`G/R/S` modal transforms with World/Local axis locks, `Tab`, `Ctrl+Tab` Mode Pie, `Z` Shading Pie, `F8` Blender flip, `F9` VR/Flat toggle, `F12` Quick Render).
+  - Context-bound 3-band Workspace Palette, Hold-Flick Context Radial Menu, Radial Puppet (`F9` Adjust Last Op), and World/Local Transform Gizmos.
+  - Object, Edit Mesh (Vertex/Edge/Face), Sculpt, Grease Pencil 3, Armature Edit & Pose Mode with `Bind Auto Weights` and live evaluated depsgraph deformation, Weight Paint, UV Editor, 3D Texture Paint, 3D Geometry/Shader Node Editor, Slotted Actions Spatial Timeline, Shape Keys, Constraints, Physics, and Look-Dev/Compositor/Render Queue.
+- **Automated CI & Release Workflows:** GitHub Actions headless E2E verification (`.github/workflows/ci.yml`) and tagged release packaging (`.github/workflows/release.yml`).

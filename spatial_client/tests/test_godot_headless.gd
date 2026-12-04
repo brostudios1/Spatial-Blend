@@ -315,6 +315,16 @@ func _run_assertions(main_node: Node) -> void:
 	var b_basis: Basis = arm_mgr.get_active_bone_world_basis("TubeRig", Basis.IDENTITY)
 	_check(b_basis.y.dot(Vector3.RIGHT) > 0.99, "Minor: Pose Local bone basis aligns Y to bone head->tail (got %s)" % str(b_basis.y))
 
+	# --- LocalStackManager (Standalone One-Click Studio & Dependency Discovery) ---
+	var lsm: LocalStackManager = main_node.local_stack
+	_check(lsm != null, "Launcher: LocalStackManager mounted on main.gd")
+	if lsm != null:
+		var deps: Dictionary = lsm.detect_dependencies()
+		_check(bool(deps.get("scripts_found", false)), "Launcher: Found relay_server/relay.py and blender_host/host_worker.py")
+		_check(lsm.parse_port_from_url("ws://127.0.0.1:9123/room") == 9123, "Launcher: parse_port_from_url parses custom port")
+		_check(lsm.parse_port_from_url("ws://localhost") == 8765, "Launcher: parse_port_from_url defaults to 8765")
+		_check(main_node._local_start_btn != null and main_node._dep_status_lbl != null, "Launcher: Startup panel Local Studio controls mounted")
+
 	# First-party naming hygiene check across visible UI labels and scene node names
 	var forbidden: Array[String] = [
 		"Resonite", "Quill", "ProtoFlux", "VRChat", "Gravity Sketch", "MARUI",

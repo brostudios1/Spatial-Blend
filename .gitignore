@@ -29,7 +29,8 @@ TODO.md
 qc_bundle.txt
 spatialblend_code.txt
 
-# Generated runtime outputs, test screenshots, saves & logs
+# Generated runtime outputs, release builds, test screenshots, saves & logs
+dist/
 renders/
 saves/
 exports/

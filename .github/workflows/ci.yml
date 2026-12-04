@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-and-godot-headless:
+    name: Python Checks & Godot 4.7 Headless E2E
+    runs-on: ubuntu-latest
+    env:
+      GODOT_VERSION: "4.7.2-stable"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax-check Python relay, host & build scripts
+        run: |
+          python3 -m py_compile relay_server/relay.py blender_host/*.py scripts/build_release.py tests/_paths.py
+
+      - name: Verify window_portal imports cleanly on Linux
+        run: |
+          PYTHONPATH=blender_host python3 -c "import window_portal; assert window_portal.find_blender_hwnds() == []"
+
+      - name: Cache Godot 4.7.2 Linux binary
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: /tmp/godot-bin
+          key: godot-linux-${{ env.GODOT_VERSION }}
+
+      - name: Download Godot 4.7.2 Linux binary
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/godot-bin
+          curl -fSL -o /tmp/godot.zip \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          unzip -q /tmp/godot.zip -d /tmp/godot-bin
+          chmod +x /tmp/godot-bin/Godot_v${GODOT_VERSION}_linux.x86_64
+          rm -f /tmp/godot.zip
+
+      - name: Import Godot project & run headless E2E suite
+        run: |
+          GODOT="/tmp/godot-bin/Godot_v${GODOT_VERSION}_linux.x86_64"
+          "$GODOT" --headless --path spatial_client --import
+          "$GODOT" --headless --xr-mode off --path spatial_client --fixed-fps 60 --script res://tests/test_godot_headless.gd

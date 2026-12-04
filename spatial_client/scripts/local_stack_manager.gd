@@ -1,0 +1,423 @@
+class_name LocalStackManager
+extends Node
+
+## SpatialBlend — Cross-Platform Local Studio Manager (Relay + Blender Host).
+##
+## Allows end users on Windows, Linux, and macOS to launch SpatialBlend from a single
+## executable without opening multiple terminals:
+##   1. Automatically locates bundled `relay_server/relay.py` and `blender_host/host_worker.py`.
+##   2. Discovers Blender 5.3+ via saved config, BLENDER_BIN, PATH, or standard OS locations.
+##   3. Discovers Python 3.10+ via PATH OR falls back to Blender's own bundled Python runtime
+##      (so users with Blender installed need ZERO separate Python installation).
+##   4. Starts/stops the background relay and Blender host cleanly and terminates child
+##      processes automatically on app exit.
+
+signal dependencies_updated(info: Dictionary)
+signal stack_status_changed(status_text: String, is_running: bool)
+
+const CONFIG_PATH: String = "user://spatialblend_launcher.cfg"
+const BLENDER_DOWNLOAD_URL: String = "https://www.blender.org/download/"
+const APP_VERSION: String = "0.1.0-alpha.1"
+
+var _relay_pid: int = -1
+var _blender_pid: int = -1
+var _last_deps: Dictionary = {}
+var _custom_blender_path: String = ""
+
+
+func _ready() -> void:
+	_load_saved_config()
+	detect_dependencies()
+
+
+func _exit_tree() -> void:
+	stop_local_stack()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_PREDELETE:
+		stop_local_stack()
+
+
+func is_stack_running() -> bool:
+	return _is_pid_alive(_relay_pid) or _is_pid_alive(_blender_pid)
+
+
+func get_last_dependencies() -> Dictionary:
+	return _last_deps
+
+
+func save_custom_blender_path(path: String) -> Dictionary:
+	_custom_blender_path = path.strip_edges()
+	var cfg := ConfigFile.new()
+	cfg.set_value("paths", "blender_bin", _custom_blender_path)
+	cfg.save(CONFIG_PATH)
+	return detect_dependencies()
+
+
+func resolve_bundle_root() -> String:
+	# 1. Standalone exported package layout: relay_server/ & blender_host/ sit next to executable.
+	var exe_dir: String = OS.get_executable_path().get_base_dir()
+	if _has_backend_scripts(exe_dir):
+		return exe_dir
+	# macOS .app bundle: check Resources/ or parent of .app
+	var parent_exe: String = exe_dir.get_base_dir()
+	if _has_backend_scripts(parent_exe):
+		return parent_exe
+	# 2. Source checkout layout: spatial_client/ lives inside repository root.
+	var res_dir: String = ProjectSettings.globalize_path("res://").simplify_path().trim_suffix("/")
+	var repo_root: String = res_dir.get_base_dir()
+	if _has_backend_scripts(repo_root):
+		return repo_root
+	if _has_backend_scripts(res_dir):
+		return res_dir
+	return exe_dir
+
+
+func detect_dependencies() -> Dictionary:
+	var root: String = resolve_bundle_root()
+	var relay_script: String = root.path_join("relay_server").path_join("relay.py")
+	var host_script: String = root.path_join("blender_host").path_join("host_worker.py")
+	var scripts_ok: bool = FileAccess.file_exists(relay_script) and FileAccess.file_exists(host_script)
+
+	var blender_info: Dictionary = _find_blender()
+	var blender_path: String = str(blender_info.get("path", ""))
+	var blender_found: bool = bool(blender_info.get("found", false))
+	var blender_flatpak: bool = bool(blender_info.get("is_flatpak", false))
+
+	var python_info: Dictionary = _find_python(blender_path)
+	var python_path: String = str(python_info.get("path", ""))
+	var python_found: bool = bool(python_info.get("found", false))
+	var python_source: String = str(python_info.get("source", ""))
+
+	_last_deps = {
+		"version": APP_VERSION,
+		"bundle_root": root,
+		"relay_script": relay_script,
+		"host_script": host_script,
+		"scripts_found": scripts_ok,
+		"blender_path": blender_path,
+		"blender_found": blender_found,
+		"blender_is_flatpak": blender_flatpak,
+		"python_path": python_path,
+		"python_found": python_found,
+		"python_source": python_source,
+		"ready": scripts_ok and blender_found and python_found,
+	}
+	dependencies_updated.emit(_last_deps)
+	return _last_deps
+
+
+func is_local_port_in_use(port: int) -> bool:
+	var probe := TCPServer.new()
+	var err: Error = probe.listen(port, "127.0.0.1")
+	if err == OK:
+		probe.stop()
+		return false
+	return true
+
+
+func parse_port_from_url(relay_url: String) -> int:
+	var cleaned: String = relay_url.strip_edges()
+	var scheme_idx: int = cleaned.find("://")
+	if scheme_idx >= 0:
+		cleaned = cleaned.substr(scheme_idx + 3)
+	var slash_idx: int = cleaned.find("/")
+	if slash_idx >= 0:
+		cleaned = cleaned.substr(0, slash_idx)
+	var colon_idx: int = cleaned.rfind(":")
+	if colon_idx >= 0:
+		var p_str: String = cleaned.substr(colon_idx + 1)
+		if p_str.is_valid_int():
+			return clampi(p_str.to_int(), 1024, 65535)
+	return 8765
+
+
+func start_local_stack(relay_url: String, room: String, show_blender_gui: bool = true) -> Dictionary:
+	var deps: Dictionary = detect_dependencies()
+	if not bool(deps.get("scripts_found", false)):
+		var msg_s: String = "Backend scripts (relay_server/ & blender_host/) not found beside SpatialBlend."
+		stack_status_changed.emit(msg_s, false)
+		return {"ok": false, "message": msg_s}
+	if not bool(deps.get("blender_found", false)):
+		var msg_b: String = "Blender 5.3+ not found — click 'Install Blender' or 'Locate Blender...'."
+		stack_status_changed.emit(msg_b, false)
+		return {"ok": false, "message": msg_b}
+	if not bool(deps.get("python_found", false)):
+		var msg_p: String = "Python 3.10+ runtime not found — install Python 3 or locate Blender."
+		stack_status_changed.emit(msg_p, false)
+		return {"ok": false, "message": msg_p}
+
+	var port: int = parse_port_from_url(relay_url)
+	var local_ws: String = "ws://127.0.0.1:%d" % port
+	var clean_room: String = room.strip_edges()
+	if clean_room.is_empty():
+		clean_room = "studio-1"
+
+	# 1. Start relay_server/relay.py if port is free (skip if already running externally).
+	var relay_msg: String = "Relay reused on :%d" % port
+	if not _is_pid_alive(_relay_pid):
+		if not is_local_port_in_use(port):
+			var py_args := PackedStringArray([
+				str(deps["relay_script"]),
+				"--host", "0.0.0.0",
+				"--port", str(port),
+			])
+			_relay_pid = OS.create_process(str(deps["python_path"]), py_args, false)
+			if _relay_pid <= 0:
+				var err_r: String = "Failed to launch Relay Server (%s)" % str(deps["python_path"])
+				stack_status_changed.emit(err_r, false)
+				return {"ok": false, "message": err_r}
+			relay_msg = "Relay started on :%d" % port
+
+	# 2. Start Blender host worker (GUI or headless background).
+	if not _is_pid_alive(_blender_pid):
+		var b_exec: String = str(deps["blender_path"])
+		var b_args := PackedStringArray()
+		if bool(deps.get("blender_is_flatpak", false)):
+			b_exec = "flatpak"
+			b_args.append("run")
+			b_args.append("org.blender.Blender")
+		if not show_blender_gui:
+			b_args.append("--background")
+		b_args.append("--python")
+		b_args.append(str(deps["host_script"]))
+		b_args.append("--")
+		b_args.append("--relay")
+		b_args.append(local_ws)
+		b_args.append("--room")
+		b_args.append(clean_room)
+
+		_blender_pid = OS.create_process(b_exec, b_args, false)
+		if _blender_pid <= 0:
+			var err_b: String = "Failed to launch Blender Host (%s)" % b_exec
+			stack_status_changed.emit(err_b, is_stack_running())
+			return {"ok": false, "message": err_b}
+
+	var mode_tag: String = "GUI" if show_blender_gui else "Headless"
+	var ok_msg: String = "Local Studio Running (%s • Blender %s)" % [relay_msg, mode_tag]
+	stack_status_changed.emit(ok_msg, true)
+	return {"ok": true, "message": ok_msg, "relay_url": local_ws, "port": port}
+
+
+func stop_local_stack() -> void:
+	var stopped_any: bool = false
+	if _blender_pid > 0:
+		if _is_pid_alive(_blender_pid):
+			OS.kill(_blender_pid)
+			stopped_any = true
+		_blender_pid = -1
+	if _relay_pid > 0:
+		if _is_pid_alive(_relay_pid):
+			OS.kill(_relay_pid)
+			stopped_any = true
+		_relay_pid = -1
+	if stopped_any:
+		stack_status_changed.emit("Local Studio Stopped", false)
+
+
+## Prompt / trigger platform-appropriate Blender installation without requiring manual CLI hunting.
+func launch_blender_installer() -> String:
+	var os_name: String = OS.get_name()
+	if os_name == "Windows":
+		var winget_path: String = _which_executable("winget")
+		if not winget_path.is_empty():
+			OS.create_process("cmd.exe", PackedStringArray([
+				"/k",
+				"echo Installing Blender via winget... && winget install --id BlenderFoundation.Blender --accept-source-agreements --accept-package-agreements && echo. && echo Done! Return to SpatialBlend and click Re-Check.",
+			]), false)
+			return "Opened winget installer terminal for Blender — click Re-Check once finished."
+		OS.shell_open(BLENDER_DOWNLOAD_URL)
+		return "Opened blender.org/download in your browser."
+	elif os_name == "Linux":
+		OS.shell_open(BLENDER_DOWNLOAD_URL)
+		return "Opened blender.org/download (or run: flatpak install flathub org.blender.Blender)."
+	else:
+		OS.shell_open(BLENDER_DOWNLOAD_URL)
+		return "Opened blender.org/download (or run: brew install --cask blender)."
+
+
+func get_install_hint_text() -> String:
+	var os_name: String = OS.get_name()
+	if os_name == "Windows":
+		return "Install Blender 5.3+ via winget or blender.org/download (Python is bundled with Blender)."
+	elif os_name == "Linux":
+		return "Install Blender 5.3+ (flatpak install flathub org.blender.Blender or blender.org) — Python is bundled."
+	return "Install Blender 5.3+ (brew install --cask blender or blender.org) — Python is bundled."
+
+
+# ---------------------------------------------------------------------------
+# Internal Helpers
+# ---------------------------------------------------------------------------
+
+func _load_saved_config() -> void:
+	var cfg := ConfigFile.new()
+	if cfg.load(CONFIG_PATH) == OK:
+		_custom_blender_path = str(cfg.get_value("paths", "blender_bin", "")).strip_edges()
+
+
+func _has_backend_scripts(dir_path: String) -> bool:
+	if dir_path.is_empty():
+		return false
+	return (
+		FileAccess.file_exists(dir_path.path_join("relay_server").path_join("relay.py"))
+		and FileAccess.file_exists(dir_path.path_join("blender_host").path_join("host_worker.py"))
+	)
+
+
+func _is_pid_alive(pid: int) -> bool:
+	if pid <= 0:
+		return false
+	return OS.is_process_running(pid)
+
+
+func _find_blender() -> Dictionary:
+	# 1. Saved user override
+	if not _custom_blender_path.is_empty() and FileAccess.file_exists(_custom_blender_path):
+		return {"found": true, "path": _custom_blender_path, "is_flatpak": false}
+
+	# 2. Environment variables
+	for env_k in ["BLENDER_BIN", "BLENDER_EXE"]:
+		var ev: String = OS.get_environment(env_k).strip_edges()
+		if not ev.is_empty() and FileAccess.file_exists(ev):
+			return {"found": true, "path": ev, "is_flatpak": false}
+
+	# 3. PATH lookup
+	var from_path: String = _which_executable("blender")
+	if not from_path.is_empty():
+		return {"found": true, "path": from_path, "is_flatpak": false}
+
+	var os_name: String = OS.get_name()
+	if os_name == "Windows":
+		var roots: Array[String] = []
+		var pf: String = OS.get_environment("ProgramFiles").strip_edges()
+		if not pf.is_empty():
+			roots.append(pf.path_join("Blender Foundation"))
+		var local_app: String = OS.get_environment("LOCALAPPDATA").strip_edges()
+		if not local_app.is_empty():
+			roots.append(local_app.path_join("Programs").path_join("Blender Foundation"))
+		var found_bins: Array[String] = []
+		for r in roots:
+			if DirAccess.dir_exists_absolute(r):
+				var da := DirAccess.open(r)
+				if da != null:
+					da.list_dir_begin()
+					var sub: String = da.get_next()
+					while not sub.is_empty():
+						if da.current_is_dir() and sub.begins_with("Blender"):
+							var cand: String = r.path_join(sub).path_join("blender.exe")
+							if FileAccess.file_exists(cand):
+								found_bins.append(cand)
+						sub = da.get_next()
+					da.list_dir_end()
+		if not found_bins.is_empty():
+			found_bins.sort()
+			found_bins.reverse() # Prefer newest Blender version (e.g. 5.3 over 4.x)
+			return {"found": true, "path": found_bins[0], "is_flatpak": false}
+		var pf86: String = OS.get_environment("ProgramFiles(x86)").strip_edges()
+		if not pf86.is_empty():
+			var steam_b: String = pf86.path_join("Steam").path_join("steamapps").path_join("common").path_join("Blender").path_join("blender.exe")
+			if FileAccess.file_exists(steam_b):
+				return {"found": true, "path": steam_b, "is_flatpak": false}
+	elif os_name == "Linux":
+		var home: String = OS.get_environment("HOME").strip_edges()
+		var linux_cands: Array[String] = [
+			"/usr/bin/blender",
+			"/usr/local/bin/blender",
+			"/snap/bin/blender",
+		]
+		if not home.is_empty():
+			linux_cands.append(home.path_join(".local/bin/blender"))
+		for lc in linux_cands:
+			if FileAccess.file_exists(lc):
+				return {"found": true, "path": lc, "is_flatpak": false}
+		# Flatpak Blender check
+		var flatpak_exports: Array[String] = ["/var/lib/flatpak/exports/bin/org.blender.Blender"]
+		if not home.is_empty():
+			flatpak_exports.append(home.path_join(".local/share/flatpak/exports/bin/org.blender.Blender"))
+		for fp in flatpak_exports:
+			if FileAccess.file_exists(fp):
+				return {"found": true, "path": fp, "is_flatpak": true}
+	elif os_name == "macOS":
+		for mc in ["/Applications/Blender.app/Contents/MacOS/Blender", "/opt/homebrew/bin/blender"]:
+			if FileAccess.file_exists(mc):
+				return {"found": true, "path": mc, "is_flatpak": false}
+
+	return {"found": false, "path": "", "is_flatpak": false}
+
+
+func _find_python(blender_path: String) -> Dictionary:
+	# 1. Prefer Blender's bundled Python if found (guaranteed compatible, zero extra install!)
+	var bundled: String = _find_blender_bundled_python(blender_path)
+	if not bundled.is_empty():
+		return {"found": true, "path": bundled, "source": "blender_bundled"}
+
+	# 2. Fallback to system Python 3 on PATH
+	for py_name in ["python3", "python"]:
+		var p: String = _which_executable(py_name)
+		if not p.is_empty():
+			return {"found": true, "path": p, "source": "system"}
+
+	return {"found": false, "path": "", "source": ""}
+
+
+func _find_blender_bundled_python(blender_path: String) -> String:
+	if blender_path.is_empty():
+		return ""
+	var bdir: String = blender_path.get_base_dir()
+	var search_root: String = bdir
+	if OS.get_name() == "macOS":
+		search_root = bdir.get_base_dir().path_join("Resources")
+	if not DirAccess.dir_exists_absolute(search_root):
+		return ""
+	var da := DirAccess.open(search_root)
+	if da == null:
+		return ""
+	var ver_dirs: Array[String] = []
+	da.list_dir_begin()
+	var entry: String = da.get_next()
+	while not entry.is_empty():
+		if da.current_is_dir() and entry.length() >= 3 and entry[0].is_valid_int() and "." in entry:
+			ver_dirs.append(entry)
+		entry = da.get_next()
+	da.list_dir_end()
+	ver_dirs.sort()
+	ver_dirs.reverse()
+	for vd in ver_dirs:
+		var bin_dir: String = search_root.path_join(vd).path_join("python").path_join("bin")
+		if OS.get_name() == "Windows":
+			var py_win: String = bin_dir.path_join("python.exe")
+			if FileAccess.file_exists(py_win):
+				return py_win
+		else:
+			if DirAccess.dir_exists_absolute(bin_dir):
+				var bda := DirAccess.open(bin_dir)
+				if bda != null:
+					bda.list_dir_begin()
+					var f: String = bda.get_next()
+					while not f.is_empty():
+						if not bda.current_is_dir() and f.begins_with("python3") and not f.ends_with("-config"):
+							bda.list_dir_end()
+							return bin_dir.path_join(f)
+						f = bda.get_next()
+					bda.list_dir_end()
+	return ""
+
+
+func _which_executable(name: String) -> String:
+	var path_env: String = OS.get_environment("PATH")
+	if path_env.is_empty():
+		return ""
+	var sep: String = ";" if OS.get_name() == "Windows" else ":"
+	var exts: Array[String] = [".exe", ".cmd", ".bat", ""]
+	if OS.get_name() != "Windows":
+		exts = [""]
+	for dir_entry in path_env.split(sep, false):
+		var d: String = dir_entry.strip_edges().trim_suffix("/").trim_suffix("\\")
+		if d.is_empty():
+			continue
+		for ext in exts:
+			var cand: String = d.path_join(name + ext)
+			if FileAccess.file_exists(cand):
+				return cand
+	return ""

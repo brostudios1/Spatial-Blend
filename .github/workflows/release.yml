@@ -1,0 +1,104 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0-alpha.1)"
+        required: true
+        default: "v0.1.0-alpha.1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Package Windows & Linux Standalone Releases
+    runs-on: ubuntu-latest
+    env:
+      GODOT_VERSION: "4.7.2-stable"
+      GODOT_TEMPLATE_DIR: "4.7.2.stable"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VER="${TAG#v}"
+          IS_PRE="false"
+          if [[ "$VER" == *"-"* ]]; then
+            IS_PRE="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download Godot 4.7.2 Linux binary
+        run: |
+          mkdir -p /tmp/godot-bin
+          curl -fSL -o /tmp/godot.zip \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          unzip -q /tmp/godot.zip -d /tmp/godot-bin
+          chmod +x /tmp/godot-bin/Godot_v${GODOT_VERSION}_linux.x86_64
+          rm -f /tmp/godot.zip
+
+      - name: Download Godot 4.7.2 Export Templates
+        run: |
+          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}" /tmp/godot-tpl
+          curl -fSL -o /tmp/templates.tpz \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz"
+          unzip -q /tmp/templates.tpz -d /tmp/godot-tpl
+          mv /tmp/godot-tpl/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/"
+          rm -rf /tmp/templates.tpz /tmp/godot-tpl
+
+      - name: Run Godot headless E2E verification before packaging
+        run: |
+          GODOT="/tmp/godot-bin/Godot_v${GODOT_VERSION}_linux.x86_64"
+          "$GODOT" --headless --path spatial_client --import
+          "$GODOT" --headless --xr-mode off --path spatial_client --fixed-fps 60 --script res://tests/test_godot_headless.gd
+
+      - name: Export & package Windows x64 and Linux x64 standalone releases
+        run: |
+          GODOT="/tmp/godot-bin/Godot_v${GODOT_VERSION}_linux.x86_64"
+          python3 scripts/build_release.py \
+            --targets windows linux \
+            --godot "$GODOT" \
+            --version "${{ steps.meta.outputs.version }}"
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: SpatialBlend ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
+          body: |
+            > **Alpha Pre-Release (`${{ steps.meta.outputs.tag }}`)** — SpatialBlend is in active alpha development (primarily developed with Gemini) and bugs are still being worked out.
+
+            ### Quick Start (No Godot or Python Install Required)
+            1. Install **Blender 5.3+** from [blender.org](https://www.blender.org/download/) *(Python is bundled inside Blender)*.
+            2. Download and extract the package for your OS below:
+               - **Windows (x64):** `SpatialBlend-${{ steps.meta.outputs.tag }}-windows-x64.zip` → double-click **`SpatialBlend.exe`**
+               - **Linux (x64):** `SpatialBlend-${{ steps.meta.outputs.tag }}-linux-x64.tar.gz` → run **`./SpatialBlend.sh`**
+            3. SpatialBlend automatically starts the local WebSocket Relay and Blender Host in the background and connects. If Blender isn't detected automatically, click **Install Blender** or **Locate...** inside the startup panel.
+
+            See [`CHANGELOG.md`](https://github.com/brostudios1/Spatial-Blend/blob/main/CHANGELOG.md) for full details.
+          files: |
+            dist/SpatialBlend-*-windows-x64.zip
+            dist/SpatialBlend-*-linux-x64.tar.gz
+            dist/SHA256SUMS.txt

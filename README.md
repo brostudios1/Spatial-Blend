@@ -27,59 +27,62 @@ Maintaining a deep VR interface inside Blender's low-level C/C++ internals, undo
 
 ---
 
-## Prerequisites
+## Download & Quick Start (Recommended)
 
-SpatialBlend runs on **Linux**, **macOS**, and **Windows**:
+No Godot or separate Python installation is required—only **Blender 5.3+** (SpatialBlend uses Blender's bundled Python automatically if Python 3 is not installed).
 
-- **Python 3.10+** (standard library only for `relay_server/` and `blender_host/host_worker.py`)
-- **Blender 5.3+** (available as `blender` in your `PATH`, or via `BLENDER_BIN`)
-- **Godot 4.7+** (available as `godot` in your `PATH`, via `GODOT_BIN`, or launched from the Godot Project Manager)
-- **Optional (VR):** Any OpenXR runtime — e.g., Monado / WiVRn / SteamVR on Linux, or SteamVR / Virtual Desktop / Meta Quest Link on Windows. Without a headset connected, the client boots automatically in full-featured Desktop mode.
+1. **Install Blender 5.3+** from [blender.org/download](https://www.blender.org/download/) *(or `flatpak install flathub org.blender.Blender` on Linux / `winget install BlenderFoundation.Blender` on Windows)*.
+2. **Download the latest alpha package** from **[GitHub Releases](https://github.com/brostudios1/Spatial-Blend/releases)**:
+   - **Windows (x64):** Extract `SpatialBlend-v0.1.0-alpha.1-windows-x64.zip` and double-click **`SpatialBlend.exe`**
+   - **Linux (x64):** Extract `SpatialBlend-v0.1.0-alpha.1-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
+3. **Automatic Local Studio Startup:** SpatialBlend automatically detects Blender, launches the local WebSocket Relay and Blender Host in the background, and connects. If Blender isn't detected automatically, click **Install Blender** or **Locate...** right in the startup panel.
+   - All background processes stop automatically when you close SpatialBlend.
+   - For **multiplayer / remote LAN**, click **Room...** in the top bar and enter the host's `ws://<ip>:8765` address.
 
 ---
 
-## Quick Start
+## Running from Source & Building Packages
 
-Start each of the three tiers in its own terminal from the repository root.
+For developers or macOS users running directly from a clone:
 
-### 1. Start the Relay Server
+- **Prerequisites:** Python 3.10+, Blender 5.3+ (`blender` in `PATH` or `BLENDER_BIN`), Godot 4.7+ (`godot` in `PATH` or `GODOT_BIN`), and an optional OpenXR runtime (Monado / WiVRn / SteamVR on Linux; SteamVR / Virtual Desktop / Meta Quest Link on Windows). Without a headset connected, SpatialBlend boots automatically in Desktop mode.
 
+### Option A — Launch Inside the Client (1 Command)
+```bash
+godot --path spatial_client
+```
+Click **Start Local Studio (Relay + Blender)** inside the startup panel.
+
+### Option B — Run Each Tier Manually (Multi-Machine / Docker)
+
+**1. Relay Server:**
 ```bash
 python3 relay_server/relay.py --host 0.0.0.0 --port 8765
+# Or via Docker:
+docker build -t spatialblend-relay relay_server/ && docker run -p 8765:8765 spatialblend-relay
 ```
 
-> Or run the relay in Docker:
-> ```bash
-> docker build -t spatialblend-relay relay_server/
-> docker run -p 8765:8765 spatialblend-relay
-> ```
-
-### 2. Start the Blender Host
-
-**Linux / macOS (helper script):**
+**2. Blender Host:**
 ```bash
-./blender_host/start_host.sh --relay ws://127.0.0.1:8765 --room studio-1
-# Add --gui to open Blender's live desktop window alongside VR/Desktop clients:
+# Linux / macOS helper (add --gui to keep Blender's desktop window open):
 ./blender_host/start_host.sh --relay ws://127.0.0.1:8765 --room studio-1 --gui
+
+# Any OS direct command:
+blender --python blender_host/host_worker.py -- --relay ws://127.0.0.1:8765 --room studio-1
 ```
 
-**Any OS (direct command):**
-```bash
-blender --background --python blender_host/host_worker.py -- \
-  --relay ws://127.0.0.1:8765 --room studio-1
-```
-
-*(Omit `--background` to run with Blender's live desktop viewport open. If `blender` is not on your `PATH`, substitute the path to your Blender executable or set `BLENDER_BIN`.)*
-
-### 3. Launch the Godot Spatial Client
-
+**3. Godot Client:**
 ```bash
 godot --path spatial_client
 ```
 
-*(Or open `spatial_client/project.godot` in the Godot 4.7+ Editor and press **F5**.)*
+### Building Standalone Packages Locally
 
-Connect to `ws://127.0.0.1:8765` (or your LAN/remote relay address) and join room `studio-1`.
+With Godot 4.7+ export templates installed:
+```bash
+python3 scripts/build_release.py --targets windows linux
+```
+This outputs `dist/SpatialBlend-v<version>-windows-x64.zip`, `dist/SpatialBlend-v<version>-linux-x64.tar.gz`, and `dist/SHA256SUMS.txt`. Pushing a `v*` tag (e.g., `v0.1.0-alpha.1`) automatically builds and publishes both packages via GitHub Actions.
 
 ---
 
@@ -155,4 +158,5 @@ python3 tests/vr_playtest_fixes_verify.py
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — System design, Blender 5.3 compliance, Godot 4.7+ OpenXR standards, pointer priority & optimistic 90–120 Hz sync.
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — Wire specification for JSON commands, `SBMS` v1 meshes, `SBTP` v1 Edit-Mode topology, `SBTX` textures/renders, `SBVP` v1 window portal frames, and soft leases.
+- [`CHANGELOG.md`](CHANGELOG.md) — Release history and versioned changes (`VERSION` follows SemVer `MAJOR.MINOR.PATCH-alpha.N`).
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Coding standards and step-by-step guide for adding new modeling tools.

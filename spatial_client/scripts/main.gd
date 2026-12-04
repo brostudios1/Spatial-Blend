@@ -20,6 +20,7 @@ var world_root: Node3D
 var mesh_builder: SpatialMeshBuilder
 var peer_presence: PeerPresenceManager
 var network: SpatialNetworkClient
+var local_stack: LocalStackManager
 var vr_rig: VRRigController
 var desktop_ctrl: DesktopController
 var spatial_palette: SpatialPalette
@@ -77,6 +78,11 @@ var _url_edit: LineEdit
 var _room_edit: LineEdit
 var _name_edit: LineEdit
 var _connect_btn: Button
+var _local_start_btn: Button
+var _local_gui_check: CheckBox
+var _dep_status_lbl: Label
+var _dep_setup_row: HBoxContainer
+var _blender_file_dialog: FileDialog
 var _blender_flip_btn: Button
 var _mode_badge: Button
 var _status_pill: Label
@@ -117,10 +123,30 @@ func _ready() -> void:
 	if not env_room.is_empty():
 		_room_edit.text = env_room
 
+	# Standalone release auto-boot: if launched from a packaged binary without a custom remote URL,
+	# automatically spin up local Relay + Blender Host (or prompt to install Blender if missing!).
+	var is_standalone_ui: bool = (not OS.has_feature("editor")) and DisplayServer.get_name() != "headless"
+	var allow_autostart: bool = is_standalone_ui and env_url.is_empty() and OS.get_environment("SB_NO_AUTOSTART").is_empty()
+	var deps: Dictionary = local_stack.get_last_dependencies()
+	_refresh_local_stack_ui(deps)
+	if allow_autostart:
+		if bool(deps.get("ready", false)):
+			_on_start_local_studio_pressed()
+			return
+		else:
+			_connect_card.visible = true
+			_show_toast("Blender 5.3+ not detected — click 'Install Blender' or 'Locate Blender...' to begin.", Color(1.0, 0.72, 0.25))
+			return
+
 	# Auto-connect to local relay_server on startup for immediate Blender sync.
 	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text)
 	if err == OK:
 		_connect_btn.text = "Disconnect"
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST and local_stack != null:
+		local_stack.stop_local_stack()
 
 
 func _process(delta: float) -> void:
@@ -446,6 +472,10 @@ func _build_network_and_controllers() -> void:
 	network.name = "NetworkClient"
 	add_child(network)
 
+	local_stack = LocalStackManager.new()
+	local_stack.name = "LocalStackManager"
+	add_child(local_stack)
+
 	spatial_palette = SpatialPalette.new()
 	spatial_palette.name = "SpatialPalette"
 	add_child(spatial_palette)
@@ -746,10 +776,101 @@ func _build_hud_overlay() -> void:
 	_connect_card.add_child(cvbox)
 
 	var ctitle := Label.new()
-	ctitle.text = "Join SpatialBlend Studio"
+	ctitle.text = "SpatialBlend Studio (v%s)" % LocalStackManager.APP_VERSION
 	ctitle.add_theme_font_size_override(&"font_size", 16)
 	ctitle.add_theme_color_override(&"font_color", Color(0.88, 0.95, 1.0))
 	cvbox.add_child(ctitle)
+
+	# One-Click Local Studio section (auto-starts Relay + Blender with zero terminal setup)
+	_dep_status_lbl = Label.new()
+	_dep_status_lbl.text = "Checking local Blender & Python..."
+	_dep_status_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_dep_status_lbl.add_theme_font_size_override(&"font_size", 11)
+	_dep_status_lbl.add_theme_color_override(&"font_color", Color(0.72, 0.86, 0.96))
+	cvbox.add_child(_dep_status_lbl)
+
+	_dep_setup_row = HBoxContainer.new()
+	_dep_setup_row.add_theme_constant_override(&"separation", 6)
+	_dep_setup_row.visible = false
+	cvbox.add_child(_dep_setup_row)
+
+	var install_b_btn := Button.new()
+	install_b_btn.text = "Install Blender"
+	install_b_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	install_b_btn.pressed.connect(func() -> void:
+		var msg: String = local_stack.launch_blender_installer()
+		_show_toast(msg, Color(0.36, 0.88, 1.0))
+	)
+	_dep_setup_row.add_child(install_b_btn)
+
+	var locate_b_btn := Button.new()
+	locate_b_btn.text = "Locate..."
+	locate_b_btn.pressed.connect(func() -> void:
+		if _blender_file_dialog != null:
+			_blender_file_dialog.popup_centered_ratio(0.6)
+	)
+	_dep_setup_row.add_child(locate_b_btn)
+
+	var recheck_b_btn := Button.new()
+	recheck_b_btn.text = "Re-Check"
+	recheck_b_btn.pressed.connect(func() -> void:
+		var d: Dictionary = local_stack.detect_dependencies()
+		_refresh_local_stack_ui(d)
+		if bool(d.get("ready", false)):
+			_show_toast("Blender detected! Click 'Start Local Studio' to begin.", Color(0.28, 0.94, 0.68))
+		else:
+			_show_toast(local_stack.get_install_hint_text(), Color(1.0, 0.72, 0.25))
+	)
+	_dep_setup_row.add_child(recheck_b_btn)
+
+	var local_row := HBoxContainer.new()
+	local_row.add_theme_constant_override(&"separation", 8)
+	cvbox.add_child(local_row)
+
+	_local_start_btn = Button.new()
+	_local_start_btn.text = "Start Local Studio (Relay + Blender)"
+	_local_start_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var st_go := StyleBoxFlat.new()
+	st_go.bg_color = Color(0.10, 0.42, 0.34, 0.98)
+	st_go.border_color = Color(0.28, 0.96, 0.72, 0.95)
+	st_go.set_border_width_all(1)
+	st_go.set_corner_radius_all(6)
+	st_go.content_margin_left = 10
+	st_go.content_margin_right = 10
+	st_go.content_margin_top = 6
+	st_go.content_margin_bottom = 6
+	_local_start_btn.add_theme_stylebox_override(&"normal", st_go)
+	_local_start_btn.pressed.connect(_on_start_local_studio_pressed)
+	local_row.add_child(_local_start_btn)
+
+	_local_gui_check = CheckBox.new()
+	_local_gui_check.text = "Blender GUI"
+	_local_gui_check.button_pressed = true
+	_local_gui_check.tooltip_text = "Keep Desktop Blender open alongside VR so you can press F8 to jump into Blender."
+	local_row.add_child(_local_gui_check)
+
+	var sep_conn := HSeparator.new()
+	cvbox.add_child(sep_conn)
+
+	var remote_lbl := Label.new()
+	remote_lbl.text = "Relay / Multiplayer Connection"
+	remote_lbl.add_theme_font_size_override(&"font_size", 12)
+	remote_lbl.add_theme_color_override(&"font_color", Color(0.70, 0.80, 0.92))
+	cvbox.add_child(remote_lbl)
+
+	_blender_file_dialog = FileDialog.new()
+	_blender_file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	_blender_file_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_blender_file_dialog.title = "Locate Blender Executable (5.3+)"
+	if OS.get_name() == "Windows":
+		_blender_file_dialog.filters = PackedStringArray(["blender.exe ; Blender Executable", "*.exe ; Executables"])
+	_blender_file_dialog.file_selected.connect(func(sel_path: String) -> void:
+		var updated: Dictionary = local_stack.save_custom_blender_path(sel_path)
+		_refresh_local_stack_ui(updated)
+		if bool(updated.get("ready", false)):
+			_show_toast("Saved Blender path — ready to Start Local Studio!", Color(0.28, 0.94, 0.68))
+	)
+	_hud_layer.add_child(_blender_file_dialog)
 
 	_url_edit = LineEdit.new()
 	_url_edit.text = DEFAULT_RELAY_URL
@@ -818,6 +939,13 @@ func _wire_signals() -> void:
 	network.disconnected_from_relay.connect(_on_disconnected_from_relay)
 	network.peer_joined.connect(_on_peer_joined)
 	network.peer_left.connect(_on_peer_left)
+	if local_stack != null:
+		local_stack.dependencies_updated.connect(_refresh_local_stack_ui)
+		local_stack.stack_status_changed.connect(func(st_txt: String, running: bool) -> void:
+			if _local_start_btn != null:
+				_local_start_btn.text = "Stop Local Studio" if running else "Start Local Studio (Relay + Blender)"
+			_show_toast(st_txt, Color(0.28, 0.94, 0.68) if running else Color(0.85, 0.72, 0.35))
+		)
 	network.presence_received.connect(peer_presence.update_presence)
 	network.scene_state_received.connect(_on_v2_scene_state_received)
 	network.mesh_packet_received.connect(_on_mesh_packet_received)
@@ -2841,6 +2969,61 @@ func _handle_quick_action(action_name: String) -> void:
 # ---------------------------------------------------------------------------
 # Network Callbacks
 # ---------------------------------------------------------------------------
+
+func _refresh_local_stack_ui(deps: Dictionary) -> void:
+	if _dep_status_lbl == null:
+		return
+	var b_ok: bool = bool(deps.get("blender_found", false))
+	var p_ok: bool = bool(deps.get("python_found", false))
+	var s_ok: bool = bool(deps.get("scripts_found", false))
+	var b_tag: String = "Blender: Found (%s)" % str(deps.get("blender_path", "")).get_file() if b_ok else "Blender: Missing (5.3+ required)"
+	var p_src: String = "Bundled w/ Blender" if str(deps.get("python_source", "")) == "blender_bundled" else "System Python"
+	var p_tag: String = "Relay Runtime: %s" % p_src if p_ok else "Relay Runtime: Python Missing"
+	if not s_ok:
+		_dep_status_lbl.text = "Remote-Only Client Mode (local relay_server/ not bundled here)"
+		_dep_status_lbl.add_theme_color_override(&"font_color", Color(0.82, 0.80, 0.62))
+	elif b_ok and p_ok:
+		_dep_status_lbl.text = "%s • %s" % [b_tag, p_tag]
+		_dep_status_lbl.add_theme_color_override(&"font_color", Color(0.32, 0.94, 0.68))
+	else:
+		_dep_status_lbl.text = "%s • %s\n%s" % [b_tag, p_tag, local_stack.get_install_hint_text()]
+		_dep_status_lbl.add_theme_color_override(&"font_color", Color(1.0, 0.72, 0.30))
+	if _dep_setup_row != null:
+		_dep_setup_row.visible = s_ok and (not b_ok or not p_ok)
+	if _local_start_btn != null:
+		_local_start_btn.visible = s_ok
+		_local_start_btn.disabled = not (b_ok and p_ok and s_ok)
+		if local_stack != null and local_stack.is_stack_running():
+			_local_start_btn.text = "Stop Local Studio"
+		else:
+			_local_start_btn.text = "Start Local Studio (Relay + Blender)"
+
+
+func _on_start_local_studio_pressed() -> void:
+	if local_stack == null:
+		return
+	if local_stack.is_stack_running():
+		if network.is_connected_and_ready():
+			network.disconnect_from_relay()
+			_connect_btn.text = "Connect"
+		local_stack.stop_local_stack()
+		return
+	var show_gui: bool = _local_gui_check != null and _local_gui_check.button_pressed
+	var res: Dictionary = local_stack.start_local_stack(_url_edit.text, _room_edit.text, show_gui)
+	if not bool(res.get("ok", false)):
+		_refresh_local_stack_ui(local_stack.get_last_dependencies())
+		return
+	var target_ws: String = str(res.get("relay_url", DEFAULT_RELAY_URL))
+	_url_edit.text = target_ws
+	# Wait briefly for relay_server socket to bind before connecting cleanly.
+	var timer: SceneTreeTimer = get_tree().create_timer(1.1)
+	timer.timeout.connect(func() -> void:
+		if not network.is_connected_and_ready():
+			var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text)
+			if err == OK:
+				_connect_btn.text = "Disconnect"
+	)
+
 
 func _on_connect_button_pressed() -> void:
 	if network.is_connected_and_ready():
