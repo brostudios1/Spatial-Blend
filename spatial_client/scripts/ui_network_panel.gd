@@ -1,0 +1,545 @@
+class_name UINetworkPanel
+extends Node3D
+
+## SpatialBlend v2 — Spatial VR Network & Secure Session Panel.
+##
+## Exposes full multiplayer host/client configuration, session credentials
+## (Share URL, Host Password Show/Generate/Copy, TLS wss:// toggles),
+## Host Studio lifecycle (Start/Stop Relay + Blender), Connect/Disconnect,
+## and an always-accessible VR <-> Desktop [F9] toggle directly inside VR.
+
+signal role_changed(is_host: bool)
+signal local_only_toggled(local_only: bool)
+signal url_changed(url: String)
+signal room_changed(room: String)
+signal display_name_changed(display_name: String)
+signal password_changed(password: String)
+signal generate_password_requested()
+signal copy_password_requested()
+signal copy_share_url_requested()
+signal tls_encrypt_toggled(enabled: bool)
+signal tls_self_signed_toggled(enabled: bool)
+signal start_stop_host_requested()
+signal connect_toggle_requested()
+signal vr_mode_toggle_requested()
+signal keyboard_requested(purpose: String, prompt: String, initial_text: String)
+
+var _window_mgr: SpatialWindowManager = null
+var _panel_id: String = "network_panel"
+
+var _status_lbl: Label = null
+var _vr_toggle_btn: Button = null
+var _host_role_btn: Button = null
+var _client_role_btn: Button = null
+var _local_only_check: CheckBox = null
+var _share_box: PanelContainer = null
+var _share_url_lbl: Label = null
+var _copy_url_btn: Button = null
+var _dep_lbl: Label = null
+
+var _url_edit: LineEdit = null
+var _room_edit: LineEdit = null
+var _name_edit: LineEdit = null
+var _password_edit: LineEdit = null
+var _pw_show_btn: Button = null
+var _tls_encrypt_check: CheckBox = null
+var _tls_self_signed_check: CheckBox = null
+var _host_stack_btn: Button = null
+var _connect_btn: Button = null
+
+var _syncing: bool = false
+var _is_host: bool = true
+var _is_vr_mode: bool = false
+
+
+func setup(window_mgr: SpatialWindowManager) -> void:
+	_window_mgr = window_mgr
+	var panel := _window_mgr.create_panel(
+		_panel_id,
+		"Network & Session Security",
+		Vector2(0.68, 0.54),
+		Vector2i(1440, 1140),
+		false
+	)
+	_build_ui(panel.root_control)
+	_window_mgr.set_panel_visible(_panel_id, false)
+
+
+func is_panel_visible() -> bool:
+	if _window_mgr == null:
+		return false
+	var p := _window_mgr.get_panel(_panel_id)
+	return p != null and p.visible
+
+
+func toggle_visible(anchor_xform: Transform3D) -> void:
+	if _window_mgr == null:
+		return
+	var p := _window_mgr.get_panel(_panel_id)
+	if p == null:
+		return
+	var show_now: bool = not p.visible
+	if show_now:
+		var fwd: Vector3 = -anchor_xform.basis.z
+		fwd.y = 0.0
+		fwd = fwd.normalized() if fwd.length() > 0.01 else Vector3(0.0, 0.0, -1.0)
+		p.global_position = anchor_xform.origin + fwd * 0.94 + Vector3(0.0, 0.02, 0.0)
+		p.look_at(anchor_xform.origin, Vector3.UP)
+		p.rotate_object_local(Vector3.UP, PI)
+		p.is_pinned = true
+		_window_mgr.set_panel_visible(_panel_id, true)
+		_window_mgr.bring_panel_to_front(_panel_id)
+	else:
+		_window_mgr.set_panel_visible(_panel_id, false)
+
+
+func set_panel_visible(vis: bool) -> void:
+	if _window_mgr != null:
+		_window_mgr.set_panel_visible(_panel_id, vis)
+
+
+func sync_state(state: Dictionary) -> void:
+	_syncing = true
+	_is_host = bool(state.get("is_host", true))
+	_is_vr_mode = bool(state.get("is_vr_mode", false))
+	var local_only: bool = bool(state.get("local_only", true))
+	var connected: bool = bool(state.get("connected", false))
+	var stack_running: bool = bool(state.get("stack_running", false))
+	var stack_available: bool = bool(state.get("stack_available", true))
+	var stack_ready: bool = bool(state.get("stack_ready", false))
+	var status_text: String = str(state.get("status_text", "Offline"))
+	var dep_text: String = str(state.get("dep_text", ""))
+	var share_url: String = str(state.get("share_url", "wss://127.0.0.1:8765"))
+	var relay_url: String = str(state.get("relay_url", "ws://127.0.0.1:8765"))
+	var room_name: String = str(state.get("room", "studio"))
+	var display_name: String = str(state.get("display_name", "Artist"))
+	var password: String = str(state.get("password", ""))
+	var tls_encrypt: bool = bool(state.get("tls_encrypt", true))
+	var tls_self_signed: bool = bool(state.get("tls_self_signed", true))
+
+	if _status_lbl != null:
+		_status_lbl.text = status_text
+		_status_lbl.add_theme_color_override(
+			&"font_color",
+			Color(0.32, 0.96, 0.72) if connected else Color(1.0, 0.78, 0.34)
+		)
+	if _vr_toggle_btn != null:
+		_vr_toggle_btn.text = "Exit VR -> Desktop [F9]" if _is_vr_mode else "Enter VR (OpenXR) [F9]"
+	if _host_role_btn != null:
+		_host_role_btn.set_pressed_no_signal(_is_host)
+	if _client_role_btn != null:
+		_client_role_btn.set_pressed_no_signal(not _is_host)
+	if _local_only_check != null:
+		_local_only_check.visible = _is_host
+		_local_only_check.set_pressed_no_signal(local_only)
+	if _share_box != null:
+		_share_box.visible = _is_host
+	if _share_url_lbl != null:
+		if local_only:
+			_share_url_lbl.text = "Local Session URL: %s (Uncheck 'Use Locally Only' to share on LAN)" % share_url
+		else:
+			_share_url_lbl.text = "Share URL (LAN/Remote): %s" % share_url
+	if _dep_lbl != null:
+		_dep_lbl.visible = _is_host and not dep_text.is_empty()
+		_dep_lbl.text = dep_text
+	if _url_edit != null:
+		if _url_edit.text != relay_url:
+			_url_edit.text = relay_url
+		_url_edit.editable = (not _is_host) or (not local_only)
+	if _room_edit != null and _room_edit.text != room_name:
+		_room_edit.text = room_name
+	if _name_edit != null and _name_edit.text != display_name:
+		_name_edit.text = display_name
+	if _password_edit != null:
+		if _password_edit.text != password:
+			_password_edit.text = password
+		_password_edit.placeholder_text = "Host Password (protect your session)" if _is_host else "Enter Host's Password"
+	if _tls_encrypt_check != null:
+		_tls_encrypt_check.visible = _is_host
+		_tls_encrypt_check.set_pressed_no_signal(tls_encrypt)
+	if _tls_self_signed_check != null:
+		_tls_self_signed_check.set_pressed_no_signal(tls_self_signed)
+	if _host_stack_btn != null:
+		_host_stack_btn.visible = _is_host and stack_available
+		_host_stack_btn.disabled = (not stack_ready) and (not stack_running)
+		_host_stack_btn.text = "Stop Host Studio" if stack_running else "Start Host Studio (Relay + Blender)"
+	if _connect_btn != null:
+		_connect_btn.text = "Disconnect" if connected else "Connect"
+	_syncing = false
+
+
+func _build_ui(root: Control) -> void:
+	var margin := MarginContainer.new()
+	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	margin.add_theme_constant_override(&"margin_left", 12)
+	margin.add_theme_constant_override(&"margin_right", 12)
+	margin.add_theme_constant_override(&"margin_top", 8)
+	margin.add_theme_constant_override(&"margin_bottom", 10)
+	root.add_child(margin)
+
+	var outer_vbox := VBoxContainer.new()
+	outer_vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	outer_vbox.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	outer_vbox.add_theme_constant_override(&"separation", 6)
+	margin.add_child(outer_vbox)
+
+	# Row 0 (Fixed Header): Title + Status + VR <-> Desktop [F9] Toggle + Close (X) Button
+	var top_row := HBoxContainer.new()
+	top_row.add_theme_constant_override(&"separation", 8)
+	outer_vbox.add_child(top_row)
+
+	var hdr_title := Label.new()
+	hdr_title.text = "Network & Session"
+	hdr_title.add_theme_font_size_override(&"font_size", 14)
+	hdr_title.add_theme_color_override(&"font_color", Color(0.45, 0.92, 1.0))
+	top_row.add_child(hdr_title)
+
+	_status_lbl = Label.new()
+	_status_lbl.text = "Offline"
+	_status_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_status_lbl.clip_text = true
+	_status_lbl.add_theme_font_size_override(&"font_size", 12)
+	_status_lbl.add_theme_color_override(&"font_color", Color(1.0, 0.78, 0.34))
+	top_row.add_child(_status_lbl)
+
+	_vr_toggle_btn = Button.new()
+	_vr_toggle_btn.name = "VRDesktopModeToggleBtn"
+	_vr_toggle_btn.text = "Exit VR -> Desktop [F9]"
+	_vr_toggle_btn.custom_minimum_size = Vector2(150, 30)
+	_vr_toggle_btn.add_theme_font_size_override(&"font_size", 11)
+	var st_vr := StyleBoxFlat.new()
+	st_vr.bg_color = Color(0.10, 0.34, 0.44, 0.98)
+	st_vr.border_color = Color(0.32, 0.94, 1.0, 0.98)
+	st_vr.set_border_width_all(2)
+	st_vr.set_corner_radius_all(6)
+	st_vr.content_margin_left = 8
+	st_vr.content_margin_right = 8
+	_vr_toggle_btn.add_theme_stylebox_override(&"normal", st_vr)
+	_vr_toggle_btn.pressed.connect(func() -> void: vr_mode_toggle_requested.emit())
+	top_row.add_child(_vr_toggle_btn)
+
+	var x_close_btn := Button.new()
+	x_close_btn.name = "CloseNetworkPanelBtn"
+	x_close_btn.text = "X"
+	x_close_btn.custom_minimum_size = Vector2(34, 30)
+	x_close_btn.tooltip_text = "Close Network Panel"
+	x_close_btn.add_theme_font_size_override(&"font_size", 13)
+	var st_x := StyleBoxFlat.new()
+	st_x.bg_color = Color(0.34, 0.12, 0.14, 0.98)
+	st_x.border_color = Color(0.96, 0.36, 0.36, 0.95)
+	st_x.set_border_width_all(2)
+	st_x.set_corner_radius_all(6)
+	x_close_btn.add_theme_stylebox_override(&"normal", st_x)
+	x_close_btn.pressed.connect(func() -> void: set_panel_visible(false))
+	top_row.add_child(x_close_btn)
+
+	var scroll := ScrollContainer.new()
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	outer_vbox.add_child(scroll)
+
+	var vbox := VBoxContainer.new()
+	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vbox.add_theme_constant_override(&"separation", 6)
+	scroll.add_child(vbox)
+
+	# Row 2: Role Selector (Host Server / Client) + Local-Only Checkbox
+	var role_row := HBoxContainer.new()
+	role_row.add_theme_constant_override(&"separation", 6)
+	vbox.add_child(role_row)
+
+	var role_lbl := Label.new()
+	role_lbl.text = "Role:"
+	role_lbl.custom_minimum_size = Vector2(42, 0)
+	role_lbl.add_theme_font_size_override(&"font_size", 12)
+	role_row.add_child(role_lbl)
+
+	_host_role_btn = Button.new()
+	_host_role_btn.name = "RoleHostBtn"
+	_host_role_btn.text = "Host Server"
+	_host_role_btn.toggle_mode = true
+	_host_role_btn.button_pressed = true
+	_host_role_btn.custom_minimum_size = Vector2(104, 30)
+	_host_role_btn.add_theme_font_size_override(&"font_size", 12)
+	_host_role_btn.pressed.connect(func() -> void:
+		if not _syncing:
+			role_changed.emit(true)
+	)
+	role_row.add_child(_host_role_btn)
+
+	_client_role_btn = Button.new()
+	_client_role_btn.name = "RoleClientBtn"
+	_client_role_btn.text = "Client"
+	_client_role_btn.toggle_mode = true
+	_client_role_btn.custom_minimum_size = Vector2(82, 30)
+	_client_role_btn.add_theme_font_size_override(&"font_size", 12)
+	_client_role_btn.pressed.connect(func() -> void:
+		if not _syncing:
+			role_changed.emit(false)
+	)
+	role_row.add_child(_client_role_btn)
+
+	_local_only_check = CheckBox.new()
+	_local_only_check.name = "LocalOnlyCheck"
+	_local_only_check.text = "Local Only (127.0.0.1)"
+	_local_only_check.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_local_only_check.clip_text = true
+	_local_only_check.button_pressed = true
+	_local_only_check.add_theme_font_size_override(&"font_size", 12)
+	_local_only_check.toggled.connect(func(on: bool) -> void:
+		if not _syncing:
+			local_only_toggled.emit(on)
+	)
+	role_row.add_child(_local_only_check)
+
+	# Row 3: Shareable Host Credentials Banner
+	_share_box = PanelContainer.new()
+	var sh_st := StyleBoxFlat.new()
+	sh_st.bg_color = Color(0.06, 0.14, 0.22, 0.96)
+	sh_st.border_color = Color(0.28, 0.92, 0.78, 0.85)
+	sh_st.set_border_width_all(1)
+	sh_st.set_corner_radius_all(6)
+	sh_st.content_margin_left = 8
+	sh_st.content_margin_right = 8
+	sh_st.content_margin_top = 5
+	sh_st.content_margin_bottom = 5
+	_share_box.add_theme_stylebox_override(&"panel", sh_st)
+	vbox.add_child(_share_box)
+
+	var share_h := HBoxContainer.new()
+	share_h.add_theme_constant_override(&"separation", 8)
+	_share_box.add_child(share_h)
+
+	_share_url_lbl = Label.new()
+	_share_url_lbl.text = "Share URL: wss://127.0.0.1:8765"
+	_share_url_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_share_url_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_share_url_lbl.add_theme_font_size_override(&"font_size", 11)
+	_share_url_lbl.add_theme_color_override(&"font_color", Color(0.45, 0.95, 1.0))
+	share_h.add_child(_share_url_lbl)
+
+	_copy_url_btn = Button.new()
+	_copy_url_btn.text = "Copy URL"
+	_copy_url_btn.custom_minimum_size = Vector2(82, 28)
+	_copy_url_btn.add_theme_font_size_override(&"font_size", 11)
+	_copy_url_btn.pressed.connect(func() -> void: copy_share_url_requested.emit())
+	share_h.add_child(_copy_url_btn)
+
+	_dep_lbl = Label.new()
+	_dep_lbl.text = ""
+	_dep_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_dep_lbl.add_theme_font_size_override(&"font_size", 11)
+	_dep_lbl.add_theme_color_override(&"font_color", Color(0.76, 0.88, 0.96))
+	vbox.add_child(_dep_lbl)
+
+	# Row 4: Relay Server URL (+ VR Keyboard button)
+	var url_row := HBoxContainer.new()
+	url_row.add_theme_constant_override(&"separation", 6)
+	vbox.add_child(url_row)
+
+	var url_lbl := Label.new()
+	url_lbl.text = "URL:"
+	url_lbl.custom_minimum_size = Vector2(46, 0)
+	url_lbl.add_theme_font_size_override(&"font_size", 12)
+	url_row.add_child(url_lbl)
+
+	_url_edit = LineEdit.new()
+	_url_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_url_edit.custom_minimum_size = Vector2(0, 30)
+	_url_edit.add_theme_font_size_override(&"font_size", 12)
+	_url_edit.placeholder_text = "wss://192.168.1.50:8765 or ws://127.0.0.1:8765"
+	_url_edit.text_changed.connect(func(txt: String) -> void:
+		if not _syncing:
+			url_changed.emit(txt)
+	)
+	url_row.add_child(_url_edit)
+
+	var url_kb := Button.new()
+	url_kb.text = "KB"
+	url_kb.custom_minimum_size = Vector2(40, 30)
+	url_kb.add_theme_font_size_override(&"font_size", 11)
+	url_kb.pressed.connect(func() -> void:
+		keyboard_requested.emit("net_url", "Relay Server URL (wss://host:8765):", _url_edit.text)
+	)
+	url_row.add_child(url_kb)
+
+	# Row 5: Room + Display Name (+ VR Keyboard buttons)
+	var id_row := HBoxContainer.new()
+	id_row.add_theme_constant_override(&"separation", 6)
+	vbox.add_child(id_row)
+
+	var rm_lbl := Label.new()
+	rm_lbl.text = "Room:"
+	rm_lbl.custom_minimum_size = Vector2(46, 0)
+	rm_lbl.add_theme_font_size_override(&"font_size", 12)
+	id_row.add_child(rm_lbl)
+
+	_room_edit = LineEdit.new()
+	_room_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_room_edit.custom_minimum_size = Vector2(0, 30)
+	_room_edit.add_theme_font_size_override(&"font_size", 12)
+	_room_edit.placeholder_text = "studio"
+	_room_edit.text_changed.connect(func(txt: String) -> void:
+		if not _syncing:
+			room_changed.emit(txt)
+	)
+	id_row.add_child(_room_edit)
+
+	var rm_kb := Button.new()
+	rm_kb.text = "KB"
+	rm_kb.custom_minimum_size = Vector2(36, 30)
+	rm_kb.add_theme_font_size_override(&"font_size", 11)
+	rm_kb.pressed.connect(func() -> void:
+		keyboard_requested.emit("net_room", "Room Name:", _room_edit.text)
+	)
+	id_row.add_child(rm_kb)
+
+	var nm_lbl := Label.new()
+	nm_lbl.text = "Name:"
+	nm_lbl.custom_minimum_size = Vector2(46, 0)
+	nm_lbl.add_theme_font_size_override(&"font_size", 12)
+	id_row.add_child(nm_lbl)
+
+	_name_edit = LineEdit.new()
+	_name_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_name_edit.custom_minimum_size = Vector2(0, 30)
+	_name_edit.add_theme_font_size_override(&"font_size", 12)
+	_name_edit.placeholder_text = "Display Name"
+	_name_edit.text_changed.connect(func(txt: String) -> void:
+		if not _syncing:
+			display_name_changed.emit(txt)
+	)
+	id_row.add_child(_name_edit)
+
+	var nm_kb := Button.new()
+	nm_kb.text = "KB"
+	nm_kb.custom_minimum_size = Vector2(36, 30)
+	nm_kb.add_theme_font_size_override(&"font_size", 11)
+	nm_kb.pressed.connect(func() -> void:
+		keyboard_requested.emit("net_name", "Display Name:", _name_edit.text)
+	)
+	id_row.add_child(nm_kb)
+
+	# Row 6: Secure Session Password + Show + Gen + Copy + KB
+	var pw_row := HBoxContainer.new()
+	pw_row.add_theme_constant_override(&"separation", 5)
+	vbox.add_child(pw_row)
+
+	var pw_lbl := Label.new()
+	pw_lbl.text = "Pass:"
+	pw_lbl.custom_minimum_size = Vector2(46, 0)
+	pw_lbl.add_theme_font_size_override(&"font_size", 12)
+	pw_row.add_child(pw_lbl)
+
+	_password_edit = LineEdit.new()
+	_password_edit.secret = true
+	_password_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_password_edit.custom_minimum_size = Vector2(0, 30)
+	_password_edit.add_theme_font_size_override(&"font_size", 12)
+	_password_edit.placeholder_text = "Host Session Password"
+	_password_edit.text_changed.connect(func(txt: String) -> void:
+		if not _syncing:
+			password_changed.emit(txt)
+	)
+	pw_row.add_child(_password_edit)
+
+	_pw_show_btn = Button.new()
+	_pw_show_btn.text = "Show"
+	_pw_show_btn.toggle_mode = true
+	_pw_show_btn.custom_minimum_size = Vector2(52, 30)
+	_pw_show_btn.add_theme_font_size_override(&"font_size", 11)
+	_pw_show_btn.toggled.connect(func(on: bool) -> void:
+		_password_edit.secret = not on
+		_pw_show_btn.text = "Hide" if on else "Show"
+	)
+	pw_row.add_child(_pw_show_btn)
+
+	var pw_gen_btn := Button.new()
+	pw_gen_btn.text = "Gen"
+	pw_gen_btn.tooltip_text = "Generate random host password"
+	pw_gen_btn.custom_minimum_size = Vector2(48, 30)
+	pw_gen_btn.add_theme_font_size_override(&"font_size", 11)
+	pw_gen_btn.pressed.connect(func() -> void:
+		_password_edit.secret = false
+		_pw_show_btn.set_pressed_no_signal(true)
+		_pw_show_btn.text = "Hide"
+		generate_password_requested.emit()
+	)
+	pw_row.add_child(pw_gen_btn)
+
+	var pw_copy_btn := Button.new()
+	pw_copy_btn.text = "Copy"
+	pw_copy_btn.custom_minimum_size = Vector2(52, 30)
+	pw_copy_btn.add_theme_font_size_override(&"font_size", 11)
+	pw_copy_btn.pressed.connect(func() -> void: copy_password_requested.emit())
+	pw_row.add_child(pw_copy_btn)
+
+	var pw_kb := Button.new()
+	pw_kb.text = "KB"
+	pw_kb.custom_minimum_size = Vector2(36, 30)
+	pw_kb.add_theme_font_size_override(&"font_size", 11)
+	pw_kb.pressed.connect(func() -> void:
+		keyboard_requested.emit("net_password", "Session Password:", _password_edit.text)
+	)
+	pw_row.add_child(pw_kb)
+
+	# Row 7: TLS Encryption Checkboxes
+	var tls_row := HBoxContainer.new()
+	tls_row.add_theme_constant_override(&"separation", 12)
+	vbox.add_child(tls_row)
+
+	_tls_encrypt_check = CheckBox.new()
+	_tls_encrypt_check.text = "Encrypt Traffic (TLS wss://)"
+	_tls_encrypt_check.button_pressed = true
+	_tls_encrypt_check.add_theme_font_size_override(&"font_size", 12)
+	_tls_encrypt_check.toggled.connect(func(on: bool) -> void:
+		if not _syncing:
+			tls_encrypt_toggled.emit(on)
+	)
+	tls_row.add_child(_tls_encrypt_check)
+
+	_tls_self_signed_check = CheckBox.new()
+	_tls_self_signed_check.text = "Self-Signed Cert"
+	_tls_self_signed_check.button_pressed = true
+	_tls_self_signed_check.add_theme_font_size_override(&"font_size", 12)
+	_tls_self_signed_check.toggled.connect(func(on: bool) -> void:
+		if not _syncing:
+			tls_self_signed_toggled.emit(on)
+	)
+	tls_row.add_child(_tls_self_signed_check)
+
+	# Row 8: Primary Action Buttons (Start/Stop Host, Connect/Disconnect, Close)
+	var act_row := HBoxContainer.new()
+	act_row.add_theme_constant_override(&"separation", 8)
+	vbox.add_child(act_row)
+
+	_host_stack_btn = Button.new()
+	_host_stack_btn.name = "VRStartHostBtn"
+	_host_stack_btn.text = "Start Host Studio (Relay + Blender)"
+	_host_stack_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_host_stack_btn.custom_minimum_size = Vector2(0, 36)
+	_host_stack_btn.add_theme_font_size_override(&"font_size", 12)
+	var st_host := StyleBoxFlat.new()
+	st_host.bg_color = Color(0.10, 0.42, 0.34, 0.98)
+	st_host.border_color = Color(0.28, 0.96, 0.72, 0.95)
+	st_host.set_border_width_all(1)
+	st_host.set_corner_radius_all(6)
+	_host_stack_btn.add_theme_stylebox_override(&"normal", st_host)
+	_host_stack_btn.pressed.connect(func() -> void: start_stop_host_requested.emit())
+	act_row.add_child(_host_stack_btn)
+
+	_connect_btn = Button.new()
+	_connect_btn.name = "VRConnectToggleBtn"
+	_connect_btn.text = "Connect"
+	_connect_btn.custom_minimum_size = Vector2(112, 36)
+	_connect_btn.add_theme_font_size_override(&"font_size", 12)
+	_connect_btn.pressed.connect(func() -> void: connect_toggle_requested.emit())
+	act_row.add_child(_connect_btn)
+
+	var close_btn := Button.new()
+	close_btn.text = "Close"
+	close_btn.custom_minimum_size = Vector2(74, 36)
+	close_btn.add_theme_font_size_override(&"font_size", 12)
+	close_btn.pressed.connect(func() -> void: set_panel_visible(false))
+	act_row.add_child(close_btn)

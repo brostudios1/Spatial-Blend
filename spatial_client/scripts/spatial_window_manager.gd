@@ -115,7 +115,7 @@ func create_panel(
 	sv.msaa_3d = Viewport.MSAA_DISABLED
 	sv.transparent_bg = true
 	sv.render_target_update_mode = SubViewport.UPDATE_ALWAYS
-	sv.canvas_item_default_texture_filter = Viewport.DEFAULT_CANVAS_ITEM_TEXTURE_FILTER_LINEAR
+	sv.canvas_item_default_texture_filter = Viewport.DEFAULT_CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	sv.gui_embed_subwindows = true
 	sv.handle_input_locally = true
 	p.add_child(sv)
@@ -177,6 +177,7 @@ func create_panel(
 	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 	mat.render_priority = 40 + _panels.size() * 2
+	mat.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	mat.albedo_texture = sv.get_texture()
 	mi.material_override = mat
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -314,6 +315,18 @@ func hide_all_cursors() -> void:
 	for pid in _panels.keys():
 		var p: SpatialPanel = _panels[pid]
 		if is_instance_valid(p) and p.cursor_dot != null:
+			p.cursor_dot.visible = false
+
+
+## Clear any held pointer/summon state across all spatial panels (called during VR <-> Desktop switches).
+func reset_all_pointers() -> void:
+	for pid in _panels.keys():
+		var p: SpatialPanel = _panels[pid]
+		if not is_instance_valid(p):
+			continue
+		p.pointer_down = false
+		p.summon_active = false
+		if p.cursor_dot != null:
 			p.cursor_dot.visible = false
 
 

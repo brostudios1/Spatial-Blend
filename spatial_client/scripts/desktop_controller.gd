@@ -168,6 +168,7 @@ var _snap_target_distance: float = 2.5
 # Navigation drag flags
 var _orbiting: bool = false
 var _panning: bool = false
+var _rmb_flying: bool = false
 
 # Blender modal transform (G / R / S) + Plane Locks (Shift+X/Y/Z) + Numeric Typing
 var _modal_mode: String = "" # "", "grab", "rotate", "scale"
@@ -219,13 +220,34 @@ func setup(world_root: Node3D, mesh_builder: SpatialMeshBuilder, ui_layer: Canva
 
 func set_active(enabled: bool) -> void:
 	_active = enabled
+	set_process(enabled)
+	set_process_input(enabled)
+	set_process_unhandled_input(enabled)
+	_orbiting = false
+	_panning = false
+	_rmb_flying = false
 	if camera != null:
 		camera.current = enabled
-	if not enabled:
+		if enabled:
+			camera.fov = 65.0
+			camera.make_current()
+	if enabled:
+		if DisplayServer.get_name() != "headless":
+			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+		var vp: Viewport = get_viewport()
+		if vp != null:
+			var fo: Control = vp.gui_get_focus_owner()
+			if fo != null and not (fo is LineEdit or fo is TextEdit):
+				fo.release_focus()
+	else:
 		_cancel_modal_transform()
 		if _pie_menu != null and _pie_menu.is_open:
 			_pie_menu.is_open = false
 			_pie_menu.visible = false
+
+
+func is_active() -> bool:
+	return _active
 
 
 func set_active_tool(tool_name: String) -> void:
@@ -253,7 +275,7 @@ func align_to_camera_transform(target_world_xform: Transform3D) -> void:
 	_pivot = target_world_xform.origin + forward * _distance
 	var offset: Vector3 = target_world_xform.origin - _pivot
 	_yaw = atan2(offset.x, offset.z)
-	_pitch = clampf(-asin(clampf(offset.y / maxf(offset.length(), 0.001), -0.99, 0.99)), -1.48, 1.48)
+	_pitch = clampf(-asin(clampf(offset.y / maxf(offset.length(), 0.001), -0.99, 0.99)), -1.25, 1.25)
 	_apply_orbit_transform()
 
 
@@ -306,6 +328,30 @@ func _process(delta: float) -> void:
 		_apply_orbit_transform()
 		if _pivot.distance_to(_snap_target_pivot) < 0.01 and absf(_distance - _snap_target_distance) < 0.02:
 			_snapping = false
+
+	if _rmb_flying and camera != null:
+		var focus_owner: Control = get_viewport().gui_get_focus_owner()
+		if not (focus_owner is LineEdit or focus_owner is TextEdit):
+			var move_dir := Vector3.ZERO
+			var fwd: Vector3 = -camera.global_transform.basis.z
+			var right_v: Vector3 = camera.global_transform.basis.x
+			if Input.is_key_pressed(KEY_W):
+				move_dir += fwd
+			if Input.is_key_pressed(KEY_S):
+				move_dir -= fwd
+			if Input.is_key_pressed(KEY_D):
+				move_dir += right_v
+			if Input.is_key_pressed(KEY_A):
+				move_dir -= right_v
+			if Input.is_key_pressed(KEY_E):
+				move_dir += Vector3.UP
+			if Input.is_key_pressed(KEY_Q):
+				move_dir += Vector3.DOWN
+			if move_dir.length_squared() > 1e-6:
+				_snapping = false
+				var speed: float = 3.2 * (2.2 if Input.is_key_pressed(KEY_SHIFT) else 1.0)
+				_pivot += move_dir.normalized() * speed * delta
+				_apply_orbit_transform()
 
 	_update_hover_cursor()
 
@@ -398,7 +444,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			_update_modal_transform(mev.position)
 			return
 
-		if _orbiting:
+		if _orbiting or _rmb_flying:
 			_snapping = false
 			_yaw -= mev.relative.x * 0.0065
 			_pitch = clampf(_pitch - mev.relative.y * 0.0065, -1.48, 1.48)
@@ -449,6 +495,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			_snapping = false
 			_distance = clampf(_distance * 1.13, 0.35, 60.0)
 			_apply_orbit_transform()
+			return
+
+		if bev.button_index == MOUSE_BUTTON_RIGHT and not bev.alt_pressed:
+			_rmb_flying = bev.pressed
 			return
 
 		if bev.button_index == MOUSE_BUTTON_LEFT and bev.pressed and not bev.alt_pressed:
@@ -651,7 +701,7 @@ func _handle_hotkey(kev: InputEventKey) -> void:
 		KEY_F3:
 			quick_action_requested.emit("open_search")
 		KEY_F9:
-			if not kev.shift_pressed:
+			if kev.shift_pressed:
 				quick_action_requested.emit("open_f9")
 				get_viewport().set_input_as_handled()
 		KEY_SPACE:
@@ -759,6 +809,8 @@ func _keep_modal_scale_centered_on_pivot() -> void:
 
 func _get_active_armature_mode() -> String:
 	if _mesh_builder == null or _selected_object_id.is_empty():
+		return ""
+	if _mesh_builder.get_selected_object_ids().size() > 1:
 		return ""
 	var meta: Dictionary = _mesh_builder.get_object_meta(_selected_object_id)
 	if str(meta.get("obj_type", "")).to_upper() != "ARMATURE":

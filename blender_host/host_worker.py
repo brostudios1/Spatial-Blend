@@ -2,16 +2,13 @@
 """
 SpatialBlend Blender Host Worker (Outbound WebSocket Client <-> Blender bpy Main Thread).
 
-Runs inside Blender GUI (`blender --python host_worker.py`) for full bidirectional
-F8 VR <-> Desktop Blender workflows, OR headless (`blender --background --python host_worker.py`).
+Runs inside Blender GUI (`blender --python host_worker.py`) for live bidirectional VR <-> Desktop Blender sync, OR headless (`blender --background --python host_worker.py`).
 
 Features:
   - Zero third-party Python dependencies (pure stdlib asyncio RFC-6455 ws:// & wss:// client)
   - Thread-safe command queue bridging network thread <-> Blender main thread
   - Bidirectional GUI Live Sync: edits made directly in Desktop Blender (sculpt, modifiers,
     shaders, cameras, lights, rigs) automatically stream back to VR & remote guests
-  - Windows `focus_blender` handler: pressing F8 in Godot VR brings the live Blender
-    window directly to the foreground for full desktop Blender control
   - Streams `render_result` base64 PNG previews back to VR hand menus on `render_still`
 """
 
@@ -20,7 +17,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import ctypes
 import hashlib
 import hmac
 import json
@@ -64,44 +60,6 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("spatialblend.host")
-
-
-# ---------------------------------------------------------------------------
-# OS Window Focus Helper (Instant F8 Flip to Desktop Blender)
-# ---------------------------------------------------------------------------
-
-def bring_current_process_window_to_front() -> bool:
-    """Bring Blender's GUI window to the foreground on Windows (for F8 flip)."""
-    if sys.platform != "win32":
-        return False
-    try:
-        user32 = ctypes.windll.user32
-        pid = os.getpid()
-        found_hwnds: list[int] = []
-
-        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-        def _enum_cb(hwnd: int, _lparam: int) -> bool:
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            win_pid = ctypes.c_ulong(0)
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
-            if win_pid.value == pid:
-                length = user32.GetWindowTextLengthW(hwnd)
-                if length > 0:
-                    found_hwnds.append(hwnd)
-            return True
-
-        user32.EnumWindows(_enum_cb, 0)
-        if not found_hwnds:
-            return False
-
-        hwnd = found_hwnds[0]
-        SW_RESTORE = 9
-        user32.ShowWindow(hwnd, SW_RESTORE)
-        user32.SetForegroundWindow(hwnd)
-        return True
-    except Exception:
-        return False
 
 
 # ---------------------------------------------------------------------------
@@ -568,25 +526,6 @@ class BlenderHostBridge:
         op = str(msg.get("op") or "").strip().lower()
         object_id = str(msg.get("object_id") or "")
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-
-        # Special host-level window action: F8 flip from Godot VR straight into Desktop Blender!
-        if op == "focus_blender":
-            focused = (not bpy.app.background) and bring_current_process_window_to_front()
-            self.send_json({
-                "type": "cmd_ack",
-                "req_id": req_id,
-                "sender_id": sender_id,
-                "ok": focused,
-                "op": "focus_blender",
-                "object_id": "",
-                "message": (
-                    "Focused Desktop Blender window — edits sync live to VR!"
-                    if focused
-                    else "Blender is running in --background (headless); launch without --background to flip to GUI"
-                ),
-                "revision": self.engine.revision,
-            })
-            return
 
         # Milestone 4: Floating Live Blender Window Portal commands
         if op == "portal_start":

@@ -18,11 +18,12 @@ signal stack_status_changed(status_text: String, is_running: bool)
 const CONFIG_PATH: String = "user://spatialblend_launcher.cfg"
 const TLS_DIR_USER: String = "user://tls"
 const BLENDER_DOWNLOAD_URL: String = "https://www.blender.org/download/"
-const APP_VERSION: String = "0.1.0-alpha.4"
+const APP_VERSION: String = "0.1.0-alpha.5"
 const PASSWORD_ALPHABET: String = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%"
 
 var _relay_pid: int = -1
 var _blender_pid: int = -1
+var _preserve_on_exit: bool = false
 var _last_deps: Dictionary = {}
 var _custom_blender_path: String = ""
 
@@ -33,12 +34,33 @@ func _ready() -> void:
 
 
 func _exit_tree() -> void:
-	stop_local_stack()
+	if not _preserve_on_exit:
+		stop_local_stack()
 
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_PREDELETE:
+	if (what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_PREDELETE) and not _preserve_on_exit:
 		stop_local_stack()
+
+
+func set_preserve_on_exit(preserve: bool) -> void:
+	_preserve_on_exit = preserve
+
+
+func get_stack_pids() -> Dictionary:
+	return {
+		"relay_pid": _relay_pid,
+		"blender_pid": _blender_pid,
+	}
+
+
+func adopt_existing_pids(relay_pid: int, blender_pid: int) -> void:
+	if relay_pid > 0 and _is_pid_alive(relay_pid):
+		_relay_pid = relay_pid
+	if blender_pid > 0 and _is_pid_alive(blender_pid):
+		_blender_pid = blender_pid
+	if is_stack_running():
+		stack_status_changed.emit("Local Studio Active (Preserved Across VR Switch)", true)
 
 
 func is_stack_running() -> bool:

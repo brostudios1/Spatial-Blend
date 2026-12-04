@@ -479,15 +479,57 @@ func _apply_handedness() -> void:
 func set_active(enabled: bool) -> void:
 	_active = enabled
 	visible = enabled
-	if xr_camera != null and xr_origin != null and xr_origin.get_parent() == self:
+	set_process(enabled)
+	if xr_origin != null:
+		if xr_origin.get_parent() != self:
+			if xr_origin.get_parent() != null:
+				xr_origin.get_parent().remove_child(xr_origin)
+			add_child(xr_origin)
+		xr_origin.visible = enabled
+		xr_origin.current = enabled
+	if xr_camera != null:
 		xr_camera.current = enabled
-	if not enabled:
+		if enabled:
+			xr_camera.make_current()
+	for ctrl_pair in [[left_controller, &"left_hand"], [right_controller, &"right_hand"]]:
+		var ctrl: XRController3D = ctrl_pair[0] as XRController3D
+		var tracker_name: StringName = ctrl_pair[1] as StringName
+		if ctrl != null:
+			ctrl.visible = enabled
+			ctrl.set_process(enabled)
+			if enabled:
+				ctrl.tracker = tracker_name
+				ctrl.pose = &"aim"
+	if input_router != null:
+		input_router.set_active(enabled)
+
+	_prev_dom_trigger = false
+	_prev_pal_ax = false
+	_prev_pal_by = false
+	_prev_dom_by = false
+	_gizmo_dragging = false
+	_quasimodal_grip_active = false
+	_single_shot_op = ""
+	_grabbed_panel_id = ""
+	_grabbed_ref_board = null
+	_grabbed_timeline = false
+	_grabbed_node_card = ""
+
+	if enabled:
+		_apply_handedness()
+	else:
 		_end_object_grab(false)
 		_end_subobject_grab(false)
 		_is_two_hand_grabbing = false
 		_drawing_curve = false
 		_sculpting = false
 		_posing_bone = false
+		if _laser_mesh != null:
+			_laser_mesh.visible = false
+		if _laser_hit_dot != null:
+			_laser_hit_dot.visible = false
+		if _proximity_tip != null:
+			_proximity_tip.visible = false
 		if _two_hand_tether != null:
 			_two_hand_tether.visible = false
 		if _scale_badge != null:
@@ -498,6 +540,10 @@ func set_active(enabled: bool) -> void:
 			_select_orb_sphere.visible = false
 		if _select_orb_label != null:
 			_select_orb_label.visible = false
+
+
+func is_active() -> bool:
+	return _active
 
 
 func set_active_tool(tool_name: String) -> void:
@@ -904,9 +950,10 @@ func _process(delta: float) -> void:
 	var transform_tool_active: bool = _active_tool in ["move", "rotate", "scale", "pose"]
 	if dom_grip and not pal_grip and transform_tool_active:
 		var arm_edit_grip: bool = _is_editing_armature_bones()
+		var arm_pose_grip: bool = _is_posing_armature() or (_active_tool == "pose")
 		if _posing_bone and not arm_edit_grip:
 			_update_bone_pose(dom_ctrl, multi_select_held, delta)
-		elif (not arm_edit_grip) and _try_begin_bone_pose(dom_ctrl, ray_origin, ray_dir):
+		elif arm_pose_grip and (not arm_edit_grip) and _try_begin_bone_pose(dom_ctrl, ray_origin, ray_dir):
 			pass
 		elif _active_tool in ["move", "rotate", "scale"] and not _selected_object_id.is_empty():
 			# Off-handle Grip initiates clean FREE transform for the active tool (Move=free 3D, Rotate=follow controller, Scale=uniform!)
@@ -1237,6 +1284,9 @@ func _flush_sculpt_stroke(record_undo: bool, eff_strength: float = -1.0, invert_
 
 
 func _try_begin_bone_pose(dom_ctrl: XRController3D, ray_origin: Vector3, ray_dir: Vector3) -> bool:
+	# Strictly require Pose Mode or Pose tool — never hijack Object Mode Move/Rotate/Scale (especially Armature + Mesh multi-select)!
+	if not (_is_posing_armature() or _active_tool == "pose"):
+		return false
 	# In Pose Mode, check analytical bone picker first (works even with Move/Rotate tool or directly on active bone!)
 	if _is_posing_armature() and not _selected_object_id.is_empty() and _mesh_builder != null:
 		var bpick: Dictionary = _mesh_builder.pick_armature_bone_by_ray(_selected_object_id, ray_origin, ray_dir)
@@ -1404,6 +1454,7 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 		var locked_s: String = _gizmo_selected_axis_id if _gizmo_selected_axis_id in ["x", "y", "z"] else ""
 		var axis_val: float = stick.x if absf(stick.x) >= absf(stick.y) else stick.y
 		if absf(axis_val) > 0.20:
+			var was_stick_scaling: bool = _stick_scale_active
 			_stick_scale_active = true
 			var sf_step: float = clampf(1.0 + axis_val * 1.45 * delta, 0.70, 1.40)
 			var sv: Vector3 = _axis_scale_vector(locked_s, sf_step)
@@ -1416,6 +1467,8 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 						bone_pose_transform_requested.emit(_selected_object_id, bn_ps, Vector3.ZERO, Quaternion.IDENTITY, sv, false, false)
 			elif not _is_editing_armature_bones() and _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
 				var scl_ids: Array[String] = _get_active_object_selection_ids()
+				if not was_stick_scaling:
+					_mesh_builder.set_active_grab_ids(scl_ids)
 				var piv_wr_s: Vector3 = _compute_selection_pivot_wr(scl_ids)
 				for sid in scl_ids:
 					var obj_s: Node3D = _mesh_builder.get_object_node(sid)
@@ -1445,6 +1498,7 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 					bone_pose_transform_requested.emit(_selected_object_id, bn_ps2, Vector3.ZERO, Quaternion.IDENTITY, Vector3.ONE, false, true)
 			elif not _is_editing_armature_bones() and _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
 				_emit_current_selected_objects_transforms(true)
+				_mesh_builder.set_active_grab_id("")
 			else:
 				subobject_scale_vec_requested.emit(_selected_object_id, Vector3.ONE, true)
 		return
@@ -2181,6 +2235,10 @@ func _begin_gizmo_drag(
 func _is_editing_armature_bones() -> bool:
 	if _mesh_builder == null or _selected_object_id.is_empty():
 		return false
+	if _mesh_builder.get_selected_object_ids().size() > 1:
+		return false
+	if _gizmo != null and _gizmo._context_mode == "object":
+		return false
 	var meta: Dictionary = _mesh_builder.get_object_meta(_selected_object_id)
 	if str(meta.get("obj_type", "")).to_upper() != "ARMATURE":
 		return false
@@ -2193,6 +2251,10 @@ func _is_editing_armature_bones() -> bool:
 
 func _is_posing_armature() -> bool:
 	if _mesh_builder == null or _selected_object_id.is_empty():
+		return false
+	if _mesh_builder.get_selected_object_ids().size() > 1:
+		return false
+	if _gizmo != null and _gizmo._context_mode == "object":
 		return false
 	var meta: Dictionary = _mesh_builder.get_object_meta(_selected_object_id)
 	if str(meta.get("obj_type", "")).to_upper() != "ARMATURE":

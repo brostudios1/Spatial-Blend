@@ -166,7 +166,7 @@ func get_items_for_context(target_kind: String) -> Array[Dictionary]:
 				{"id": "add_cube", "icon": "⬛", "label": "+ Cube", "hotkey": "Shift+A", "color": Color(0.28, 0.90, 1.0)},
 				{"id": "add_quad_sphere", "icon": "●", "label": "+ Sphere", "hotkey": "Mesh", "color": Color(0.26, 0.94, 0.78)},
 				{"id": "frame_selected", "icon": "⌖", "label": "Frame Sel", "hotkey": "F", "color": Color(1.0, 0.82, 0.22)},
-				{"id": "toggle_diorama", "icon": "⊞", "label": "Diorama/1:1", "hotkey": "Scale", "color": Color(0.36, 0.76, 1.0)},
+				{"id": "open_network", "icon": "⇄", "label": "Network/Host", "hotkey": "Host", "color": Color(0.28, 0.96, 0.72)},
 				{"id": "level_horizon", "icon": "═", "label": "Level Horizon", "hotkey": "Hrz", "color": Color(1.0, 0.46, 0.32)},
 				{"id": "toggle_passthrough", "icon": "◐", "label": "Passthrough", "hotkey": "MR", "color": Color(0.76, 0.56, 1.0)},
 				{"id": "open_files", "icon": "▤", "label": "Files / I/O", "hotkey": "Ctrl+S", "color": Color(0.45, 0.88, 1.0)},

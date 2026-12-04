@@ -72,6 +72,7 @@ var left_ctrl: XRController3D = null
 var right_ctrl: XRController3D = null
 var xr_camera: XRCamera3D = null
 
+var _active: bool = false
 var left_handed: bool = false
 var capacitive_tooltips_enabled: bool = true
 var walk_mode_enabled: bool = false
@@ -141,6 +142,38 @@ func setup(p_left: XRController3D, p_right: XRController3D, p_cam: XRCamera3D) -
 	_build_capacitive_tooltips()
 	_build_diegetic_hand_hud()
 	_attach_hand_visuals()
+	set_active(_active)
+
+
+func set_active(enabled: bool) -> void:
+	_active = enabled
+	_stroke_active = false
+	_ui_pointer_blocked = false
+	_dom_by_pressed = false
+	_dom_by_hold_fired = false
+	_sup_shade_pressed = false
+	_sup_shade_visual_open = false
+	_x_pressed = false
+	_x_hold_active = false
+	_a_pressed = false
+	_a_radial_armed = false
+	_a_radial_visual_open = false
+	_a_toggle_open = false
+	_support_trigger_active = false
+	_undo_dir_held = 0
+	if _diegetic_root != null:
+		_diegetic_root.visible = enabled
+	if not enabled:
+		if _tooltip_support != null:
+			_tooltip_support.visible = false
+		if _tooltip_dominant != null:
+			_tooltip_dominant.visible = false
+	else:
+		_attach_hand_visuals()
+
+
+func is_active() -> bool:
+	return _active
 
 
 func get_support_ctrl() -> XRController3D:
@@ -304,6 +337,8 @@ func set_radial_tap_toggle_mode(enabled: bool) -> void:
 
 
 func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is_gripping_camera: bool = false) -> void:
+	if not _active:
+		return
 	var sup: XRController3D = get_support_ctrl()
 	var dom: XRController3D = get_dominant_ctrl()
 	if sup == null or dom == null:

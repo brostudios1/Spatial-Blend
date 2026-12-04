@@ -938,7 +938,7 @@ func _build_tab_model() -> void:
 		["undo", "Undo"],
 		["redo", "Redo"],
 		["toggle_wireframe", "Wireframe"],
-		["focus_blender", "Blender [F8]"],
+		["toggle_vr_mode", "VR <-> Desktop [F9]"],
 	]:
 		var aid: String = str(act[0])
 		var abtn := Button.new()

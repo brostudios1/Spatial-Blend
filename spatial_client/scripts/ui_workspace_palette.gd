@@ -60,6 +60,8 @@ var _last_selected_name: String = ""
 var _mode_status_pill: Label = null
 var _mode_switch_btn: Button = null
 var _pose_mode_btn: Button = null
+var _vr_mode_header_btn: Button = null
+var _is_vr_mode_active: bool = false
 var _selection_target_badge: Label = null
 var _bottom_status_bar: PanelContainer = null
 var _bottom_status_hbox: HBoxContainer = null
@@ -192,6 +194,12 @@ func set_active_shading_mode(mode_name: String) -> void:
 
 func set_nodes_view_active(vis: bool) -> void:
 	_nodes_currently_visible = vis
+
+
+func set_vr_mode_active(is_vr: bool) -> void:
+	_is_vr_mode_active = is_vr
+	if _vr_mode_header_btn != null:
+		_vr_mode_header_btn.text = "Flat [F9]" if is_vr else "VR [F9]"
 
 
 func update_selection_availability(
@@ -587,6 +595,38 @@ func _build_palette_ui(root: Control) -> void:
 		set_workspace_dropdown_open(not is_workspace_dropdown_open())
 	)
 	band1.add_child(_workspace_dropdown_btn)
+
+	var net_hdr_btn := _make_animated_button("Session", false)
+	net_hdr_btn.name = "NetworkHeaderBtn"
+	net_hdr_btn.custom_minimum_size = Vector2(56, 26)
+	net_hdr_btn.clip_text = true
+	net_hdr_btn.add_theme_font_size_override(&"font_size", 10)
+	var net_st := StyleBoxFlat.new()
+	net_st.bg_color = Color(0.08, 0.28, 0.26, 0.96)
+	net_st.border_color = Color(0.28, 0.94, 0.72, 0.92)
+	net_st.set_border_width_all(1)
+	net_st.set_corner_radius_all(5)
+	net_st.content_margin_left = 5
+	net_st.content_margin_right = 5
+	net_hdr_btn.add_theme_stylebox_override(&"normal", net_st)
+	net_hdr_btn.pressed.connect(func() -> void: action_requested.emit("open_network"))
+	band1.add_child(net_hdr_btn)
+
+	_vr_mode_header_btn = _make_animated_button("Flat [F9]" if _is_vr_mode_active else "VR [F9]", false)
+	_vr_mode_header_btn.name = "VRModeHeaderBtn"
+	_vr_mode_header_btn.custom_minimum_size = Vector2(64, 26)
+	_vr_mode_header_btn.clip_text = true
+	_vr_mode_header_btn.add_theme_font_size_override(&"font_size", 10)
+	var vr_st := StyleBoxFlat.new()
+	vr_st.bg_color = Color(0.12, 0.24, 0.38, 0.96)
+	vr_st.border_color = Color(0.36, 0.84, 1.0, 0.94)
+	vr_st.set_border_width_all(1)
+	vr_st.set_corner_radius_all(5)
+	vr_st.content_margin_left = 5
+	vr_st.content_margin_right = 5
+	_vr_mode_header_btn.add_theme_stylebox_override(&"normal", vr_st)
+	_vr_mode_header_btn.pressed.connect(func() -> void: action_requested.emit("toggle_vr_mode"))
+	band1.add_child(_vr_mode_header_btn)
 
 	var swap_btn := _make_animated_button("Swap L/R", false)
 	swap_btn.custom_minimum_size = Vector2(62, 26)
@@ -1245,6 +1285,7 @@ func _rebuild_action_tiles(ws_name: String) -> void:
 				["act:extrude", "Extrude", "[E]"],
 				["act:inset", "Inset", "[I]"],
 				["act:bevel", "Bevel", "[Ctrl+B]"],
+				["act:subdivide", "Subdivide", "[Sub]"],
 				["act:loop_cut", "Loop Cut", "[Ctrl+R]"],
 				["act:duplicate_elements", "Dup Elements", "[Shift+D]"],
 				["act:separate_selection", "Separate", "[P]"],
@@ -1341,6 +1382,8 @@ func _rebuild_windows_tiles() -> void:
 	_selection_guarded_buttons.clear()
 
 	var win_tiles: Array[Array] = [
+		["act:open_network", "Network / Host", "[TLS/Auth]"],
+		["act:toggle_vr_mode", "VR <-> Desktop", "[F9]"],
 		["act:toggle_properties", "Properties", "[Panel]"],
 		["act:toggle_outliner", "Outliner", "[Panel]"],
 		["act:open_uv_editor", "UV Editor", "[Panel]"],
@@ -1427,12 +1470,14 @@ func _rebuild_settings_controls() -> void:
 	)
 	sl_row.add_child(h_sl)
 
-	# 4. Quick Studio Mode Toggles (Tex Paint, Weight Paint, Timeline, Level Horizon)
+	# 4. Quick Studio Mode & Session Toggles
 	var extra_row := HBoxContainer.new()
 	extra_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	extra_row.add_theme_constant_override(&"separation", 8)
 	_settings_box.add_child(extra_row)
 	for ex in [
+		["open_network", "Network / Host"],
+		["toggle_vr_mode", "VR <-> Desktop [F9]"],
 		["toggle_tex_paint", "3D Tex Paint"],
 		["toggle_weight_paint", "Weight Paint"],
 		["toggle_timeline", "3D Timeline"],

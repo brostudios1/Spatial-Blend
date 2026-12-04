@@ -90,8 +90,9 @@ QUICKSTART_TXT = """SpatialBlend v{version} — Quick Start
    Host in the background and connects. If Blender isn't detected, click
    "Install Blender" or "Locate..." inside the startup panel.
 
-4. Press F8 at any time to jump into Desktop Blender, or F9 to toggle VR/Flat.
-   To join a remote multiplayer studio, click "Room..." in the top bar.
+4. Press F9 at any time to toggle between OpenXR VR and Desktop Flatscreen mode.
+   To configure Host/Client multiplayer or Local Studio settings, click
+   "Network Config" in the top-left bar (or "Session" on the VR hand palette).
 
 Repository & Bug Reports: https://github.com/brostudios1/Spatial-Blend
 """

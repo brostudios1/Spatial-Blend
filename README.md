@@ -124,7 +124,7 @@ Left-handed mode swaps Support and Dominant hands cleanly from the Settings pane
 | `O` / `Shift+Tab` / `X` | Proportional Editing / Snap Toggle / Delete |
 | `Ctrl+P` / `Ctrl+J` / `Ctrl+A` | Bind Auto Weights (or Parent Bone in Edit) / Join Meshes / Apply Transforms |
 | `T` / `N` / `F3` / `F9` / `Space` / `Ctrl+S` | Toolbar / Properties / Search / Adjust Last Op / Play-Pause / Save |
-| `F8` / `F9` (window) / `F12` | Focus Desktop Blender window / Toggle VR ↔ Desktop Preview / Render Still |
+| `F9` / `F12` | Toggle VR ↔ Desktop Mode / Render Still |
 
 ---
 

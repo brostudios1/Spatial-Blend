@@ -759,6 +759,54 @@ def test_qc_blockers_1_to_9_regression() -> None:
     bpy.context.view_layer.update()
     _assert(abs((cube.matrix_world.translation.x - cube_w0.x) - 2.0) < 1e-3, f"B9: parented child single transform drifted! dx={cube.matrix_world.translation.x - cube_w0.x:.4f}")
 
+    # Playtest Fix #2: Multi-object scaling of ARMATURE + bound MESH together in OBJECT mode!
+    # Must scale both uniformly by 2.0x without double-scaling or freezing, and emit SBMS + SBTP!
+    _assert(eng.execute_command("set_blender_mode", "TestRig", {"mode": "OBJECT"}).ok, "Fix2: switch to OBJECT mode")
+    rig_s0 = rig.matrix_world.to_scale().copy()
+    cube_s0 = cube.matrix_world.to_scale().copy()
+    rig_p0 = rig.matrix_world.translation.copy()
+    cube_p0 = cube.matrix_world.translation.copy()
+    r_ms = eng.execute_command("transform_multi", "TestRig", {
+        "transforms": [
+            {
+                "object_id": "TestRig",
+                "pos": [rig_p0.x, rig_p0.z, -rig_p0.y],
+                "rot": [0.0, 0.0, 0.0, 1.0],
+                "scale": [rig_s0.x * 2.0, rig_s0.z * 2.0, rig_s0.y * 2.0],
+            },
+            {
+                "object_id": "Cube",
+                "pos": [cube_p0.x, cube_p0.z, -cube_p0.y],
+                "rot": [0.0, 0.0, 0.0, 1.0],
+                "scale": [cube_s0.x * 2.0, cube_s0.z * 2.0, cube_s0.y * 2.0],
+            },
+        ],
+        "record_undo": True,
+    })
+    _assert(r_ms.ok, f"Fix2: Armature+Mesh transform_multi scale failed: {r_ms.message}")
+    _assert("Cube" in r_ms.dirty_objects, f"Fix2: bound Cube missing from dirty_objects: {r_ms.dirty_objects}")
+    _assert("Cube" in r_ms.topology_objects, f"Fix2: bound Cube missing from topology_objects (SBTP): {r_ms.topology_objects}")
+    bpy.context.view_layer.update()
+    rig_s1 = rig.matrix_world.to_scale()
+    cube_s1 = cube.matrix_world.to_scale()
+    _assert(abs(rig_s1.x - rig_s0.x * 2.0) < 1e-3, f"Fix2: TestRig scale.x={rig_s1.x:.4f}, expected {rig_s0.x * 2.0:.4f}")
+    _assert(abs(cube_s1.x - cube_s0.x * 2.0) < 1e-3, f"Fix2: bound Cube double-scaled or froze! scale.x={cube_s1.x:.4f}, expected {cube_s0.x * 2.0:.4f}")
+    sbtp_pkt = eng.serialize_object_topology(cube)
+    _assert(sbtp_pkt[:4] == b"SBTP" and len(sbtp_pkt) > 32, f"Fix2: SBTP packet invalid ({len(sbtp_pkt)} bytes)")
+
+    # Also verify relative scale_vec in transform_multi does NOT double-scale parented bound mesh!
+    r_sv = eng.execute_command("transform_multi", "TestRig", {
+        "transforms": [
+            {"object_id": "TestRig", "scale_vec": [1.5, 1.5, 1.5]},
+            {"object_id": "Cube", "scale_vec": [1.5, 1.5, 1.5]},
+        ],
+        "record_undo": True,
+    })
+    _assert(r_sv.ok, f"Fix2: relative scale_vec transform_multi failed: {r_sv.message}")
+    bpy.context.view_layer.update()
+    _assert(abs(rig.matrix_world.to_scale().x - rig_s1.x * 1.5) < 1e-3, "Fix2: relative scale_vec did not scale parent Armature")
+    _assert(abs(cube.matrix_world.to_scale().x - cube_s1.x * 1.5) < 1e-3, f"Fix2: relative scale_vec double-scaled bound Cube ({cube.matrix_world.to_scale().x:.4f} vs {cube_s1.x * 1.5:.4f})")
+
 
 def main() -> None:
     runner = TestRunner()

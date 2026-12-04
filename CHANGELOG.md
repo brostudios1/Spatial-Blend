@@ -4,6 +4,25 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.5] — 2026-12-04
+
+### Added
+- **Seamless Runtime OpenXR VR ↔ Desktop Toggle (`F9` + UI Header Buttons):**
+  - Added an always-accessible **Enter VR (OpenXR) [F9]** / **Exit VR -> Flat [F9]** toggle button in both the Desktop HUD and the VR hand palette header (`Flat [F9]` / `VR [F9]`), alongside global `F9` / `Ctrl+Shift+V` input handling.
+  - Added non-blocking Desktop startup (`openxr/startup_alert=false`) and one-shot **VR Hot-Relaunch Handoff** when booted without OpenXR attached, preserving live Relay + Blender processes, session credentials, and camera pose when switching into VR.
+  - Hardened VR → Desktop teardown (`content_scale_factor = 1.0`, `RenderingServer.viewport_set_use_xr(..., false)`, native window size restoration) and Desktop → VR re-entry (`XRCamera3D` / `XROrigin3D` / `XRController3D` tracker restoration).
+- **Spatial VR Network & Session Security Panel (`Session` Button):**
+  - Added `UINetworkPanel` in VR (`0.68×0.54 m` @ `1440×1140` logical `720×570` with `LINEAR_WITH_MIPMAPS` filtering) accessible from the VR hand palette's **Session** button and the empty-air radial menu (`Network/Host`), complete with **X (Close)** buttons in both VR and Desktop setup cards.
+- **Subdivide in Modeling Workspace Menu:**
+  - Surfaced **Subdivide** (`[Sub]`) in the Modeling workspace menu alongside the Edit radial wheel.
+
+### Fixed
+- **Multi-Object Scaling for Armature + Bound Mesh:**
+  - Fixed Object Mode multi-selection scaling when an `Armature` and its deformed/child `Mesh` objects are selected together, preventing unintended bone-pose hijacking, avoiding scale overwrite during active grabs, and streaming evaluated transforms via `SBTP`.
+
+### Removed
+- Removed the legacy `F8` Blender window-focus hotkey and host window-focus relay handler.
+
 ## [0.1.0-alpha.4] — 2026-12-04
 
 ### Changed

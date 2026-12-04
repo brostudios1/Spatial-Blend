@@ -156,9 +156,10 @@ func apply_binary_mesh(packet: PackedByteArray) -> String:
 	entry.triangle_count = i_count / 3
 	entry.base_color = base_color
 
-	entry.root.position = pos
-	entry.root.quaternion = rot
-	entry.root.scale = Vector3(maxf(scl.x, 0.001), maxf(scl.y, 0.001), maxf(scl.z, 0.001))
+	if not is_actively_grabbed(object_id):
+		entry.root.position = pos
+		entry.root.quaternion = rot
+		entry.root.scale = Vector3(maxf(scl.x, 0.001), maxf(scl.y, 0.001), maxf(scl.z, 0.001))
 	entry.solid_material.albedo_color = Color.WHITE if entry.texture_type != "solid" else base_color
 
 	if v_count == 0 or i_count == 0:
@@ -2468,6 +2469,10 @@ func get_object_node(object_id: String) -> Node3D:
 	if _entries.has(object_id):
 		var entry: MeshEntry = _entries[object_id]
 		return entry.root
+	if _armature_nodes.has(object_id):
+		var an: Node3D = _armature_nodes[object_id]
+		if is_instance_valid(an):
+			return an
 	if _scene_object_nodes.has(object_id):
 		var sn: Node3D = _scene_object_nodes[object_id]
 		if is_instance_valid(sn):

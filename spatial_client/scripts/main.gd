@@ -1,20 +1,19 @@
 extends Node3D
 
-## SpatialBlend Thin Client Main Bootstrapper (Godot 4.7+ OpenXR + Desktop Blender Flip).
+## SpatialBlend Thin Client Main Bootstrapper (Godot 4.7+ OpenXR + Desktop Viewport).
 ##
 ## Programmatic Scene Graph: `scenes/main.tscn` contains only this root Node3D.
 ##
 ## Key Workflows:
 ##   - Auto-detects OpenXR VR on startup and auto-connects to ws://127.0.0.1:8765 (studio-1)
-##   - Press F8 to flip directly over to the live Desktop Blender window (edits in Desktop
-##     Blender automatically stream back to VR in real time!)
-##   - Press F9 for built-in flat-screen Desktop viewport mode (for remote guests without Blender)
+##   - Press F9 (or click VR/Desktop toggle) to switch cleanly between OpenXR VR and Desktop mode at runtime
 ##   - Full Object / Vertex (Nodes) / Edge / Face selection modes, procedural materials,
 ##     camera placement, lights, 19-bone humanoid avatar rig, and quick Blender still renders
 
 const DEFAULT_RELAY_URL: String = "ws://127.0.0.1:8765"
 const DEFAULT_ROOM: String = "studio-1"
 const SELECTION_MODES: Array[String] = ["object", "vertex", "edge", "face"]
+const VR_HANDOFF_PATH: String = "user://vr_handoff.json"
 
 var world_root: Node3D
 var mesh_builder: SpatialMeshBuilder
@@ -35,6 +34,7 @@ var transform_gizmo: SpatialTransformGizmo = null
 var spatial_env: SpatialEnvironmentManager = null
 var virtual_keyboard: UIVirtualKeyboard = null
 var file_menu: UIFileMenu = null
+var network_panel: UINetworkPanel = null
 var outliner_panel: UIOutlinerPanel = null
 var properties_panel: UIPropertiesPanel = null
 var topo_overlay: EditTopologyOverlay = null
@@ -54,7 +54,11 @@ var _scope_isolated: bool = false
 var _rename_target_id: String = ""
 
 var _xr_interface: XRInterface = null
-var _xr_keepalive_viewport: SubViewport = null
+var _xr_interface_override: XRInterface = null
+var _vr_handoff_path_override: String = ""
+var _xr_signals_connected: bool = false
+var _vr_toggle_queued: bool = false
+var _native_window_size: Vector2i = Vector2i(1440, 900)
 var _is_vr_mode: bool = false
 var _active_tool: String = "select"
 var _selection_mode: String = "object"
@@ -68,8 +72,12 @@ var _last_blender_ctx_sig: String = ""
 var _last_blender_active_obj: String = ""
 var _ui_tick_player: AudioStreamPlayer = null
 var _ui_tick_playback: AudioStreamGeneratorPlayback = null
-var _xr_probe_accum: float = 0.0
 var _xr_runtime_detected: bool = false
+var _boot_had_openxr: bool = false
+var _relaunching_for_vr: bool = false
+var _handoff_state: Dictionary = {}
+var _cached_active_runtime_label: String = ""
+var _cached_active_runtime_path: String = ""
 
 # Programmatic HUD references
 var _hud_layer: CanvasLayer
@@ -94,7 +102,6 @@ var _local_gui_check: CheckBox
 var _dep_status_lbl: Label
 var _dep_setup_row: HBoxContainer
 var _blender_file_dialog: FileDialog
-var _blender_flip_btn: Button
 var _mode_badge: Button
 var _status_pill: Label
 var _stats_label: Label
@@ -107,24 +114,44 @@ var _toast_box: VBoxContainer
 
 
 func _ready() -> void:
+	set_process_input(true)
+	set_process_unhandled_input(true)
+	if DisplayServer.get_name() != "headless":
+		var init_sz: Vector2i = DisplayServer.window_get_size()
+		if init_sz.x > 0 and init_sz.y > 0:
+			_native_window_size = init_sz
 	_build_studio_environment()
 	_build_world_graph()
 	_build_network_and_controllers()
 	_build_hud_overlay()
 	_wire_signals()
 
-	# Auto-detect active OpenXR headset/runtime (Quest via Virtual Desktop / Link / SteamVR).
-	_xr_interface = XRServer.find_interface("OpenXR")
-	var xr_ready: bool = _xr_interface != null and (_xr_interface.is_initialized() or _xr_interface.initialize())
+	# Auto-detect active OpenXR headset/runtime (headset via OpenXR runtime).
+	_xr_interface = _resolve_openxr_interface()
+	if _xr_interface != null:
+		_connect_xr_interface_signals(_xr_interface)
+	if _xr_interface != null and not _xr_interface.is_initialized():
+		_xr_interface.initialize()
+	var xr_ready: bool = _xr_interface != null and _xr_interface.is_initialized()
+	_boot_had_openxr = xr_ready
+	_handoff_state = _consume_vr_handoff_if_present()
+	var has_handoff: bool = not _handoff_state.is_empty()
 	if xr_ready:
 		vr_rig.xr_origin.global_position = Vector3(0.0, 0.0, 2.2)
 		_set_vr_mode(true, false, false)
-		print("[SpatialBlend] OpenXR active — booted in VR mode (F8 flips to Desktop Blender; F9 built-in flat mode)")
-		_show_toast("OpenXR VR active — F8 flips to Desktop Blender • Y/B toggles Hand Menu", Color(0.26, 0.92, 0.72))
+		print("[SpatialBlend] OpenXR active — booted in VR mode (F9 toggles VR <-> Desktop)")
+		if has_handoff:
+			_show_toast("OpenXR VR active — preserved live Blender session (F9 toggles Desktop)", Color(0.26, 0.92, 0.72))
+		else:
+			_show_toast("OpenXR VR active — F9 toggles Desktop mode • Y/B toggles Hand Menu", Color(0.26, 0.92, 0.72))
 	else:
 		_set_vr_mode(false, false, false)
-		print("[SpatialBlend] No OpenXR headset detected — booted in Desktop mode (F8 flips to Desktop Blender)")
-		_show_toast("Auto-connecting to %s (%s)..." % [DEFAULT_RELAY_URL, DEFAULT_ROOM], Color(0.36, 0.84, 1.0))
+		print("[SpatialBlend] No OpenXR headset detected — booted in Desktop mode (F9 toggles VR <-> Desktop)")
+		if has_handoff and bool(_handoff_state.get("requested_vr", false)):
+			var rt_label: String = _detect_active_openxr_runtime_label(true)
+			_show_toast("OpenXR failed on launch (active runtime: %s) — verify headset/runtime and press F9 to retry" % rt_label, Color(1.0, 0.62, 0.25))
+		else:
+			_show_toast("Auto-connecting to %s (%s)..." % [DEFAULT_RELAY_URL, DEFAULT_ROOM], Color(0.36, 0.84, 1.0))
 
 	# Allow environment overrides (useful for LAN deployments & automated UI stress suites)
 	var env_url: String = OS.get_environment("SB_RELAY_URL").strip_edges()
@@ -137,12 +164,23 @@ func _ready() -> void:
 	if not env_pw.is_empty() and _password_edit != null:
 		_password_edit.text = env_pw
 
+	# Restore session settings across seamless VR hot-relaunch handoff without restarting Blender/Relay.
+	var deps: Dictionary = local_stack.get_last_dependencies()
+	_refresh_local_stack_ui(deps)
+	if has_handoff:
+		_apply_vr_handoff_state(_handoff_state, xr_ready)
+		_refresh_local_stack_ui(local_stack.get_last_dependencies())
+		var h_pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
+		var h_allow_ss: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
+		var h_err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", h_pw, _active_tls_cert_path, h_allow_ss)
+		if h_err == OK:
+			_connect_btn.text = "Disconnect"
+		return
+
 	# Standalone release auto-boot: if launched from a packaged binary without a custom remote URL,
 	# automatically spin up local Relay + Blender Host (or prompt to install Blender if missing!).
 	var is_standalone_ui: bool = (not OS.has_feature("editor")) and DisplayServer.get_name() != "headless"
 	var allow_autostart: bool = is_standalone_ui and env_url.is_empty() and OS.get_environment("SB_NO_AUTOSTART").is_empty()
-	var deps: Dictionary = local_stack.get_last_dependencies()
-	_refresh_local_stack_ui(deps)
 	if allow_autostart:
 		if bool(deps.get("ready", false)):
 			if _password_edit != null and _password_edit.text.strip_edges().is_empty():
@@ -163,30 +201,242 @@ func _ready() -> void:
 
 
 func _notification(what: int) -> void:
-	if what == NOTIFICATION_WM_CLOSE_REQUEST and local_stack != null:
+	if what == NOTIFICATION_WM_CLOSE_REQUEST and local_stack != null and not _relaunching_for_vr:
 		local_stack.stop_local_stack()
 
 
-func _process(delta: float) -> void:
+func _process(_delta: float) -> void:
 	_publish_local_presence()
 	_update_stats_readout()
-	# Low-overhead periodic OpenXR availability probe while in flatscreen mode (every 3.5s)
 	if not _is_vr_mode and DisplayServer.get_name() != "headless":
-		_xr_probe_accum += delta
-		if _xr_probe_accum >= 3.5:
-			_xr_probe_accum = 0.0
-			_probe_openxr_availability()
+		var os_sz: Vector2i = DisplayServer.window_get_size()
+		if os_sz.x >= 320 and os_sz.y >= 240:
+			_native_window_size = os_sz
 
 
-func _probe_openxr_availability() -> void:
-	if _xr_interface == null:
-		_xr_interface = XRServer.find_interface("OpenXR")
-	var ready_now: bool = _xr_interface != null and _xr_interface.is_initialized()
-	if ready_now != _xr_runtime_detected:
-		_xr_runtime_detected = ready_now
-		_refresh_vr_recovery_button()
-		if ready_now:
-			_show_toast("OpenXR headset detected — click 'Enter VR (OpenXR) [F9]' to switch!", Color(0.26, 0.96, 0.72))
+func _resolve_openxr_interface() -> XRInterface:
+	if _xr_interface_override != null:
+		return _xr_interface_override
+	return XRServer.find_interface("OpenXR")
+
+
+func _connect_xr_interface_signals(iface: XRInterface) -> void:
+	if iface == null or _xr_signals_connected:
+		return
+	if iface.has_signal(&"session_begun") and not iface.is_connected(&"session_begun", _on_xr_session_begun):
+		iface.connect(&"session_begun", _on_xr_session_begun)
+	if iface.has_signal(&"session_stopping") and not iface.is_connected(&"session_stopping", _on_xr_session_stopping):
+		iface.connect(&"session_stopping", _on_xr_session_stopping)
+	_xr_signals_connected = true
+
+
+func _on_xr_session_begun() -> void:
+	print("[SpatialBlend] OpenXR session begun")
+	_xr_runtime_detected = true
+	_refresh_vr_recovery_button()
+
+
+func _on_xr_session_stopping() -> void:
+	print("[SpatialBlend] OpenXR session stopping")
+
+
+func _detect_active_openxr_runtime_label(force_refresh: bool = false) -> String:
+	if not force_refresh and not _cached_active_runtime_label.is_empty():
+		return _cached_active_runtime_label
+	var raw_path: String = OS.get_environment("XR_RUNTIME_JSON").strip_edges()
+	if raw_path.is_empty() and OS.get_name() == "Windows" and DisplayServer.get_name() != "headless":
+		var out_lines: Array = []
+		var rc: int = OS.execute("reg", PackedStringArray(["query", "HKLM\\SOFTWARE\\Khronos\\OpenXR\\1", "/v", "ActiveRuntime"]), out_lines, false)
+		if rc == 0:
+			for raw_entry in out_lines:
+				for ln in str(raw_entry).split("\n"):
+					var reg_idx: int = ln.find("REG_SZ")
+					if reg_idx >= 0:
+						raw_path = ln.substr(reg_idx + 6).strip_edges()
+						break
+				if not raw_path.is_empty():
+					break
+	elif raw_path.is_empty() and OS.get_name() == "Linux":
+		var home_dir: String = OS.get_environment("HOME").strip_edges()
+		for cand in [home_dir.path_join(".config/openxr/1/active_runtime.json"), "/etc/xdg/openxr/1/active_runtime.json"]:
+			if not cand.is_empty() and FileAccess.file_exists(cand):
+				raw_path = cand
+				break
+	_cached_active_runtime_path = raw_path
+	_cached_active_runtime_label = raw_path.get_file() if not raw_path.is_empty() else "unknown"
+	return _cached_active_runtime_label
+
+
+func _get_vr_handoff_path() -> String:
+	if not _vr_handoff_path_override.is_empty():
+		return _vr_handoff_path_override
+	return VR_HANDOFF_PATH
+
+
+func _save_vr_handoff_state(prev_cam: Transform3D) -> bool:
+	var pids: Dictionary = local_stack.get_stack_pids() if local_stack != null else {"relay_pid": -1, "blender_pid": -1}
+	var payload: Dictionary = {
+		"ts_unix": Time.get_unix_time_from_system(),
+		"requested_vr": true,
+		"relay_url": _url_edit.text if _url_edit != null else DEFAULT_RELAY_URL,
+		"room": _room_edit.text if _room_edit != null else DEFAULT_ROOM,
+		"name": _name_edit.text if _name_edit != null else "Artist",
+		"password": _password_edit.text if _password_edit != null else "",
+		"use_tls": _tls_encrypt_check == null or _tls_encrypt_check.button_pressed,
+		"allow_self_signed": _tls_self_signed_check == null or _tls_self_signed_check.button_pressed,
+		"role_index": _role_option.selected if _role_option != null else 0,
+		"local_only": _local_only_check != null and _local_only_check.button_pressed,
+		"tls_cert_path": _active_tls_cert_path,
+		"connect_card_visible": _connect_card != null and _connect_card.visible,
+		"relay_pid": int(pids.get("relay_pid", -1)),
+		"blender_pid": int(pids.get("blender_pid", -1)),
+		"has_live_stack": local_stack != null and local_stack.is_stack_running(),
+		"cam_origin": [prev_cam.origin.x, prev_cam.origin.y, prev_cam.origin.z],
+		"cam_basis_x": [prev_cam.basis.x.x, prev_cam.basis.x.y, prev_cam.basis.x.z],
+		"cam_basis_y": [prev_cam.basis.y.x, prev_cam.basis.y.y, prev_cam.basis.y.z],
+		"cam_basis_z": [prev_cam.basis.z.x, prev_cam.basis.z.y, prev_cam.basis.z.z],
+	}
+	var hpath: String = _get_vr_handoff_path()
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(hpath).get_base_dir())
+	var fa: FileAccess = FileAccess.open(hpath, FileAccess.WRITE)
+	if fa == null:
+		return false
+	fa.store_string(JSON.stringify(payload))
+	fa.flush()
+	fa.close()
+	return true
+
+
+func _consume_vr_handoff_if_present() -> Dictionary:
+	var hpath: String = _get_vr_handoff_path()
+	if not FileAccess.file_exists(hpath):
+		return {}
+	var raw_txt: String = FileAccess.get_file_as_string(hpath)
+	var abs_handoff: String = ProjectSettings.globalize_path(hpath)
+	if FileAccess.file_exists(abs_handoff):
+		DirAccess.remove_absolute(abs_handoff)
+	var parsed: Variant = JSON.parse_string(raw_txt)
+	if not (parsed is Dictionary):
+		return {}
+	var data: Dictionary = parsed
+	var ts_unix: float = float(data.get("ts_unix", 0.0))
+	if absf(Time.get_unix_time_from_system() - ts_unix) > 60.0:
+		return {}
+	return data
+
+
+func _apply_vr_handoff_state(state: Dictionary, xr_ready: bool) -> void:
+	if state.is_empty():
+		return
+	if _role_option != null:
+		_role_option.select(clampi(int(state.get("role_index", 0)), 0, maxi(0, _role_option.item_count - 1)))
+	if _local_only_check != null:
+		_local_only_check.button_pressed = bool(state.get("local_only", true))
+	if _tls_encrypt_check != null:
+		_tls_encrypt_check.button_pressed = bool(state.get("use_tls", true))
+	if _tls_self_signed_check != null:
+		_tls_self_signed_check.button_pressed = bool(state.get("allow_self_signed", true))
+	_active_tls_cert_path = str(state.get("tls_cert_path", ""))
+	if _url_edit != null:
+		_url_edit.text = str(state.get("relay_url", DEFAULT_RELAY_URL))
+	if _room_edit != null:
+		_room_edit.text = str(state.get("room", DEFAULT_ROOM))
+	if _name_edit != null and not str(state.get("name", "")).is_empty():
+		_name_edit.text = str(state.get("name", ""))
+	if _password_edit != null:
+		_password_edit.text = str(state.get("password", ""))
+	if _connect_card != null:
+		_connect_card.visible = bool(state.get("connect_card_visible", false))
+	if local_stack != null:
+		local_stack.adopt_existing_pids(int(state.get("relay_pid", -1)), int(state.get("blender_pid", -1)))
+	_refresh_connection_role_ui()
+	if xr_ready and vr_rig != null and state.get("cam_origin") is Array:
+		var o: Array = state.get("cam_origin", [])
+		var bx: Array = state.get("cam_basis_x", [])
+		var by: Array = state.get("cam_basis_y", [])
+		var bz: Array = state.get("cam_basis_z", [])
+		if o.size() == 3 and bx.size() == 3 and by.size() == 3 and bz.size() == 3:
+			var cam_xf := Transform3D(
+				Basis(
+					Vector3(float(bx[0]), float(bx[1]), float(bx[2])),
+					Vector3(float(by[0]), float(by[1]), float(by[2])),
+					Vector3(float(bz[0]), float(bz[1]), float(bz[2]))
+				),
+				Vector3(float(o[0]), float(o[1]), float(o[2]))
+			)
+			vr_rig.align_rig_to_camera_transform(cam_xf)
+
+
+func _build_vr_relaunch_args(input_args: PackedStringArray = PackedStringArray()) -> PackedStringArray:
+	var src_args: PackedStringArray = OS.get_cmdline_args() if input_args.is_empty() else input_args
+	var clean_args := PackedStringArray()
+	var has_path_flag: bool = false
+	var skip_next: bool = false
+	for i in range(src_args.size()):
+		if skip_next:
+			skip_next = false
+			continue
+		var arg: String = str(src_args[i])
+		if arg == "--xr-mode" or arg == "--log-file":
+			skip_next = true
+			continue
+		if arg.begins_with("--xr-mode=") or arg.begins_with("--log-file="):
+			continue
+		if arg == "--path" or arg.begins_with("--path="):
+			has_path_flag = true
+		clean_args.append(arg)
+	if OS.has_feature("editor") and not has_path_flag:
+		clean_args.append("--path")
+		clean_args.append(ProjectSettings.globalize_path("res://"))
+	clean_args.append("--xr-mode")
+	clean_args.append("on")
+	return clean_args
+
+
+func _trigger_vr_hot_relaunch(prev_cam: Transform3D) -> bool:
+	if _relaunching_for_vr:
+		return false
+	if not _save_vr_handoff_state(prev_cam):
+		return false
+	var relaunch_args: PackedStringArray = _build_vr_relaunch_args()
+	if local_stack != null:
+		local_stack.set_preserve_on_exit(true)
+	_relaunching_for_vr = true
+	var rt_label: String = _detect_active_openxr_runtime_label(true)
+	print("[SpatialBlend] Hot-relaunching into OpenXR VR (runtime=%s)" % rt_label)
+	var child_pid: int = OS.create_process(OS.get_executable_path(), relaunch_args, false)
+	if child_pid > 0:
+		_show_toast("Attaching OpenXR VR (%s, preserving live session)..." % rt_label, Color(0.26, 0.92, 0.72))
+		call_deferred("_finish_vr_relaunch_quit")
+		return true
+	_relaunching_for_vr = false
+	if local_stack != null:
+		local_stack.set_preserve_on_exit(false)
+	var abs_handoff: String = ProjectSettings.globalize_path(_get_vr_handoff_path())
+	if FileAccess.file_exists(abs_handoff):
+		DirAccess.remove_absolute(abs_handoff)
+	return false
+
+
+func _finish_vr_relaunch_quit() -> void:
+	var tree: SceneTree = get_tree()
+	if tree != null:
+		tree.quit(0)
+
+
+func _ensure_vr_stereo_camera_current() -> void:
+	if not _is_vr_mode:
+		return
+	var win: Window = get_window()
+	if win != null:
+		win.use_xr = true
+		RenderingServer.viewport_set_use_xr(win.get_viewport_rid(), true)
+	if vr_rig != null:
+		if vr_rig.xr_origin != null:
+			vr_rig.xr_origin.current = true
+		if vr_rig.xr_camera != null:
+			vr_rig.xr_camera.current = true
+			vr_rig.xr_camera.make_current()
 
 
 func _refresh_vr_recovery_button() -> void:
@@ -208,16 +458,24 @@ func _refresh_vr_recovery_button() -> void:
 		st.set_border_width_all(2)
 	_mode_badge.add_theme_stylebox_override(&"normal", st)
 	_mode_badge.add_theme_color_override(&"font_color", Color(0.96, 1.0, 0.98))
+	if workspace_palette != null:
+		workspace_palette.set_vr_mode_active(_is_vr_mode)
+	_sync_network_panel_ui()
+
+
+func _input(event: InputEvent) -> void:
+	if event.is_action_pressed(&"toggle_vr_mode"):
+		_toggle_vr_mode()
+		get_viewport().set_input_as_handled()
+		return
+	if event is InputEventKey:
+		var kev: InputEventKey = event
+		if kev.pressed and not kev.echo and (kev.keycode == KEY_F9 or kev.physical_keycode == KEY_F9) and not kev.shift_pressed and not kev.ctrl_pressed and not kev.alt_pressed:
+			_toggle_vr_mode()
+			get_viewport().set_input_as_handled()
 
 
 func _unhandled_input(event: InputEvent) -> void:
-	if event.is_action_pressed(&"toggle_vr_mode") or (
-		event is InputEventKey and (event as InputEventKey).pressed and not (event as InputEventKey).echo and (event as InputEventKey).keycode == KEY_F8
-	):
-		_flip_to_blender()
-		get_viewport().set_input_as_handled()
-		return
-
 	if event is InputEventKey:
 		var kev: InputEventKey = event
 		if kev.pressed and not kev.echo:
@@ -233,10 +491,6 @@ func _unhandled_input(event: InputEvent) -> void:
 				get_viewport().set_input_as_handled()
 				return
 			match kev.keycode:
-				KEY_F9:
-					if kev.shift_pressed:
-						_toggle_vr_mode()
-						get_viewport().set_input_as_handled()
 				KEY_F12:
 					_handle_quick_action("render_still")
 					get_viewport().set_input_as_handled()
@@ -254,50 +508,69 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 # ---------------------------------------------------------------------------
-# F8: Flip Directly Over to Live Desktop Blender (Full Blender Control!)
-# ---------------------------------------------------------------------------
-
-func _flip_to_blender() -> void:
-	print("[SpatialBlend] F8 pressed — flipping focus to Desktop Blender window...")
-	if network.is_connected_and_ready():
-		network.send_command("focus_blender")
-	_show_toast("Flipping to Desktop Blender — all edits sync live back to VR!", Color(1.0, 0.72, 0.24))
-
-	# On Windows, also attempt direct foreground activation of the Blender process as backup.
-	if OS.get_name() == "Windows":
-		var ps_cmd: String = (
-			"$p = Get-Process blender -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1; "
-			+ "if ($p) { "
-			+ "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class SBWin { [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int c); [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr h); }'; "
-			+ "[SBWin]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; [SBWin]::SetForegroundWindow($p.MainWindowHandle) | Out-Null }"
-		)
-		OS.create_process("powershell", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd], false)
-
-
-# ---------------------------------------------------------------------------
-# F9: Vulkan-Safe VR <-> Built-In Flat-Screen Toggle (For Remote Guests)
+# F9: Runtime OpenXR VR <-> Native Desktop Mode Toggle
 # ---------------------------------------------------------------------------
 
 func _toggle_vr_mode() -> void:
 	_set_vr_mode(not _is_vr_mode, true, true)
 
 
-func _ensure_xr_keepalive_viewport() -> SubViewport:
-	if _xr_keepalive_viewport != null and is_instance_valid(_xr_keepalive_viewport):
-		return _xr_keepalive_viewport
-	_xr_keepalive_viewport = SubViewport.new()
-	_xr_keepalive_viewport.name = "XRKeepAliveViewport"
-	_xr_keepalive_viewport.own_world_3d = false
-	_xr_keepalive_viewport.msaa_3d = Viewport.MSAA_DISABLED
-	_xr_keepalive_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
-	add_child(_xr_keepalive_viewport)
-	return _xr_keepalive_viewport
+func _request_toggle_vr_mode() -> void:
+	var vp: Viewport = get_viewport()
+	if vp != null:
+		var fo: Control = vp.gui_get_focus_owner()
+		if fo != null:
+			fo.release_focus()
+	if _vr_toggle_queued:
+		return
+	_vr_toggle_queued = true
+	call_deferred("_flush_queued_vr_toggle")
+
+
+func _flush_queued_vr_toggle() -> void:
+	if not _vr_toggle_queued:
+		return
+	_vr_toggle_queued = false
+	_toggle_vr_mode()
+
+
+func _reset_desktop_viewport_scale() -> void:
+	if _is_vr_mode:
+		return
+	var win: Window = get_window()
+	if win == null:
+		return
+	win.use_xr = false
+	RenderingServer.viewport_set_use_xr(win.get_viewport_rid(), false)
+	win.scaling_3d_scale = 1.0
+	win.content_scale_mode = Window.CONTENT_SCALE_MODE_DISABLED
+	win.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_IGNORE
+	win.content_scale_size = Vector2i.ZERO
+	win.content_scale_factor = 1.0001
+	win.content_scale_factor = 1.0
+	if DisplayServer.get_name() != "headless":
+		var target_sz: Vector2i = DisplayServer.window_get_size()
+		if target_sz.x <= 0 or target_sz.y <= 0:
+			target_sz = _native_window_size
+		if target_sz.x > 0 and target_sz.y > 0:
+			RenderingServer.viewport_set_size(win.get_viewport_rid(), target_sz.x, target_sz.y)
+			if win.mode == Window.MODE_WINDOWED:
+				var cur_vis: Vector2 = win.get_visible_rect().size
+				if cur_vis.distance_to(Vector2(target_sz)) > 2.0:
+					win.size = Vector2i(target_sz.x + 1, target_sz.y)
+					win.size = target_sz
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED)
+	if _hud_layer != null:
+		_hud_layer.scale = Vector2.ONE
+		_hud_layer.offset = Vector2.ZERO
+		_hud_layer.transform = Transform2D.IDENTITY
+		_hud_layer.follow_viewport_enabled = false
 
 
 func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void:
 	if enable_vr:
-		# Always re-query OpenXRInterface so runtimes started AFTER SpatialBlend launched (SteamVR / Virtual Desktop) can attach!
-		_xr_interface = XRServer.find_interface("OpenXR")
+		# Always re-query OpenXRInterface; attempt in-process attach first, then seamless VR hot-relaunch if needed.
+		_xr_interface = _resolve_openxr_interface()
 		if _xr_interface == null:
 			if notify:
 				_show_toast("OpenXR interface not found — staying in Desktop mode", Color(1.0, 0.65, 0.25))
@@ -306,81 +579,93 @@ func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void
 			return
 
 		if not _xr_interface.is_initialized():
-			# Clear any stale failed initialization state before forcing a fresh OpenXR initialize()!
-			_xr_interface.uninitialize()
 			var ok: bool = _xr_interface.initialize()
-			if not ok:
+			if not ok or not _xr_interface.is_initialized():
+				if notify and DisplayServer.get_name() != "headless" and _xr_interface_override == null and not _boot_had_openxr and not _relaunching_for_vr:
+					if _trigger_vr_hot_relaunch(desktop_ctrl.get_camera_world_transform()):
+						return
 				if notify:
-					_show_toast("OpenXR runtime unavailable — start SteamVR/Virtual Desktop (or relaunch) then press F9", Color(1.0, 0.65, 0.25))
+					var rt_label: String = _detect_active_openxr_runtime_label(true)
+					_show_toast("OpenXR runtime unavailable (active: %s) — verify headset/runtime and press F9" % rt_label, Color(1.0, 0.65, 0.25))
 				_is_vr_mode = false
 				_apply_desktop_active_state()
 				return
 
-		XRServer.primary_interface = _xr_interface
-		if _xr_keepalive_viewport != null and is_instance_valid(_xr_keepalive_viewport):
-			_xr_keepalive_viewport.use_xr = false
-			if vr_rig.xr_origin.get_parent() == _xr_keepalive_viewport:
-				_xr_keepalive_viewport.remove_child(vr_rig.xr_origin)
-				vr_rig.add_child(vr_rig.xr_origin)
-
+		_connect_xr_interface_signals(_xr_interface)
 		var prev_cam: Transform3D = desktop_ctrl.get_camera_world_transform()
-		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
-		# Crisp VR clarity: supersample eye buffers (1.35x), disable blurry foveation, use FXAA.
-		if _xr_interface.get(&"render_target_size_multiplier") != null:
+		XRServer.primary_interface = _xr_interface
+		desktop_ctrl.set_active(false)
+		if DisplayServer.get_name() != "headless":
+			DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+		# Crisp VR clarity: supersample eye buffers (1.35x), disable blurry foveation, use FXAA (only set when changed).
+		var cur_rts_mul: Variant = _xr_interface.get(&"render_target_size_multiplier")
+		if cur_rts_mul != null and not is_equal_approx(float(cur_rts_mul), 1.35):
 			_xr_interface.set(&"render_target_size_multiplier", 1.35)
-		if _xr_interface.get(&"foveation_level") != null:
+		var cur_fov_lvl: Variant = _xr_interface.get(&"foveation_level")
+		if cur_fov_lvl != null and int(cur_fov_lvl) != 0:
 			_xr_interface.set(&"foveation_level", 0)
-		if _xr_interface.get(&"foveation_dynamic") != null:
+		var cur_fov_dyn: Variant = _xr_interface.get(&"foveation_dynamic")
+		if cur_fov_dyn != null and bool(cur_fov_dyn) != false:
 			_xr_interface.set(&"foveation_dynamic", false)
-		get_viewport().scaling_3d_scale = 1.0
-		get_viewport().screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
-		get_viewport().use_xr = true
+		var win: Window = get_window()
+		if win != null:
+			win.scaling_3d_scale = 1.0
+			win.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
+		else:
+			get_viewport().scaling_3d_scale = 1.0
+			get_viewport().screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
+		vr_rig.set_active(true)
+		if win != null:
+			win.use_xr = true
+			RenderingServer.viewport_set_use_xr(win.get_viewport_rid(), true)
+		else:
+			get_viewport().use_xr = true
 		print("[SpatialBlend] OpenXR per-eye render target: %s (1.35x supersample, FXAA, foveation=0)" % str(_xr_interface.get_render_target_size()))
 		_is_vr_mode = true
+		call_deferred("_ensure_vr_stereo_camera_current")
 
-		desktop_ctrl.set_active(false)
-		vr_rig.set_active(true)
 		if sync_pose:
 			vr_rig.align_rig_to_camera_transform(prev_cam)
 		spatial_palette.set_vr_mode(true)
 		spatial_palette.visible = false # v2 uses UIWorkspacePalette via SpatialWindowManager!
 		if window_mgr != null:
+			window_mgr.reset_all_pointers()
 			window_mgr.set_vr_mode(true)
 			window_mgr.set_dock_hand(vr_rig.get_palette_controller(), vr_rig.is_palette_on_right())
 			window_mgr.set_panel_visible("workspace_palette", true)
 		_xr_runtime_detected = true
 		_refresh_vr_recovery_button()
 		if notify:
-			_show_toast("Switched to OpenXR VR mode", Color(0.26, 0.92, 0.72))
+			_show_toast("Switched to OpenXR VR mode [F9]", Color(0.26, 0.92, 0.72))
 	else:
 		var prev_vr_cam: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
-		get_viewport().use_xr = false
 		_is_vr_mode = false
-
-		if _xr_interface != null and _xr_interface.is_initialized():
-			var keepalive: SubViewport = _ensure_xr_keepalive_viewport()
-			if vr_rig.xr_origin.get_parent() != keepalive:
-				if vr_rig.xr_origin.get_parent() != null:
-					vr_rig.xr_origin.get_parent().remove_child(vr_rig.xr_origin)
-				keepalive.add_child(vr_rig.xr_origin)
-			vr_rig.xr_camera.current = true
-			keepalive.use_xr = true
+		var win_exit: Window = get_window()
+		if win_exit != null:
+			win_exit.use_xr = false
+			RenderingServer.viewport_set_use_xr(win_exit.get_viewport_rid(), false)
+		else:
+			get_viewport().use_xr = false
 
 		_apply_desktop_active_state()
 		if sync_pose:
 			desktop_ctrl.align_to_camera_transform(prev_vr_cam)
 		if notify:
-			_show_toast("Switched to Godot Flat Preview (press F8 to jump into full Desktop Blender)", Color(0.36, 0.84, 1.0))
+			_show_toast("Switched to Desktop Mode (press F9 to return to VR)", Color(0.36, 0.84, 1.0))
 
 
 func _apply_desktop_active_state() -> void:
 	vr_rig.set_active(false)
-	desktop_ctrl.set_active(true)
 	spatial_palette.set_vr_mode(false)
 	spatial_palette.visible = false
 	if window_mgr != null:
+		window_mgr.reset_all_pointers()
 		window_mgr.set_vr_mode(false)
 		window_mgr.set_panel_visible("workspace_palette", false)
+		window_mgr.set_panel_visible("network_panel", false)
+	_reset_desktop_viewport_scale()
+	call_deferred("_reset_desktop_viewport_scale")
+	desktop_ctrl.set_active(true)
 	_refresh_vr_recovery_button()
 
 
@@ -530,6 +815,11 @@ func _build_network_and_controllers() -> void:
 	add_child(file_menu)
 	file_menu.setup(window_mgr)
 
+	network_panel = UINetworkPanel.new()
+	network_panel.name = "UINetworkPanel"
+	add_child(network_panel)
+	network_panel.setup(window_mgr)
+
 	outliner_panel = UIOutlinerPanel.new()
 	outliner_panel.name = "UIOutlinerPanel"
 	add_child(outliner_panel)
@@ -656,16 +946,10 @@ func _build_hud_overlay() -> void:
 	)
 	hbox.add_child(_network_config_btn)
 
-	_blender_flip_btn = Button.new()
-	_blender_flip_btn.text = "Blender [F8]"
-	_blender_flip_btn.tooltip_text = "Flip to full Desktop Blender window (F8)"
-	_blender_flip_btn.pressed.connect(_flip_to_blender)
-	hbox.add_child(_blender_flip_btn)
-
 	_mode_badge = Button.new()
 	_mode_badge.text = "Enter VR (OpenXR) [F9]"
 	_mode_badge.tooltip_text = "Initialize OpenXR & Enter VR Mode (F9 or Ctrl+Shift+V)"
-	_mode_badge.pressed.connect(_toggle_vr_mode)
+	_mode_badge.pressed.connect(_request_toggle_vr_mode)
 	hbox.add_child(_mode_badge)
 	_refresh_vr_recovery_button()
 
@@ -814,11 +1098,34 @@ func _build_hud_overlay() -> void:
 	cvbox.add_theme_constant_override(&"separation", 8)
 	_connect_card.add_child(cvbox)
 
+	var desktop_header := HBoxContainer.new()
+	desktop_header.add_theme_constant_override(&"separation", 8)
+	cvbox.add_child(desktop_header)
+
 	var ctitle := Label.new()
 	ctitle.text = "Server & Client Setup (v%s)" % LocalStackManager.APP_VERSION
+	ctitle.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	ctitle.add_theme_font_size_override(&"font_size", 16)
 	ctitle.add_theme_color_override(&"font_color", Color(0.88, 0.95, 1.0))
-	cvbox.add_child(ctitle)
+	desktop_header.add_child(ctitle)
+
+	var close_net_btn := Button.new()
+	close_net_btn.name = "DesktopNetworkCloseBtn"
+	close_net_btn.text = "X"
+	close_net_btn.custom_minimum_size = Vector2(28, 26)
+	close_net_btn.tooltip_text = "Close Network Config"
+	var close_net_st := StyleBoxFlat.new()
+	close_net_st.bg_color = Color(0.32, 0.12, 0.14, 0.96)
+	close_net_st.border_color = Color(0.96, 0.36, 0.36, 0.92)
+	close_net_st.set_border_width_all(1)
+	close_net_st.set_corner_radius_all(5)
+	close_net_btn.add_theme_stylebox_override(&"normal", close_net_st)
+	close_net_btn.pressed.connect(func() -> void:
+		_connect_card.visible = false
+		if _network_config_btn != null:
+			_network_config_btn.set_pressed_no_signal(false)
+	)
+	desktop_header.add_child(close_net_btn)
 
 	# Role Selector (Host Server vs Client) + Use Locally Only toggle
 	var role_row := HBoxContainer.new()
@@ -932,7 +1239,7 @@ func _build_hud_overlay() -> void:
 	_local_gui_check = CheckBox.new()
 	_local_gui_check.text = "Blender GUI"
 	_local_gui_check.button_pressed = true
-	_local_gui_check.tooltip_text = "Keep Desktop Blender open alongside VR so you can press F8 to jump into Blender."
+	_local_gui_check.tooltip_text = "Keep Desktop Blender open alongside SpatialBlend for live bidirectional edits."
 	_local_row.add_child(_local_gui_check)
 
 	var sep_conn := HSeparator.new()
@@ -961,6 +1268,7 @@ func _build_hud_overlay() -> void:
 	_url_edit = LineEdit.new()
 	_url_edit.text = DEFAULT_RELAY_URL
 	_url_edit.placeholder_text = "wss://127.0.0.1:8765 or ws://..."
+	_url_edit.text_changed.connect(func(_t: String) -> void: _sync_network_panel_ui())
 	cvbox.add_child(_url_edit)
 
 	var row_rm := HBoxContainer.new()
@@ -971,12 +1279,14 @@ func _build_hud_overlay() -> void:
 	_room_edit.text = DEFAULT_ROOM
 	_room_edit.placeholder_text = "Room"
 	_room_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_room_edit.text_changed.connect(func(_t: String) -> void: _sync_network_panel_ui())
 	row_rm.add_child(_room_edit)
 
 	_name_edit = LineEdit.new()
 	_name_edit.text = "Artist-%03d" % (randi() % 900 + 100)
 	_name_edit.placeholder_text = "Display Name"
 	_name_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_name_edit.text_changed.connect(func(_t: String) -> void: _sync_network_panel_ui())
 	row_rm.add_child(_name_edit)
 
 	# Host Password + Random Generator + Show/Copy controls
@@ -988,6 +1298,7 @@ func _build_hud_overlay() -> void:
 	_password_edit.secret = true
 	_password_edit.placeholder_text = "Host Password (optional locally, recommended for LAN)"
 	_password_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_password_edit.text_changed.connect(func(_t: String) -> void: _sync_network_panel_ui())
 	pw_row.add_child(_password_edit)
 
 	var pw_eye_btn := Button.new()
@@ -1008,6 +1319,7 @@ func _build_hud_overlay() -> void:
 		pw_eye_btn.set_pressed_no_signal(true)
 		pw_eye_btn.text = "Hide"
 		DisplayServer.clipboard_set(_password_edit.text)
+		_sync_network_panel_ui()
 		_show_toast("Generated random host password & copied to clipboard!", Color(0.28, 0.94, 0.68))
 	)
 	pw_row.add_child(pw_gen_btn)
@@ -1033,12 +1345,14 @@ func _build_hud_overlay() -> void:
 	_tls_encrypt_check.text = "Encrypt Traffic (TLS wss://)"
 	_tls_encrypt_check.button_pressed = true
 	_tls_encrypt_check.tooltip_text = "Generates a local TLS certificate and encrypts all WebSocket & binary mesh traffic."
+	_tls_encrypt_check.toggled.connect(func(_on: bool) -> void: _refresh_connection_role_ui())
 	tls_row.add_child(_tls_encrypt_check)
 
 	_tls_self_signed_check = CheckBox.new()
 	_tls_self_signed_check.text = "Self-Signed Cert"
 	_tls_self_signed_check.button_pressed = true
 	_tls_self_signed_check.tooltip_text = "Allow connecting to remote LAN hosts using self-signed wss:// certificates."
+	_tls_self_signed_check.toggled.connect(func(_on: bool) -> void: _sync_network_panel_ui())
 	tls_row.add_child(_tls_self_signed_check)
 
 	var btn_row := HBoxContainer.new()
@@ -1065,7 +1379,7 @@ func _build_hud_overlay() -> void:
 	_refresh_connection_role_ui()
 
 	var hint := Label.new()
-	hint.text = "F8: Flip to Desktop Blender • F12: Render Still • 1-4: Obj/Vert/Edge/Face • VR Y/B: Hand Menu • Stick: Push/Pull & Scale Points"
+	hint.text = "F9: VR <-> Desktop • F12: Render Still • 1-4: Obj/Vert/Edge/Face • VR Y/B: Hand Menu"
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	hint.add_theme_font_size_override(&"font_size", 11)
 	hint.add_theme_color_override(&"font_color", Color(0.62, 0.72, 0.84))
@@ -1096,12 +1410,17 @@ func _wire_signals() -> void:
 	network.auth_failed.connect(func(reason: String) -> void:
 		if _connect_btn != null:
 			_connect_btn.text = "Connect"
-		if _connect_card != null:
-			_connect_card.visible = true
-		if _network_config_btn != null:
-			_network_config_btn.set_pressed_no_signal(true)
-		if _password_edit != null:
-			_password_edit.grab_focus()
+		if _is_vr_mode and network_panel != null:
+			_sync_network_panel_ui()
+			if not network_panel.is_panel_visible():
+				network_panel.toggle_visible(vr_rig.get_camera_world_transform())
+		else:
+			if _connect_card != null:
+				_connect_card.visible = true
+			if _network_config_btn != null:
+				_network_config_btn.set_pressed_no_signal(true)
+			if _password_edit != null:
+				_password_edit.grab_focus()
 		_show_toast("Auth failed: %s — enter the host password and click Connect" % reason, Color(1.0, 0.42, 0.36))
 	)
 	network.peer_joined.connect(_on_peer_joined)
@@ -1513,6 +1832,72 @@ func _wire_v2_signals() -> void:
 		virtual_keyboard.open_for(purpose, prompt, init_t, cam_xf)
 	)
 
+	network_panel.role_changed.connect(func(is_host: bool) -> void:
+		if _role_option != null:
+			_role_option.select(0 if is_host else 1)
+		_refresh_connection_role_ui()
+	)
+	network_panel.local_only_toggled.connect(func(on: bool) -> void:
+		if _local_only_check != null:
+			_local_only_check.button_pressed = on
+		_refresh_connection_role_ui()
+	)
+	network_panel.url_changed.connect(func(u: String) -> void:
+		if _url_edit != null:
+			_url_edit.text = u
+		_refresh_connection_role_ui()
+	)
+	network_panel.room_changed.connect(func(rm: String) -> void:
+		if _room_edit != null:
+			_room_edit.text = rm
+	)
+	network_panel.display_name_changed.connect(func(dn: String) -> void:
+		if _name_edit != null:
+			_name_edit.text = dn
+	)
+	network_panel.password_changed.connect(func(pw: String) -> void:
+		if _password_edit != null:
+			_password_edit.text = pw
+	)
+	network_panel.generate_password_requested.connect(func() -> void:
+		var new_pw: String = LocalStackManager.generate_random_password()
+		if _password_edit != null:
+			_password_edit.text = new_pw
+		DisplayServer.clipboard_set(new_pw)
+		_sync_network_panel_ui()
+		_show_toast("Generated random host password & copied to clipboard!", Color(0.28, 0.94, 0.68))
+	)
+	network_panel.copy_password_requested.connect(func() -> void:
+		var ptxt: String = _password_edit.text.strip_edges() if _password_edit != null else ""
+		if ptxt.is_empty():
+			_show_toast("No password set — click Generate first", Color(1.0, 0.72, 0.25))
+		else:
+			DisplayServer.clipboard_set(ptxt)
+			_show_toast("Copied host password to clipboard", Color(0.36, 0.88, 1.0))
+	)
+	network_panel.copy_share_url_requested.connect(func() -> void:
+		var share_u: String = _get_share_relay_url()
+		DisplayServer.clipboard_set(share_u)
+		_show_toast("Copied Share URL: %s" % share_u, Color(0.28, 0.94, 0.68))
+	)
+	network_panel.tls_encrypt_toggled.connect(func(on: bool) -> void:
+		if _tls_encrypt_check != null:
+			_tls_encrypt_check.button_pressed = on
+		_refresh_connection_role_ui()
+	)
+	network_panel.tls_self_signed_toggled.connect(func(on: bool) -> void:
+		if _tls_self_signed_check != null:
+			_tls_self_signed_check.button_pressed = on
+		_sync_network_panel_ui()
+	)
+	network_panel.start_stop_host_requested.connect(_on_start_local_studio_pressed)
+	network_panel.connect_toggle_requested.connect(_on_connect_button_pressed)
+	network_panel.vr_mode_toggle_requested.connect(_request_toggle_vr_mode)
+	network_panel.keyboard_requested.connect(func(purpose: String, prompt: String, init_t: String) -> void:
+		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		virtual_keyboard.open_for(purpose, prompt, init_t, cam_xf)
+	)
+
 	outliner_panel.object_selected.connect(_on_local_object_selected)
 	outliner_panel.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
 		network.send_command(op, oid, params)
@@ -1703,6 +2088,22 @@ func _on_virtual_keyboard_submitted(purpose: String, text: String) -> void:
 			network.send_command("save_as", "", {"filename": text, "directory": save_dir})
 		"search":
 			_handle_v2_action(text.to_lower().replace(" ", "_"))
+		"net_url":
+			if _url_edit != null:
+				_url_edit.text = text.strip_edges()
+			_refresh_connection_role_ui()
+		"net_room":
+			if _room_edit != null:
+				_room_edit.text = text.strip_edges()
+			_sync_network_panel_ui()
+		"net_name":
+			if _name_edit != null:
+				_name_edit.text = text.strip_edges()
+			_sync_network_panel_ui()
+		"net_password":
+			if _password_edit != null:
+				_password_edit.text = text.strip_edges()
+			_sync_network_panel_ui()
 
 
 func _handle_v2_action(action_id: String) -> void:
@@ -1934,6 +2335,17 @@ func _handle_v2_action(action_id: String) -> void:
 			_show_toast("Mixed Reality Passthrough: %s" % ("ON" if mr_on else "OFF"), Color(0.36, 0.96, 0.80))
 		"open_files":
 			file_menu.toggle_visible(cam_xf)
+		"open_network":
+			if _is_vr_mode:
+				_sync_network_panel_ui()
+				network_panel.toggle_visible(cam_xf)
+			else:
+				if _connect_card != null:
+					_connect_card.visible = not _connect_card.visible
+					if _network_config_btn != null:
+						_network_config_btn.set_pressed_no_signal(_connect_card.visible)
+		"toggle_vr_mode":
+			_request_toggle_vr_mode()
 		"open_materials":
 			properties_panel.open_at_tab(0, cam_xf)
 		"open_add_primitives":
@@ -2964,8 +3376,10 @@ func _handle_quick_action(action_name: String) -> void:
 		"toggle_pin":
 			spatial_palette.set_pinned(not spatial_palette.is_pinned, self)
 			spatial_palette.visible = (_is_vr_mode or spatial_palette.is_pinned) and spatial_palette.is_menu_open
-		"focus_blender":
-			_flip_to_blender()
+		"toggle_vr_mode":
+			_request_toggle_vr_mode()
+		"open_network":
+			_handle_v2_action("open_network")
 		"toggle_portal":
 			if blender_portal.is_portal_open:
 				blender_portal.close_portal()
@@ -3196,6 +3610,33 @@ func _refresh_connection_role_ui() -> void:
 		_password_edit.placeholder_text = "Host Password (protect your session)" if is_host else "Enter Host's Password"
 	if _tls_encrypt_check != null:
 		_tls_encrypt_check.visible = is_host
+	_sync_network_panel_ui()
+
+
+func _sync_network_panel_ui() -> void:
+	if network_panel == null:
+		return
+	var deps: Dictionary = local_stack.get_last_dependencies() if local_stack != null else {}
+	var status_txt: String = _status_pill.text if _status_pill != null else "Offline"
+	var dep_txt: String = _dep_status_lbl.text if _dep_status_lbl != null else ""
+	network_panel.sync_state({
+		"is_host": _is_host_role_selected(),
+		"is_vr_mode": _is_vr_mode,
+		"local_only": _local_only_check != null and _local_only_check.button_pressed,
+		"connected": network != null and network.is_connected_and_ready(),
+		"stack_running": local_stack != null and local_stack.is_stack_running(),
+		"stack_available": bool(deps.get("scripts_found", false)),
+		"stack_ready": bool(deps.get("ready", false)),
+		"status_text": status_txt,
+		"dep_text": dep_txt,
+		"share_url": _get_share_relay_url(),
+		"relay_url": _url_edit.text if _url_edit != null else DEFAULT_RELAY_URL,
+		"room": _room_edit.text if _room_edit != null else DEFAULT_ROOM,
+		"display_name": _name_edit.text if _name_edit != null else "Artist",
+		"password": _password_edit.text if _password_edit != null else "",
+		"tls_encrypt": _tls_encrypt_check == null or _tls_encrypt_check.button_pressed,
+		"tls_self_signed": _tls_self_signed_check == null or _tls_self_signed_check.button_pressed,
+	})
 
 
 func _on_start_local_studio_pressed() -> void:
@@ -3252,6 +3693,7 @@ func _on_connection_state_changed(label: String) -> void:
 		Color(0.32, 0.94, 0.68) if network.is_connected_and_ready() else Color(0.95, 0.72, 0.30)
 	)
 	spatial_palette.set_status_text(_status_pill.text)
+	_sync_network_panel_ui()
 
 
 func _on_connected_to_relay(welcome: Dictionary) -> void:
@@ -3282,6 +3724,7 @@ func _on_connected_to_relay(welcome: Dictionary) -> void:
 
 func _on_disconnected_from_relay(reason: String) -> void:
 	peer_presence.clear_all()
+	_sync_network_panel_ui()
 	_show_toast("Disconnected: %s" % reason, Color(1.0, 0.62, 0.28))
 
 

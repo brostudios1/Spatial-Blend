@@ -18,6 +18,28 @@ var _main_node: Node = null
 var _assertions_completed: bool = false
 
 
+class MockOpenXRInterface extends XRInterfaceExtension:
+	var _mock_initialized: bool = false
+	var _mock_view_count: int = 2
+	func _get_name() -> StringName:
+		return &"OpenXR"
+	func _is_initialized() -> bool:
+		return _mock_initialized
+	func _initialize() -> bool:
+		_mock_initialized = true
+		return true
+	func _uninitialize() -> void:
+		_mock_initialized = false
+	func _get_capabilities() -> int:
+		return XRInterface.XR_STEREO | XRInterface.XR_VR
+	func _get_view_count() -> int:
+		return _mock_view_count
+	func _get_render_target_size() -> Vector2:
+		return Vector2(1024, 1024)
+	func _get_tracking_status() -> XRInterface.TrackingStatus:
+		return XRInterface.XR_NORMAL_TRACKING
+
+
 func _check(cond: bool, label: String) -> void:
 	if cond:
 		_passed += 1
@@ -347,6 +369,172 @@ func _run_assertions(main_node: Node) -> void:
 		main_node._network_config_btn.toggled.emit(true)
 		_check(main_node._connect_card.visible, "Launcher: Clicking 'Network Config' reopens Server & Client Setup dropdown")
 
+	# --- Playtest Fixes #1, #2, #3 Regression Assertions ---
+	# Fix #1: VR Network Panel Close (X), High-Res Anti-Clip Layout, and Desktop<->VR<->Desktop<->VR transitions
+	_check(main_node.network_panel != null, "Fix1: UINetworkPanel mounted on main.gd")
+	main_node._sync_network_panel_ui()
+	main_node.network_panel.toggle_visible(Transform3D.IDENTITY)
+	_check(main_node.network_panel.is_panel_visible(), "Fix1: UINetworkPanel opens in VR spatial window manager")
+	var net_panel_data: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("network_panel")
+	_check(net_panel_data != null and net_panel_data.sub_viewport.size == Vector2i(1440, 1140), "Fix1: VR Network panel SubViewport upgraded to 1440x1140")
+	_check(net_panel_data != null and net_panel_data.sub_viewport.size_2d_override.x >= 700, "Fix1: VR Network panel logical width >= 700px prevents text clipping")
+	var vr_mat: StandardMaterial3D = net_panel_data.mesh_quad.material_override as StandardMaterial3D if net_panel_data != null else null
+	_check(vr_mat != null and vr_mat.texture_filter == BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, "Fix1: Spatial panel uses LINEAR_WITH_MIPMAPS texture filter")
+	var vr_close_x_btn: Button = net_panel_data.sub_viewport.find_child("CloseNetworkPanelBtn", true, false) as Button if net_panel_data != null else null
+	_check(vr_close_x_btn != null and vr_close_x_btn.visible and vr_close_x_btn.text == "X", "Fix1: VR Network panel exposes visible X close button")
+	if vr_close_x_btn != null:
+		vr_close_x_btn.pressed.emit()
+		_check(not main_node.network_panel.is_panel_visible(), "Fix1: Clicking VR Network X button closes panel")
+	var desk_close_x_btn: Button = main_node._connect_card.find_child("DesktopNetworkCloseBtn", true, false) as Button
+	_check(desk_close_x_btn != null and desk_close_x_btn.visible and desk_close_x_btn.text == "X", "Fix1: Desktop Network card exposes visible X close button")
+	if desk_close_x_btn != null:
+		main_node._connect_card.visible = true
+		desk_close_x_btn.pressed.emit()
+		_check(not main_node._connect_card.visible, "Fix1: Clicking Desktop Network X button closes setup card")
+
+	var net_hdr_btn: Node = main_node.window_mgr.find_child("NetworkHeaderBtn", true, false)
+	var vr_hdr_btn: Node = main_node.window_mgr.find_child("VRModeHeaderBtn", true, false)
+	_check(net_hdr_btn != null and (net_hdr_btn as Button).text == "Session" and vr_hdr_btn != null, "Fix1: VR hand palette header exposes always-accessible Session & VR/Desktop [F9] buttons")
+	_check(not main_node.has_method("_collect_display_diagnostics") and not main_node.has_method("_log_openxr_diagnostics") and not main_node.has_method("_probe_openxr_availability"), "Cleanup: Temporary OpenXR diagnostic listeners and polling hooks removed")
+	var f9_ev := InputEventKey.new()
+	f9_ev.keycode = KEY_F9
+	f9_ev.physical_keycode = KEY_F9
+	f9_ev.pressed = true
+	f9_ev.shift_pressed = false
+	var f9_stolen_by_desktop: bool = false
+	desktop_ctrl.quick_action_requested.connect(func(act: String) -> void:
+		if act == "open_f9":
+			f9_stolen_by_desktop = true
+	)
+	desktop_ctrl._unhandled_input(f9_ev)
+	_check(not f9_stolen_by_desktop, "Fix1: Plain F9 is never stolen by DesktopController for Adjust Last Op")
+
+	# Full Desktop -> VR -> Desktop -> VR transition verification using MockOpenXRInterface
+	var mock_xr := MockOpenXRInterface.new()
+	main_node._xr_interface_override = mock_xr
+	_check(not main_node._is_vr_mode and not main_node.get_viewport().use_xr, "XR Cycle 0: Starts cleanly in Desktop mode")
+	_check(desktop_ctrl.is_active() and desktop_ctrl.camera.current and not vr_rig.is_active(), "XR Cycle 0: Desktop camera current and VR rig inactive")
+
+	# Desktop -> VR (#1)
+	main_node._input(f9_ev)
+	_check(main_node._is_vr_mode and main_node.get_viewport().use_xr and mock_xr.get_view_count() == 2, "XR Cycle 1 (Desktop -> VR): F9 initializes OpenXR stereo (view_count=2) & enables use_xr")
+	_check(vr_rig.is_active() and vr_rig.xr_origin.visible and vr_rig.xr_origin.current and vr_rig.xr_camera.current, "XR Cycle 1: XROrigin3D and XRCamera3D active/current")
+	_check(vr_rig.left_controller.tracker == &"left_hand" and vr_rig.right_controller.tracker == &"right_hand" and vr_rig.input_router.is_active(), "XR Cycle 1: Controllers and VRInputRouter active")
+	_check(not desktop_ctrl.is_active() and not desktop_ctrl.camera.current, "XR Cycle 1: Desktop controller & Camera3D deactivated")
+
+	# VR -> Desktop
+	main_node._input(f9_ev)
+	_check(not main_node._is_vr_mode and not main_node.get_viewport().use_xr, "XR Cycle 2 (VR -> Desktop): F9 cleanly disables use_xr")
+	_check(not vr_rig.is_active() and not vr_rig.xr_origin.visible and not vr_rig.xr_camera.current and not vr_rig.input_router.is_active(), "XR Cycle 2: XROrigin/XRCamera/InputRouter cleanly deactivated")
+	_check(desktop_ctrl.is_active() and desktop_ctrl.camera.current, "XR Cycle 2: Desktop controller & Camera3D restored cleanly")
+	var root_win: Window = main_node.get_window()
+	_check(root_win != null and root_win.content_scale_factor == 1.0 and root_win.content_scale_mode == Window.CONTENT_SCALE_MODE_DISABLED, "XR Cycle 2: Window content_scale_factor reset to 1.0 (no tiny desktop shrink)")
+
+	# Desktop -> VR (#2 re-entry)
+	main_node._input(f9_ev)
+	_check(main_node._is_vr_mode and main_node.get_viewport().use_xr and mock_xr.get_view_count() == 2, "XR Cycle 3 (Desktop -> VR re-entry): F9 re-enables stereoscopic use_xr (view_count=2)")
+	_check(vr_rig.is_active() and vr_rig.xr_origin.current and vr_rig.xr_camera.current and vr_rig.input_router.is_active(), "XR Cycle 3: XROrigin3D, XRCamera3D & VRInputRouter resume on re-entry")
+	_check(vr_rig.left_controller.is_processing() and vr_rig.right_controller.is_processing() and not desktop_ctrl.camera.current, "XR Cycle 3: XR controllers active & DesktopCamera3D disabled")
+
+	# Restore back to Desktop and clear mock override
+	main_node._input(f9_ev)
+	main_node._xr_interface_override = null
+	mock_xr.uninitialize()
+	_check(not main_node._is_vr_mode and desktop_ctrl.is_active() and desktop_ctrl.camera.current, "XR Cycle 4: Returned cleanly to Desktop state")
+
+	# Verify _reset_desktop_viewport_scale() restores 1.0 factor if perturbed
+	if root_win != null:
+		root_win.content_scale_factor = 0.25
+		main_node._reset_desktop_viewport_scale()
+		_check(is_equal_approx(root_win.content_scale_factor, 1.0), "Viewport Scale: _reset_desktop_viewport_scale restores 1.0 factor")
+
+	# Startup alert disabled + VR Hot-Relaunch Handoff + PID Preservation tests
+	_check(bool(ProjectSettings.get_setting("xr/openxr/startup_alert", true)) == false, "OpenXR: startup_alert disabled in project.godot so Desktop boot never blocks")
+	var lsm_handoff: LocalStackManager = main_node.local_stack
+	var my_pid: int = OS.get_process_id()
+	lsm_handoff.set_preserve_on_exit(true)
+	lsm_handoff.adopt_existing_pids(my_pid, -1)
+	_check(int(lsm_handoff.get_stack_pids().get("relay_pid", -1)) == my_pid and lsm_handoff.is_stack_running(), "VR Handoff: LocalStackManager adopts live PIDs cleanly")
+	lsm_handoff._relay_pid = -1
+	lsm_handoff.set_preserve_on_exit(false)
+
+	var prev_room: String = main_node._room_edit.text
+	var prev_pw: String = main_node._password_edit.text
+	var test_handoff_path: String = ProjectSettings.globalize_path("res://_test_vr_handoff.json")
+	main_node._vr_handoff_path_override = test_handoff_path
+	main_node._room_edit.text = "handoff-room-42"
+	main_node._password_edit.text = "HandoffSecret!9"
+	var saved_ok: bool = main_node._save_vr_handoff_state(Transform3D(Basis.IDENTITY, Vector3(1.0, 2.0, 3.0)))
+	var consumed: Dictionary = main_node._consume_vr_handoff_if_present()
+	_check(saved_ok and str(consumed.get("room", "")) == "handoff-room-42" and str(consumed.get("password", "")) == "HandoffSecret!9", "VR Handoff: _save/_consume round-trips session fields cleanly")
+	_check(not FileAccess.file_exists(test_handoff_path), "VR Handoff: One-shot handoff JSON deleted immediately on consume")
+	if FileAccess.file_exists(test_handoff_path):
+		DirAccess.remove_absolute(test_handoff_path)
+	main_node._vr_handoff_path_override = ""
+	main_node._room_edit.text = prev_room
+	main_node._password_edit.text = prev_pw
+
+	var built_args: PackedStringArray = main_node._build_vr_relaunch_args(PackedStringArray(["--xr-mode", "off", "--log-file", "old.log", "--path", "/tmp/sb"]))
+	var built_joined: String = " ".join(built_args)
+	_check(("--xr-mode" in built_args) and ("on" in built_args) and (not ("off" in built_args)) and (not ("old.log" in built_joined)), "VR Handoff: _build_vr_relaunch_args strips --xr-mode off/--log-file and appends --xr-mode on")
+
+	# F8 removal check across InputMap, methods, and live UI buttons
+	var toggle_evs: Array[InputEvent] = InputMap.action_get_events(&"toggle_vr_mode")
+	var toggle_has_f9: bool = false
+	var toggle_has_f8: bool = false
+	for tev in toggle_evs:
+		if tev is InputEventKey:
+			var tkev: InputEventKey = tev
+			if tkev.keycode == KEY_F9 or tkev.physical_keycode == KEY_F9:
+				toggle_has_f9 = true
+			if tkev.keycode == KEY_F8 or tkev.physical_keycode == KEY_F8:
+				toggle_has_f8 = true
+	_check(toggle_has_f9 and not toggle_has_f8, "Cleanup: InputMap toggle_vr_mode bound to F9 (no F8)")
+	_check(not main_node.has_method("_flip_to_blender"), "Cleanup: _flip_to_blender removed from main.gd")
+
+	var empty_slices: Array[Dictionary] = radial.get_items_for_context("empty")
+	var has_net_slice: bool = false
+	for es in empty_slices:
+		if str(es.get("id", "")) == "open_network":
+			has_net_slice = true
+	_check(empty_slices.size() == 8 and has_net_slice, "Fix1: Empty-air radial menu exposes Network/Host within 8-slice limit")
+
+	# Fix #2: Multi-object Armature + bound Mesh scaling guard (never hijacked into Pose Mode, SBMS respects grab lock)
+	mesh_builder.set_selected_objects("TubeRig", ["TubeRig", "Cube"])
+	vr_rig.set_selected_object("TubeRig")
+	vr_rig.set_active_tool("scale")
+	_check(not vr_rig._is_posing_armature(), "Fix2: Multi-selected Armature + Mesh is never treated as Pose Mode")
+	_check(not vr_rig._is_editing_armature_bones(), "Fix2: Multi-selected Armature + Mesh is never treated as Armature Edit Mode")
+	_check(not vr_rig._try_begin_bone_pose(vr_rig.right_controller, Vector3.ZERO, Vector3.FORWARD), "Fix2: Object Mode Scale grip never hijacks into bone posing")
+	# Build a minimal valid SBMS v1 header packet (0 verts) to verify apply_binary_mesh respects active grab lock
+	var cube_pkt := PackedByteArray()
+	cube_pkt.resize(84)
+	cube_pkt[0] = 0x53; cube_pkt[1] = 0x42; cube_pkt[2] = 0x4D; cube_pkt[3] = 0x53
+	cube_pkt[4] = 1; cube_pkt[5] = 0
+	cube_pkt.encode_u16(6, 4) # "Cube"
+	cube_pkt.encode_u32(8, 99)
+	cube_pkt.encode_float(48, 1.0) # identity quat w=1.0
+	cube_pkt.encode_float(52, 1.0); cube_pkt.encode_float(56, 1.0); cube_pkt.encode_float(60, 1.0)
+	cube_pkt[80] = 0x43; cube_pkt[81] = 0x75; cube_pkt[82] = 0x62; cube_pkt[83] = 0x65
+	mesh_builder.apply_binary_mesh(cube_pkt)
+	var cube_node: Node3D = mesh_builder.get_object_node("Cube")
+	_check(cube_node != null, "Fix2: Cube MeshEntry created via SBMS packet")
+	if cube_node != null:
+		mesh_builder.set_active_grab_ids(["TubeRig", "Cube"])
+		cube_node.scale = Vector3(2.0, 2.0, 2.0)
+		mesh_builder.apply_binary_mesh(cube_pkt)
+		_check(cube_node.scale.is_equal_approx(Vector3(2.0, 2.0, 2.0)), "Fix2: apply_binary_mesh preserves grabbed scale during active multi-object drag")
+	mesh_builder.set_active_grab_id("")
+
+	# Fix #3: Subdivide surfaced in Modeling workspace menu (not only radial wheel)
+	workspace_palette.set_workspace("Modeling")
+	var found_subdivide_in_modeling: bool = false
+	for ch_m in workspace_palette._action_grid.get_children():
+		if ch_m is Button and "Subdivide" in (ch_m as Button).text:
+			found_subdivide_in_modeling = true
+			break
+	_check(found_subdivide_in_modeling, "Fix3: 'Subdivide' tile is surfaced in the Modeling workspace menu")
+
 	# First-party naming hygiene check across visible UI labels and scene node names
 	var forbidden: Array[String] = [
 		"Resonite", "Quill", "ProtoFlux", "VRChat", "Gravity Sketch", "MARUI",
@@ -364,6 +552,9 @@ func _run_assertions(main_node: Node) -> void:
 				_errors.append("Forbidden branded node name '%s' found on %s" % [bad_n, nname])
 		if cur is Label or cur is Button or cur is Label3D:
 			var txt: String = str(cur.get("text"))
+			if cur is Button and "f8" in txt.to_lower():
+				hygiene_ok = false
+				_errors.append("Forbidden legacy F8 button label found on %s: %s" % [cur.name, txt])
 			for bad in forbidden:
 				if bad.to_lower() in txt.to_lower():
 					hygiene_ok = false

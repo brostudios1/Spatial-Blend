@@ -2388,6 +2388,14 @@ class BlenderMeshEngine:
             s = godot_scale_to_blender(rec["scale"])
             w_scl = Vector((max(0.01, s[0]), max(0.01, s[1]), max(0.01, s[2])))
             changed = True
+        elif not skip_relative_delta and "scale_vec" in rec and isinstance(rec["scale_vec"], list) and len(rec["scale_vec"]) == 3:
+            sv = godot_scale_to_blender(rec["scale_vec"])
+            w_scl = Vector((
+                max(0.01, w_scl.x * max(0.05, min(20.0, sv[0]))),
+                max(0.01, w_scl.y * max(0.05, min(20.0, sv[1]))),
+                max(0.01, w_scl.z * max(0.05, min(20.0, sv[2]))),
+            ))
+            changed = True
         elif not skip_relative_delta and "scale_factor" in rec:
             sf = max(0.05, min(20.0, float(rec["scale_factor"])))
             w_scl = Vector((max(0.01, w_scl.x * sf), max(0.01, w_scl.y * sf), max(0.01, w_scl.z * sf)))
@@ -2438,11 +2446,25 @@ class BlenderMeshEngine:
                 pass
 
         self._view_layer().update()
+        try:
+            bpy.context.evaluated_depsgraph_get().update()
+        except Exception:
+            pass
         self.revision += 1
         dirty = [obj.name] + self._find_boolean_dependents(obj.name)
+        topo_set: list[str] = []
         if obj.type == "ARMATURE":
-            dirty.extend(self.rig_ops._find_skinned_children(obj))
-        return OpResult(True, "transform", obj.name, f"Transformed '{obj.name}'", self.revision, dirty, [])
+            for sk in self.rig_ops._find_skinned_children(obj):
+                if sk not in dirty:
+                    dirty.append(sk)
+                if sk not in topo_set:
+                    topo_set.append(sk)
+        elif obj.type == "MESH" and (
+            obj.name in self._edit_mode_objects
+            or any(m.type == "ARMATURE" and getattr(m, "object", None) is not None for m in getattr(obj, "modifiers", []))
+        ):
+            topo_set.append(obj.name)
+        return OpResult(True, "transform", obj.name, f"Transformed '{obj.name}'", self.revision, dirty, [], topology_objects=topo_set)
 
     def _op_transform_multi(self, object_id: str, params: dict[str, Any]) -> OpResult:
         """Apply simultaneous multi-object world transforms parent-first so parented children never double-transform."""
@@ -2472,6 +2494,7 @@ class BlenderMeshEngine:
         resolved.sort(key=lambda pair: self._ancestor_depth(pair[0]))
 
         dirty_set: list[str] = []
+        topo_set: list[str] = []
         updated_names: list[str] = []
         vl = self._view_layer()
 
@@ -2494,6 +2517,13 @@ class BlenderMeshEngine:
             updated_names.append(obj.name)
             if obj.type in ("MESH", "CURVE") and obj.name not in dirty_set:
                 dirty_set.append(obj.name)
+            if obj.type == "MESH" and (
+                has_parent_in_batch
+                or obj.name in self._edit_mode_objects
+                or any(m.type == "ARMATURE" and getattr(m, "object", None) is not None for m in getattr(obj, "modifiers", []))
+            ):
+                if obj.name not in topo_set:
+                    topo_set.append(obj.name)
             for bdep in self._find_boolean_dependents(obj.name):
                 if bdep not in dirty_set:
                     dirty_set.append(bdep)
@@ -2501,8 +2531,14 @@ class BlenderMeshEngine:
                 for sk in self.rig_ops._find_skinned_children(obj):
                     if sk not in dirty_set:
                         dirty_set.append(sk)
+                    if sk not in topo_set:
+                        topo_set.append(sk)
 
         vl.update()
+        try:
+            bpy.context.evaluated_depsgraph_get().update()
+        except Exception:
+            pass
         self.revision += 1
         return OpResult(
             True,
@@ -2512,6 +2548,7 @@ class BlenderMeshEngine:
             self.revision,
             dirty_set,
             [],
+            topology_objects=topo_set,
         )
 
     # ------------------------------------------------------------------
