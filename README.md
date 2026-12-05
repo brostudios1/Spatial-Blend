@@ -5,6 +5,10 @@
 ![SpatialBlend in VR — floating Workspace Palette, Context Radial Menu, and live Blender scene](docs/images/vr_preview.jpg)
 *Live OpenXR VR session showing the floating 3-band Workspace Palette, Hold-Flick Context Radial Menu, diegetic hand HUD, and real-time Blender mesh sync.*
 
+[![SpatialBlend Quick UI Test Demo](https://img.youtube.com/vi/AulY0xhiggU/hqdefault.jpg)](https://youtu.be/AulY0xhiggU)
+
+> **Video:** [Watch the Quick UI Test Demo on YouTube](https://youtu.be/AulY0xhiggU)
+
 > [!NOTE]
 > **Alpha Software & AI-Assisted Development Disclosure:** SpatialBlend is in **alpha** and was **primarily developed with Gemini**. Bugs are still being worked out, and many workflows have not yet been thoroughly playtested end-to-end in VR. This is a personal side project with limited development time—I will continue iterating on and improving it as I use it for my own work.
 
