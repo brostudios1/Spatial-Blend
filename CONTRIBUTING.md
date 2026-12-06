@@ -94,5 +94,4 @@ If your new operator mutates a specific `object_id`, add `"inset"` to `LEASE_GUA
 - [ ] Zero external dependencies added to `relay_server/relay.py` or `blender_host/host_worker.py`.
 - [ ] All GDScript files remain strictly typed and construct nodes programmatically.
 - [ ] Cross-platform clean: no hardcoded Windows/OS-specific file paths or local launcher scripts.
-- [ ] First-party naming only: no third-party VR/DCC product or game brand names in docs, UI strings, node names, or comments (only Blender / Godot / OpenXR where directly used).
 - [ ] Updated `docs/PROTOCOL.md` if any wire message or `op` changed.
