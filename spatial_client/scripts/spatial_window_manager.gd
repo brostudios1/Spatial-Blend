@@ -29,6 +29,12 @@ class SpatialPanel extends Node3D:
 	var hit_area: Area3D = null
 	var handle_area: Area3D = null
 	var handle_mesh: MeshInstance3D = null
+	var desktop_frame: PanelContainer = null
+	var desktop_content_host: Control = null
+	var logical_visible: bool = false
+	var owner_peer_id: String = ""
+	var _drag_active: bool = false
+	var _drag_offset: Vector2 = Vector2.ZERO
 	var is_pinned: bool = false
 	var is_hand_docked: bool = false
 	var dock_controller: XRController3D = null
@@ -41,11 +47,16 @@ class SpatialPanel extends Node3D:
 	var last_vp_pos: Vector2 = Vector2.ZERO
 	var pointer_down: bool = false
 
+const DESKTOP_EXCLUDED_PANELS: Array[String] = ["workspace_palette", "network_panel"]
+
 var _panels: Dictionary = {} # panel_id -> SpatialPanel
 var _is_vr_mode: bool = false
 var _active_workspace: String = "Simple"
 var _dock_hand: XRController3D = null
 var _dock_on_right: bool = false
+var _desktop_overlay_layer: CanvasLayer = null
+var _local_peer_id: String = ""
+var _hidden_peer_ids: Dictionary = {}
 
 
 func _process(delta: float) -> void:
@@ -70,6 +81,109 @@ func set_vr_mode(enabled: bool) -> void:
 	for pid in _panels.keys():
 		var p: SpatialPanel = _panels[pid]
 		_apply_panel_render_mode(p)
+
+
+func set_desktop_overlay_layer(layer: CanvasLayer) -> void:
+	_desktop_overlay_layer = layer
+	for pid in _panels.keys():
+		var p: SpatialPanel = _panels[pid]
+		_apply_panel_render_mode(p)
+
+
+func set_local_peer_id(peer_id: String) -> void:
+	_local_peer_id = peer_id
+	for pid in _panels.keys():
+		var p: SpatialPanel = _panels[pid]
+		if p != null and p.logical_visible and p.owner_peer_id.is_empty():
+			p.owner_peer_id = _local_peer_id
+		_apply_panel_render_mode(p)
+
+
+func set_panel_owner(panel_id: String, peer_id: String) -> void:
+	var p: SpatialPanel = get_panel(panel_id)
+	if p == null:
+		return
+	p.owner_peer_id = peer_id
+	_apply_panel_render_mode(p)
+
+
+func set_peer_ui_hidden(peer_id: String, hidden: bool) -> void:
+	if peer_id.is_empty():
+		return
+	if hidden:
+		_hidden_peer_ids[peer_id] = true
+	else:
+		_hidden_peer_ids.erase(peer_id)
+	for pid in _panels.keys():
+		var p: SpatialPanel = _panels[pid]
+		if p != null and p.owner_peer_id == peer_id:
+			_apply_panel_render_mode(p)
+
+
+func is_peer_ui_hidden(peer_id: String) -> bool:
+	return _hidden_peer_ids.has(peer_id)
+
+
+func clear_hidden_peers() -> void:
+	if _hidden_peer_ids.is_empty():
+		return
+	_hidden_peer_ids.clear()
+	for pid in _panels.keys():
+		_apply_panel_render_mode(_panels[pid])
+
+
+func is_panel_owned_by_local(panel_id: String) -> bool:
+	var p: SpatialPanel = get_panel(panel_id)
+	if p == null:
+		return false
+	return p.owner_peer_id.is_empty() or _local_peer_id.is_empty() or p.owner_peer_id == _local_peer_id
+
+
+func get_open_local_panel_ids() -> Array[String]:
+	var out: Array[String] = []
+	for pid in _panels.keys():
+		var p: SpatialPanel = _panels[pid]
+		if p != null and p.logical_visible and is_panel_owned_by_local(p.panel_id) and (not p.is_hand_docked) and not (p.panel_id in DESKTOP_EXCLUDED_PANELS):
+			out.append(p.panel_id)
+	return out
+
+
+func is_panel_visible(panel_id: String) -> bool:
+	var p: SpatialPanel = get_panel(panel_id)
+	return p != null and p.logical_visible
+
+
+func get_desktop_panel_frame(panel_id: String) -> PanelContainer:
+	var p: SpatialPanel = get_panel(panel_id)
+	return p.desktop_frame if p != null else null
+
+
+func close_top_desktop_panel() -> bool:
+	if _is_vr_mode or _desktop_overlay_layer == null:
+		return false
+	var top_pid: String = ""
+	var top_idx: int = -1
+	for pid in _panels.keys():
+		var p: SpatialPanel = _panels[pid]
+		if p != null and p.logical_visible and p.desktop_frame != null and p.desktop_frame.visible:
+			var idx: int = p.desktop_frame.get_index()
+			if idx >= top_idx:
+				top_idx = idx
+				top_pid = str(pid)
+	if top_pid.is_empty():
+		return false
+	set_panel_visible(top_pid, false)
+	return true
+
+
+func _should_flatten_in_desktop(p: SpatialPanel) -> bool:
+	if p == null or _is_vr_mode or _desktop_overlay_layer == null:
+		return false
+	if p.is_hand_docked or (p.panel_id in DESKTOP_EXCLUDED_PANELS):
+		return false
+	if not is_panel_owned_by_local(p.panel_id):
+		return false
+	return true
 
 
 func set_dock_hand(ctrl: XRController3D, on_right: bool) -> void:
@@ -239,23 +353,18 @@ func set_panel_visible(panel_id: String, vis: bool) -> void:
 	var p: SpatialPanel = get_panel(panel_id)
 	if p == null:
 		return
-	p.visible = vis
-	if p.xr_quad != null:
-		p.xr_quad.visible = vis and _is_vr_mode
-	if p.hit_area != null:
-		p.hit_area.collision_layer = 16 if vis else 0
-		p.hit_area.monitorable = vis
-		p.hit_area.monitoring = vis
-		for ch in p.hit_area.get_children():
-			if ch is CollisionShape3D:
-				(ch as CollisionShape3D).disabled = not vis
-	if p.handle_area != null:
-		p.handle_area.collision_layer = 16 if vis else 0
-		p.handle_area.monitorable = vis
-		p.handle_area.monitoring = vis
-		for ch in p.handle_area.get_children():
-			if ch is CollisionShape3D:
-				(ch as CollisionShape3D).disabled = not vis
+	p.logical_visible = vis
+	if vis and p.owner_peer_id.is_empty() and not _local_peer_id.is_empty():
+		p.owner_peer_id = _local_peer_id
+	if not vis:
+		var vp: Viewport = get_viewport()
+		var fo: Control = vp.gui_get_focus_owner() if vp != null else null
+		if fo != null and (
+			(p.root_control != null and (fo == p.root_control or p.root_control.is_ancestor_of(fo)))
+			or (p.desktop_frame != null and (fo == p.desktop_frame or p.desktop_frame.is_ancestor_of(fo)))
+		):
+			fo.release_focus()
+	_apply_panel_render_mode(p)
 
 
 func pin_panel_in_world(panel_id: String, world_xform: Transform3D) -> void:
@@ -490,11 +599,188 @@ func _place_floating(panel_id: String, pos: Vector3, look_at_origin: Vector3) ->
 	set_panel_visible(panel_id, true)
 
 
-func _apply_panel_render_mode(p: SpatialPanel) -> void:
+func _clamp_desktop_frame_position(frame: PanelContainer) -> void:
+	if frame == null or _desktop_overlay_layer == null:
+		return
+	var vp: Viewport = _desktop_overlay_layer.get_viewport()
+	var vp_sz: Vector2 = vp.get_visible_rect().size if vp != null else Vector2(1440.0, 900.0)
+	if vp_sz.x < 320.0 or vp_sz.y < 240.0:
+		vp_sz = Vector2(1440.0, 900.0)
+	var max_x: float = maxf(16.0, vp_sz.x - frame.size.x - 16.0)
+	var max_y: float = maxf(60.0, vp_sz.y - frame.size.y - 16.0)
+	frame.position = Vector2(
+		clampf(frame.position.x, 16.0, max_x),
+		clampf(frame.position.y, 58.0, max_y)
+	)
+
+
+func _ensure_desktop_frame(p: SpatialPanel) -> void:
+	if p == null or _desktop_overlay_layer == null or p.desktop_frame != null:
+		return
+	var min_h: float = 240.0 if p.panel_id == "virtual_keyboard" else 360.0
+	var win_w: float = clampf(float(p.viewport_px.x) * 0.5, 420.0, 680.0)
+	var win_h: float = clampf(float(p.viewport_px.y) * 0.5, min_h, 620.0) + 34.0
+	var stagger_idx: int = maxi(0, _desktop_overlay_layer.get_child_count()) % 6
+
+	var frame := PanelContainer.new()
+	frame.name = "DesktopPanel_" + p.panel_id
+	frame.size = Vector2(win_w, win_h)
+	frame.custom_minimum_size = Vector2(win_w, win_h)
+	frame.position = Vector2(400.0 + float(stagger_idx) * 34.0, 64.0 + float(stagger_idx) * 28.0)
+	frame.mouse_filter = Control.MOUSE_FILTER_STOP
+	frame.visible = false
+	var f_st := StyleBoxFlat.new()
+	f_st.bg_color = Color(0.05, 0.07, 0.12, 0.96)
+	f_st.border_color = Color(0.28, 0.78, 1.0, 0.92)
+	f_st.set_border_width_all(2)
+	f_st.set_corner_radius_all(8)
+	f_st.content_margin_left = 4
+	f_st.content_margin_right = 4
+	f_st.content_margin_top = 4
+	f_st.content_margin_bottom = 4
+	frame.add_theme_stylebox_override(&"panel", f_st)
+	frame.gui_input.connect(func(ev: InputEvent) -> void:
+		if ev is InputEventMouseButton and (ev as InputEventMouseButton).pressed:
+			frame.move_to_front()
+			frame.accept_event()
+	)
+	_desktop_overlay_layer.add_child(frame)
+
+	var vbox := VBoxContainer.new()
+	vbox.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	vbox.add_theme_constant_override(&"separation", 4)
+	vbox.mouse_filter = Control.MOUSE_FILTER_STOP
+	frame.add_child(vbox)
+
+	var hdr := PanelContainer.new()
+	hdr.custom_minimum_size = Vector2(0, 30)
+	hdr.mouse_filter = Control.MOUSE_FILTER_STOP
+	var hdr_st := StyleBoxFlat.new()
+	hdr_st.bg_color = Color(0.10, 0.16, 0.25, 0.98)
+	hdr_st.set_corner_radius_all(6)
+	hdr_st.content_margin_left = 10
+	hdr_st.content_margin_right = 6
+	hdr_st.content_margin_top = 2
+	hdr_st.content_margin_bottom = 2
+	hdr.add_theme_stylebox_override(&"panel", hdr_st)
+	hdr.gui_input.connect(func(ev: InputEvent) -> void:
+		if ev is InputEventMouseButton:
+			var bev: InputEventMouseButton = ev
+			if bev.button_index == MOUSE_BUTTON_LEFT:
+				frame.move_to_front()
+				p._drag_active = bev.pressed
+				if bev.pressed:
+					p._drag_offset = frame.get_global_mouse_position() - frame.position
+				hdr.accept_event()
+		elif ev is InputEventMouseMotion and p._drag_active:
+			frame.position = frame.get_global_mouse_position() - p._drag_offset
+			_clamp_desktop_frame_position(frame)
+			hdr.accept_event()
+	)
+	vbox.add_child(hdr)
+
+	var hrow := HBoxContainer.new()
+	hrow.add_theme_constant_override(&"separation", 6)
+	hdr.add_child(hrow)
+
+	var title_lbl := Label.new()
+	title_lbl.text = p.title if not p.title.is_empty() else p.panel_id
+	title_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	title_lbl.clip_text = true
+	title_lbl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	title_lbl.add_theme_font_size_override(&"font_size", 12)
+	title_lbl.add_theme_color_override(&"font_color", Color(0.45, 0.90, 1.0))
+	hrow.add_child(title_lbl)
+
+	var close_btn := Button.new()
+	close_btn.name = "DesktopPanelCloseBtn_" + p.panel_id
+	close_btn.text = "X"
+	close_btn.tooltip_text = "Close %s (Esc)" % title_lbl.text
+	close_btn.custom_minimum_size = Vector2(28, 24)
+	close_btn.add_theme_font_size_override(&"font_size", 12)
+	var x_norm := StyleBoxFlat.new()
+	x_norm.bg_color = Color(0.54, 0.14, 0.18, 0.96)
+	x_norm.border_color = Color(1.0, 0.42, 0.46, 0.92)
+	x_norm.set_border_width_all(1)
+	x_norm.set_corner_radius_all(4)
+	close_btn.add_theme_stylebox_override(&"normal", x_norm)
+	close_btn.pressed.connect(func() -> void: set_panel_visible(p.panel_id, false))
+	hrow.add_child(close_btn)
+
+	var host := Control.new()
+	host.name = "DesktopPanelContent_" + p.panel_id
+	host.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	host.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	host.clip_contents = true
+	host.mouse_filter = Control.MOUSE_FILTER_STOP
+	vbox.add_child(host)
+
+	p.desktop_frame = frame
+	p.desktop_content_host = host
+	_clamp_desktop_frame_position(frame)
+
+
+func _reparent_panel_content(p: SpatialPanel, target_parent: Node, is_desktop_flattened: bool = false) -> void:
+	if p == null or p.root_control == null or target_parent == null:
+		return
+	if p.root_control.get_parent() != target_parent:
+		if p.root_control.get_parent() != null:
+			p.root_control.get_parent().remove_child(p.root_control)
+		target_parent.add_child(p.root_control)
+	p.root_control.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	p.root_control.mouse_filter = Control.MOUSE_FILTER_STOP
+	var inner_hdr: Node = p.root_control.find_child("InnerHeader", true, false)
+	if inner_hdr is CanvasItem:
+		(inner_hdr as CanvasItem).visible = not is_desktop_flattened
+
+
+func _set_3d_panel_state(p: SpatialPanel, vis_3d: bool) -> void:
+	p.visible = vis_3d
 	if p.xr_quad != null:
-		p.xr_quad.visible = _is_vr_mode and p.visible
+		p.xr_quad.visible = vis_3d and _is_vr_mode
 	if p.mesh_quad != null:
-		p.mesh_quad.visible = not _is_vr_mode
+		p.mesh_quad.visible = vis_3d and not _is_vr_mode
+	if p.hit_area != null:
+		p.hit_area.collision_layer = 16 if vis_3d else 0
+		p.hit_area.monitorable = vis_3d
+		p.hit_area.monitoring = vis_3d
+		for ch in p.hit_area.get_children():
+			if ch is CollisionShape3D:
+				(ch as CollisionShape3D).disabled = not vis_3d
+	if p.handle_area != null:
+		p.handle_area.collision_layer = 16 if vis_3d else 0
+		p.handle_area.monitorable = vis_3d
+		p.handle_area.monitoring = vis_3d
+		for ch in p.handle_area.get_children():
+			if ch is CollisionShape3D:
+				(ch as CollisionShape3D).disabled = not vis_3d
+
+
+func _apply_panel_render_mode(p: SpatialPanel) -> void:
+	if p == null:
+		return
+	var peer_hidden: bool = (not p.owner_peer_id.is_empty()) and (p.owner_peer_id != _local_peer_id) and _hidden_peer_ids.has(p.owner_peer_id)
+	var eff_vis: bool = p.logical_visible and (not peer_hidden)
+	if _should_flatten_in_desktop(p):
+		_set_3d_panel_state(p, false)
+		if eff_vis:
+			_ensure_desktop_frame(p)
+			_reparent_panel_content(p, p.desktop_content_host, true)
+			if p.desktop_frame != null:
+				_clamp_desktop_frame_position(p.desktop_frame)
+				p.desktop_frame.visible = true
+				p.desktop_frame.move_to_front()
+		else:
+			p._drag_active = false
+			if p.desktop_frame != null:
+				p.desktop_frame.visible = false
+			_reparent_panel_content(p, p.sub_viewport, false)
+	else:
+		p._drag_active = false
+		if p.desktop_frame != null:
+			p.desktop_frame.visible = false
+		_reparent_panel_content(p, p.sub_viewport, false)
+		_set_3d_panel_state(p, eff_vis)
 
 
 ## Non-dominant palm/wrist context dock tilted 36° toward the user (ergonomic sweet spot: 30–45°).

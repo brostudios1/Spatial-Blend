@@ -130,9 +130,16 @@ class DeformOpsHandler:
         kb = obj.data.shape_keys.key_blocks.get(kname)
         if kb is None:
             return OpResult(False, "shapekey_set_value", object_id, f"Shape key '{kname}' not found", self.engine.revision, [], [])
+        self.engine._record_drag_undo("shapekey", f"{obj.name}:{kb.name}", bool(params.get("record_undo", True)))
         kb.value = max(0.0, min(1.0, float(params.get("value", 0.0))))
         if self.engine.anim_ops.auto_key:
             kb.keyframe_insert(data_path="value", frame=int(self.engine._scene().frame_current))
+        obj.data.update()
+        try:
+            self.engine._view_layer().update()
+            bpy.context.evaluated_depsgraph_get().update()
+        except Exception:
+            pass
         self.engine.revision += 1
         return OpResult(True, "shapekey_set_value", obj.name, f"Shape key '{kb.name}' = {kb.value:.2f}", self.engine.revision, [obj.name], [])
 
@@ -149,7 +156,14 @@ class DeformOpsHandler:
             return OpResult(False, "shapekey_keyframe", object_id, f"Shape key '{kname}' not found", self.engine.revision, [], [])
         dirty = []
         if "value" in params:
+            self.engine._record_drag_undo("shapekey", f"{obj.name}:{kb.name}", True)
             kb.value = max(0.0, min(1.0, float(params["value"])))
+            obj.data.update()
+            try:
+                self.engine._view_layer().update()
+                bpy.context.evaluated_depsgraph_get().update()
+            except Exception:
+                pass
             dirty = [obj.name]
         frame = int(params.get("frame", self.engine._scene().frame_current))
         kb.keyframe_insert(data_path="value", frame=frame)

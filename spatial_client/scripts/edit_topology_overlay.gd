@@ -442,6 +442,8 @@ static func _bit_set(mask: PackedByteArray, idx: int) -> bool:
 func _refresh_active_visuals() -> void:
 	var tc: TopologyCache = get_topology(_active_object_id)
 	if tc == null or (not tc.edit_active and not tc.has_seams and not (_weight_overlay_enabled and tc.has_weights)):
+		if _weight_multimesh != null:
+			_weight_multimesh.visible = false
 		visible = false
 		return
 	visible = true

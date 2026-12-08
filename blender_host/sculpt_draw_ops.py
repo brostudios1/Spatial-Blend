@@ -57,6 +57,8 @@ class SculptDrawHandler:
         strength = base_strength * (0.25 + 0.75 * pressure)
         invert = bool(params.get("invert", False))
         sign = -1.0 if invert else 1.0
+        automask_boundary = bool(params.get("automask_boundary", False))
+        automask_topology = bool(params.get("automask_topology", False))
 
         # Support X/Y/Z mirror symmetry flags (plus legacy symmetry_x bool)
         sym_x = bool(params.get("symmetry_x", False))
@@ -68,8 +70,7 @@ class SculptDrawHandler:
             sym_y = sym_y or ("y" in sym_axes) or ("Y" in sym_axes)
             sym_z = sym_z or ("z" in sym_axes) or ("Z" in sym_axes)
 
-        if bool(params.get("record_undo", True)):
-            self.engine._push_undo()
+        self.engine._record_drag_undo("sculpt_stroke", obj.name, bool(params.get("record_undo", True)))
 
         inv_mw = obj.matrix_world.inverted()
         mw_rot = obj.matrix_world.to_3x3()
@@ -116,12 +117,41 @@ class SculptDrawHandler:
                 grab_delta = inv_rot @ Vector(godot_vec_to_blender(params["delta"]))
 
             rad_sq = local_radius * local_radius
+            boundary_frozen: set[int] = {v.index for v in bm.verts if v.is_boundary} if automask_boundary else set()
+
+            def _island_for_center(seed_center: Vector) -> set[int] | None:
+                if not automask_topology:
+                    return None
+                seed_v = None
+                best_d2 = rad_sq
+                for cand_v in bm.verts:
+                    d2 = (cand_v.co - seed_center).length_squared
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        seed_v = cand_v
+                if seed_v is None:
+                    return set()
+                allowed: set[int] = {seed_v.index}
+                stack = [seed_v]
+                while stack:
+                    cur = stack.pop()
+                    for e in cur.link_edges:
+                        ov = e.other_vert(cur)
+                        if ov.index not in allowed:
+                            allowed.add(ov.index)
+                            stack.append(ov)
+                return allowed
 
             for sx, sy, sz in mirror_combos:
+                anchor0 = Vector((local_pts[0].x * sx, local_pts[0].y * sy, local_pts[0].z * sz))
+                topo_allowed = _island_for_center(anchor0)
+
                 if brush == "grab" and grab_delta.length > 1e-6:
-                    c0 = Vector((local_pts[0].x * sx, local_pts[0].y * sy, local_pts[0].z * sz))
+                    c0 = anchor0
                     gd = Vector((grab_delta.x * sx, grab_delta.y * sy, grab_delta.z * sz)) * (0.4 + 0.6 * pressure)
                     for v in bm.verts:
+                        if v.index in boundary_frozen or (topo_allowed is not None and v.index not in topo_allowed):
+                            continue
                         d2 = (v.co - c0).length_squared
                         if d2 < rad_sq:
                             t = 1.0 - (math.sqrt(d2) / local_radius)
@@ -137,6 +167,8 @@ class SculptDrawHandler:
                     if brush == "smooth":
                         moves: list[tuple[Any, Vector]] = []
                         for v in bm.verts:
+                            if v.index in boundary_frozen or (topo_allowed is not None and v.index not in topo_allowed):
+                                continue
                             d2 = (v.co - center).length_squared
                             if d2 < rad_sq and v.link_edges:
                                 t = 1.0 - (math.sqrt(d2) / local_radius)
@@ -148,6 +180,8 @@ class SculptDrawHandler:
                         continue
 
                     for v in bm.verts:
+                        if v.index in boundary_frozen or (topo_allowed is not None and v.index not in topo_allowed):
+                            continue
                         diff = v.co - center
                         d2 = diff.length_squared
                         if d2 >= rad_sq:
@@ -275,6 +309,8 @@ class SculptDrawHandler:
         inv_mw = obj.matrix_world.inverted()
         local_co = inv_mw @ Vector(godot_vec_to_blender(pos_g))
 
+        self.engine._record_drag_undo("move_curve_point", obj.name, bool(params.get("record_undo", True)))
+
         if spline.type == "BEZIER":
             if pt_idx < 0 or pt_idx >= len(spline.bezier_points):
                 return OpResult(False, "move_curve_point", object_id, "Invalid bezier point index", self.engine.revision, [], [])
@@ -391,6 +427,66 @@ class SculptDrawHandler:
             "add_gp3_stroke",
             gp_obj.name,
             f"Added Grease Pencil 3 stroke ({len(pts_g)} pts) on '{gp_obj.name}' frame {frame_num}",
+            self.engine.revision,
+            [],
+            [],
+        )
+
+    def op_erase_gp3_stroke(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Remove Grease Pencil 3 strokes passing within radius of any erase point."""
+        from mesh_ops import OpResult, godot_vec_to_blender
+
+        pts_g = params.get("points") or []
+        if not pts_g:
+            return OpResult(False, "erase_gp3_stroke", object_id, "No erase points provided", self.engine.revision, [], [])
+        radius = max(0.01, min(2.0, float(params.get("radius", 0.12))))
+        r_sq = radius * radius
+        pts_w = [Vector(godot_vec_to_blender(p)) for p in pts_g if isinstance(p, list) and len(p) == 3]
+        if not pts_w:
+            return OpResult(False, "erase_gp3_stroke", object_id, "No valid erase points", self.engine.revision, [], [])
+
+        scene = self.engine._scene()
+        targets = []
+        if object_id:
+            o = bpy.data.objects.get(object_id)
+            if o is not None and o.type == "GREASEPENCIL":
+                targets.append(o)
+        if not targets:
+            targets = [o for o in scene.objects if o.type == "GREASEPENCIL" and not o.hide_viewport]
+        if not targets:
+            return OpResult(False, "erase_gp3_stroke", object_id, "No Grease Pencil 3 object found", self.engine.revision, [], [])
+
+        self.engine._push_undo()
+        removed_total = 0
+        for gp_obj in targets:
+            mw = gp_obj.matrix_world
+            for layer in gp_obj.data.layers:
+                for fr in layer.frames:
+                    drw = getattr(fr, "drawing", None)
+                    if drw is None or len(drw.strokes) == 0:
+                        continue
+                    del_idxs = []
+                    for s_idx, st in enumerate(drw.strokes):
+                        hit = False
+                        for pt in st.points:
+                            wp = mw @ Vector(pt.position)
+                            if any((wp - ep).length_squared <= r_sq for ep in pts_w):
+                                hit = True
+                                break
+                        if hit:
+                            del_idxs.append(s_idx)
+                    if del_idxs:
+                        drw.remove_strokes(indices=del_idxs)
+                        if hasattr(drw, "tag_positions_changed"):
+                            drw.tag_positions_changed()
+                        removed_total += len(del_idxs)
+
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "erase_gp3_stroke",
+            targets[0].name,
+            f"Erased {removed_total} Grease Pencil 3 stroke(s)",
             self.engine.revision,
             [],
             [],

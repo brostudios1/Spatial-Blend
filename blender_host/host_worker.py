@@ -446,6 +446,9 @@ class BlenderHostBridge:
                 pobj = bpy.data.objects.get(pname)
                 if pobj is not None and pobj.type == "MESH":
                     self.send_binary(self.engine.serialize_object_mesh(pobj))
+            if phys_evt is not None and not phys_evt.get("active", True):
+                self.send_json(self.engine.build_scene_state())
+                self.send_json(self.engine.anim_ops.build_timeline_state())
 
         # Phase 5.5C: Drain non-blocking subprocess render queue progress & SBTX result packets
         for kind, payload in self.engine.render_ops.poll_events():
@@ -494,9 +497,11 @@ class BlenderHostBridge:
             for obj in self.engine._get_mesh_objects():
                 self.send_binary(self.engine.serialize_object_mesh(obj))
 
-    def _publish_full_scene(self, removed: list[str] | None = None) -> None:
+    def _publish_full_scene(self, removed: list[str] | None = None, sender_id: str = "") -> None:
         t0 = time.perf_counter()
         state = self.engine.build_scene_state(removed=removed)
+        if sender_id:
+            state["sender_id"] = sender_id
         self.send_json(state)
         count = 0
         total_bytes = 0
@@ -509,6 +514,12 @@ class BlenderHostBridge:
                 tpkt = self.engine.serialize_object_topology(obj)
                 self.send_binary(tpkt)
                 total_bytes += len(tpkt)
+            tex_res = self.engine.uv_paint.serialize_object_image_texture(obj)
+            if tex_res is not None:
+                sbtx_meta, sbtx_pkt = tex_res
+                self.send_json(sbtx_meta)
+                self.send_binary(sbtx_pkt)
+                total_bytes += len(sbtx_pkt)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         logger.info("Published full scene (%d meshes, %.1f KiB) in %.2f ms", count, total_bytes / 1024.0, dt_ms)
 
@@ -590,7 +601,9 @@ class BlenderHostBridge:
 
         self._applying_remote_cmd = True
         try:
-            result = self.engine.execute_command(op, object_id, params)
+            cmd_params = dict(params)
+            cmd_params["_sender_id"] = sender_id
+            result = self.engine.execute_command(op, object_id, cmd_params)
         except Exception as exc:
             logger.exception("Unhandled exception executing op=%s obj='%s': %s", op, object_id, exc)
             self.send_json({
@@ -628,9 +641,12 @@ class BlenderHostBridge:
             self.send_json(extra_msg)
 
         if result.full_sync:
-            self._publish_full_scene(removed=result.removed_objects)
+            self._publish_full_scene(removed=result.removed_objects, sender_id=sender_id)
         else:
-            self.send_json(self.engine.build_scene_state(removed=result.removed_objects))
+            sc_state = self.engine.build_scene_state(removed=result.removed_objects)
+            if sender_id:
+                sc_state["sender_id"] = sender_id
+            self.send_json(sc_state)
             for dirty_name in result.dirty_objects:
                 obj = bpy.data.objects.get(dirty_name)
                 if obj is not None and obj.type in ("MESH", "CURVE"):

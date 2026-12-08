@@ -44,6 +44,9 @@ SBTP_MAGIC = b"SBTP"
 SBTP_HEADER_SIZE = 48
 SBTX_MAGIC = b"SBTX"
 SBTX_HEADER_SIZE = 32
+SBVA_MAGIC = b"SBVA"
+SBVA_HEADER_SIZE = 12
+SBVA_MAX_BYTES = 65536
 
 SBTX_FLAG_FULL_TEXTURE = 0x01
 SBTX_FLAG_DIRTY_TILE = 0x02
@@ -82,9 +85,13 @@ LEASE_GUARDED_OPS = frozenset({
     "bridge_edge_loops",
     "relax_edge_loops",
     "curve_edge_loops",
+    "space_edge_loops",
+    "flatten_elements",
     "set_edit_mode",
     "select_elements",
     "sculpt_stroke",
+    "add_gp3_stroke",
+    "erase_gp3_stroke",
     "voxel_remesh",
     "move_curve_point",
     "shade_smooth",
@@ -123,6 +130,38 @@ LEASE_GUARDED_OPS = frozenset({
     "delete_keyframe",
     "set_keyframe_interpolation",
     "slide_clip",
+    "copy_pose",
+    "paste_pose",
+    "convert_rotation_mode",
+    # Rigging & Pose Bone Editing
+    "set_pose_bone_transform",
+    "pose_bone",
+    "reset_pose",
+    "parent_to_bone",
+    "add_bone",
+    "extrude_bone",
+    "subdivide_bone",
+    "move_bone_joint",
+    "delete_bone",
+    "duplicate_bone",
+    "parent_bone_edit",
+    "clear_bone_parent",
+    "symmetrize_armature",
+    "rename_bone",
+    "roll_bone",
+    "set_armature_x_mirror",
+    # Node Graph Editing
+    "add_node",
+    "remove_node",
+    "move_node",
+    "link_sockets",
+    "unlink_sockets",
+    "set_node_input",
+    "bind_object_socket",
+    "node_mute",
+    "node_reroute",
+    "node_frame",
+    "node_group",
     # Phase 5: UV, Texture/Weight Paint, Shape Keys, Constraints & Physics
     "uv_mark_seam",
     "uv_unwrap",
@@ -135,6 +174,13 @@ LEASE_GUARDED_OPS = frozenset({
     "paint_redo",
     "weight_paint_stroke",
     "weight_set_active_group",
+    "weight_normalize_all",
+    "weight_mirror",
+    "weight_auto_weights",
+    "weight_blur_all",
+    "weight_gradient",
+    "weight_clean",
+    "weight_limit_total",
     "shapekey_add",
     "shapekey_remove",
     "shapekey_rename",
@@ -150,6 +196,9 @@ LEASE_GUARDED_OPS = frozenset({
     "physics_set_cloth",
     "physics_set_softbody",
     "physics_set_collision",
+    "physics_bake_start",
+    "physics_bake_cancel",
+    "physics_free_bake",
 })
 
 HOST_BROADCAST_EVENTS = frozenset({
@@ -253,6 +302,22 @@ def parse_sbtx_header(data: bytes) -> tuple[int, int, int, int, int, int, int] |
         return None
     flags, encoding, asset_hash, rx, ry, rw, rh = struct.unpack_from("<HHQIIII", data, 4)
     return flags, encoding, asset_hash, rx, ry, rw, rh
+
+
+def rewrite_sbva_sender(data: bytes, sender_id: str) -> bytes | None:
+    """Validate an SBVA v1 voice packet and stamp authoritative sender peer_id."""
+    if len(data) < SBVA_HEADER_SIZE or len(data) > SBVA_MAX_BYTES or data[:4] != SBVA_MAGIC:
+        return None
+    version, flags, peer_id_len, sample_rate = struct.unpack_from("<BBHI", data, 4)
+    if version != 1 or len(data) < SBVA_HEADER_SIZE + peer_id_len:
+        return None
+    if not (8000 <= sample_rate <= 48000):
+        return None
+    pcm = data[SBVA_HEADER_SIZE + peer_id_len :]
+    if len(pcm) == 0 or (len(pcm) % 2) != 0:
+        return None
+    sender_bytes = sender_id.encode("utf-8")
+    return struct.pack("<4sBBHI", SBVA_MAGIC, version, flags, len(sender_bytes), sample_rate) + sender_bytes + pcm
 
 
 # ---------------------------------------------------------------------------
@@ -463,6 +528,7 @@ class Room:
         self.topology_cache: dict[str, bytes] = {}
         self.texture_cache: dict[int, bytes] = {}  # asset_hash -> latest FULL_TEXTURE / HDRI_PREVIEW SBTX
         self.texture_meta_cache: dict[int, dict[str, Any]] = {}  # asset_hash -> sbtx_meta dict
+        self.dirty_texture_hashes: set[int] = set()
         self._color_index = 0
 
     def next_color(self) -> str:
@@ -493,13 +559,17 @@ class Room:
         data: bytes,
         exclude_id: str | None = None,
         only_role: str | None = "client",
+        drop_if_full: bool = False,
     ) -> None:
         for peer_id, peer in list(self.peers.items()):
             if peer_id == exclude_id:
                 continue
             if only_role is not None and peer.role != only_role:
                 continue
-            peer.conn.send_binary(data)
+            if drop_if_full:
+                peer.conn.enqueue_frame(OP_BINARY, data, drop_if_full=True)
+            else:
+                peer.conn.send_binary(data)
 
     def acquire_lease(self, peer: Peer, object_id: str) -> tuple[bool, ObjectLease]:
         now = time.time()
@@ -876,7 +946,7 @@ class SpatialBlendRelay:
                     conn.send_json(meta_msg)
                 for cached_tex in list(room.texture_cache.values()):
                     conn.send_binary(cached_tex)
-                if room.host is not None and not room.mesh_cache:
+                if room.host is not None and (not room.mesh_cache or room.dirty_texture_hashes):
                     room.host.conn.send_json({
                         "type": "sync_request",
                         "requester_id": peer_id,
@@ -927,7 +997,21 @@ class SpatialBlendRelay:
             await conn.close()
 
     def _handle_binary_frame(self, room: Room, sender: Peer, payload: bytes) -> None:
-        """Only the privileged Blender host may stream binary SBMS/SBTP/SBVP frames."""
+        """Route SBVA voice packets from clients to other clients, and host binary streams."""
+        if payload.startswith(SBVA_MAGIC):
+            if sender.role != "client":
+                return
+            rewritten = rewrite_sbva_sender(payload, sender.peer_id)
+            if rewritten is None:
+                return
+            room.broadcast_binary(
+                rewritten,
+                exclude_id=sender.peer_id,
+                only_role="client",
+                drop_if_full=True,
+            )
+            return
+
         if sender.role != "host":
             sender.conn.send_json({
                 "type": "error",
@@ -949,6 +1033,9 @@ class SpatialBlendRelay:
                     flags, _enc, asset_hash, _rx, _ry, _rw, _rh = sbtx_hdr
                     if flags & (SBTX_FLAG_FULL_TEXTURE | SBTX_FLAG_HDRI_PREVIEW):
                         room.texture_cache[asset_hash] = payload
+                        room.dirty_texture_hashes.discard(asset_hash)
+                    elif flags & SBTX_FLAG_DIRTY_TILE:
+                        room.dirty_texture_hashes.add(asset_hash)
 
         # Fan out directly to all connected Godot clients in the room.
         room.broadcast_binary(payload, exclude_id=sender.peer_id, only_role="client")

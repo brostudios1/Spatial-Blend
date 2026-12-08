@@ -270,6 +270,8 @@ class RenderLookDevHandler:
 
     def _ensure_compositor_group(self) -> Any:
         scene = self.engine._scene()
+        if hasattr(scene, "use_nodes"):
+            scene.use_nodes = True
         ng = getattr(scene, "compositing_node_group", None)
         if ng is None:
             ng = bpy.data.node_groups.new("SpatialCompositor", "CompositorNodeTree")
@@ -429,8 +431,18 @@ class RenderLookDevHandler:
         out_prefix = os.path.join(RENDERS_DIR, f"render_{stamp}_")
         frame_num = int(params.get("frame", scene.frame_current))
 
+        # Embed dirty/generated painted textures in render snapshot before launching subprocess
+        for img in bpy.data.images:
+            if getattr(img, "type", "") == "IMAGE" and getattr(img, "has_data", False):
+                if getattr(img, "is_dirty", False) or getattr(img, "source", "") == "GENERATED" or (getattr(img, "packed_file", None) is None and not getattr(img, "filepath", "")):
+                    try:
+                        img.pack()
+                    except Exception:
+                        pass
+
         # Save snapshot cleanly on main thread without modifying user's active .blend path!
-        bpy.ops.wm.save_as_mainfile(filepath=tmp_blend, copy=True)
+        with self.engine._ctx_override():
+            bpy.ops.wm.save_as_mainfile(filepath=tmp_blend, copy=True)
 
         self._render_cancel_flag.clear()
         cmd = [
@@ -445,9 +457,11 @@ class RenderLookDevHandler:
             str(frame_num),
         ]
 
+        owner_peer_id = str(params.get("_sender_id") or "")
+
         t = threading.Thread(
             target=self._render_worker_thread,
-            args=(cmd, tmp_blend, out_prefix, frame_num, eng, scene.render.resolution_x, scene.render.resolution_y),
+            args=(cmd, tmp_blend, out_prefix, frame_num, eng, scene.render.resolution_x, scene.render.resolution_y, owner_peer_id),
             name="SBRenderQueue",
             daemon=True,
         )
@@ -463,6 +477,7 @@ class RenderLookDevHandler:
             [],
             extra_events=[{
                 "type": "render_progress",
+                "sender_id": owner_peer_id,
                 "active": True,
                 "progress": 0.02,
                 "status": f"Launching {eng} worker...",
@@ -500,9 +515,12 @@ class RenderLookDevHandler:
         eng: str,
         width: int,
         height: int,
+        owner_peer_id: str = "",
     ) -> None:
         saved_path = f"{out_prefix}{frame_num:04d}.png"
         try:
+            if self._render_cancel_flag.is_set():
+                return
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -513,6 +531,11 @@ class RenderLookDevHandler:
             )
             with self._proc_lock:
                 self._proc = proc
+                if self._render_cancel_flag.is_set():
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
 
             assert proc.stdout is not None
             for raw_line in proc.stdout:
@@ -524,6 +547,7 @@ class RenderLookDevHandler:
                 if prog is not None and status:
                     self._event_queue.put(("json", {
                         "type": "render_progress",
+                        "sender_id": owner_peer_id,
                         "active": True,
                         "progress": round(prog, 3),
                         "status": status,
@@ -542,6 +566,7 @@ class RenderLookDevHandler:
                 pkt = pack_sbtx_packet(SBTX_FLAG_RENDER_RESULT, SBTX_ENC_PNG, ahash, 0, 0, width, height, png_bytes)
                 self._event_queue.put(("json", {
                     "type": "sbtx_meta",
+                    "sender_id": owner_peer_id,
                     "asset_hash": ahash,
                     "object_id": "__RENDER_RESULT__",
                     "path": saved_path,
@@ -552,6 +577,7 @@ class RenderLookDevHandler:
                 self._event_queue.put(("binary", pkt))
                 self._event_queue.put(("json", {
                     "type": "render_progress",
+                    "sender_id": owner_peer_id,
                     "active": False,
                     "progress": 1.0,
                     "status": f"Done -> {os.path.basename(saved_path)}",
@@ -561,6 +587,7 @@ class RenderLookDevHandler:
             else:
                 self._event_queue.put(("json", {
                     "type": "render_progress",
+                    "sender_id": owner_peer_id,
                     "active": False,
                     "progress": 0.0,
                     "status": f"Render failed (exit {rc})",
@@ -569,6 +596,7 @@ class RenderLookDevHandler:
         except Exception as exc:
             self._event_queue.put(("json", {
                 "type": "render_progress",
+                "sender_id": owner_peer_id,
                 "active": False,
                 "progress": 0.0,
                 "status": f"Render error: {exc}",

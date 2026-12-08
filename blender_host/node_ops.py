@@ -66,6 +66,7 @@ GEOMETRY_NODE_CATALOG: list[dict[str, Any]] = [
     {"idname": "ShaderNodeMath", "label": "Math", "category": "Utilities", "accepts": ["VALUE"]},
     {"idname": "ShaderNodeVectorMath", "label": "Vector Math", "category": "Utilities", "accepts": ["VECTOR", "VALUE"]},
     {"idname": "ShaderNodeCombineXYZ", "label": "Combine XYZ", "category": "Utilities", "accepts": ["VALUE"]},
+    {"idname": "ShaderNodeMix", "label": "Mix", "category": "Utilities", "accepts": ["VALUE", "VECTOR", "RGBA"]},
 ]
 
 SHADER_NODE_CATALOG: list[dict[str, Any]] = [
@@ -83,6 +84,7 @@ SHADER_NODE_CATALOG: list[dict[str, Any]] = [
     {"idname": "ShaderNodeTexCoord", "label": "Texture Coordinate", "category": "Input", "accepts": []},
     {"idname": "ShaderNodeMath", "label": "Math", "category": "Converter", "accepts": ["VALUE"]},
     {"idname": "ShaderNodeFresnel", "label": "Fresnel", "category": "Input", "accepts": ["VALUE", "VECTOR"]},
+    {"idname": "ShaderNodeMix", "label": "Mix", "category": "Converter", "accepts": ["RGBA", "VALUE", "VECTOR"]},
 ]
 
 
@@ -370,7 +372,9 @@ class NodeOpsHandler:
         auto_from_socket = str(params.get("auto_from_socket", ""))
         if auto_from_node and auto_from_node in nt.nodes:
             src_node = nt.nodes[auto_from_node]
-            src_sock = next((s for s in src_node.outputs if s.identifier == auto_from_socket or s.name == auto_from_socket), None)
+            src_sock = next((s for s in src_node.outputs if auto_from_socket and (s.identifier == auto_from_socket or s.name == auto_from_socket)), None)
+            if src_sock is None and len(src_node.outputs) > 0:
+                src_sock = next((s for s in src_node.outputs if s.type != "CUSTOM" and not getattr(s, "hide", False)), src_node.outputs[0])
             if src_sock is not None:
                 dst_sock = next((s for s in node.inputs if s.type == src_sock.type and not s.hide), None) or (node.inputs[0] if len(node.inputs) > 0 else None)
                 if dst_sock is not None:
@@ -462,16 +466,20 @@ class NodeOpsHandler:
 
         src_node = nt.nodes[fn]
         dst_node = nt.nodes[tn]
-        src_sock = next((s for s in src_node.outputs if not getattr(s, "hide", False) and (s.identifier == fs or s.name == fs)), None)
-        if src_sock is None:
-            src_sock = next((s for s in src_node.outputs if s.identifier == fs or s.name == fs), None)
+        src_sock = None
+        if fs:
+            src_sock = next((s for s in src_node.outputs if not getattr(s, "hide", False) and s.type != "CUSTOM" and (s.identifier == fs or s.name == fs)), None)
+            if src_sock is None:
+                src_sock = next((s for s in src_node.outputs if s.identifier == fs or s.name == fs), None)
         if src_sock is None and "from_index" in params:
             idx = int(params["from_index"])
             if 0 <= idx < len(src_node.outputs):
                 src_sock = src_node.outputs[idx]
-        dst_sock = next((s for s in dst_node.inputs if not getattr(s, "hide", False) and (s.identifier == ts or s.name == ts)), None)
-        if dst_sock is None:
-            dst_sock = next((s for s in dst_node.inputs if s.identifier == ts or s.name == ts), None)
+        dst_sock = None
+        if ts:
+            dst_sock = next((s for s in dst_node.inputs if not getattr(s, "hide", False) and s.type != "CUSTOM" and (s.identifier == ts or s.name == ts)), None)
+            if dst_sock is None:
+                dst_sock = next((s for s in dst_node.inputs if s.identifier == ts or s.name == ts), None)
         if dst_sock is None and "to_index" in params:
             idx = int(params["to_index"])
             if 0 <= idx < len(dst_node.inputs):
@@ -547,9 +555,11 @@ class NodeOpsHandler:
             return OpResult(False, "set_node_input", object_id, f"Node '{node_name}' not found", self.engine.revision, [], [])
 
         node = nt.nodes[node_name]
-        sock = next((s for s in node.inputs if not getattr(s, "hide", False) and (s.identifier == sock_id or s.name == sock_id)), None)
-        if sock is None:
-            sock = next((s for s in node.inputs if s.identifier == sock_id or s.name == sock_id), None)
+        sock = None
+        if sock_id:
+            sock = next((s for s in node.inputs if not getattr(s, "hide", False) and s.type != "CUSTOM" and (s.identifier == sock_id or s.name == sock_id)), None)
+            if sock is None:
+                sock = next((s for s in node.inputs if s.identifier == sock_id or s.name == sock_id), None)
         if sock is None and "socket_index" in params:
             idx = int(params["socket_index"])
             if 0 <= idx < len(node.inputs):

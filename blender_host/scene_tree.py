@@ -113,9 +113,21 @@ class SceneTreeHandler:
         if obj is None:
             return OpResult(False, "set_lock", object_id, f"Object '{object_id}' not found", self.engine.revision, [], [])
         if "locked" in params:
-            obj.hide_select = bool(params["locked"])
+            new_locked = bool(params["locked"])
         else:
-            obj.hide_select = not bool(obj.hide_select)
+            new_locked = not bool(obj.hide_select)
+        if bool(obj.hide_select) == new_locked:
+            return OpResult(
+                True,
+                "set_lock",
+                obj.name,
+                f"'{obj.name}' selection {'locked' if new_locked else 'unlocked'}",
+                self.engine.revision,
+                [],
+                [],
+            )
+        self.engine._push_undo()
+        obj.hide_select = new_locked
         self.engine.revision += 1
         return OpResult(
             True,
@@ -154,6 +166,7 @@ class SceneTreeHandler:
             self.engine.uv_paint._active_weight_group[actual_name] = self.engine.uv_paint._active_weight_group.pop(old_name)
         if self.engine._solo_active == old_name:
             self.engine._solo_active = actual_name
+        self.engine._pending_renamed = {"old_id": old_name, "new_id": actual_name}
         self.engine.revision += 1
         dirty = [obj.name] if obj.type in ("MESH", "CURVE") else []
         return OpResult(
@@ -270,22 +283,40 @@ class SceneTreeHandler:
     # Blender 5.3 Primitives: Quad-Sphere & 3D Gaussian Splat Proxy
     # ------------------------------------------------------------------
 
-    def create_quad_sphere(self, name: str, pos_godot: list[float], size: float, subdivisions: int = 3) -> Any:
+    def create_quad_sphere(
+        self,
+        name: str,
+        pos_godot: list[float],
+        size: float,
+        subdivisions: int = 3,
+        method: str = "EVEN_AREA",
+        segments: int | None = None,
+    ) -> Any:
         from mesh_ops import godot_vec_to_blender
 
         scene = self.engine._scene()
         loc_b = Vector(godot_vec_to_blender(pos_godot))
+        safe_method = str(method or "EVEN_AREA").upper()
+        if safe_method not in ("EVEN_AREA", "EVEN_ANGLE"):
+            safe_method = "EVEN_AREA"
+        seg_count = (
+            max(2, min(16, int(segments)))
+            if segments is not None
+            else max(2, min(16, int(subdivisions) * 2))
+        )
         obj = None
 
-        # Prefer Blender 5.3 native primitive_quad_sphere_add when context permits.
+        # Prefer Blender 5.3 native primitive_quad_sphere_add (`segments=`, `method=` RNA parameters).
         if hasattr(bpy.ops.mesh, "primitive_quad_sphere_add"):
             try:
                 before = set(bpy.data.objects.keys())
-                bpy.ops.mesh.primitive_quad_sphere_add(
-                    radius=max(0.05, size * 0.5),
-                    subdivisions=max(1, min(6, int(subdivisions))),
-                    location=loc_b,
-                )
+                with self.engine._ctx_override():
+                    bpy.ops.mesh.primitive_quad_sphere_add(
+                        segments=seg_count,
+                        method=safe_method,
+                        radius=max(0.05, size * 0.5),
+                        location=loc_b,
+                    )
                 created = [bpy.data.objects[n] for n in bpy.data.objects.keys() if n not in before]
                 if created:
                     obj = created[0]
@@ -423,7 +454,8 @@ class SceneTreeHandler:
             scene.render.resolution_percentage = 100
             scene.render.image_settings.file_format = "PNG"
             scene.render.filepath = tmp_path
-            bpy.ops.render.render(write_still=True)
+            with self.engine._ctx_override():
+                bpy.ops.render.render(write_still=True)
 
             png_b64 = ""
             if os.path.isfile(tmp_path):

@@ -69,24 +69,28 @@ class RigOpsHandler:
         prev_arm_mode = str(getattr(arm_obj, "mode", "OBJECT")).upper()
         try:
             if prev_active is not None and getattr(prev_active, "mode", "OBJECT") != "OBJECT":
-                bpy.ops.object.mode_set(mode="OBJECT")
+                with self.engine._ctx_override(active_obj=prev_active, selected_objs=[prev_active]):
+                    bpy.ops.object.mode_set(mode="OBJECT")
         except Exception:
             pass
         vl.objects.active = arm_obj
         arm_obj.select_set(True)
-        bpy.ops.object.mode_set(mode="EDIT")
+        with self.engine._ctx_override(active_obj=arm_obj, selected_objs=[arm_obj]):
+            bpy.ops.object.mode_set(mode="EDIT")
         try:
             yield arm_obj.data.edit_bones
         finally:
             try:
-                bpy.ops.object.mode_set(mode="OBJECT")
+                with self.engine._ctx_override(active_obj=arm_obj, selected_objs=[arm_obj]):
+                    bpy.ops.object.mode_set(mode="OBJECT")
             except Exception:
                 pass
             try:
                 vl.objects.active = arm_obj
                 arm_obj.select_set(True)
                 if prev_arm_mode == "POSE":
-                    bpy.ops.object.mode_set(mode="POSE")
+                    with self.engine._ctx_override(active_obj=arm_obj, selected_objs=[arm_obj]):
+                        bpy.ops.object.mode_set(mode="POSE")
                 vl.update()
             except Exception:
                 pass
@@ -208,8 +212,11 @@ class RigOpsHandler:
                     pass
             else:
                 try:
-                    with self._edit_armature(arm):
-                        bpy.ops.armature.select_all(action="DESELECT")
+                    with self._edit_armature(arm) as ebs:
+                        for eb in ebs:
+                            eb.select = False
+                            eb.select_head = False
+                            eb.select_tail = False
                 except Exception:
                     pass
             self.engine.revision += 1
@@ -271,8 +278,11 @@ class RigOpsHandler:
                     pass
             else:
                 try:
-                    with self._edit_armature(arm):
-                        bpy.ops.armature.select_all(action="SELECT")
+                    with self._edit_armature(arm) as ebs:
+                        for eb in ebs:
+                            eb.select = True
+                            eb.select_head = True
+                            eb.select_tail = True
                 except Exception:
                     pass
         else:
@@ -290,8 +300,11 @@ class RigOpsHandler:
                     pass
             else:
                 try:
-                    with self._edit_armature(arm):
-                        bpy.ops.armature.select_all(action="DESELECT")
+                    with self._edit_armature(arm) as ebs:
+                        for eb in ebs:
+                            eb.select = False
+                            eb.select_head = False
+                            eb.select_tail = False
                 except Exception:
                     pass
         self.engine.revision += 1
@@ -716,8 +729,8 @@ class RigOpsHandler:
             return OpResult(False, "parent_bone_edit", armature_id, f"Armature '{armature_id}' not found", self.engine.revision, [], [])
 
         st = self._get_sel_state(arm)
-        child_name = str(params.get("child_bone", ""))
-        parent_name = str(params.get("parent_bone", ""))
+        child_name = str(params.get("child_bone") or params.get("child") or "")
+        parent_name = str(params.get("parent_bone") or params.get("parent") or "")
         connected = bool(params.get("connected", False))
 
         # Blender multi-select convention: all selected bones except active become children of active bone!
@@ -968,10 +981,21 @@ class RigOpsHandler:
 
         if "delta_scale" in params and isinstance(params["delta_scale"], list) and len(params["delta_scale"]) == 3:
             ds_b = godot_scale_to_blender(params["delta_scale"])
+            scale_space = str(params.get("scale_space", space)).lower().strip()
+            is_nonuniform = (abs(ds_b[0] - ds_b[1]) > 1e-4) or (abs(ds_b[1] - ds_b[2]) > 1e-4)
+            if scale_space == "world" and is_nonuniform:
+                r_b = (bone_frame_q @ pbone.rotation_quaternion).to_matrix()
+                ds_local = (
+                    r_b[0][0] * r_b[0][0] * ds_b[0] + r_b[1][0] * r_b[1][0] * ds_b[1] + r_b[2][0] * r_b[2][0] * ds_b[2],
+                    r_b[0][1] * r_b[0][1] * ds_b[0] + r_b[1][1] * r_b[1][1] * ds_b[1] + r_b[2][1] * r_b[2][1] * ds_b[2],
+                    r_b[0][2] * r_b[0][2] * ds_b[0] + r_b[1][2] * r_b[1][2] * ds_b[1] + r_b[2][2] * r_b[2][2] * ds_b[2],
+                )
+            else:
+                ds_local = ds_b
             pbone.scale = Vector((
-                max(0.05, min(10.0, pbone.scale.x * ds_b[0])),
-                max(0.05, min(10.0, pbone.scale.y * ds_b[1])),
-                max(0.05, min(10.0, pbone.scale.z * ds_b[2])),
+                max(0.05, min(10.0, pbone.scale.x * ds_local[0])),
+                max(0.05, min(10.0, pbone.scale.y * ds_local[1])),
+                max(0.05, min(10.0, pbone.scale.z * ds_local[2])),
             ))
         elif "scale" in params and isinstance(params["scale"], list) and len(params["scale"]) == 3:
             sc_b = godot_scale_to_blender(params["scale"])

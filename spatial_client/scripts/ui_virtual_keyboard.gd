@@ -39,9 +39,14 @@ func open_for(purpose: String, prompt_title: String, initial_text: String, ancho
 			p.rotate_object_local(Vector3.UP, PI)
 			p.is_pinned = true
 		_window_mgr.set_panel_visible(_panel_id, true)
+	if _input_line != null and _window_mgr != null and not _window_mgr._is_vr_mode:
+		_input_line.call_deferred(&"grab_focus")
+		_input_line.call_deferred(&"select_all")
 
 
 func close() -> void:
+	if _input_line != null and _input_line.has_focus():
+		_input_line.release_focus()
 	if _window_mgr != null:
 		_window_mgr.set_panel_visible(_panel_id, false)
 
@@ -52,6 +57,7 @@ func _build_keyboard_ui(root: Control) -> void:
 	root.add_child(vbox)
 
 	var top := HBoxContainer.new()
+	top.name = "InnerHeader"
 	vbox.add_child(top)
 	_title_label = Label.new()
 	_title_label.text = "VR Keyboard"

@@ -109,6 +109,7 @@ func _build_ui(root: Control) -> void:
 	root.add_child(vbox)
 
 	var hdr := HBoxContainer.new()
+	hdr.name = "InnerHeader"
 	vbox.add_child(hdr)
 	var lbl := Label.new()
 	lbl.text = "OUTLINER & COLLECTIONS"

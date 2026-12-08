@@ -23,6 +23,9 @@ signal start_stop_host_requested()
 signal connect_toggle_requested()
 signal vr_mode_toggle_requested()
 signal keyboard_requested(purpose: String, prompt: String, initial_text: String)
+signal self_mute_toggled(muted: bool)
+signal peer_ui_hidden_toggled(peer_id: String, hidden: bool)
+signal peer_voice_mute_toggled(peer_id: String, muted: bool)
 
 var _window_mgr: SpatialWindowManager = null
 var _panel_id: String = "network_panel"
@@ -46,6 +49,12 @@ var _tls_encrypt_check: CheckBox = null
 var _tls_self_signed_check: CheckBox = null
 var _host_stack_btn: Button = null
 var _connect_btn: Button = null
+
+var _users_count_lbl: Label = null
+var _self_user_lbl: Label = null
+var _self_mute_btn: Button = null
+var _users_list_box: VBoxContainer = null
+var _last_users_sig: String = ""
 
 var _syncing: bool = false
 var _is_host: bool = true
@@ -165,6 +174,12 @@ func sync_state(state: Dictionary) -> void:
 		_host_stack_btn.text = "Stop Host Studio" if stack_running else "Start Host Studio (Relay + Blender)"
 	if _connect_btn != null:
 		_connect_btn.text = "Disconnect" if connected else "Connect"
+
+	var self_muted: bool = bool(state.get("self_muted", true))
+	var self_speaking: bool = bool(state.get("self_speaking", false))
+	var users_raw: Variant = state.get("users", [])
+	var users_arr: Array = users_raw if (users_raw is Array) else []
+	_sync_users_section(display_name, connected, self_muted, self_speaking, users_arr)
 	_syncing = false
 
 
@@ -543,3 +558,184 @@ func _build_ui(root: Control) -> void:
 	close_btn.add_theme_font_size_override(&"font_size", 12)
 	close_btn.pressed.connect(func() -> void: set_panel_visible(false))
 	act_row.add_child(close_btn)
+
+	# Row 9: Logged-In Users, UI Visibility & Built-In Voice Chat Controls
+	vbox.add_child(HSeparator.new())
+
+	var users_hdr := HBoxContainer.new()
+	users_hdr.add_theme_constant_override(&"separation", 8)
+	vbox.add_child(users_hdr)
+
+	var users_title := Label.new()
+	users_title.text = "Logged-In Users & Voice Chat"
+	users_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	users_title.add_theme_font_size_override(&"font_size", 12)
+	users_title.add_theme_color_override(&"font_color", Color(0.45, 0.92, 1.0))
+	users_hdr.add_child(users_title)
+
+	_users_count_lbl = Label.new()
+	_users_count_lbl.text = "1 online"
+	_users_count_lbl.add_theme_font_size_override(&"font_size", 11)
+	_users_count_lbl.add_theme_color_override(&"font_color", Color(0.70, 0.84, 0.94))
+	users_hdr.add_child(_users_count_lbl)
+
+	var self_row := HBoxContainer.new()
+	self_row.add_theme_constant_override(&"separation", 8)
+	vbox.add_child(self_row)
+
+	_self_user_lbl = Label.new()
+	_self_user_lbl.text = "You (Artist)"
+	_self_user_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_self_user_lbl.clip_text = true
+	_self_user_lbl.add_theme_font_size_override(&"font_size", 12)
+	_self_user_lbl.add_theme_color_override(&"font_color", Color(0.86, 0.96, 1.0))
+	self_row.add_child(_self_user_lbl)
+
+	_self_mute_btn = Button.new()
+	_self_mute_btn.name = "VRVoiceSelfMuteBtn"
+	_self_mute_btn.text = "Mic: Muted"
+	_self_mute_btn.toggle_mode = true
+	_self_mute_btn.button_pressed = true
+	_self_mute_btn.custom_minimum_size = Vector2(118, 30)
+	_self_mute_btn.add_theme_font_size_override(&"font_size", 11)
+	_self_mute_btn.toggled.connect(func(on: bool) -> void:
+		if not _syncing:
+			self_mute_toggled.emit(on)
+	)
+	self_row.add_child(_self_mute_btn)
+
+	_users_list_box = VBoxContainer.new()
+	_users_list_box.name = "VRLoggedInUsersList"
+	_users_list_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_users_list_box.add_theme_constant_override(&"separation", 5)
+	vbox.add_child(_users_list_box)
+
+
+func _apply_voice_btn_style(btn: Button, active_green: bool, danger_red: bool = false) -> void:
+	if btn == null:
+		return
+	var st := StyleBoxFlat.new()
+	if danger_red:
+		st.bg_color = Color(0.36, 0.14, 0.16, 0.95)
+		st.border_color = Color(0.95, 0.42, 0.42, 0.92)
+	elif active_green:
+		st.bg_color = Color(0.10, 0.38, 0.28, 0.96)
+		st.border_color = Color(0.30, 0.94, 0.68, 0.95)
+	else:
+		st.bg_color = Color(0.14, 0.18, 0.26, 0.95)
+		st.border_color = Color(0.42, 0.56, 0.72, 0.85)
+	st.set_border_width_all(1)
+	st.set_corner_radius_all(5)
+	btn.add_theme_stylebox_override(&"normal", st)
+	btn.add_theme_stylebox_override(&"pressed", st)
+
+
+func _sync_users_section(display_name: String, _connected: bool, self_muted: bool, self_speaking: bool, users: Array) -> void:
+	if _users_count_lbl != null:
+		_users_count_lbl.text = "%d remote • %d total" % [users.size(), users.size() + 1]
+	if _self_user_lbl != null:
+		var spk_tag: String = " • LIVE" if (self_speaking and not self_muted) else ""
+		_self_user_lbl.text = "You (%s)%s" % [display_name, spk_tag]
+	if _self_mute_btn != null:
+		_self_mute_btn.set_pressed_no_signal(self_muted)
+		_self_mute_btn.text = "Mic: Muted" if self_muted else "Mic: LIVE"
+		_apply_voice_btn_style(_self_mute_btn, not self_muted, false)
+
+	if _users_list_box == null:
+		return
+	var sig_parts: Array[String] = []
+	for u in users:
+		if not (u is Dictionary):
+			continue
+		var ud: Dictionary = u
+		sig_parts.append("%s|%s|%s|%s|%s|%s|%s" % [
+			str(ud.get("peer_id", "")),
+			str(ud.get("name", "Peer")),
+			str(ud.get("mode", "desktop")),
+			str(ud.get("color", "#4CC9F0")),
+			"1" if bool(ud.get("ui_hidden", false)) else "0",
+			"1" if bool(ud.get("voice_muted", false)) else "0",
+			"1" if bool(ud.get("speaking", false)) else "0",
+		])
+	var sig: String = ";".join(sig_parts)
+	if sig == _last_users_sig:
+		return
+	_last_users_sig = sig
+
+	for ch in _users_list_box.get_children():
+		_users_list_box.remove_child(ch)
+		ch.queue_free()
+
+	if users.is_empty():
+		var empty_lbl := Label.new()
+		empty_lbl.name = "VREmptyUsersLabel"
+		empty_lbl.text = "No other users currently in room"
+		empty_lbl.add_theme_font_size_override(&"font_size", 11)
+		empty_lbl.add_theme_color_override(&"font_color", Color(0.64, 0.74, 0.84))
+		_users_list_box.add_child(empty_lbl)
+		return
+
+	for u in users:
+		if not (u is Dictionary):
+			continue
+		var ud: Dictionary = u
+		var pid: String = str(ud.get("peer_id", ""))
+		if pid.is_empty():
+			continue
+		var safe_pid: String = pid.validate_node_name()
+		var uname: String = str(ud.get("name", "Peer"))
+		var mode_tag: String = "VR" if str(ud.get("mode", "desktop")) == "vr" else "PC"
+		var ucol: Color = Color.from_string(str(ud.get("color", "#4CC9F0")), Color(0.3, 0.8, 1.0))
+		var ui_hidden: bool = bool(ud.get("ui_hidden", false))
+		var v_muted: bool = bool(ud.get("voice_muted", false))
+		var speaking: bool = bool(ud.get("speaking", false)) and (not v_muted)
+
+		var row := HBoxContainer.new()
+		row.name = "VRUserRow_" + safe_pid
+		row.add_theme_constant_override(&"separation", 6)
+		_users_list_box.add_child(row)
+
+		var swatch := ColorRect.new()
+		swatch.color = ucol
+		swatch.custom_minimum_size = Vector2(10, 22)
+		row.add_child(swatch)
+
+		var info_lbl := Label.new()
+		info_lbl.text = "%s [%s]%s" % [uname, mode_tag, " • Speaking" if speaking else ""]
+		info_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		info_lbl.clip_text = true
+		info_lbl.add_theme_font_size_override(&"font_size", 11)
+		info_lbl.add_theme_color_override(&"font_color", Color(0.32, 0.98, 0.72) if speaking else Color(0.88, 0.94, 1.0))
+		row.add_child(info_lbl)
+
+		var ui_btn := Button.new()
+		ui_btn.name = "VRUserUIBtn_" + safe_pid
+		ui_btn.toggle_mode = true
+		ui_btn.button_pressed = ui_hidden
+		ui_btn.text = "UI: Hidden" if ui_hidden else "UI: Shown"
+		ui_btn.custom_minimum_size = Vector2(88, 28)
+		ui_btn.add_theme_font_size_override(&"font_size", 11)
+		_apply_voice_btn_style(ui_btn, not ui_hidden, ui_hidden)
+		ui_btn.toggled.connect(_on_vr_user_ui_toggled.bind(pid))
+		row.add_child(ui_btn)
+
+		var mute_btn := Button.new()
+		mute_btn.name = "VRUserMuteBtn_" + safe_pid
+		mute_btn.toggle_mode = true
+		mute_btn.button_pressed = v_muted
+		mute_btn.text = "Muted" if v_muted else "Mute"
+		mute_btn.custom_minimum_size = Vector2(72, 28)
+		mute_btn.add_theme_font_size_override(&"font_size", 11)
+		_apply_voice_btn_style(mute_btn, not v_muted, v_muted)
+		mute_btn.toggled.connect(_on_vr_user_mute_toggled.bind(pid))
+		row.add_child(mute_btn)
+
+
+func _on_vr_user_ui_toggled(on: bool, target_pid: String) -> void:
+	if not _syncing:
+		peer_ui_hidden_toggled.emit(target_pid, on)
+
+
+func _on_vr_user_mute_toggled(on: bool, target_pid: String) -> void:
+	if not _syncing:
+		peer_voice_mute_toggled.emit(target_pid, on)

@@ -26,6 +26,7 @@ WORKFLOW_AUDIT.md
 rag_search.py
 spatialblend_local_mcp.py
 launch_spatialblend_mcp_dev.ps1
+.mcp.json
 spatial_client/.mcp.json
 spatial_client/addons/godot_mcp_toolkit/
 TODO.md

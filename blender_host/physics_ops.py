@@ -51,7 +51,8 @@ class PhysicsOpsHandler:
         scene = self.engine._scene()
         if scene.rigidbody_world is None:
             try:
-                bpy.ops.rigidbody.world_add()
+                with self.engine._ctx_override():
+                    bpy.ops.rigidbody.world_add()
             except Exception:
                 pass
 
@@ -80,28 +81,23 @@ class PhysicsOpsHandler:
         scene = self.engine._scene()
 
         if not enabled:
+            remove_err = ""
             if obj.rigid_body is not None:
-                vl = self.engine._view_layer()
-                prev = vl.objects.active
-                prev_sel = [o for o in scene.objects if o.select_get()]
                 try:
-                    for o in prev_sel:
-                        o.select_set(False)
-                    vl.objects.active = obj
-                    obj.select_set(True)
-                    bpy.ops.rigidbody.object_remove()
-                except Exception:
-                    pass
-                finally:
-                    for o in scene.objects:
-                        try:
-                            o.select_set(o in prev_sel)
-                        except Exception:
-                            pass
-                    try:
-                        vl.objects.active = prev
-                    except Exception:
-                        pass
+                    with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
+                        bpy.ops.rigidbody.object_remove()
+                except Exception as exc:
+                    remove_err = str(exc)
+            if obj.rigid_body is not None:
+                return OpResult(
+                    False,
+                    "physics_set_rigidbody",
+                    obj.name,
+                    f"Failed to remove Rigid Body from '{obj.name}': {remove_err or 'poll/context failed'}",
+                    self.engine.revision,
+                    [],
+                    [],
+                )
             if scene.rigidbody_world is not None and scene.rigidbody_world.collection is not None:
                 if obj.name in scene.rigidbody_world.collection.objects:
                     scene.rigidbody_world.collection.objects.unlink(obj)
@@ -115,44 +111,38 @@ class PhysicsOpsHandler:
                 rbw.collection = bpy.data.collections.new("RigidBodyWorld")
             if obj.name not in rbw.collection.objects:
                 rbw.collection.objects.link(obj)
+        rb_type = str(params.get("rb_type", "ACTIVE")).upper()
+        if rb_type not in ("ACTIVE", "PASSIVE"):
+            rb_type = "ACTIVE"
+        add_err = ""
         if obj.rigid_body is None:
-            # Isolate selection before rigidbody.object_add() so unrelated objects are never converted!
-            vl = self.engine._view_layer()
-            prev = vl.objects.active
-            prev_sel = [o for o in scene.objects if o.select_get()]
             try:
-                for o in prev_sel:
-                    o.select_set(False)
-                vl.objects.active = obj
-                obj.select_set(True)
-                bpy.ops.rigidbody.object_add()
-            except Exception:
-                pass
-            finally:
-                for o in scene.objects:
-                    try:
-                        o.select_set(o in prev_sel)
-                    except Exception:
-                        pass
-                try:
-                    vl.objects.active = prev
-                except Exception:
-                    pass
+                with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
+                    bpy.ops.rigidbody.object_add(type=rb_type)
+            except Exception as exc:
+                add_err = str(exc)
+        if obj.rigid_body is None:
+            return OpResult(
+                False,
+                "physics_set_rigidbody",
+                obj.name,
+                f"Failed to add Rigid Body to '{obj.name}': {add_err or 'poll/context failed'}",
+                self.engine.revision,
+                [],
+                [],
+            )
 
         rb = obj.rigid_body
-        if rb is not None:
-            rb_type = str(params.get("rb_type", "ACTIVE")).upper()
-            if rb_type in ("ACTIVE", "PASSIVE"):
-                rb.type = rb_type
-            if "mass" in params:
-                rb.mass = max(0.01, float(params["mass"]))
-            if "friction" in params:
-                rb.friction = max(0.0, min(1.0, float(params["friction"])))
-            if "restitution" in params:
-                rb.restitution = max(0.0, min(1.0, float(params["restitution"])))
-            shape = str(params.get("collision_shape", "")).upper()
-            if shape in ("CONVEX_HULL", "MESH", "BOX", "SPHERE", "CAPSULE", "CYLINDER", "CONE"):
-                rb.collision_shape = shape
+        rb.type = rb_type
+        if "mass" in params:
+            rb.mass = max(0.01, float(params["mass"]))
+        if "friction" in params:
+            rb.friction = max(0.0, min(1.0, float(params["friction"])))
+        if "restitution" in params:
+            rb.restitution = max(0.0, min(1.0, float(params["restitution"])))
+        shape = str(params.get("collision_shape", "")).upper()
+        if shape in ("CONVEX_HULL", "MESH", "BOX", "SPHERE", "CAPSULE", "CYLINDER", "CONE"):
+            rb.collision_shape = shape
 
         self.engine.revision += 1
         return OpResult(True, "physics_set_rigidbody", obj.name, f"Configured Rigid Body on '{obj.name}'", self.engine.revision, [], [])
@@ -293,7 +283,8 @@ class PhysicsOpsHandler:
         self._baking = False
         scene = self.engine._scene()
         try:
-            bpy.ops.ptcache.free_bake_all()
+            with self.engine._ctx_override():
+                bpy.ops.ptcache.free_bake_all()
         except Exception:
             pass
         scene.frame_set(scene.frame_start)

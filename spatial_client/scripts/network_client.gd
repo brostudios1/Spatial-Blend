@@ -16,6 +16,7 @@ signal scene_state_received(state: Dictionary)
 signal mesh_packet_received(packet: PackedByteArray)
 signal topology_packet_received(packet: PackedByteArray)
 signal texture_packet_received(packet: PackedByteArray)
+signal voice_packet_received(packet: PackedByteArray)
 signal lease_updated(object_id: String, owner_id: String, owner_name: String, owner_color: String, expires_at: float)
 signal lease_denied(object_id: String, owner_name: String)
 signal cmd_ack_received(ack: Dictionary)
@@ -199,6 +200,8 @@ func _process(delta: float) -> void:
 				topology_packet_received.emit(pkt)
 			elif pkt.size() >= 4 and pkt[0] == 0x53 and pkt[1] == 0x42 and pkt[2] == 0x54 and pkt[3] == 0x58:
 				texture_packet_received.emit(pkt)
+			elif pkt.size() >= 12 and pkt[0] == 0x53 and pkt[1] == 0x42 and pkt[2] == 0x56 and pkt[3] == 0x41:
+				voice_packet_received.emit(pkt)
 			else:
 				mesh_packet_received.emit(pkt)
 			processed += 1
@@ -448,3 +451,11 @@ func release_lease(object_id: String) -> void:
 		"type": "lease_release",
 		"object_id": object_id,
 	})
+
+
+func send_binary(payload: PackedByteArray) -> void:
+	if payload.is_empty() or _ws == null or not _welcome_received:
+		return
+	if _ws.get_ready_state() != WebSocketPeer.STATE_OPEN:
+		return
+	_ws.send(payload, WebSocketPeer.WRITE_MODE_BINARY)

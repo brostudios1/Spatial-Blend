@@ -36,17 +36,33 @@ var _hdri_path_edit: LineEdit = null
 var _render_status_lbl: Label = null
 var _render_bar: ProgressBar = null
 
-# Pinnable High-Res VR Render Result Quad
+# Pinnable High-Res VR Render Result Quad + Desktop Flattened Window
 var _result_quad_root: Node3D = null
 var _result_quad_mesh: MeshInstance3D = null
 var _result_quad_label: Label3D = null
 var _result_hide_area: Area3D = null
 var _last_render_image: Image = null
+var _last_render_texture: ImageTexture = null
+var _is_vr_mode: bool = false
+var _result_visible: bool = false
+var _desktop_overlay_layer: CanvasLayer = null
+var _desktop_result_win: PanelContainer = null
+var _desktop_result_title: Label = null
+var _desktop_result_tex_rect: TextureRect = null
+var _desktop_result_footer: Label = null
+var _desktop_result_dragging: bool = false
+var _desktop_result_drag_offset: Vector2 = Vector2.ZERO
+var _local_peer_id: String = ""
+var _result_owner_peer_id: String = ""
+var _pending_sbtx_render_owner: String = ""
+var _hidden_peer_ids: Dictionary = {}
 
 # Async SBTX Decode Worker (zero dropped frames!)
 var _mutex: Mutex = Mutex.new()
 var _queue: Array[PackedByteArray] = []
 var _thread: Thread = null
+var _last_decoded_png_bytes: int = 0
+var _last_decoded_png_msec: int = 0
 var _running: bool = false
 
 
@@ -75,13 +91,71 @@ func setup(window_mgr: SpatialWindowManager, world_env: WorldEnvironment, router
 		_router.camera_shutter_triggered.connect(trigger_render_shutter)
 
 
+func set_desktop_overlay_layer(layer: CanvasLayer) -> void:
+	_desktop_overlay_layer = layer
+	set_result_quad_visible(_result_visible)
+
+
+func set_vr_mode(enabled: bool) -> void:
+	_is_vr_mode = enabled
+	set_result_quad_visible(_result_visible)
+
+
+func set_local_peer_id(peer_id: String) -> void:
+	_local_peer_id = peer_id
+	if _result_visible and _result_owner_peer_id.is_empty() and not _local_peer_id.is_empty():
+		_result_owner_peer_id = _local_peer_id
+	set_result_quad_visible(_result_visible)
+
+
+func set_pending_render_owner(peer_id: String) -> void:
+	_pending_sbtx_render_owner = peer_id
+
+
+func set_peer_ui_hidden(peer_id: String, hidden: bool) -> void:
+	if peer_id.is_empty():
+		return
+	if hidden:
+		_hidden_peer_ids[peer_id] = true
+	else:
+		_hidden_peer_ids.erase(peer_id)
+	set_result_quad_visible(_result_visible)
+
+
+func is_peer_ui_hidden(peer_id: String) -> bool:
+	return _hidden_peer_ids.has(peer_id)
+
+
+func clear_hidden_peers() -> void:
+	if _hidden_peer_ids.is_empty():
+		return
+	_hidden_peer_ids.clear()
+	set_result_quad_visible(_result_visible)
+
+
+func get_result_owner_peer_id() -> String:
+	return _result_owner_peer_id
+
+
+func is_result_owned_by_local() -> bool:
+	return _result_owner_peer_id.is_empty() or _local_peer_id.is_empty() or _result_owner_peer_id == _local_peer_id
+
+
+func is_result_visible() -> bool:
+	return _result_visible
+
+
+func get_desktop_result_window() -> PanelContainer:
+	return _desktop_result_win
+
+
 func toggle_visible(anchor_xform: Transform3D) -> void:
 	if _window_mgr == null:
 		return
 	var p: SpatialWindowManager.SpatialPanel = _window_mgr.get_panel(_panel_id)
 	if p == null:
 		return
-	var show_now: bool = not p.visible
+	var show_now: bool = not _window_mgr.is_panel_visible(_panel_id)
 	if show_now:
 		var fwd: Vector3 = -anchor_xform.basis.z
 		fwd.y = 0.0
@@ -191,6 +265,14 @@ func enqueue_sbtx_packet(packet: PackedByteArray, anchor_xform: Transform3D) -> 
 		return
 	if (flags & SBTX_FLAG_RENDER_RESULT) != 0 and _result_quad_root != null:
 		_position_result_quad_in_front(anchor_xform)
+		var enc_check: int = packet.decode_u16(6)
+		var payload_len: int = packet.size() - SBTX_HEADER_SIZE
+		var now_ms: int = Time.get_ticks_msec()
+		if enc_check == SBTX_ENC_PNG and payload_len == _last_decoded_png_bytes and (now_ms - _last_decoded_png_msec) < 3000 and _result_visible:
+			return
+		if enc_check == SBTX_ENC_PNG:
+			_last_decoded_png_bytes = payload_len
+			_last_decoded_png_msec = now_ms
 
 	_mutex.lock()
 	_queue.append(packet)
@@ -245,41 +327,266 @@ func _apply_decoded_image_on_main(flags: int, img: Image) -> void:
 			_world_env.environment.sky = sky
 		status_toast.emit("Synced HDRI Panorama into VR WorldEnvironment", Color(0.32, 0.94, 0.80))
 	elif (flags & SBTX_FLAG_RENDER_RESULT) != 0:
+		if not _pending_sbtx_render_owner.is_empty() and not _local_peer_id.is_empty() and _pending_sbtx_render_owner != _local_peer_id:
+			if _result_visible and is_result_owned_by_local():
+				_pending_sbtx_render_owner = ""
+				return
+			_result_owner_peer_id = _pending_sbtx_render_owner
+		elif not _pending_sbtx_render_owner.is_empty():
+			_result_owner_peer_id = _pending_sbtx_render_owner
+		elif _result_owner_peer_id.is_empty():
+			_result_owner_peer_id = _local_peer_id
+		_pending_sbtx_render_owner = ""
 		_last_render_image = img
+		_last_render_texture = tex
+		var quad_w: float = 0.82
 		if _result_quad_mesh != null:
 			var mat: StandardMaterial3D = _result_quad_mesh.material_override as StandardMaterial3D
 			if mat != null:
 				mat.albedo_texture = tex
 			var aspect: float = float(maxi(1, img.get_width())) / float(maxi(1, img.get_height()))
+			quad_w = clampf(0.46 * aspect, 0.42, 0.92)
 			var qm := QuadMesh.new()
-			qm.size = Vector2(clampf(0.46 * aspect, 0.42, 0.92), 0.46)
+			qm.size = Vector2(quad_w, 0.46)
 			_result_quad_mesh.mesh = qm
+		var fname: String = _last_render_path.get_file()
+		var header_txt: String = "Render Result (%dx%d)%s" % [
+			img.get_width(),
+			img.get_height(),
+			(" — " + fname) if not fname.is_empty() else "",
+		]
 		if _result_quad_label != null:
-			_result_quad_label.text = "RENDER RESULT (%dx%d) — %s" % [img.get_width(), img.get_height(), _last_render_path.get_file()]
+			_result_quad_label.text = header_txt
+			_result_quad_label.position = Vector3(-0.085, 0.265, 0.004)
+		if _result_hide_area != null:
+			_result_hide_area.position = Vector3(maxf(0.14, quad_w * 0.5 - 0.075), 0.265, 0.01)
+		_refresh_desktop_result_contents(header_txt)
 		set_result_quad_visible(true)
 		status_toast.emit("Render Result Ready (%dx%d)" % [img.get_width(), img.get_height()], Color(0.28, 0.98, 0.68))
 
 
-func display_base64_preview(png_b64: String, saved_path: String, anchor_xform: Transform3D) -> void:
+func display_base64_preview(png_b64: String, saved_path: String, anchor_xform: Transform3D, owner_peer_id: String = "") -> void:
 	if png_b64.is_empty():
 		return
+	var eff_owner: String = owner_peer_id if not owner_peer_id.is_empty() else _local_peer_id
+	if _result_visible and is_result_owned_by_local() and not owner_peer_id.is_empty() and not _local_peer_id.is_empty() and owner_peer_id != _local_peer_id:
+		return
 	var raw: PackedByteArray = Marshalls.base64_to_raw(png_b64)
+	var now_ms: int = Time.get_ticks_msec()
+	if raw.size() == _last_decoded_png_bytes and (now_ms - _last_decoded_png_msec) < 3000 and _result_visible:
+		_last_render_path = saved_path
+		var header_txt: String = "Render Result (%dx%d)%s" % [
+			_last_render_image.get_width() if _last_render_image != null else 0,
+			_last_render_image.get_height() if _last_render_image != null else 0,
+			(" — " + saved_path.get_file()) if not saved_path.is_empty() else "",
+		]
+		if _result_quad_label != null:
+			_result_quad_label.text = header_txt
+		_refresh_desktop_result_contents(header_txt)
+		set_result_quad_visible(true)
+		return
 	var img := Image.new()
 	if img.load_png_from_buffer(raw) != OK:
 		return
+	_last_decoded_png_bytes = raw.size()
+	_last_decoded_png_msec = now_ms
+	_result_owner_peer_id = eff_owner
+	_pending_sbtx_render_owner = ""
 	_last_render_path = saved_path
 	_position_result_quad_in_front(anchor_xform)
 	_apply_decoded_image_on_main(SBTX_FLAG_RENDER_RESULT, img)
 
 
 func set_result_quad_visible(vis: bool) -> void:
+	_result_visible = vis
+	var peer_hidden: bool = (not _result_owner_peer_id.is_empty()) and (_result_owner_peer_id != _local_peer_id) and _hidden_peer_ids.has(_result_owner_peer_id)
+	var eff_vis: bool = vis and (not peer_hidden)
+	var use_desktop_2d: bool = eff_vis and (not _is_vr_mode) and (_desktop_overlay_layer != null) and is_result_owned_by_local()
+	if use_desktop_2d:
+		_set_3d_result_state(false)
+		_ensure_desktop_result_window()
+		if _desktop_result_win != null:
+			var first_open: bool = not _desktop_result_win.has_meta(&"positioned_once")
+			_desktop_result_win.visible = true
+			if first_open:
+				_center_desktop_result_window()
+				_desktop_result_win.set_meta(&"positioned_once", true)
+			else:
+				_clamp_desktop_result_window()
+			_desktop_result_win.move_to_front()
+	else:
+		_desktop_result_dragging = false
+		if _desktop_result_win != null:
+			_desktop_result_win.visible = false
+		var show_3d: bool = eff_vis and (not use_desktop_2d)
+		_set_3d_result_state(show_3d)
+
+
+func _set_3d_result_state(vis_3d: bool) -> void:
 	if _result_quad_root != null:
-		_result_quad_root.visible = vis
+		_result_quad_root.visible = vis_3d
 	if _result_hide_area != null:
-		_result_hide_area.collision_layer = 16 if vis else 0
+		_result_hide_area.collision_layer = 16 if vis_3d else 0
 		for ch in _result_hide_area.get_children():
 			if ch is CollisionShape3D:
-				(ch as CollisionShape3D).disabled = not vis
+				(ch as CollisionShape3D).disabled = not vis_3d
+
+
+func _refresh_desktop_result_contents(header_txt: String) -> void:
+	if _desktop_result_win == null and _desktop_overlay_layer != null:
+		_ensure_desktop_result_window()
+	if _desktop_result_title != null:
+		_desktop_result_title.text = header_txt
+	if _desktop_result_tex_rect != null:
+		_desktop_result_tex_rect.texture = _last_render_texture
+	if _desktop_result_footer != null:
+		if not _last_render_path.is_empty():
+			_desktop_result_footer.text = "Saved: %s • Drag header to move • Click X or press Esc to close" % _last_render_path
+		else:
+			_desktop_result_footer.text = "Drag header to move • Click X or press Esc to close"
+
+
+func _clamp_desktop_result_window() -> void:
+	if _desktop_result_win == null or _desktop_overlay_layer == null:
+		return
+	var vp: Viewport = _desktop_overlay_layer.get_viewport()
+	var vp_sz: Vector2 = vp.get_visible_rect().size if vp != null else Vector2(1440.0, 900.0)
+	if vp_sz.x < 320.0 or vp_sz.y < 240.0:
+		vp_sz = Vector2(1440.0, 900.0)
+	var max_x: float = maxf(16.0, vp_sz.x - _desktop_result_win.size.x - 16.0)
+	var max_y: float = maxf(60.0, vp_sz.y - _desktop_result_win.size.y - 16.0)
+	_desktop_result_win.position = Vector2(
+		clampf(_desktop_result_win.position.x, 16.0, max_x),
+		clampf(_desktop_result_win.position.y, 58.0, max_y)
+	)
+
+
+func _center_desktop_result_window() -> void:
+	if _desktop_result_win == null or _desktop_overlay_layer == null:
+		return
+	var vp: Viewport = _desktop_overlay_layer.get_viewport()
+	var vp_sz: Vector2 = vp.get_visible_rect().size if vp != null else Vector2(1440.0, 900.0)
+	if vp_sz.x < 320.0 or vp_sz.y < 240.0:
+		vp_sz = Vector2(1440.0, 900.0)
+	_desktop_result_win.position = Vector2(
+		maxf(16.0, (vp_sz.x - _desktop_result_win.size.x) * 0.5),
+		maxf(64.0, (vp_sz.y - _desktop_result_win.size.y) * 0.5)
+	)
+	_clamp_desktop_result_window()
+
+
+func _ensure_desktop_result_window() -> void:
+	if _desktop_overlay_layer == null or _desktop_result_win != null:
+		return
+	var win := PanelContainer.new()
+	win.name = "DesktopRenderResultWindow"
+	win.size = Vector2(760.0, 500.0)
+	win.custom_minimum_size = Vector2(760.0, 500.0)
+	win.mouse_filter = Control.MOUSE_FILTER_STOP
+	win.visible = false
+	var wst := StyleBoxFlat.new()
+	wst.bg_color = Color(0.05, 0.07, 0.11, 0.97)
+	wst.border_color = Color(0.28, 0.94, 0.72, 0.94)
+	wst.set_border_width_all(2)
+	wst.set_corner_radius_all(8)
+	wst.content_margin_left = 8
+	wst.content_margin_right = 8
+	wst.content_margin_top = 6
+	wst.content_margin_bottom = 6
+	win.add_theme_stylebox_override(&"panel", wst)
+	win.gui_input.connect(func(ev: InputEvent) -> void:
+		if ev is InputEventMouseButton and (ev as InputEventMouseButton).pressed:
+			win.move_to_front()
+			win.accept_event()
+	)
+	_desktop_overlay_layer.add_child(win)
+	_desktop_result_win = win
+
+	var outer := VBoxContainer.new()
+	outer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	outer.add_theme_constant_override(&"separation", 6)
+	outer.mouse_filter = Control.MOUSE_FILTER_STOP
+	win.add_child(outer)
+
+	var hdr := PanelContainer.new()
+	hdr.custom_minimum_size = Vector2(0, 32)
+	hdr.mouse_filter = Control.MOUSE_FILTER_STOP
+	var hdr_st := StyleBoxFlat.new()
+	hdr_st.bg_color = Color(0.09, 0.15, 0.22, 0.98)
+	hdr_st.set_corner_radius_all(6)
+	hdr_st.content_margin_left = 10
+	hdr_st.content_margin_right = 6
+	hdr_st.content_margin_top = 3
+	hdr_st.content_margin_bottom = 3
+	hdr.add_theme_stylebox_override(&"panel", hdr_st)
+	hdr.gui_input.connect(func(ev: InputEvent) -> void:
+		if ev is InputEventMouseButton:
+			var bev: InputEventMouseButton = ev
+			if bev.button_index == MOUSE_BUTTON_LEFT:
+				win.move_to_front()
+				_desktop_result_dragging = bev.pressed
+				if bev.pressed:
+					_desktop_result_drag_offset = win.get_global_mouse_position() - win.position
+				hdr.accept_event()
+		elif ev is InputEventMouseMotion and _desktop_result_dragging:
+			win.position = win.get_global_mouse_position() - _desktop_result_drag_offset
+			_clamp_desktop_result_window()
+			hdr.accept_event()
+	)
+	outer.add_child(hdr)
+
+	var hrow := HBoxContainer.new()
+	hrow.add_theme_constant_override(&"separation", 8)
+	hdr.add_child(hrow)
+
+	_desktop_result_title = Label.new()
+	_desktop_result_title.text = "Render Result"
+	_desktop_result_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_desktop_result_title.clip_text = true
+	_desktop_result_title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_desktop_result_title.add_theme_font_size_override(&"font_size", 13)
+	_desktop_result_title.add_theme_color_override(&"font_color", Color(0.32, 0.96, 0.72))
+	hrow.add_child(_desktop_result_title)
+
+	var save_btn := Button.new()
+	save_btn.text = "Save Copy"
+	save_btn.custom_minimum_size = Vector2(82, 24)
+	save_btn.add_theme_font_size_override(&"font_size", 11)
+	save_btn.pressed.connect(_save_local_render_copy)
+	hrow.add_child(save_btn)
+
+	var close_btn := Button.new()
+	close_btn.name = "DesktopRenderCloseBtn"
+	close_btn.text = "X"
+	close_btn.tooltip_text = "Close Render Result window (Esc)"
+	close_btn.custom_minimum_size = Vector2(32, 26)
+	close_btn.add_theme_font_size_override(&"font_size", 12)
+	var x_norm := StyleBoxFlat.new()
+	x_norm.bg_color = Color(0.54, 0.14, 0.18, 0.96)
+	x_norm.border_color = Color(1.0, 0.42, 0.46, 0.92)
+	x_norm.set_border_width_all(1)
+	x_norm.set_corner_radius_all(4)
+	close_btn.add_theme_stylebox_override(&"normal", x_norm)
+	close_btn.pressed.connect(func() -> void: set_result_quad_visible(false))
+	hrow.add_child(close_btn)
+
+	var tex_rect := TextureRect.new()
+	tex_rect.name = "DesktopRenderImage"
+	tex_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	tex_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	tex_rect.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	tex_rect.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	tex_rect.mouse_filter = Control.MOUSE_FILTER_STOP
+	tex_rect.texture = _last_render_texture
+	outer.add_child(tex_rect)
+	_desktop_result_tex_rect = tex_rect
+
+	_desktop_result_footer = Label.new()
+	_desktop_result_footer.text = "Drag header to move • Click X or press Esc to close"
+	_desktop_result_footer.clip_text = true
+	_desktop_result_footer.add_theme_font_size_override(&"font_size", 10)
+	_desktop_result_footer.add_theme_color_override(&"font_color", Color(0.68, 0.80, 0.92))
+	outer.add_child(_desktop_result_footer)
 
 
 func _save_local_render_copy() -> void:
@@ -306,6 +613,7 @@ func _build_ui(root: Control) -> void:
 	root.add_child(outer)
 
 	var hdr := HBoxContainer.new()
+	hdr.name = "InnerHeader"
 	hdr.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	outer.add_child(hdr)
 	var title := Label.new()
@@ -441,9 +749,9 @@ func _build_result_quad_3d() -> void:
 	_result_quad_root.add_child(_result_quad_mesh)
 
 	_result_quad_label = Label3D.new()
-	_result_quad_label.pixel_size = 0.0011
-	_result_quad_label.font_size = 22
-	_result_quad_label.position = Vector3(0.0, 0.26, 0.004)
+	_result_quad_label.pixel_size = 0.00088
+	_result_quad_label.font_size = 20
+	_result_quad_label.position = Vector3(-0.085, 0.265, 0.004)
 	_result_quad_label.modulate = Color(0.32, 0.96, 0.72)
 	_result_quad_label.no_depth_test = true
 	_result_quad_label.render_priority = 86
@@ -454,7 +762,7 @@ func _build_result_quad_3d() -> void:
 	_result_hide_area.name = "RenderHideButton"
 	_result_hide_area.collision_layer = 0
 	_result_hide_area.collision_mask = 0
-	_result_hide_area.position = Vector3(0.36, 0.26, 0.01)
+	_result_hide_area.position = Vector3(0.335, 0.265, 0.01)
 	_result_hide_area.set_meta(&"sb_render_hide_btn", self)
 	var hmi := MeshInstance3D.new()
 	var hbm := BoxMesh.new()

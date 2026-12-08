@@ -464,9 +464,12 @@ func _run_assertions(main_node: Node) -> void:
 	main_node._vr_handoff_path_override = test_handoff_path
 	main_node._room_edit.text = "handoff-room-42"
 	main_node._password_edit.text = "HandoffSecret!9"
+	main_node.window_mgr.set_panel_visible("outliner", true)
 	var saved_ok: bool = main_node._save_vr_handoff_state(Transform3D(Basis.IDENTITY, Vector3(1.0, 2.0, 3.0)))
 	var consumed: Dictionary = main_node._consume_vr_handoff_if_present()
-	_check(saved_ok and str(consumed.get("room", "")) == "handoff-room-42" and str(consumed.get("password", "")) == "HandoffSecret!9", "VR Handoff: _save/_consume round-trips session fields cleanly")
+	var consumed_panels: Array = consumed.get("open_panel_ids", []) as Array
+	_check(saved_ok and str(consumed.get("room", "")) == "handoff-room-42" and str(consumed.get("password", "")) == "HandoffSecret!9" and ("outliner" in consumed_panels), "VR Handoff: _save/_consume round-trips session fields & open_panel_ids cleanly")
+	main_node.window_mgr.set_panel_visible("outliner", false)
 	_check(not FileAccess.file_exists(test_handoff_path), "VR Handoff: One-shot handoff JSON deleted immediately on consume")
 	if FileAccess.file_exists(test_handoff_path):
 		DirAccess.remove_absolute(test_handoff_path)
@@ -535,6 +538,194 @@ func _run_assertions(main_node: Node) -> void:
 			break
 	_check(found_subdivide_in_modeling, "Fix3: 'Subdivide' tile is surfaced in the Modeling workspace menu")
 
+	# Desktop Window Flattening & Cursor Precedence (Render Result + Floating Tool Panels)
+	var test_render_img := Image.create(16, 12, false, Image.FORMAT_RGBA8)
+	var test_render_b64: String = Marshalls.raw_to_base64(test_render_img.save_png_to_buffer())
+	render_lookdev.display_base64_preview(test_render_b64, "/tmp/test_render.png", Transform3D.IDENTITY)
+	var d_res_win: PanelContainer = render_lookdev.get_desktop_result_window()
+	_check(render_lookdev.is_result_visible() and d_res_win != null and d_res_win.visible, "Desktop Flattening: Render Result opens in 2D DesktopRenderResultWindow")
+	_check(d_res_win != null and d_res_win.mouse_filter == Control.MOUSE_FILTER_STOP and not render_lookdev._result_quad_root.visible, "Desktop Flattening: Render Result takes mouse precedence and hides 3D quad in Desktop mode")
+	var d_res_close: Button = d_res_win.find_child("DesktopRenderCloseBtn", true, false) as Button if d_res_win != null else null
+	_check(d_res_close != null and d_res_close.visible and d_res_close.text == "X", "Desktop Flattening: Render Result window exposes X close button")
+	if d_res_close != null:
+		d_res_close.pressed.emit()
+		_check(not render_lookdev.is_result_visible() and not d_res_win.visible, "Desktop Flattening: Clicking X closes Desktop Render Result window")
+
+	render_lookdev.display_base64_preview(test_render_b64, "/tmp/test_render.png", Transform3D.IDENTITY)
+	var esc_ev := InputEventKey.new()
+	esc_ev.keycode = KEY_ESCAPE
+	esc_ev.physical_keycode = KEY_ESCAPE
+	esc_ev.pressed = true
+	desktop_ctrl._modal_mode = ""
+	main_node._input(esc_ev)
+	_check(not render_lookdev.is_result_visible(), "Desktop Flattening: Pressing Esc closes open Desktop Render Result window")
+
+	# Desktop -> VR -> Desktop sync for Render Result & SpatialWindowManager Panels
+	render_lookdev.display_base64_preview(test_render_b64, "/tmp/test_render.png", Transform3D.IDENTITY)
+	var mock_xr_flat := MockOpenXRInterface.new()
+	main_node._xr_interface_override = mock_xr_flat
+	main_node._input(f9_ev)
+	_check(main_node._is_vr_mode and not d_res_win.visible and render_lookdev._result_quad_root.visible, "Desktop Flattening: Entering VR switches open Render Result back to 3D quad")
+	main_node._input(f9_ev)
+	_check(not main_node._is_vr_mode and d_res_win.visible and not render_lookdev._result_quad_root.visible, "Desktop Flattening: Returning to Desktop flattens open Render Result back to 2D")
+	render_lookdev.set_result_quad_visible(false)
+
+	props_panel.open_at_tab(0, Transform3D.IDENTITY)
+	var d_props_win: PanelContainer = main_node.window_mgr.get_desktop_panel_frame("properties")
+	var p_props: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("properties")
+	_check(main_node.window_mgr.is_panel_visible("properties") and d_props_win != null and d_props_win.visible and not p_props.visible, "Desktop Flattening: Properties panel flattens to 2D frame with 3D quad hidden")
+	_check(d_props_win != null and d_props_win.mouse_filter == Control.MOUSE_FILTER_STOP and p_props.root_control.get_parent() == p_props.desktop_content_host, "Desktop Flattening: Properties panel content reparented to 2D host with cursor stop")
+	main_node._input(f9_ev)
+	_check(main_node._is_vr_mode and not d_props_win.visible and p_props.visible and p_props.root_control.get_parent() == p_props.sub_viewport, "Desktop Flattening: Entering VR restores Properties panel content back into 3D SubViewport")
+	main_node._input(f9_ev)
+	main_node._xr_interface_override = null
+	mock_xr_flat.uninitialize()
+	var d_props_close: Button = d_props_win.find_child("DesktopPanelCloseBtn_properties", true, false) as Button if d_props_win != null else null
+	_check(d_props_close != null and d_props_close.text == "X", "Desktop Flattening: Flattened Properties window exposes X close button")
+	if d_props_close != null:
+		d_props_close.pressed.emit()
+		_check(not main_node.window_mgr.is_panel_visible("properties") and not d_props_win.visible and p_props.root_control.get_parent() == p_props.sub_viewport, "Desktop Flattening: Clicking X closes Properties panel and restores SubViewport host")
+
+	# Originator-Scoped Multi-User Window Ownership & Mode Switching
+	var orig_peer_id: String = main_node.network.peer_id
+	main_node.network.peer_id = "p_local"
+	main_node.window_mgr.set_local_peer_id("p_local")
+	render_lookdev.set_local_peer_id("p_local")
+	main_node.spatial_env.set_local_peer_id("p_local")
+
+	# 1. Local render opens flattened; remote render does NOT hijack open local render
+	render_lookdev.display_base64_preview(test_render_b64, "/tmp/local_render.png", Transform3D.IDENTITY, "p_local")
+	_check(render_lookdev.is_result_owned_by_local() and d_res_win.visible, "Multi-User Ownership: Local render opens flattened in Desktop mode")
+	main_node._on_render_result({"png_base64": test_render_b64, "path": "/tmp/remote_render.png", "sender_id": "p_remote"})
+	_check(render_lookdev.is_result_owned_by_local() and render_lookdev.get_result_owner_peer_id() == "p_local" and d_res_win.visible, "Multi-User Ownership: Remote render never hijacks open local Render Result")
+	render_lookdev.set_result_quad_visible(false)
+
+	# 2. When no local render is open, remote render stays in 3D world space across local F9 switches
+	main_node._on_render_result({"png_base64": test_render_b64, "path": "/tmp/remote_render.png", "sender_id": "p_remote"})
+	var mock_xr_multi := MockOpenXRInterface.new()
+	main_node._xr_interface_override = mock_xr_multi
+	_check(render_lookdev.is_result_visible() and (not render_lookdev.is_result_owned_by_local()) and (not d_res_win.visible) and render_lookdev._result_quad_root.visible, "Multi-User Ownership: Remote render stays 3D in local Desktop mode")
+	main_node._input(f9_ev)
+	_check(main_node._is_vr_mode and (not d_res_win.visible) and render_lookdev._result_quad_root.visible, "Multi-User Ownership: Remote render stays 3D when local user enters VR")
+	main_node._input(f9_ev)
+	_check((not main_node._is_vr_mode) and (not d_res_win.visible) and render_lookdev._result_quad_root.visible, "Multi-User Ownership: Remote render stays 3D when local user returns to Desktop")
+	render_lookdev.set_result_quad_visible(false)
+
+	# 3. Local Reference Board switches Desktop <-> VR <-> Desktop while remote Reference Board stays 3D
+	var local_ref_board: Node3D = main_node.spatial_env.spawn_reference_board({"name": "LocalRef", "image_base64": test_render_b64, "format": "png", "sender_id": "p_local"}, Transform3D.IDENTITY, "p_local")
+	var remote_ref_board: Node3D = main_node.spatial_env.spawn_reference_board({"name": "RemoteRef", "image_base64": test_render_b64, "format": "png", "sender_id": "p_remote"}, Transform3D.IDENTITY, "p_remote")
+	var local_ref_win: PanelContainer = (local_ref_board.get_meta(&"sb_desktop_frame") as PanelContainer) if (local_ref_board != null and local_ref_board.has_meta(&"sb_desktop_frame")) else null
+	var remote_ref_win: PanelContainer = (remote_ref_board.get_meta(&"sb_desktop_frame") as PanelContainer) if (remote_ref_board != null and remote_ref_board.has_meta(&"sb_desktop_frame")) else null
+	_check(local_ref_board != null and local_ref_win != null and local_ref_win.visible and (not local_ref_board.visible), "Multi-User Ownership: Local Reference Board flattens in Desktop mode")
+	_check(remote_ref_board != null and remote_ref_win == null and remote_ref_board.visible, "Multi-User Ownership: Remote Reference Board stays 3D in local Desktop mode")
+	main_node._input(f9_ev)
+	_check(main_node._is_vr_mode and local_ref_board.visible and (not local_ref_win.visible) and remote_ref_board.visible, "Multi-User Ownership: Local RefBoard pops to 3D with user on VR entry")
+	main_node._input(f9_ev)
+	_check((not main_node._is_vr_mode) and local_ref_win.visible and (not local_ref_board.visible) and remote_ref_board.visible, "Multi-User Ownership: Local RefBoard flattens back to 2D while Remote RefBoard stays 3D")
+	main_node.spatial_env.set_ref_board_visible(local_ref_board, false)
+	main_node.spatial_env.set_ref_board_visible(remote_ref_board, false)
+
+	# 4. Remote-owned SpatialWindowManager panel never flattens into local Desktop overlay
+	main_node.window_mgr.set_panel_visible("outliner", true)
+	main_node.window_mgr.set_panel_owner("outliner", "p_remote")
+	var p_outliner: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("outliner")
+	var d_outliner_win: PanelContainer = main_node.window_mgr.get_desktop_panel_frame("outliner")
+	_check((not main_node.window_mgr.is_panel_owned_by_local("outliner")) and p_outliner.visible and (d_outliner_win == null or not d_outliner_win.visible), "Multi-User Ownership: Remote-owned Outliner panel never flattens into local Desktop overlay")
+	main_node.window_mgr.set_panel_visible("outliner", false)
+	main_node.window_mgr.set_panel_owner("outliner", "")
+
+	main_node._xr_interface_override = null
+	mock_xr_flat.uninitialize()
+	mock_xr_multi.uninitialize()
+	main_node.network.peer_id = orig_peer_id
+	main_node.window_mgr.set_local_peer_id(orig_peer_id)
+	render_lookdev.set_local_peer_id(orig_peer_id)
+	main_node.spatial_env.set_local_peer_id(orig_peer_id)
+
+	# Logged-in Users UI, Per-User UI/Window Visibility Filtering & Voice Chat Tests
+	_check(bool(ProjectSettings.get_setting("audio/driver/enable_input", false)), "ProjectSettings: audio/driver/enable_input is enabled")
+	_check(main_node.voice_chat != null, "Main mounts VoiceChatManager")
+	_check(main_node.voice_chat.is_self_muted(), "VoiceChatManager: self mic is muted by default")
+
+	var silent_samples := PackedFloat32Array()
+	silent_samples.resize(640)
+	var tone_samples := PackedFloat32Array()
+	tone_samples.resize(640)
+	for si in range(640):
+		tone_samples[si] = 0.25 * sin(TAU * 440.0 * float(si) / 16000.0)
+	main_node.voice_chat.set_local_peer_id("p_self_v")
+	_check(main_node.voice_chat.process_captured_samples(tone_samples, 0.04).is_empty(), "VoiceChatManager: muted mic produces 0 outgoing packets")
+	main_node._set_self_voice_muted(false)
+	_check(not main_node.voice_chat.is_self_muted(), "VoiceChatManager: self mic can be unmuted")
+	_check(main_node.voice_chat.process_captured_samples(silent_samples, 0.04).is_empty(), "VoiceChatManager: VAD gates silence cleanly")
+	var out_voice_pkt: PackedByteArray = main_node.voice_chat.process_captured_samples(tone_samples, 0.04)
+	var unpacked_voice: Dictionary = VoiceChatManager.unpack_voice_packet(out_voice_pkt)
+	_check(bool(unpacked_voice.get("ok", false)) and str(unpacked_voice.get("peer_id", "")) == "p_self_v" and int(unpacked_voice.get("sample_rate", 0)) == 16000, "VoiceChatManager: SBVA pack/unpack round-trip preserves peer_id & PCM")
+	main_node._set_self_voice_muted(true)
+
+	# Join remote collaborator Alice and verify Desktop + VR Network Settings User Rows
+	var alice_info: Dictionary = {"peer_id": "p_alice", "role": "client", "name": "Alice", "color": "#4CC9F0", "tool": "move"}
+	main_node._on_peer_joined(alice_info)
+	main_node._on_presence_received({"peer_id": "p_alice", "name": "Alice", "color": "#4CC9F0", "mode": "vr", "tool": "extrude", "camera": {"pos": [0.0, 1.5, 2.0], "rot": [0.0, 0.0, 0.0, 1.0]}, "cursor": {"active": true, "pos": [0.0, 0.5, 0.0], "ray_origin": [0.0, 1.4, 1.8]}})
+	var vr_net_pnl: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("network_panel")
+	var vr_net_root: Control = vr_net_pnl.root_control if vr_net_pnl != null else null
+	var d_users_box: VBoxContainer = main_node._desktop_users_list_box
+	var vr_users_box: VBoxContainer = vr_net_root.find_child("VRLoggedInUsersList", true, false) as VBoxContainer if vr_net_root != null else null
+	var d_alice_ui_btn: Button = d_users_box.find_child("DesktopUserUIBtn_p_alice", true, false) as Button if d_users_box != null else null
+	var d_alice_mute_btn: Button = d_users_box.find_child("DesktopUserMuteBtn_p_alice", true, false) as Button if d_users_box != null else null
+	var vr_alice_ui_btn: Button = vr_users_box.find_child("VRUserUIBtn_p_alice", true, false) as Button if vr_users_box != null else null
+	var vr_alice_mute_btn: Button = vr_users_box.find_child("VRUserMuteBtn_p_alice", true, false) as Button if vr_users_box != null else null
+	var d_self_mute: Button = main_node._desktop_self_mute_btn
+	var vr_self_mute: Button = vr_net_root.find_child("VRVoiceSelfMuteBtn", true, false) as Button if vr_net_root != null else null
+	_check(d_self_mute != null and vr_self_mute != null and d_self_mute.button_pressed and vr_self_mute.button_pressed, "Desktop & VR Voice Mic toggle default to Muted")
+	_check(d_alice_ui_btn != null and d_alice_mute_btn != null, "Desktop Network Settings shows per-user UI & Mute buttons for Alice")
+	_check(vr_alice_ui_btn != null and vr_alice_mute_btn != null, "VR Network Settings shows synced per-user UI & Mute buttons for Alice")
+
+	# Voice receive & per-peer mute filtering
+	var alice_pkt: PackedByteArray = VoiceChatManager.pack_voice_packet("p_alice", tone_samples, 16000)
+	_check(main_node.voice_chat.receive_voice_packet(alice_pkt) and main_node.voice_chat.is_peer_speaking("p_alice"), "VoiceChatManager: accepts & flags unmuted remote peer voice")
+	main_node._set_peer_voice_muted("p_alice", true)
+	_check(main_node.voice_chat.is_peer_muted("p_alice") and (not main_node.voice_chat.receive_voice_packet(alice_pkt)), "VoiceChatManager: mutes incoming SBVA packets when peer muted")
+	main_node._set_peer_voice_muted("p_alice", false)
+
+	# Per-peer UI/Window hiding hides Alice's 3D presence, panel, render result, and ref board while leaving local intact
+	main_node.network.peer_id = "p_self_v"
+	main_node.window_mgr.set_local_peer_id("p_self_v")
+	render_lookdev.set_local_peer_id("p_self_v")
+	main_node.spatial_env.set_local_peer_id("p_self_v")
+	main_node.window_mgr.set_panel_visible("properties", true)
+	main_node.window_mgr.set_panel_owner("properties", "p_self_v")
+	main_node.window_mgr.set_panel_visible("outliner", true)
+	main_node.window_mgr.set_panel_owner("outliner", "p_alice")
+	var alice_panel: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("outliner")
+	var alice_ref: Node3D = main_node.spatial_env.spawn_reference_board({"name": "AliceRef", "format": "png", "image_base64": test_render_b64, "sender_id": "p_alice"}, Transform3D.IDENTITY, "p_alice")
+	render_lookdev.display_base64_preview(test_render_b64, "/tmp/alice_hide.png", Transform3D.IDENTITY, "p_alice")
+
+	main_node._set_peer_ui_hidden("p_alice", true)
+	var alice_vis_node: Node3D = main_node.peer_presence.find_child("Peer_p_alice", true, false) as Node3D
+	_check(alice_vis_node != null and (not alice_vis_node.visible), "Per-User UI Hide: hides peer 3D presence visual")
+	var d_props_win_v: PanelContainer = main_node.window_mgr.get_desktop_panel_frame("properties")
+	_check(alice_panel != null and (not alice_panel.visible) and d_props_win_v != null and d_props_win_v.visible, "Per-User UI Hide: hides peer panel while keeping local panel visible")
+	_check(alice_ref != null and (not alice_ref.visible), "Per-User UI Hide: hides peer reference board")
+	_check(not render_lookdev.is_result_quad_visible(), "Per-User UI Hide: hides peer render result")
+
+	main_node._set_peer_ui_hidden("p_alice", false)
+	_check(alice_vis_node.visible and alice_panel.visible and alice_ref.visible and render_lookdev.is_result_quad_visible(), "Per-User UI Show: restores peer 3D presence, panel, ref board & render result")
+
+	# Cleanup & peer leave
+	main_node.window_mgr.set_panel_visible("properties", false)
+	main_node.window_mgr.set_panel_visible("outliner", false)
+	main_node.window_mgr.set_panel_owner("outliner", "")
+	main_node.spatial_env.set_ref_board_visible(alice_ref, false)
+	render_lookdev.set_result_quad_visible(false)
+	main_node._on_peer_left("p_alice", false)
+	_check(d_users_box.find_child("DesktopEmptyUsersLabel", true, false) != null, "Peer leave clears user row back to empty-room label")
+	main_node.network.peer_id = orig_peer_id
+	main_node.window_mgr.set_local_peer_id(orig_peer_id)
+	render_lookdev.set_local_peer_id(orig_peer_id)
+	main_node.spatial_env.set_local_peer_id(orig_peer_id)
+	main_node.voice_chat.set_local_peer_id("")
+
 	# First-party naming hygiene check across visible UI labels and scene node names
 	var forbidden: Array[String] = [
 		"Resonite", "Quill", "ProtoFlux", "VRChat", "Gravity Sketch", "MARUI",
@@ -562,6 +753,344 @@ func _run_assertions(main_node: Node) -> void:
 		for ch in cur.get_children():
 			stack.append(ch)
 	_check(hygiene_ok, "UI & Scene Hygiene: Zero third-party branded names in live tree")
+
+	# Pass 5 Parity Checks: Blender 5.3 Weight Paint radial labels + Edit/Pose/Weight context dock parity
+	var p5_wp: UIWorkspacePalette = main_node.workspace_palette
+	var p5_wp_slices: Array[Dictionary] = p5_wp.context_radial.get_items_for_context("weight_paint")
+	_check(p5_wp_slices.size() <= 8, "ContextRadialMenu weight_paint slice count <= 8")
+	var p5_wp_labels: Array[String] = []
+	for p5_sl in p5_wp_slices:
+		p5_wp_labels.append(str(p5_sl.get("label", "")))
+	_check(("Set Weight" in p5_wp_labels) and ("Sub Weight" in p5_wp_labels), "ContextRadialMenu uses Blender 5.3 Set Weight / Sub Weight labels")
+	p5_wp.set_blender_context_mode("edit", "MESH", "vertex")
+	var edit_dock_txt: Array[String] = []
+	for ch_ed in p5_wp._mode_dock_hbox.get_children():
+		if ch_ed is Button:
+			edit_dock_txt.append(ch_ed.text)
+	_check(("Flatten" in edit_dock_txt) and ("Space" in edit_dock_txt), "UIWorkspacePalette Edit dock exposes Flatten & Space")
+	p5_wp.set_blender_context_mode("weight_paint", "MESH", "vertex")
+	var wgt_dock_txt: Array[String] = []
+	for ch_wg in p5_wp._mode_dock_hbox.get_children():
+		if ch_wg is Button:
+			wgt_dock_txt.append(ch_wg.text)
+	_check(("Set Wt" in wgt_dock_txt) and ("Clean" in wgt_dock_txt) and ("Limit 4" in wgt_dock_txt), "UIWorkspacePalette Weight dock exposes Set Wt, Clean & Limit 4")
+	p5_wp.set_blender_context_mode("pose", "ARMATURE", "object")
+	var pose_dock_txt: Array[String] = []
+	for ch_po in p5_wp._mode_dock_hbox.get_children():
+		if ch_po is Button:
+			pose_dock_txt.append(ch_po.text)
+	_check(("Paste W" in pose_dock_txt) and ("Conv Rot" in pose_dock_txt), "UIWorkspacePalette Pose dock exposes Paste W & Conv Rot")
+	p5_wp.set_blender_context_mode("object", "MESH", "object")
+
+	# Nested Armature & Shape-in-Shape Object-Mode Highlights + Piercing Pick Tests
+	var all_sel_ids: PackedStringArray = mesh_builder.get_all_selectable_object_ids()
+	_check(("Cube" in all_sel_ids) and ("TubeRig" in all_sel_ids), "get_all_selectable_object_ids includes both Meshes and Armatures")
+
+	# Armature selected in Object Mode renders in transparent X-ray pass with UNSHADED highlight
+	mesh_builder._last_objects_meta["TubeRig"]["mode"] = "OBJECT"
+	mesh_builder.set_selected_object("TubeRig")
+	var arm_holder: Node3D = mesh_builder.get_object_node("TubeRig")
+	var b_sb: StaticBody3D = arm_holder.find_child("BoneBody_Bone", true, false) as StaticBody3D if arm_holder != null else null
+	var j_sb: StaticBody3D = arm_holder.find_child("Bone_head_Bone", true, false) as StaticBody3D if arm_holder != null else null
+	var b_mat: StandardMaterial3D = (b_sb.get_node("BoneMesh") as MeshInstance3D).material_override as StandardMaterial3D if b_sb != null else null
+	var c_mat: StandardMaterial3D = (b_sb.get_node("BoneCageWire") as MeshInstance3D).material_override as StandardMaterial3D if b_sb != null else null
+	var j_mat: StandardMaterial3D = (j_sb.get_node("JointMesh") as MeshInstance3D).material_override as StandardMaterial3D if j_sb != null else null
+	_check(
+		b_mat != null and b_mat.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA and b_mat.no_depth_test and b_mat.depth_draw_mode == BaseMaterial3D.DEPTH_DRAW_DISABLED and b_mat.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED,
+		"Armature Object-Mode BoneMesh uses transparent X-ray unshaded highlight"
+	)
+	_check(
+		c_mat != null and c_mat.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA and c_mat.no_depth_test and c_mat.depth_draw_mode == BaseMaterial3D.DEPTH_DRAW_DISABLED,
+		"Armature Object-Mode BoneCageWire uses transparent X-ray pass (never occluded by enclosing mesh)"
+	)
+	_check(
+		j_mat != null and j_mat.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA and j_mat.no_depth_test and j_mat.depth_draw_mode == BaseMaterial3D.DEPTH_DRAW_DISABLED,
+		"Armature Object-Mode JointMesh uses transparent X-ray pass"
+	)
+
+	# Nested Mesh (Inner Cube.001 inside Outer Cube) uses X-ray selection rim & wireframe while Outer stays depth-tested
+	var outer_e: SpatialMeshBuilder.MeshEntry = mesh_builder._get_or_create_entry("Cube")
+	var inner_e: SpatialMeshBuilder.MeshEntry = mesh_builder._get_or_create_entry("Cube.001")
+	_check(outer_e != null and inner_e != null, "Nested visual test entries ready for Cube and Cube.001")
+	var box_big := BoxMesh.new()
+	box_big.size = Vector3(2.0, 2.0, 2.0)
+	var box_small := BoxMesh.new()
+	box_small.size = Vector3(0.5, 0.5, 0.5)
+	outer_e.mesh_instance.mesh = box_big
+	outer_e.wire_instance.mesh = box_big
+	outer_e.root.position = Vector3(0.0, 1.0, 0.0)
+	outer_e.root.visible = true
+	inner_e.mesh_instance.mesh = box_small
+	inner_e.wire_instance.mesh = box_small
+	inner_e.root.position = Vector3(0.0, 1.0, 0.0)
+	inner_e.root.visible = true
+	mesh_builder.set_selected_objects("Cube.001", ["Cube", "Cube.001"])
+	_check(mesh_builder.is_object_nested_visual("Cube.001"), "Nested visual detection flags inner Cube.001 inside outer Cube")
+	_check(not mesh_builder.is_object_nested_visual("Cube"), "Nested visual detection does not flag larger outer Cube")
+	_check(inner_e.mesh_instance.material_overlay != null and inner_e.mesh_instance.material_overlay.render_priority == 47, "Inner nested mesh gets X-ray selection rim overlay")
+	_check(inner_e.wire_material.no_depth_test and inner_e.wire_material.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA and inner_e.wire_material.render_priority == 48, "Inner nested mesh gets X-ray wireframe overlay")
+	_check(outer_e.mesh_instance.material_overlay != null and outer_e.mesh_instance.material_overlay.render_priority == 38, "Outer enclosing mesh keeps normal depth-tested rim overlay")
+	_check(not outer_e.wire_material.no_depth_test, "Outer enclosing mesh wireframe remains depth-tested")
+
+	# Piercing pick resolution: Armature-in-Mesh & Shape-in-Shape (single click cycling + Shift multi-select)
+	var arm_mesh_hits: Array[Dictionary] = [
+		{"oid": "Cube", "is_armature": false},
+		{"oid": "TubeRig", "is_armature": true},
+	]
+	var p_arm_first: Dictionary = SpatialMeshBuilder.resolve_piercing_pick(arm_mesh_hits, "", [], false, true)
+	var p_arm_cycle: Dictionary = SpatialMeshBuilder.resolve_piercing_pick(arm_mesh_hits, "TubeRig", ["TubeRig"], false, true)
+	var p_arm_shift_arm: Dictionary = SpatialMeshBuilder.resolve_piercing_pick(arm_mesh_hits, "Cube", ["Cube"], true, true)
+	var p_arm_shift_mesh: Dictionary = SpatialMeshBuilder.resolve_piercing_pick(arm_mesh_hits, "TubeRig", ["TubeRig"], true, true)
+	_check(str(p_arm_first.get("oid", "")) == "TubeRig", "Piercing pick prefers visible in-front Armature when nothing selected")
+	_check(str(p_arm_cycle.get("oid", "")) == "Cube", "Piercing pick cycles from Armature to enclosing Mesh on repeat click")
+	_check(str(p_arm_shift_arm.get("oid", "")) == "TubeRig" and str(p_arm_shift_mesh.get("oid", "")) == "Cube", "Piercing Shift multi-select picks whichever of Armature+Mesh is not yet selected")
+
+	var nested_shape_hits: Array[Dictionary] = [
+		{"oid": "Cube", "is_armature": false},
+		{"oid": "Cube.001", "is_armature": false},
+	]
+	var p_sh1: Dictionary = SpatialMeshBuilder.resolve_piercing_pick(nested_shape_hits, "", [], false, true)
+	var p_sh2: Dictionary = SpatialMeshBuilder.resolve_piercing_pick(nested_shape_hits, "Cube", ["Cube"], false, true)
+	var p_sh_add: Dictionary = SpatialMeshBuilder.resolve_piercing_pick(nested_shape_hits, "Cube", ["Cube"], true, true)
+	_check(str(p_sh1.get("oid", "")) == "Cube" and str(p_sh2.get("oid", "")) == "Cube.001" and str(p_sh_add.get("oid", "")) == "Cube.001", "Piercing pick cycles and Shift-selects inner shape through outer shape")
+
+	# --- Armature XYZ Gizmo Scene-Axis Locking (Move/Rotate/Scale x Object/Edit/Pose) + Scale Projection + Desktop 3D Gizmo Pick ---
+	var wr_rot_orig: Basis = main_node.world_root.global_basis
+	var arm_node_test: Node3D = mesh_builder.get_object_node("TubeRig")
+	_check(arm_node_test != null, "Armature TubeRig node available for gizmo scene-axis lock test")
+	if arm_node_test != null:
+		var arm_rot_orig: Quaternion = arm_node_test.quaternion
+		arm_node_test.quaternion = Quaternion(Vector3.UP, PI * 0.5)
+		arm_mgr.apply_armatures_state([{
+			"id": "TubeRig",
+			"mode": "POSE",
+			"active_bone": "Bone",
+			"selected_bones": ["Bone"],
+			"selected_part": "body",
+			"x_mirror": false,
+			"bones": [{"name": "Bone", "head": [0.0, 0.0, 0.0], "tail": [0.5, 0.5, 0.0]}],
+		}])
+		arm_mgr.set_active_bone("TubeRig", "Bone", "body")
+		gizmo.attach_to(arm_node_test, "TubeRig")
+		gizmo.set_handles_enabled(true)
+		gizmo.orientation = "global"
+		for ctx_m in ["object", "edit", "pose"]:
+			gizmo.set_context_mode(ctx_m)
+			for gmode in ["move", "rotate", "scale"]:
+				gizmo.set_mode(gmode)
+				gizmo.update_transform()
+				var gb: Basis = gizmo.global_basis.orthonormalized()
+				_check(
+					gb.x.distance_to(Vector3.RIGHT) < 0.001 and gb.y.distance_to(Vector3.UP) < 0.001 and gb.z.distance_to(Vector3.BACK) < 0.001,
+					"Global gizmo basis locks strictly to scene axes on rotated Armature (%s/%s, got x=%s y=%s z=%s)" % [ctx_m, gmode, str(gb.x), str(gb.y), str(gb.z)]
+				)
+
+		# Verify Local Pose gizmo aligns to active bone AND respects world_root rotation in VR
+		gizmo.set_context_mode("pose")
+		gizmo.set_mode("scale")
+		gizmo.orientation = "local"
+		main_node.world_root.global_basis = Basis(Vector3.UP, PI * 0.5)
+		gizmo.update_transform()
+		var expected_bone_y_w: Vector3 = (Basis(Vector3.UP, PI * 0.5) * Vector3(0.5, 0.5, 0.0).normalized()).normalized()
+		_check(
+			gizmo.global_basis.y.normalized().dot(expected_bone_y_w) > 0.99,
+			"Pose Local gizmo Y axis follows world_root-rotated active bone direction (got %s vs %s)" % [str(gizmo.global_basis.y), str(expected_bone_y_w)]
+		)
+		main_node.world_root.global_basis = wr_rot_orig
+		arm_node_test.quaternion = arm_rot_orig
+		gizmo.orientation = "global"
+		gizmo.set_context_mode("object")
+
+		# Verify world-axis scale projection onto rotated object's local XYZ scale
+		var proj_rot: Vector3 = SpatialTransformGizmo.project_axis_scale_to_local(Quaternion(Vector3.UP, PI * 0.5), Vector3.RIGHT, 2.0)
+		var proj_id: Vector3 = SpatialTransformGizmo.project_axis_scale_to_local(Quaternion.IDENTITY, Vector3.RIGHT, 2.0)
+		_check(
+			proj_rot.distance_to(Vector3(1.0, 1.0, 2.0)) < 0.001,
+			"Scale projection maps Scene X scale onto 90deg-Y-rotated object local Z (got %s)" % str(proj_rot)
+		)
+		_check(
+			proj_id.distance_to(Vector3(2.0, 1.0, 1.0)) < 0.001,
+			"Scale projection maps Scene X scale onto unrotated object local X (got %s)" % str(proj_id)
+		)
+
+		# Verify DesktopController holds gizmo reference and locks 3D gizmo drag strictly to scene axis
+		var dctrl: DesktopController = main_node.desktop_ctrl
+		_check(dctrl._gizmo == gizmo, "DesktopController wired to SpatialTransformGizmo")
+		dctrl.set_active(true)
+		dctrl.set_selected_object("TubeRig")
+		dctrl.set_active_tool("scale")
+		gizmo.set_handles_enabled(true)
+		gizmo.set_mode("scale")
+		gizmo.orientation = "global"
+		gizmo.update_transform()
+		dctrl.camera.global_position = gizmo.global_position + Vector3(0.0, 0.2, 2.0)
+		dctrl.camera.look_at(gizmo.global_position, Vector3.UP)
+		var x_handle_w: Vector3 = gizmo.global_position + Vector3.RIGHT * (SpatialTransformGizmo.AXIS_START + SpatialTransformGizmo.AXIS_LENGTH * 0.5) * gizmo._gizmo_scale
+		var x_screen: Vector2 = dctrl.camera.unproject_position(x_handle_w)
+		var began_drag: bool = dctrl._try_begin_desktop_gizmo_drag(x_screen)
+		_check(began_drag, "Desktop 3D gizmo click initiates drag on visible X scale handle for Armature")
+		_check(dctrl._gizmo_drag_axis_id == "x", "Desktop 3D gizmo click selects axis_id='x' (got %s)" % dctrl._gizmo_drag_axis_id)
+		_check(dctrl._gizmo_drag_axis_world.distance_to(Vector3.RIGHT) < 0.01, "Desktop 3D gizmo drag locks strictly to Scene X axis (got %s)" % str(dctrl._gizmo_drag_axis_world))
+		dctrl._cancel_desktop_gizmo_drag()
+		gizmo.set_handles_enabled(false)
+
+	# --- Scenario 1 Regression: Desktop Top Bar Fit, Rot Button, Compact Status & Wrapped Toasts ---
+	var top_bar_n: Control = main_node._hud_layer.get_node_or_null("DesktopTopBar") as Control
+	_check(top_bar_n != null, "S1: DesktopTopBar mounted in _hud_layer")
+	if top_bar_n != null:
+		_check(top_bar_n.get_combined_minimum_size().x <= 1400.0, "S1: DesktopTopBar min width <= 1400px (got %.1f)" % top_bar_n.get_combined_minimum_size().x)
+	_check(main_node._tool_buttons.has("rotate"), "S1: Desktop top bar exposes Rotate tool button")
+	main_node._show_toast("Scenario 1 toast wrap check with a reasonably long notification message", Color(0.36, 0.88, 1.0))
+	var toast_box_n: Control = main_node._toast_box
+	_check(toast_box_n != null and toast_box_n.get_child_count() > 0, "S1: Toast panel spawned in DesktopToastBox")
+	if toast_box_n != null and toast_box_n.get_child_count() > 0:
+		var last_toast_p: Node = toast_box_n.get_child(toast_box_n.get_child_count() - 1)
+		var last_toast_lbl: Label = last_toast_p.get_child(0) as Label if last_toast_p.get_child_count() > 0 else null
+		_check(last_toast_lbl != null and last_toast_lbl.autowrap_mode != TextServer.AUTOWRAP_OFF, "S1: Desktop toast Label enables word autowrap")
+
+	# --- Scenario 2 Regression: Desktop Outliner Toggle, Select All, Armature Center AABB & Hidden Ray Guard ---
+	main_node._handle_v2_action("toggle_outliner")
+	_check(main_node.window_mgr.is_panel_visible("outliner"), "S2: toggle_outliner opens Outliner in Desktop mode")
+	main_node._handle_v2_action("toggle_outliner")
+	_check(not main_node.window_mgr.is_panel_visible("outliner"), "S2: second toggle_outliner closes Outliner in Desktop mode")
+	var arm_n_s2: Node3D = mesh_builder.get_object_node("TubeRig")
+	if arm_n_s2 != null:
+		var old_arm_vis: bool = arm_n_s2.visible
+		var arm_aabb_s2: AABB = mesh_builder.get_object_aabb_world("TubeRig")
+		_check(arm_aabb_s2.get_center().distance_to(arm_n_s2.global_position) < 1.5, "S2: Armature AABB centered around bone span")
+		arm_n_s2.visible = false
+		var r_hid_arm: Dictionary = mesh_builder.pick_armature_bone_by_ray("TubeRig", Vector3(0, 0.25, 2.0), Vector3(0, 0, -1))
+		_check(not bool(r_hid_arm.get("hit", false)), "S2: Hidden armature cannot be ray-picked")
+		arm_n_s2.visible = old_arm_vis
+
+	# --- Scenario 3 Regression: Cumulative Axis Move Snap (Global, Local, Free) & No Sticky Trap ---
+	var old_snap_en: bool = gizmo.snap_enabled
+	var old_snap_step: float = gizmo.snap_grid_step
+	gizmo.snap_enabled = true
+	gizmo.snap_grid_step = 0.25
+	var g_snap_x: Vector3 = gizmo.snap_move_delta(Vector3(0.38, 0.0, 0.0), Vector3.RIGHT, false)
+	_check(g_snap_x.distance_to(Vector3(0.5, 0.0, 0.0)) < 1e-4, "S3: snap_move_delta Global X snaps 0.38 -> 0.50")
+	var rot60_ax: Vector3 = Basis(Vector3.UP, deg_to_rad(60.0)).x
+	var l_snap: Vector3 = gizmo.snap_move_delta(rot60_ax * 0.63, rot60_ax, false)
+	_check(absf(l_snap.length() - 0.75) < 1e-4 and absf(l_snap.normalized().dot(rot60_ax) - 1.0) < 1e-4, "S3: snap_move_delta Local rotated axis snaps strictly along local axis to 0.75m")
+	var f_snap: Vector3 = gizmo.snap_move_delta(Vector3(0.14, 0.26, -0.37), Vector3.ZERO, true)
+	_check(f_snap.distance_to(Vector3(0.25, 0.25, -0.25)) < 1e-4, "S3: snap_move_delta Free XYZ snaps each component to 0.25 step")
+	gizmo.snap_enabled = old_snap_en
+	gizmo.snap_grid_step = old_snap_step
+
+	# --- Scenario 4 Regression: Edit Mode X/Y/Z Symmetry Modifier Attachment ---
+	gizmo.symmetry_x = true
+	var s4_mod_p: Dictionary = {}
+	main_node._apply_edit_subobject_modifiers(s4_mod_p)
+	_check(bool(s4_mod_p.get("symmetry_x", false)), "S4: _apply_edit_subobject_modifiers forwards transform_gizmo symmetry_x")
+	gizmo.symmetry_x = false
+
+	# --- Scenario 5 Regression: Desktop InnerHeader Suppression, Pie Mouse Tracking & File Listing Dedupe ---
+	main_node._handle_v2_action("open_files")
+	var fm_p: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("file_menu")
+	if fm_p != null and fm_p.root_control != null:
+		var ih_node: Node = fm_p.root_control.find_child("InnerHeader", true, false)
+		_check(ih_node is CanvasItem and not (ih_node as CanvasItem).visible, "S5: Desktop flattened panel hides duplicate InnerHeader")
+	main_node.window_mgr.set_panel_visible("file_menu", false)
+	if fm_p != null and fm_p.root_control != null:
+		var ih_after: Node = fm_p.root_control.find_child("InnerHeader", true, false)
+		_check(ih_after is CanvasItem and (ih_after as CanvasItem).visible, "S5: Hidden/VR panel restores InnerHeader visibility")
+	main_node.desktop_ctrl._last_mouse_pos = Vector2(720.0, 450.0)
+	main_node.desktop_ctrl._has_mouse_pos = true
+	main_node.desktop_ctrl._open_context_pie("shading")
+	_check(main_node.desktop_ctrl._pie_menu.is_open and main_node.desktop_ctrl._pie_menu.center_pos.distance_to(Vector2(720.0, 450.0)) < 1.0, "S5: Shading pie opens at tracked mouse position")
+	main_node.desktop_ctrl._pie_menu.is_open = false
+	main_node.desktop_ctrl._pie_menu.visible = false
+
+	# S9: UV Editor InnerHeader desktop suppression + lossless 64-bit asset_hash_hex routing
+	main_node.window_mgr.set_panel_visible("uv_editor", true)
+	await main_node.get_tree().process_frame
+	var uv_p: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("uv_editor")
+	var uv_ih: Node = uv_p.root_control.find_child("InnerHeader", true, false) if (uv_p != null and uv_p.root_control != null) else null
+	_check(uv_ih is CanvasItem and not (uv_ih as CanvasItem).visible, "S9: Desktop flattened uv_editor hides duplicate InnerHeader")
+	main_node.window_mgr.set_panel_visible("uv_editor", false)
+	main_node.uv_paint.target_object_id = ""
+	main_node.uv_paint._local_textures.erase("Cube")
+	main_node.uv_paint.register_sbtx_meta({"kind": "texture", "object_id": "Cube", "asset_hash": 1, "asset_hash_hex": "deadbeefcafebabe"})
+	var timg := Image.create(2, 2, false, Image.FORMAT_RGBA8)
+	timg.fill(Color(0.2, 0.9, 0.4, 1.0))
+	main_node.uv_paint._apply_decoded_sbtx_on_main(SpatialUVPaintController.SBTX_FLAG_FULL_TEXTURE, 0, "deadbeefcafebabe", 0, 0, 2, 2, timg)
+	_check(main_node.uv_paint._local_textures.has("Cube"), "S9: asset_hash_hex resolves target object even when target_object_id is empty")
+
+	# S10: Quick actions forward timeline/autokey toggles cleanly for Desktop hotkeys
+	var tl_was_vis: bool = main_node.spatial_timeline.visible
+	main_node._handle_quick_action("toggle_timeline")
+	_check(main_node.spatial_timeline.visible != tl_was_vis, "S10: _handle_quick_action toggle_timeline forwards to SpatialTimeline")
+	main_node._handle_quick_action("toggle_timeline")
+	var ak_was: bool = main_node.spatial_timeline.auto_key
+	main_node._handle_quick_action("toggle_autokey")
+	_check(main_node.spatial_timeline.auto_key != ak_was, "S10: _handle_quick_action toggle_autokey forwards to SpatialTimeline")
+	main_node._handle_quick_action("toggle_autokey")
+
+	# S12: Originator-scoped blender_context isolation (remote edit must not hijack local mode)
+	var pre_pid: String = main_node.network.peer_id
+	main_node.network.peer_id = "p_local_s12"
+	main_node._active_blender_ui_mode = "object"
+	main_node._in_edit_mode = false
+	main_node._last_blender_ctx_sig = ""
+	main_node._on_v2_scene_state_received({
+		"sender_id": "p_remote_s12",
+		"objects": [],
+		"blender_context": {"active_object": "Cube", "ui_context_mode": "edit", "selection_type": "MESH", "edit_select_mode": "vertex", "has_animation": false},
+	})
+	_check(main_node._active_blender_ui_mode == "object" and not main_node._in_edit_mode, "S12: Remote sender_id blender_context does not hijack local client mode")
+	main_node.network.peer_id = pre_pid
+
+	# P2-S1: Outliner InnerHeader desktop hide + locked object filtering + rename selection remap
+	main_node.window_mgr.set_panel_visible("outliner", true)
+	await main_node.get_tree().process_frame
+	var out_p: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("outliner")
+	var out_ih: Node = out_p.root_control.find_child("InnerHeader", true, false) if (out_p != null and out_p.root_control != null) else null
+	_check(out_ih is CanvasItem and not (out_ih as CanvasItem).visible, "P2-S1: Desktop flattened outliner hides duplicate InnerHeader")
+	main_node.window_mgr.set_panel_visible("outliner", false)
+	main_node._on_v2_scene_state_received({
+		"objects": [{"object_id": "Cube", "name": "Cube", "obj_type": "MESH", "locked": true, "visible": true}],
+		"outliner": [{"id": "Cube", "type": "MESH", "locked": true, "visible": true}],
+		"collections": [],
+	})
+	_check(main_node.mesh_builder.is_object_locked("Cube"), "P2-S1: MeshBuilder tracks selection-locked state")
+	_check(not ("Cube" in Array(main_node.mesh_builder.get_all_selectable_object_ids())), "P2-S1: Locked Cube excluded from selectable IDs")
+	main_node._selected_object_id = "Cube"
+	var p2s1_ids: Array[String] = ["Cube"]
+	main_node._selected_object_ids = p2s1_ids
+	main_node._on_v2_scene_state_received({
+		"objects": [{"object_id": "HeroBox", "name": "HeroBox", "obj_type": "MESH", "locked": false, "visible": true}],
+		"outliner": [{"id": "HeroBox", "type": "MESH", "locked": false, "visible": true}],
+		"collections": [],
+		"removed": ["Cube"],
+		"renamed": {"old_id": "Cube", "new_id": "HeroBox"},
+	})
+	_check(main_node._selected_object_id == "HeroBox" and "HeroBox" in main_node._selected_object_ids, "P2-S1: Selection remaps cleanly on rename_object")
+
+	# P2-S2: Desktop virtual_keyboard flatten + InnerHeader, pie cancel, F3 search resolver
+	main_node.virtual_keyboard.open_for("search", "F3 Search:", "", Transform3D.IDENTITY)
+	var vk_p: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("virtual_keyboard")
+	var vk_ih: Node = vk_p.root_control.find_child("InnerHeader", true, false) if (vk_p != null and vk_p.root_control != null) else null
+	_check(main_node.window_mgr.is_panel_visible("virtual_keyboard") and vk_ih is CanvasItem and not (vk_ih as CanvasItem).visible, "P2-S2: Desktop virtual_keyboard flattens and hides InnerHeader")
+	main_node.virtual_keyboard.close()
+	main_node.desktop_ctrl._open_context_pie("add")
+	_check(main_node.desktop_ctrl._pie_menu.is_open, "P2-S2: Context add pie opens cleanly")
+	main_node.desktop_ctrl._pie_menu.cancel()
+	_check(not main_node.desktop_ctrl._pie_menu.is_open, "P2-S2: Context add pie cancels cleanly")
+	main_node._execute_command_search("toggle_timeline")
+	_check(main_node.spatial_timeline.visible != tl_was_vis, "P2-S2: _execute_command_search routes timeline/actions cleanly")
+	main_node._handle_quick_action("toggle_timeline")
+
+	# P2-S4: Active camera lookup & optical -Z alignment for Numpad 0
+	var q_bcam: Quaternion = Quaternion.from_euler(Vector3(PI * 0.5, 0.0, 0.0))
+	main_node.mesh_builder._last_cameras = [
+		{"name": "BgCam", "active": false, "pos": [9.0, 1.0, 1.0], "rot": [q_bcam.x, q_bcam.y, q_bcam.z, q_bcam.w], "lens": 35.0},
+		{"name": "HeroCam", "active": true, "pos": [0.0, 1.5, 4.2], "rot": [q_bcam.x, q_bcam.y, q_bcam.z, q_bcam.w], "lens": 65.0},
+	]
+	var hcam_xf: Transform3D = main_node.mesh_builder.get_camera_world_transform_by_name("")
+	var hcam_fwd: Vector3 = (-hcam_xf.basis.z).normalized()
+	_check(hcam_xf.origin.distance_to(Vector3(0.0, 1.5, 4.2)) < 0.05 and hcam_fwd.z < -0.9, "P2-S4: snap_to_camera prefers active camera and aligns optical -Z forward")
+
 	_assertions_completed = true
 
 
@@ -569,6 +1098,66 @@ func _finish() -> void:
 	if not _assertions_completed:
 		_failed += 1
 		_errors.append("Assertion suite aborted early (check SCRIPT ERROR above)")
+	# P2-S5 Checks: Non-overlapping 8-way radial colliders, Mode x Selection specialization, Sculpt radial & 1.08x hover
+	var p2_crm := ContextRadialMenu.new()
+	_check(ContextRadialMenu.RADIAL_RING_RADIUS >= 0.30, "P2-S5: ContextRadialMenu ring radius >= 0.30m (no corner overlap)")
+	_check(is_equal_approx(ContextRadialMenu.HOVER_SCALE_FACTOR, 1.08), "P2-S5: ContextRadialMenu hover scale == 1.08x")
+	p2_crm.set_context_metadata("MESH", "vertex")
+	var p2_vtx: Array[Dictionary] = p2_crm.get_items_for_context("edit")
+	p2_crm.set_context_metadata("MESH", "edge")
+	var p2_edg: Array[Dictionary] = p2_crm.get_items_for_context("edit")
+	p2_crm.set_context_metadata("MESH", "face")
+	var p2_fac: Array[Dictionary] = p2_crm.get_items_for_context("edit")
+	var p2_v_ids: Array[String] = []
+	var p2_e_ids: Array[String] = []
+	var p2_f_ids: Array[String] = []
+	for si in range(p2_vtx.size()):
+		p2_v_ids.append(str(p2_vtx[si].get("id", "")))
+	for si in range(p2_edg.size()):
+		p2_e_ids.append(str(p2_edg[si].get("id", "")))
+	for si in range(p2_fac.size()):
+		p2_f_ids.append(str(p2_fac[si].get("id", "")))
+	_check(p2_v_ids != p2_e_ids and p2_e_ids != p2_f_ids and p2_v_ids != p2_f_ids, "P2-S5: Edit radial differentiates vertex vs edge vs face")
+	_check(("select_edge_loop" in p2_e_ids) and ("inset" in p2_f_ids) and ("merge_verts" in p2_v_ids), "P2-S5: Edit sub-mode slices bind expected tools")
+	var p2_sculpt_slices: Array[Dictionary] = p2_crm.get_items_for_context("sculpt")
+	_check(p2_sculpt_slices.size() == 8 and str(p2_sculpt_slices[0].get("id", "")).begins_with("sculpt_brush:"), "P2-S5: Sculpt radial returns dedicated 8-slice menu")
+	var p3_paint_slices: Array[Dictionary] = p2_crm.get_items_for_context("paint")
+	_check(p3_paint_slices.size() == 8 and str(p3_paint_slices[0].get("id", "")) == "paint_flood_fill", "P3-S17: Texture Paint radial returns dedicated 8-slice menu")
+	var p2_box := Vector2(0.198, 0.076)
+	var p2_ov: int = 0
+	for ai in range(8):
+		var ang_i: float = deg_to_rad(ai * 45.0)
+		var pi := Vector2(sin(ang_i), cos(ang_i)) * ContextRadialMenu.RADIAL_RING_RADIUS
+		for aj in range(ai + 1, 8):
+			var ang_j: float = deg_to_rad(aj * 45.0)
+			var pj := Vector2(sin(ang_j), cos(ang_j)) * ContextRadialMenu.RADIAL_RING_RADIUS
+			if absf(pi.x - pj.x) < p2_box.x - 0.0005 and absf(pi.y - pj.y) < p2_box.y - 0.0005:
+				p2_ov += 1
+	_check(p2_ov == 0, "P2-S5: Zero 2D AABB overlap across 8 radial Area3D slice colliders")
+	p2_crm.free()
+
+	# Stage 0 / Camera View Self-Occlusion Regression Check
+	var cam_mb := SpatialMeshBuilder.new()
+	cam_mb._ready()
+	cam_mb.apply_scene_state({
+		"cameras": [
+			{"name": "HeroCam", "pos": [0.0, 1.4, 3.0], "rot": [0.0, 0.0, 0.0, 1.0], "lens": 42.0, "active": true},
+		]
+	})
+	_check(cam_mb.get_active_or_first_camera_name() == "HeroCam", "Stage0: Active camera name resolves cleanly")
+	cam_mb.set_camera_proxy_hidden("HeroCam", true)
+	var hero_cam_node: Node3D = cam_mb.get_object_node("HeroCam")
+	_check(hero_cam_node != null and not hero_cam_node.visible and cam_mb.is_camera_proxy_hidden("HeroCam"), "Stage0: Active camera proxy hidden during snap_to_camera view")
+	cam_mb.apply_scene_state({
+		"cameras": [
+			{"name": "HeroCam", "pos": [0.0, 1.4, 3.0], "rot": [0.0, 0.0, 0.0, 1.0], "lens": 50.0, "active": true},
+		]
+	})
+	_check(hero_cam_node != null and not hero_cam_node.visible, "Stage0: Camera proxy stays hidden across scene_state metadata sync")
+	cam_mb.set_camera_proxy_hidden("", false)
+	_check(hero_cam_node != null and hero_cam_node.visible, "Stage0: Camera proxy visibility restores on camera_view_exited")
+	cam_mb.free()
+
 	print("====================================================================")
 	print("GODOT HEADLESS SUITE: %d PASSED, %d FAILED" % [_passed, _failed])
 	print("====================================================================")

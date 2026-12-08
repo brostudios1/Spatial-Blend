@@ -34,6 +34,7 @@ signal tool_selected_from_pie(tool_name: String)
 signal primitive_requested(primitive_name: String)
 signal quick_action_requested(action_name: String)
 signal modal_hint_changed(hint_text: String)
+signal camera_view_exited()
 
 # ---------------------------------------------------------------------------
 # Custom Tab-Hold Radial Pie Menu Overlay
@@ -92,6 +93,15 @@ class RadialPieOverlay:
 		visible = false
 		if hovered_index >= 0 and hovered_index < slices.size():
 			slice_activated.emit(str(slices[hovered_index]["id"]))
+
+
+	func cancel() -> void:
+		if not is_open:
+			return
+		is_open = false
+		visible = false
+		hovered_index = -1
+		queue_redraw()
 
 	func _draw() -> void:
 		if not is_open:
@@ -158,8 +168,9 @@ var _distance: float = 3.6
 var _yaw: float = 0.62
 var _pitch: float = -0.34
 
-# Smooth snap-to-peer transition
+# Smooth snap-to-peer / camera transition
 var _snapping: bool = false
+var _in_camera_view: bool = false
 var _snap_target_pivot: Vector3 = Vector3.ZERO
 var _snap_target_yaw: float = 0.0
 var _snap_target_pitch: float = 0.0
@@ -190,6 +201,38 @@ var _modal_start_rot: Quaternion = Quaternion.IDENTITY
 var _modal_start_scale: Vector3 = Vector3.ONE
 var _modal_multi_start: Dictionary = {} # oid -> {node, pos, rot, scale}
 var _pie_context: String = "tools" # "tools" | "mode" | "shading" | "add"
+var _last_mouse_pos: Vector2 = Vector2.ZERO
+var _has_mouse_pos: bool = false
+var _gizmo: SpatialTransformGizmo = null
+var _last_pose_scale_local: bool = false
+
+# 3D Gizmo interactive handle dragging (Desktop mouse on Move / Rotate / Scale / Free handles)
+var _gizmo_dragging: bool = false
+var _gizmo_drag_mode: String = ""
+var _gizmo_drag_axis_id: String = ""
+var _gizmo_drag_axis_world: Vector3 = Vector3.UP
+var _gizmo_drag_start_mouse: Vector2 = Vector2.ZERO
+var _gizmo_drag_last_mouse: Vector2 = Vector2.ZERO
+var _gizmo_drag_last_axis_t: float = 0.0
+var _gizmo_drag_axis_t_valid: bool = false
+var _gizmo_drag_start_pivot_world: Vector3 = Vector3.ZERO
+var _gizmo_drag_start_pivot_wr: Vector3 = Vector3.ZERO
+var _gizmo_drag_start_basis_wr: Basis = Basis.IDENTITY
+var _gizmo_drag_node: Node3D = null
+var _gizmo_drag_start_pos: Vector3 = Vector3.ZERO
+var _gizmo_drag_start_rot: Quaternion = Quaternion.IDENTITY
+var _gizmo_drag_start_scale: Vector3 = Vector3.ONE
+var _gizmo_drag_multi_start: Dictionary = {}
+var _gizmo_drag_is_subobject: bool = false
+var _gizmo_drag_armature_mode: String = ""
+var _gizmo_drag_total_move: float = 0.0
+var _gizmo_drag_total_angle: float = 0.0
+var _gizmo_drag_total_scale: float = 1.0
+var _gizmo_drag_accum_delta: Vector3 = Vector3.ZERO
+var _gizmo_drag_accum_rot: Quaternion = Quaternion.IDENTITY
+var _gizmo_drag_accum_scale_vec: Vector3 = Vector3.ONE
+var _gizmo_drag_stream_accum: float = 0.0
+var _gizmo_hovered_axis_id: String = ""
 
 # Presence cursor telemetry
 var _last_cursor_world: Vector3 = Vector3(0.0, 1.0, 0.0)
@@ -240,6 +283,7 @@ func set_active(enabled: bool) -> void:
 			if fo != null and not (fo is LineEdit or fo is TextEdit):
 				fo.release_focus()
 	else:
+		_cancel_desktop_gizmo_drag()
 		_cancel_modal_transform()
 		if _pie_menu != null and _pie_menu.is_open:
 			_pie_menu.is_open = false
@@ -262,6 +306,14 @@ func set_armature_manager(mgr: SpatialArmatureManager) -> void:
 	_armature_mgr = mgr
 
 
+func set_transform_gizmo(gizmo: SpatialTransformGizmo) -> void:
+	_gizmo = gizmo
+
+
+func is_pose_scale_local() -> bool:
+	return _last_pose_scale_local
+
+
 func get_camera_world_transform() -> Transform3D:
 	if camera != null:
 		return camera.global_transform
@@ -269,6 +321,7 @@ func get_camera_world_transform() -> Transform3D:
 
 
 func align_to_camera_transform(target_world_xform: Transform3D) -> void:
+	_exit_camera_view()
 	_snapping = false
 	var forward: Vector3 = (-target_world_xform.basis.z).normalized()
 	_distance = clampf(_distance, 1.2, 8.0)
@@ -277,6 +330,16 @@ func align_to_camera_transform(target_world_xform: Transform3D) -> void:
 	_yaw = atan2(offset.x, offset.z)
 	_pitch = clampf(-asin(clampf(offset.y / maxf(offset.length(), 0.001), -0.99, 0.99)), -1.25, 1.25)
 	_apply_orbit_transform()
+
+
+func set_camera_view_active(active: bool) -> void:
+	_in_camera_view = active
+
+
+func _exit_camera_view() -> void:
+	if _in_camera_view:
+		_in_camera_view = false
+		camera_view_exited.emit()
 
 
 func snap_to_world_transform(target_world_xform: Transform3D) -> void:
@@ -290,6 +353,7 @@ func snap_to_world_transform(target_world_xform: Transform3D) -> void:
 
 
 func focus_aabb(aabb: AABB) -> void:
+	_exit_camera_view()
 	_snap_target_pivot = aabb.get_center()
 	_snap_target_distance = clampf(aabb.size.length() * 1.6, 1.2, 18.0)
 	_snap_target_yaw = _yaw
@@ -353,12 +417,18 @@ func _process(delta: float) -> void:
 				_pivot += move_dir.normalized() * speed * delta
 				_apply_orbit_transform()
 
+	if _gizmo_dragging:
+		_gizmo_drag_stream_accum += delta
+
 	_update_hover_cursor()
 
 
 func _input(event: InputEvent) -> void:
 	if not _active:
 		return
+	if event is InputEventMouse:
+		_last_mouse_pos = (event as InputEventMouse).position
+		_has_mouse_pos = true
 	if event is InputEventKey:
 		var kev: InputEventKey = event
 		var focus_owner: Control = get_viewport().gui_get_focus_owner()
@@ -417,7 +487,8 @@ func _open_context_pie(kind: String) -> void:
 				{"id": "act:add_area_light", "label": "+ Area Light", "color": Color(1.0, 0.90, 0.42)},
 				{"id": "act:add_armature", "label": "+ Armature", "color": Color(0.42, 0.94, 0.56)},
 			]
-	_pie_menu.open_at(get_viewport().get_mouse_position())
+	var pie_pos: Vector2 = _last_mouse_pos if _has_mouse_pos else get_viewport().get_mouse_position()
+	_pie_menu.open_at(pie_pos)
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -431,6 +502,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			return
 
 		if kev.pressed and not kev.echo:
+			if _gizmo_dragging and kev.keycode == KEY_ESCAPE:
+				_cancel_desktop_gizmo_drag()
+				get_viewport().set_input_as_handled()
+				return
 			_handle_hotkey(kev)
 			return
 
@@ -438,6 +513,11 @@ func _unhandled_input(event: InputEvent) -> void:
 		var mev: InputEventMouseMotion = event
 		if _pie_menu != null and _pie_menu.is_open:
 			_pie_menu.update_mouse(mev.position)
+			return
+
+		if _gizmo_dragging:
+			_update_desktop_gizmo_drag(mev.position)
+			get_viewport().set_input_as_handled()
 			return
 
 		if not _modal_mode.is_empty():
@@ -463,6 +543,22 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		var bev: InputEventMouseButton = event
 		if _pie_menu != null and _pie_menu.is_open:
+			if bev.pressed and bev.button_index == MOUSE_BUTTON_LEFT:
+				_pie_menu.update_mouse(bev.position)
+				_pie_menu.close_and_commit()
+				get_viewport().set_input_as_handled()
+			elif bev.pressed and bev.button_index == MOUSE_BUTTON_RIGHT:
+				_pie_menu.cancel()
+				get_viewport().set_input_as_handled()
+			return
+
+		if _gizmo_dragging:
+			if not bev.pressed and bev.button_index == MOUSE_BUTTON_LEFT:
+				_commit_desktop_gizmo_drag()
+				get_viewport().set_input_as_handled()
+			elif bev.pressed and bev.button_index == MOUSE_BUTTON_RIGHT:
+				_cancel_desktop_gizmo_drag()
+				get_viewport().set_input_as_handled()
 			return
 
 		# Confirm or cancel modal transform with LMB / RMB.
@@ -478,6 +574,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		# Blender navigation: MMB (or Alt+LMB) orbit, Shift+MMB pan, Wheel zoom.
 		if bev.button_index == MOUSE_BUTTON_MIDDLE or (bev.button_index == MOUSE_BUTTON_LEFT and bev.alt_pressed):
 			if bev.pressed:
+				_exit_camera_view()
 				_panning = bev.shift_pressed
 				_orbiting = not bev.shift_pressed
 			else:
@@ -486,23 +583,30 @@ func _unhandled_input(event: InputEvent) -> void:
 			return
 
 		if bev.button_index == MOUSE_BUTTON_WHEEL_UP and bev.pressed:
+			_exit_camera_view()
 			_snapping = false
 			_distance = clampf(_distance * 0.88, 0.35, 60.0)
 			_apply_orbit_transform()
 			return
 
 		if bev.button_index == MOUSE_BUTTON_WHEEL_DOWN and bev.pressed:
+			_exit_camera_view()
 			_snapping = false
 			_distance = clampf(_distance * 1.13, 0.35, 60.0)
 			_apply_orbit_transform()
 			return
 
 		if bev.button_index == MOUSE_BUTTON_RIGHT and not bev.alt_pressed:
+			if bev.pressed:
+				_exit_camera_view()
 			_rmb_flying = bev.pressed
 			return
 
 		if bev.button_index == MOUSE_BUTTON_LEFT and bev.pressed and not bev.alt_pressed:
-			_handle_viewport_click(bev.position)
+			if _try_begin_desktop_gizmo_drag(bev.position):
+				get_viewport().set_input_as_handled()
+				return
+			_handle_viewport_click(bev.position, bev.shift_pressed)
 
 
 # ---------------------------------------------------------------------------
@@ -561,7 +665,10 @@ func _handle_hotkey(kev: InputEventKey) -> void:
 		get_viewport().set_input_as_handled()
 		return
 	if kev.shift_pressed and kev.keycode == KEY_A:
-		_open_context_pie("add")
+		if _pie_menu != null and _pie_menu.is_open and _pie_context == "add":
+			_pie_menu.cancel()
+		else:
+			_open_context_pie("add")
 		get_viewport().set_input_as_handled()
 		return
 	if kev.alt_pressed and kev.keycode == KEY_Z:
@@ -712,14 +819,17 @@ func _handle_hotkey(kev: InputEventKey) -> void:
 			else:
 				focus_aabb(AABB(Vector3(-0.8, 0.2, -0.8), Vector3(1.6, 1.6, 1.6)))
 		KEY_KP_1:
+			_exit_camera_view()
 			_yaw = 0.0
 			_pitch = 0.0
 			_apply_orbit_transform()
 		KEY_KP_3:
+			_exit_camera_view()
 			_yaw = PI * 0.5
 			_pitch = 0.0
 			_apply_orbit_transform()
 		KEY_KP_7:
+			_exit_camera_view()
 			_yaw = 0.0
 			_pitch = -1.46
 			_apply_orbit_transform()
@@ -734,6 +844,8 @@ func _apply_modal_numeric_value() -> void:
 	match _modal_mode:
 		"grab":
 			var constraint_basis: Basis = Basis(_modal_start_rot) if _modal_axis_local else Basis.IDENTITY
+			if _modal_axis_local and _modal_armature_mode == "POSE" and _armature_mgr != null:
+				constraint_basis = _armature_mgr.get_active_bone_local_basis_wr(_selected_object_id, constraint_basis)
 			var vec := constraint_basis * Vector3(v, 0.0, 0.0)
 			if _modal_axis == "y":
 				vec = constraint_basis * Vector3(0.0, v, 0.0)
@@ -757,6 +869,8 @@ func _apply_modal_numeric_value() -> void:
 				_modal_node.position = _modal_start_pos + vec
 		"rotate":
 			var rot_basis: Basis = Basis(_modal_start_rot) if _modal_axis_local else Basis.IDENTITY
+			if _modal_axis_local and _modal_armature_mode == "POSE" and _armature_mgr != null:
+				rot_basis = _armature_mgr.get_active_bone_local_basis_wr(_selected_object_id, rot_basis)
 			var axis := rot_basis.y
 			if _modal_axis == "x":
 				axis = rot_basis.x
@@ -790,11 +904,23 @@ func _apply_modal_numeric_value() -> void:
 					var srec: Dictionary = _modal_multi_start[sid]
 					var sn: Node3D = srec["node"] as Node3D
 					if sn != null and is_instance_valid(sn):
-						sn.scale = (srec["scale"] as Vector3) * svec
-						var rel_p: Vector3 = (srec["pos"] as Vector3) - _modal_start_pivot_wr
-						sn.position = _modal_start_pivot_wr + Vector3(rel_p.x * svec.x, rel_p.y * svec.y, rel_p.z * svec.z)
+						var s_rot: Quaternion = srec["rot"] as Quaternion
+						var loc_sv: Vector3 = svec
+						if _modal_axis in ["x", "y", "z"]:
+							var ax_b: Vector3 = Vector3.RIGHT if _modal_axis == "x" else (Vector3.UP if _modal_axis == "y" else Vector3.BACK)
+							var ax_m: Vector3 = (Basis(s_rot) * ax_b).normalized() if _modal_axis_local else ax_b
+							loc_sv = SpatialTransformGizmo.project_axis_scale_to_local(s_rot, ax_m, sf)
+						sn.scale = (srec["scale"] as Vector3) * loc_sv
+						var loc_b_n: Basis = Basis(_modal_start_rot) if _modal_axis_local else Basis.IDENTITY
+						var rel_loc_n: Vector3 = loc_b_n.inverse() * ((srec["pos"] as Vector3) - _modal_start_pivot_wr)
+						sn.position = _modal_start_pivot_wr + loc_b_n * Vector3(rel_loc_n.x * svec.x, rel_loc_n.y * svec.y, rel_loc_n.z * svec.z)
 			else:
-				_modal_node.scale = _modal_start_scale * svec
+				var loc_sv_1: Vector3 = svec
+				if _modal_axis in ["x", "y", "z"]:
+					var ax_b1: Vector3 = Vector3.RIGHT if _modal_axis == "x" else (Vector3.UP if _modal_axis == "y" else Vector3.BACK)
+					var ax_w1: Vector3 = (Basis(_modal_start_rot) * ax_b1).normalized() if _modal_axis_local else ax_b1
+					loc_sv_1 = SpatialTransformGizmo.project_axis_scale_to_local(_modal_start_rot, ax_w1, sf)
+				_modal_node.scale = _modal_start_scale * loc_sv_1
 				_keep_modal_scale_centered_on_pivot()
 
 
@@ -882,15 +1008,21 @@ func _update_modal_transform(mouse_pos: Vector2) -> void:
 				cam_basis.x * delta_px.x - cam_basis.y * delta_px.y
 			) * (_distance * 0.0022)
 			var local_delta: Vector3 = _world_root.global_transform.basis.inverse() * world_delta
+			var snap_ax_wr := Vector3.ZERO
 			if not _modal_axis.is_empty():
 				var cb: Basis = Basis(_modal_start_rot) if _modal_axis_local else Basis.IDENTITY
+				if _modal_axis_local and _modal_armature_mode == "POSE" and _armature_mgr != null:
+					cb = _armature_mgr.get_active_bone_local_basis_wr(_selected_object_id, cb)
 				var c_delta: Vector3 = cb.inverse() * local_delta
 				if _modal_axis == "x":
 					c_delta = Vector3(c_delta.x, 0.0, 0.0)
+					snap_ax_wr = cb.x
 				elif _modal_axis == "y":
 					c_delta = Vector3(0.0, c_delta.y, 0.0)
+					snap_ax_wr = cb.y
 				elif _modal_axis == "z":
 					c_delta = Vector3(0.0, 0.0, c_delta.z)
+					snap_ax_wr = cb.z
 				elif _modal_axis == "yz":
 					c_delta = Vector3(0.0, c_delta.y, c_delta.z)
 				elif _modal_axis == "xz":
@@ -898,6 +1030,8 @@ func _update_modal_transform(mouse_pos: Vector2) -> void:
 				elif _modal_axis == "xy":
 					c_delta = Vector3(c_delta.x, c_delta.y, 0.0)
 				local_delta = cb * c_delta
+			if _gizmo != null and _gizmo.snap_enabled:
+				local_delta = _gizmo.snap_move_delta(local_delta, snap_ax_wr, _modal_axis.is_empty() or _modal_axis.length() > 1)
 			if _modal_is_subobject:
 				_modal_sub_delta = local_delta
 			elif _modal_multi_start.size() > 1:
@@ -910,8 +1044,11 @@ func _update_modal_transform(mouse_pos: Vector2) -> void:
 				_modal_node.position = _modal_start_pos + local_delta
 
 		"rotate":
-			var angle: float = (delta_px.x - delta_px.y) * 0.012
+			var raw_angle: float = (delta_px.x - delta_px.y) * 0.012
+			var angle: float = _gizmo.evaluate_total_angle_snap(raw_angle, Input.is_key_pressed(KEY_SHIFT)) if _gizmo != null else raw_angle
 			var rb: Basis = Basis(_modal_start_rot) if _modal_axis_local else Basis.IDENTITY
+			if _modal_axis_local and _modal_armature_mode == "POSE" and _armature_mgr != null:
+				rb = _armature_mgr.get_active_bone_local_basis_wr(_selected_object_id, rb)
 			var axis: Vector3 = Vector3.UP
 			if _modal_axis == "x":
 				axis = rb.x
@@ -950,11 +1087,23 @@ func _update_modal_transform(mouse_pos: Vector2) -> void:
 					var srec: Dictionary = _modal_multi_start[sid]
 					var sn: Node3D = srec["node"] as Node3D
 					if sn != null and is_instance_valid(sn):
-						sn.scale = (srec["scale"] as Vector3) * svec
-						var rel_p: Vector3 = (srec["pos"] as Vector3) - _modal_start_pivot_wr
-						sn.position = _modal_start_pivot_wr + Vector3(rel_p.x * svec.x, rel_p.y * svec.y, rel_p.z * svec.z)
+						var s_rot2: Quaternion = srec["rot"] as Quaternion
+						var loc_sv2: Vector3 = svec
+						if _modal_axis in ["x", "y", "z"]:
+							var ax_b2: Vector3 = Vector3.RIGHT if _modal_axis == "x" else (Vector3.UP if _modal_axis == "y" else Vector3.BACK)
+							var ax_m2: Vector3 = (Basis(s_rot2) * ax_b2).normalized() if _modal_axis_local else ax_b2
+							loc_sv2 = SpatialTransformGizmo.project_axis_scale_to_local(s_rot2, ax_m2, factor)
+						sn.scale = (srec["scale"] as Vector3) * loc_sv2
+						var loc_b_m: Basis = Basis(_modal_start_rot) if _modal_axis_local else Basis.IDENTITY
+						var rel_loc_m: Vector3 = loc_b_m.inverse() * ((srec["pos"] as Vector3) - _modal_start_pivot_wr)
+						sn.position = _modal_start_pivot_wr + loc_b_m * Vector3(rel_loc_m.x * svec.x, rel_loc_m.y * svec.y, rel_loc_m.z * svec.z)
 			else:
-				_modal_node.scale = _modal_start_scale * svec
+				var loc_sv3: Vector3 = svec
+				if _modal_axis in ["x", "y", "z"]:
+					var ax_b3: Vector3 = Vector3.RIGHT if _modal_axis == "x" else (Vector3.UP if _modal_axis == "y" else Vector3.BACK)
+					var ax_w3: Vector3 = (Basis(_modal_start_rot) * ax_b3).normalized() if _modal_axis_local else ax_b3
+					loc_sv3 = SpatialTransformGizmo.project_axis_scale_to_local(_modal_start_rot, ax_w3, factor)
+				_modal_node.scale = _modal_start_scale * loc_sv3
 				_keep_modal_scale_centered_on_pivot()
 
 
@@ -966,6 +1115,7 @@ func _commit_modal_transform() -> void:
 			if _modal_armature_mode == "EDIT" and _modal_mode == "grab" and _modal_sub_delta.length_squared() > 1e-8:
 				bone_joint_moved.emit(_selected_object_id, bname, bpart, _modal_sub_delta, true)
 			elif _modal_armature_mode == "POSE" and not bname.is_empty():
+				_last_pose_scale_local = _modal_axis_local
 				bone_pose_transform_requested.emit(
 					_selected_object_id,
 					bname,
@@ -1067,7 +1217,8 @@ func _emit_modal_hint() -> void:
 # Raycasting & Pie Menu Callbacks
 # ---------------------------------------------------------------------------
 
-func _handle_viewport_click(screen_pos: Vector2) -> void:
+func _handle_viewport_click(screen_pos: Vector2, shift_event: bool = false) -> void:
+	var shift_held: bool = shift_event or Input.is_key_pressed(KEY_SHIFT)
 	var sel_mode: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
 	# In Armature Edit / Pose Mode, check analytical ray-to-bone joint picker FIRST so Head/Tail spheres never miss!
 	if not _selected_object_id.is_empty() and _mesh_builder != null and camera != null:
@@ -1078,16 +1229,50 @@ func _handle_viewport_click(screen_pos: Vector2) -> void:
 			var r_da: Vector3 = camera.project_ray_normal(screen_pos)
 			var bpick: Dictionary = _mesh_builder.pick_armature_bone_by_ray(_selected_object_id, r_oa, r_da)
 			if bool(bpick.get("hit", false)):
-				bone_selected.emit(_selected_object_id, str(bpick.get("bone_name", "")), str(bpick.get("part", "body")), Input.is_key_pressed(KEY_SHIFT))
+				bone_selected.emit(_selected_object_id, str(bpick.get("bone_name", "")), str(bpick.get("part", "body")), shift_held)
 				return
 	# In Edit Mode Vertex/Edge select, check direct world-space ray-to-vertex/edge hit FIRST so corner vertices never miss!
 	if sel_mode in ["vertex", "edge"] and not _selected_object_id.is_empty() and _mesh_builder != null and camera != null:
 		var r_o: Vector3 = camera.project_ray_origin(screen_pos)
 		var r_d: Vector3 = camera.project_ray_normal(screen_pos)
-		var rpick: Dictionary = _mesh_builder.pick_subobject_by_ray(_selected_object_id, r_o, r_d, Input.is_key_pressed(KEY_SHIFT), 0.052)
+		var rpick: Dictionary = _mesh_builder.pick_subobject_by_ray(_selected_object_id, r_o, r_d, shift_held, 0.052)
 		if bool(rpick.get("hit", false)):
 			subobject_picked.emit(_selected_object_id, sel_mode, _mesh_builder.get_subobject_selection_count())
 			return
+
+	# Object Mode: use piercing raycast + analytical armature check so enclosed armatures & nested shapes can always be clicked or Shift-selected!
+	if sel_mode == "object" and _mesh_builder != null and camera != null and _get_active_armature_mode().is_empty():
+		var r_obj_o: Vector3 = camera.project_ray_origin(screen_pos)
+		var r_obj_d: Vector3 = camera.project_ray_normal(screen_pos)
+		var picked: Dictionary = _mesh_builder.pick_object_by_piercing_ray(
+			r_obj_o,
+			r_obj_d,
+			120.0,
+			get_world_3d().direct_space_state,
+			_selected_object_id,
+			_mesh_builder.get_selected_object_ids(),
+			shift_held,
+			1 | 2
+		)
+		if picked.is_empty():
+			if not shift_held:
+				quick_action_requested.emit("clear_selection")
+			return
+		if bool(picked.get("is_peer_frustum", false)):
+			peer_frustum_clicked.emit(str(picked.get("peer_frustum_id", "")))
+			return
+		var oid_p: String = str(picked.get("oid", ""))
+		if oid_p.is_empty():
+			return
+		if shift_held:
+			_selected_object_id = oid_p
+			object_multi_selected.emit(oid_p, true)
+		elif oid_p != _selected_object_id:
+			_selected_object_id = oid_p
+			object_selected.emit(oid_p)
+		if _active_tool == "move":
+			_begin_modal_transform("grab")
+		return
 
 	var hit: Dictionary = _raycast_screen(screen_pos)
 	if hit.is_empty():
@@ -1105,14 +1290,13 @@ func _handle_viewport_click(screen_pos: Vector2) -> void:
 
 	if collider.has_meta(&"sb_object_id"):
 		var oid: String = str(collider.get_meta(&"sb_object_id"))
-		var shift_add: bool = Input.is_key_pressed(KEY_SHIFT)
 		var arm_mode_click: String = _get_active_armature_mode()
 		var is_bone_click: bool = collider.has_meta(&"sb_bone_name")
 		# In Armature Pose/Edit Bones mode, never let a stray click on a skinned child mesh drop out of Pose/Edit!
 		if not arm_mode_click.is_empty() and not is_bone_click and oid != _selected_object_id:
 			if _mesh_builder != null and _mesh_builder.get_bound_armature_id(oid) == _selected_object_id:
 				return
-		if sel_mode == "object" and shift_add and arm_mode_click.is_empty():
+		if sel_mode == "object" and shift_held and arm_mode_click.is_empty():
 			_selected_object_id = oid
 			object_multi_selected.emit(oid, true)
 		elif oid != _selected_object_id and arm_mode_click.is_empty():
@@ -1120,16 +1304,424 @@ func _handle_viewport_click(screen_pos: Vector2) -> void:
 			object_selected.emit(oid)
 
 		if is_bone_click:
-			bone_selected.emit(oid, str(collider.get_meta(&"sb_bone_name")), str(collider.get_meta(&"sb_bone_part", "body")), Input.is_key_pressed(KEY_SHIFT))
+			bone_selected.emit(oid, str(collider.get_meta(&"sb_bone_name")), str(collider.get_meta(&"sb_bone_part", "body")), shift_held)
 
 		var hit_w: Vector3 = hit.get("position", Vector3.ZERO) as Vector3
 		var norm_w: Vector3 = hit.get("normal", Vector3.UP) as Vector3
 		if sel_mode != "object":
-			if _mesh_builder.pick_subobject_at_world_point(oid, hit_w, norm_w, Input.is_key_pressed(KEY_SHIFT)):
+			if _mesh_builder.pick_subobject_at_world_point(oid, hit_w, norm_w, shift_held):
 				subobject_picked.emit(oid, sel_mode, _mesh_builder.get_subobject_selection_count())
 
 		if _active_tool == "move" and sel_mode == "object":
 			_begin_modal_transform("grab")
+
+
+func _ray_param_on_axis(ray_o: Vector3, ray_d: Vector3, pivot: Vector3, axis_w: Vector3) -> Dictionary:
+	var u: Vector3 = axis_w.normalized()
+	var v: Vector3 = ray_d.normalized()
+	var b: float = u.dot(v)
+	var denom: float = 1.0 - b * b
+	if denom < 0.03:
+		return {"valid": false, "t": 0.0}
+	var w: Vector3 = pivot - ray_o
+	var d: float = u.dot(w)
+	var e: float = v.dot(w)
+	var t: float = (b * e - d) / denom
+	var s: float = b * t + e
+	if s < 0.05:
+		return {"valid": false, "t": 0.0}
+	return {"valid": true, "t": t}
+
+
+static func _axis_scale_vec_for_id(axis_id: String, sf: float) -> Vector3:
+	match axis_id:
+		"x":
+			return Vector3(sf, 1.0, 1.0)
+		"y":
+			return Vector3(1.0, sf, 1.0)
+		"z":
+			return Vector3(1.0, 1.0, sf)
+		_:
+			return Vector3(sf, sf, sf)
+
+
+func _try_begin_desktop_gizmo_drag(screen_pos: Vector2) -> bool:
+	if _gizmo == null or not _gizmo.visible or _mesh_builder == null or camera == null:
+		return false
+	if not (_active_tool in ["move", "rotate", "scale"]) or _selected_object_id.is_empty():
+		return false
+	var target_node: Node3D = _mesh_builder.get_object_node(_selected_object_id)
+	if target_node == null or not is_instance_valid(target_node):
+		return false
+	_gizmo.update_transform()
+	var ray_o: Vector3 = camera.project_ray_origin(screen_pos)
+	var ray_d: Vector3 = camera.project_ray_normal(screen_pos)
+	var ghit: Dictionary = _gizmo.pick_handle_by_ray(ray_o, ray_d)
+	if ghit.is_empty():
+		return false
+
+	var aid: String = str(ghit.get("axis_id", ""))
+	var gmode: String = str(ghit.get("mode", _active_tool))
+	var local_ax: Vector3 = ghit.get("axis_local", Vector3.ZERO) as Vector3
+	if gmode == "extrude_pull":
+		return false
+
+	var sel_mode: String = _mesh_builder.get_selection_mode()
+	_gizmo_drag_armature_mode = _get_active_armature_mode()
+	_gizmo_drag_is_subobject = (sel_mode != "object") or (not _gizmo_drag_armature_mode.is_empty())
+	_gizmo_dragging = true
+	_gizmo_drag_mode = gmode
+	_gizmo_drag_axis_id = aid
+	_gizmo_hovered_axis_id = aid
+	_gizmo_drag_axis_world = (_gizmo.global_basis * local_ax).normalized() if local_ax.length_squared() > 0.01 else Vector3.UP
+	_gizmo_drag_start_mouse = screen_pos
+	_gizmo_drag_last_mouse = screen_pos
+	_gizmo_drag_start_pivot_world = _gizmo.global_position
+	var inv_w_xf: Transform3D = _world_root.global_transform.affine_inverse() if _world_root != null else Transform3D.IDENTITY
+	_gizmo_drag_start_pivot_wr = inv_w_xf * _gizmo_drag_start_pivot_world
+	_gizmo_drag_start_basis_wr = (inv_w_xf.basis * _gizmo.global_basis).orthonormalized()
+	_gizmo_drag_node = target_node
+	_gizmo_drag_start_pos = target_node.position
+	_gizmo_drag_start_rot = target_node.quaternion.normalized()
+	_gizmo_drag_start_scale = target_node.scale
+	_gizmo_drag_multi_start.clear()
+
+	if aid != "free" and gmode == "move":
+		var rpa: Dictionary = _ray_param_on_axis(ray_o, ray_d, _gizmo_drag_start_pivot_world, _gizmo_drag_axis_world)
+		_gizmo_drag_axis_t_valid = bool(rpa.get("valid", false))
+		_gizmo_drag_last_axis_t = float(rpa.get("t", 0.0))
+	else:
+		_gizmo_drag_axis_t_valid = false
+		_gizmo_drag_last_axis_t = 0.0
+
+	if not _gizmo_drag_is_subobject:
+		var sel_ids: Array[String] = _mesh_builder.get_selected_object_ids()
+		if sel_ids.is_empty():
+			sel_ids = [_selected_object_id]
+		for did in sel_ids:
+			var dn: Node3D = _mesh_builder.get_object_node(did)
+			if dn != null and is_instance_valid(dn):
+				_gizmo_drag_multi_start[did] = {
+					"node": dn,
+					"pos": dn.position,
+					"rot": dn.quaternion.normalized(),
+					"scale": dn.scale,
+				}
+				object_lease_requested.emit(did)
+		_mesh_builder.set_active_grab_ids(sel_ids)
+	else:
+		object_lease_requested.emit(_selected_object_id)
+
+	_gizmo_drag_total_move = 0.0
+	_gizmo_drag_total_angle = 0.0
+	_gizmo_drag_total_scale = 1.0
+	_gizmo_drag_accum_delta = Vector3.ZERO
+	_gizmo_drag_accum_rot = Quaternion.IDENTITY
+	_gizmo_drag_accum_scale_vec = Vector3.ONE
+	_gizmo_drag_stream_accum = 0.0
+	_gizmo.reset_angle_snap_counter()
+	_gizmo.set_hover_and_active_axis(aid, aid)
+	return true
+
+
+func _emit_desktop_gizmo_transforms(record_undo: bool) -> void:
+	if _gizmo_drag_multi_start.size() > 1:
+		var batch: Array = []
+		for oid in _gizmo_drag_multi_start.keys():
+			var n: Node3D = (_gizmo_drag_multi_start[oid] as Dictionary)["node"] as Node3D
+			if n != null and is_instance_valid(n):
+				batch.append({"object_id": str(oid), "pos": n.position, "rot": n.quaternion, "scale": n.scale})
+		if not batch.is_empty():
+			objects_transform_committed.emit(batch, record_undo)
+	elif is_instance_valid(_gizmo_drag_node) and not _selected_object_id.is_empty():
+		object_transform_committed.emit(
+			_selected_object_id,
+			_gizmo_drag_node.position,
+			_gizmo_drag_node.quaternion,
+			_gizmo_drag_node.scale,
+			record_undo
+		)
+
+
+func _update_desktop_gizmo_drag(mouse_pos: Vector2) -> void:
+	if not _gizmo_dragging or camera == null or _gizmo == null or not is_instance_valid(_gizmo_drag_node):
+		_cancel_desktop_gizmo_drag()
+		return
+
+	var delta_px: Vector2 = mouse_pos - _gizmo_drag_last_mouse
+	_gizmo_drag_last_mouse = mouse_pos
+	var cam_basis: Basis = camera.global_transform.basis
+	var inv_w_basis: Basis = _world_root.global_transform.basis.inverse() if _world_root != null else Basis.IDENTITY
+	var is_free: bool = (_gizmo_drag_axis_id == "free")
+	var sel_mode: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
+
+	if _gizmo_drag_mode == "move":
+		var move_w: Vector3 = Vector3.ZERO
+		if is_free:
+			move_w = (cam_basis.x * delta_px.x - cam_basis.y * delta_px.y) * (_distance * 0.0022)
+		else:
+			var ray_o: Vector3 = camera.project_ray_origin(mouse_pos)
+			var ray_d: Vector3 = camera.project_ray_normal(mouse_pos)
+			var rpa: Dictionary = _ray_param_on_axis(ray_o, ray_d, _gizmo_drag_start_pivot_world, _gizmo_drag_axis_world)
+			var step_along: float = 0.0
+			if bool(rpa.get("valid", false)) and _gizmo_drag_axis_t_valid:
+				var cur_t: float = float(rpa.get("t", 0.0))
+				step_along = cur_t - _gizmo_drag_last_axis_t
+				_gizmo_drag_last_axis_t = cur_t
+			else:
+				var world_d: Vector3 = (cam_basis.x * delta_px.x - cam_basis.y * delta_px.y) * (_distance * 0.0022)
+				step_along = world_d.dot(_gizmo_drag_axis_world)
+				if bool(rpa.get("valid", false)):
+					_gizmo_drag_axis_t_valid = true
+					_gizmo_drag_last_axis_t = float(rpa.get("t", 0.0))
+			_gizmo_drag_total_move += step_along
+			move_w = _gizmo_drag_axis_world * step_along
+
+		var d_wr: Vector3 = inv_w_basis * move_w
+		var badge_m: String = "Free Move" if is_free else ("Move %s: %+.2f m" % [_gizmo_drag_axis_id.to_upper(), _gizmo_drag_total_move])
+		_gizmo.set_live_metric_badge(badge_m, _gizmo.global_position, true)
+
+		if _gizmo_drag_armature_mode == "EDIT":
+			_gizmo_drag_accum_delta += d_wr
+			if _gizmo_drag_stream_accum >= 0.05 and _gizmo_drag_accum_delta.length_squared() > 1e-6:
+				_gizmo_drag_stream_accum = 0.0
+				var bn_e: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+				var bp_e: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
+				if not bn_e.is_empty():
+					bone_joint_moved.emit(_selected_object_id, bn_e, bp_e, _gizmo_drag_accum_delta, false)
+				_gizmo_drag_accum_delta = Vector3.ZERO
+		elif _gizmo_drag_armature_mode == "POSE":
+			_gizmo_drag_accum_delta += d_wr
+			if _gizmo_drag_stream_accum >= 0.03 and _gizmo_drag_accum_delta.length_squared() > 1e-6:
+				_gizmo_drag_stream_accum = 0.0
+				var bn_p: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+				if not bn_p.is_empty():
+					bone_pose_transform_requested.emit(_selected_object_id, bn_p, _gizmo_drag_accum_delta, Quaternion.IDENTITY, Vector3.ONE, false, false)
+				_gizmo_drag_accum_delta = Vector3.ZERO
+		elif not _gizmo_drag_is_subobject and sel_mode == "object":
+			_gizmo_drag_accum_delta += d_wr
+			var snap_ax_d: Vector3 = Vector3.ZERO if is_free else (inv_w_basis * _gizmo_drag_axis_world)
+			var eff_d: Vector3 = _gizmo.snap_move_delta(_gizmo_drag_accum_delta, snap_ax_d, is_free)
+			if _gizmo_drag_multi_start.size() > 1:
+				for mid in _gizmo_drag_multi_start.keys():
+					var mrec: Dictionary = _gizmo_drag_multi_start[mid]
+					var mn: Node3D = mrec["node"] as Node3D
+					if mn != null and is_instance_valid(mn):
+						mn.position = (mrec["pos"] as Vector3) + eff_d
+			else:
+				_gizmo_drag_node.position = _gizmo_drag_start_pos + eff_d
+			if _gizmo_drag_stream_accum >= 0.04:
+				_gizmo_drag_stream_accum = 0.0
+				_emit_desktop_gizmo_transforms(false)
+		else:
+			_gizmo_drag_accum_delta += d_wr
+			if _gizmo_drag_stream_accum >= 0.08 and _gizmo_drag_accum_delta.length_squared() > 1e-6:
+				_gizmo_drag_stream_accum = 0.0
+				subobject_move_requested.emit(_selected_object_id, _gizmo_drag_accum_delta, false)
+				_gizmo_drag_accum_delta = Vector3.ZERO
+
+	elif _gizmo_drag_mode == "scale":
+		var proj_delta: float = (delta_px.x - delta_px.y) * 0.0055
+		if not is_free and not camera.is_position_behind(_gizmo_drag_start_pivot_world) and not camera.is_position_behind(_gizmo_drag_start_pivot_world + _gizmo_drag_axis_world * 0.25):
+			var p0_2d: Vector2 = camera.unproject_position(_gizmo_drag_start_pivot_world)
+			var p1_2d: Vector2 = camera.unproject_position(_gizmo_drag_start_pivot_world + _gizmo_drag_axis_world * 0.25)
+			var screen_ax: Vector2 = p1_2d - p0_2d
+			if screen_ax.length_squared() > 16.0:
+				proj_delta = delta_px.dot(screen_ax.normalized()) * 0.0065
+		_gizmo_drag_total_scale = clampf(_gizmo_drag_total_scale * exp(proj_delta), 0.05, 12.0)
+		var total_sv: Vector3 = _axis_scale_vec_for_id(_gizmo_drag_axis_id, _gizmo_drag_total_scale)
+		var step_sv: Vector3 = _axis_scale_vec_for_id(_gizmo_drag_axis_id, clampf(exp(proj_delta), 0.72, 1.38))
+		var badge_s: String = ("Free Scale: %.2fx" % _gizmo_drag_total_scale) if is_free else ("Scale %s: %.2fx" % [_gizmo_drag_axis_id.to_upper(), _gizmo_drag_total_scale])
+		_gizmo.set_live_metric_badge(badge_s, _gizmo.global_position, true)
+
+		if _gizmo_drag_armature_mode == "POSE":
+			_last_pose_scale_local = (_gizmo.orientation in ["local", "normal"])
+			_gizmo_drag_accum_scale_vec = Vector3(
+				_gizmo_drag_accum_scale_vec.x * step_sv.x,
+				_gizmo_drag_accum_scale_vec.y * step_sv.y,
+				_gizmo_drag_accum_scale_vec.z * step_sv.z
+			)
+			if _gizmo_drag_stream_accum >= 0.03 and _gizmo_drag_accum_scale_vec.distance_to(Vector3.ONE) > 0.005:
+				_gizmo_drag_stream_accum = 0.0
+				var bn_ps: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+				if not bn_ps.is_empty():
+					bone_pose_transform_requested.emit(_selected_object_id, bn_ps, Vector3.ZERO, Quaternion.IDENTITY, _gizmo_drag_accum_scale_vec, false, false)
+				_gizmo_drag_accum_scale_vec = Vector3.ONE
+		elif _gizmo_drag_armature_mode == "EDIT":
+			pass
+		elif not _gizmo_drag_is_subobject and sel_mode == "object":
+			var axis_wr_s: Vector3 = Vector3.ZERO if is_free else (inv_w_basis * _gizmo_drag_axis_world).normalized()
+			if _gizmo_drag_multi_start.size() > 1:
+				var g_inv: Basis = _gizmo_drag_start_basis_wr.inverse()
+				for sid in _gizmo_drag_multi_start.keys():
+					var srec: Dictionary = _gizmo_drag_multi_start[sid]
+					var sn: Node3D = srec["node"] as Node3D
+					if sn != null and is_instance_valid(sn):
+						var s_start: Vector3 = srec["scale"] as Vector3
+						var loc_sv: Vector3 = SpatialTransformGizmo.project_axis_scale_to_local(srec["rot"] as Quaternion, axis_wr_s, _gizmo_drag_total_scale)
+						sn.scale = Vector3(
+							clampf(s_start.x * loc_sv.x, 0.05, 15.0),
+							clampf(s_start.y * loc_sv.y, 0.05, 15.0),
+							clampf(s_start.z * loc_sv.z, 0.05, 15.0)
+						)
+						var rel_g: Vector3 = g_inv * ((srec["pos"] as Vector3) - _gizmo_drag_start_pivot_wr)
+						sn.position = _gizmo_drag_start_pivot_wr + _gizmo_drag_start_basis_wr * Vector3(rel_g.x * total_sv.x, rel_g.y * total_sv.y, rel_g.z * total_sv.z)
+			else:
+				var loc_sv_1: Vector3 = SpatialTransformGizmo.project_axis_scale_to_local(_gizmo_drag_start_rot, axis_wr_s, _gizmo_drag_total_scale)
+				_gizmo_drag_node.scale = Vector3(
+					clampf(_gizmo_drag_start_scale.x * loc_sv_1.x, 0.05, 15.0),
+					clampf(_gizmo_drag_start_scale.y * loc_sv_1.y, 0.05, 15.0),
+					clampf(_gizmo_drag_start_scale.z * loc_sv_1.z, 0.05, 15.0)
+				)
+				if _mesh_builder != null:
+					var new_ctr_w: Vector3 = _mesh_builder.get_object_aabb_world(_selected_object_id).get_center()
+					var pivot_drift_w: Vector3 = _gizmo_drag_start_pivot_world - new_ctr_w
+					if pivot_drift_w.length_squared() > 1e-8:
+						_gizmo_drag_node.position += inv_w_basis * pivot_drift_w
+			if _gizmo_drag_stream_accum >= 0.04:
+				_gizmo_drag_stream_accum = 0.0
+				_emit_desktop_gizmo_transforms(false)
+		else:
+			_gizmo_drag_accum_scale_vec = Vector3(
+				_gizmo_drag_accum_scale_vec.x * step_sv.x,
+				_gizmo_drag_accum_scale_vec.y * step_sv.y,
+				_gizmo_drag_accum_scale_vec.z * step_sv.z
+			)
+			if _gizmo_drag_stream_accum >= 0.08 and _gizmo_drag_accum_scale_vec.distance_to(Vector3.ONE) > 0.008:
+				_gizmo_drag_stream_accum = 0.0
+				subobject_scale_vec_requested.emit(_selected_object_id, _gizmo_drag_accum_scale_vec, false)
+				_gizmo_drag_accum_scale_vec = Vector3.ONE
+
+	elif _gizmo_drag_mode == "rotate":
+		var frame_ang: float = (delta_px.x - delta_px.y) * 0.012
+		var axis_wr_r: Vector3 = (inv_w_basis * (-cam_basis.z)).normalized() if is_free else (inv_w_basis * _gizmo_drag_axis_world).normalized()
+		if is_free:
+			var badge_rf: String = "Free Rotate: %+.1f°" % rad_to_deg(_gizmo_drag_total_angle)
+			_gizmo.set_live_metric_badge(badge_rf, _gizmo.global_position, true)
+		else:
+			_gizmo.set_live_metric_badge("Rotate %s: %+.1f°" % [_gizmo_drag_axis_id.to_upper(), rad_to_deg(_gizmo_drag_total_angle + frame_ang)], _gizmo.global_position, true)
+		_gizmo_drag_total_angle += frame_ang
+
+		if _gizmo_drag_armature_mode == "POSE":
+			if absf(frame_ang) > 0.0005:
+				var dq_p := Quaternion(axis_wr_r, frame_ang).normalized()
+				_gizmo_drag_accum_rot = (dq_p * _gizmo_drag_accum_rot).normalized()
+			if _gizmo_drag_stream_accum >= 0.03 and absf(_gizmo_drag_accum_rot.get_angle()) > 0.004:
+				_gizmo_drag_stream_accum = 0.0
+				var bp_r: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+				if not bp_r.is_empty():
+					bone_pose_transform_requested.emit(_selected_object_id, bp_r, Vector3.ZERO, _gizmo_drag_accum_rot, Vector3.ONE, false, false)
+				_gizmo_drag_accum_rot = Quaternion.IDENTITY
+		elif _gizmo_drag_armature_mode == "EDIT":
+			pass
+		elif not _gizmo_drag_is_subobject and sel_mode == "object":
+			var eff_total: float = _gizmo.evaluate_total_angle_snap(_gizmo_drag_total_angle, Input.is_key_pressed(KEY_SHIFT))
+			var total_q := Quaternion(axis_wr_r, eff_total).normalized()
+			if _gizmo_drag_multi_start.size() > 1:
+				for rid in _gizmo_drag_multi_start.keys():
+					var rrec: Dictionary = _gizmo_drag_multi_start[rid]
+					var rn: Node3D = rrec["node"] as Node3D
+					if rn != null and is_instance_valid(rn):
+						rn.position = _gizmo_drag_start_pivot_wr + (total_q * ((rrec["pos"] as Vector3) - _gizmo_drag_start_pivot_wr))
+						rn.quaternion = (total_q * (rrec["rot"] as Quaternion)).normalized()
+			else:
+				_gizmo_drag_node.quaternion = (total_q * _gizmo_drag_start_rot).normalized()
+			if _gizmo_drag_stream_accum >= 0.04:
+				_gizmo_drag_stream_accum = 0.0
+				_emit_desktop_gizmo_transforms(false)
+		else:
+			if absf(frame_ang) > 0.0005:
+				var dq_sub := Quaternion(axis_wr_r, frame_ang).normalized()
+				_gizmo_drag_accum_rot = (dq_sub * _gizmo_drag_accum_rot).normalized()
+			if _gizmo_drag_stream_accum >= 0.08 and absf(_gizmo_drag_accum_rot.get_angle()) > 0.004:
+				_gizmo_drag_stream_accum = 0.0
+				subobject_rotate_requested.emit(_selected_object_id, _gizmo_drag_accum_rot, false)
+				_gizmo_drag_accum_rot = Quaternion.IDENTITY
+
+
+func _commit_desktop_gizmo_drag() -> void:
+	if not _gizmo_dragging:
+		return
+	_gizmo_dragging = false
+	if _gizmo != null:
+		_gizmo.set_live_metric_badge("", Vector3.ZERO, false)
+		_gizmo.set_hover_and_active_axis(_gizmo_hovered_axis_id, "")
+	var sel_mode: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
+	if _gizmo_drag_armature_mode == "EDIT" and _gizmo_drag_mode == "move":
+		if _gizmo_drag_accum_delta.length_squared() > 1e-6:
+			var bn_e: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+			var bp_e: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
+			if not bn_e.is_empty():
+				bone_joint_moved.emit(_selected_object_id, bn_e, bp_e, _gizmo_drag_accum_delta, true)
+	elif _gizmo_drag_armature_mode == "POSE":
+		var bn_p: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+		if not bn_p.is_empty():
+			if _gizmo_drag_mode == "scale" and _gizmo != null:
+				_last_pose_scale_local = (_gizmo.orientation in ["local", "normal"])
+			bone_pose_transform_requested.emit(
+				_selected_object_id,
+				bn_p,
+				_gizmo_drag_accum_delta,
+				_gizmo_drag_accum_rot,
+				_gizmo_drag_accum_scale_vec,
+				false,
+				true
+			)
+	elif _gizmo_drag_armature_mode == "EDIT":
+		pass
+	elif not _gizmo_drag_is_subobject and sel_mode == "object":
+		_emit_desktop_gizmo_transforms(true)
+	elif _gizmo_drag_mode == "move" and _gizmo_drag_accum_delta.length_squared() > 1e-6:
+		subobject_move_requested.emit(_selected_object_id, _gizmo_drag_accum_delta, true)
+	elif _gizmo_drag_mode == "scale":
+		subobject_scale_vec_requested.emit(_selected_object_id, _gizmo_drag_accum_scale_vec, true)
+	elif _gizmo_drag_mode == "rotate":
+		subobject_rotate_requested.emit(_selected_object_id, _gizmo_drag_accum_rot, true)
+
+	for rel_id in _gizmo_drag_multi_start.keys():
+		object_lease_released.emit(str(rel_id))
+	if not _selected_object_id.is_empty() and not _gizmo_drag_multi_start.has(_selected_object_id):
+		object_lease_released.emit(_selected_object_id)
+	if _mesh_builder != null:
+		_mesh_builder.set_active_grab_id("")
+	_gizmo_drag_multi_start.clear()
+	_gizmo_drag_node = null
+	_gizmo_drag_accum_delta = Vector3.ZERO
+	_gizmo_drag_accum_rot = Quaternion.IDENTITY
+	_gizmo_drag_accum_scale_vec = Vector3.ONE
+
+
+func _cancel_desktop_gizmo_drag() -> void:
+	if not _gizmo_dragging:
+		return
+	_gizmo_dragging = false
+	if _gizmo != null:
+		_gizmo.set_live_metric_badge("", Vector3.ZERO, false)
+		_gizmo.set_hover_and_active_axis("", "")
+	if not _gizmo_drag_is_subobject:
+		if _gizmo_drag_multi_start.size() > 1:
+			for oid in _gizmo_drag_multi_start.keys():
+				var rec: Dictionary = _gizmo_drag_multi_start[oid]
+				var n: Node3D = rec["node"] as Node3D
+				if n != null and is_instance_valid(n):
+					n.position = rec["pos"] as Vector3
+					n.quaternion = rec["rot"] as Quaternion
+					n.scale = rec["scale"] as Vector3
+		elif is_instance_valid(_gizmo_drag_node):
+			_gizmo_drag_node.position = _gizmo_drag_start_pos
+			_gizmo_drag_node.quaternion = _gizmo_drag_start_rot
+			_gizmo_drag_node.scale = _gizmo_drag_start_scale
+	for rel_id in _gizmo_drag_multi_start.keys():
+		object_lease_released.emit(str(rel_id))
+	if not _selected_object_id.is_empty() and not _gizmo_drag_multi_start.has(_selected_object_id):
+		object_lease_released.emit(_selected_object_id)
+	if _mesh_builder != null:
+		_mesh_builder.set_active_grab_id("")
+	_gizmo_drag_multi_start.clear()
+	_gizmo_drag_node = null
+	_gizmo_drag_accum_delta = Vector3.ZERO
+	_gizmo_drag_accum_rot = Quaternion.IDENTITY
+	_gizmo_drag_accum_scale_vec = Vector3.ONE
 
 
 func _update_hover_cursor() -> void:
@@ -1140,6 +1732,17 @@ func _update_hover_cursor() -> void:
 	var dir: Vector3 = camera.project_ray_normal(mouse_pos)
 	_last_ray_origin_world = origin
 	_last_ray_dir_world = dir
+
+	if _gizmo != null and _gizmo.visible and (_active_tool in ["move", "rotate", "scale"]) and not _gizmo_dragging and _modal_mode.is_empty():
+		var ghit_h: Dictionary = _gizmo.pick_handle_by_ray(origin, dir)
+		var aid_h: String = str(ghit_h.get("axis_id", ""))
+		if aid_h != _gizmo_hovered_axis_id:
+			_gizmo_hovered_axis_id = aid_h
+			_gizmo.set_hover_and_active_axis(aid_h, "")
+	elif not _gizmo_hovered_axis_id.is_empty():
+		_gizmo_hovered_axis_id = ""
+		if _gizmo != null:
+			_gizmo.set_hover_and_active_axis("", "")
 
 	var hit: Dictionary = _raycast_screen(mouse_pos)
 	if not hit.is_empty():

@@ -53,6 +53,7 @@ class MeshEntry:
 var _entries: Dictionary = {} # object_id (String) -> MeshEntry
 var _scene_object_nodes: Dictionary = {} # non-mesh object_id (Camera/Light/Armature) -> Node3D
 var _camera_nodes: Dictionary = {} # cam_name -> Node3D
+var _hidden_camera_proxy_id: String = ""
 var _light_nodes: Dictionary = {} # light_name -> Node3D
 var _armature_nodes: Dictionary = {} # arm_name -> Node3D
 var _armature_aabbs: Dictionary = {} # arm_name -> AABB (local to arm holder)
@@ -70,6 +71,8 @@ var _hovered_bone_part: String = ""
 var _armature_in_front: bool = true
 var _primary_sel_overlay_mat: ShaderMaterial = null
 var _secondary_sel_overlay_mat: ShaderMaterial = null
+var _primary_sel_xray_overlay_mat: ShaderMaterial = null
+var _secondary_sel_xray_overlay_mat: ShaderMaterial = null
 
 # Sub-object selections in active object's local Godot coordinates
 var _sel_vert_indices: Array[int] = []
@@ -393,6 +396,14 @@ func apply_scene_state(state: Dictionary) -> void:
 					}
 		_rebuild_scene_armatures(state["armatures"])
 
+	# Re-evaluate selected entry visuals after all transforms settle so shapes moving into/out of
+	# other shapes immediately toggle nested X-ray selection rim & wireframe highlighting.
+	for sid_v in _selected_ids:
+		if _entries.has(sid_v):
+			_update_entry_visual_state(_entries[sid_v])
+	if not _selected_id.is_empty() and not (_selected_id in _selected_ids) and _entries.has(_selected_id):
+		_update_entry_visual_state(_entries[_selected_id])
+
 	_emit_active_metadata()
 
 
@@ -510,7 +521,7 @@ func pick_subobject_by_ray(
 	multi_select: bool = false,
 	max_world_dist: float = 0.048
 ) -> Dictionary:
-	## Direct world-space ray-to-vertex / ray-to-edge precision picker for Edit Mode Pick Ray.
+	## Direct world-space ray-to-vertex / ray-to-edge precision picker for Edit Mode Point Select.
 	## Eliminates missed corner-vertex hits and guarantees picks resolve to the exact hovered vertex/edge (never mesh origin!).
 	if not _entries.has(object_id):
 		return {"hit": false}
@@ -1298,6 +1309,10 @@ func _rebuild_scene_cameras(cams: Array) -> void:
 		if lnode != null:
 			lnode.text = "CAM: %s (%dmm)" % [cname, int(item.get("lens", 35))]
 			lnode.modulate = col
+		holder.visible = (cname != _hidden_camera_proxy_id)
+
+	if not _hidden_camera_proxy_id.is_empty() and not live_cams.has(_hidden_camera_proxy_id):
+		_hidden_camera_proxy_id = ""
 
 	for existing in _camera_nodes.keys():
 		if not live_cams.has(existing):
@@ -1542,12 +1557,6 @@ func _rebuild_scene_armatures(arms: Array) -> void:
 
 		var bones: Variant = item.get("bones", [])
 		var arm_mode: String = str(item.get("mode", "OBJECT")).to_upper()
-		var sel_part: String = str(item.get("selected_part", "body")).to_lower()
-		var is_primary_sel: bool = (arm_name == _selected_id)
-		var is_secondary_sel: bool = (not is_primary_sel) and (arm_name in _selected_ids)
-		var is_obj_sel: bool = is_primary_sel or is_secondary_sel
-		var use_in_front: bool = _armature_in_front or is_obj_sel or (arm_mode != "OBJECT")
-
 		var min_p := Vector3(1e5, 1e5, 1e5)
 		var max_p := Vector3(-1e5, -1e5, -1e5)
 		var has_bounds: bool = false
@@ -1581,19 +1590,6 @@ func _rebuild_scene_armatures(arms: Array) -> void:
 				var bx: Vector3 = dir_n.cross(bz).normalized()
 				var bone_basis := Basis(bx, dir_n, bz)
 
-				var b_sel: bool = bool(b.get("selected", false))
-				var b_act: bool = bool(b.get("active", false))
-
-				var body_col: Color = Color(0.58, 0.64, 0.72, 0.88)
-				if arm_mode == "POSE":
-					body_col = Color(0.18, 0.88, 1.0, 0.98) if (b_act or b_sel) else Color(0.36, 0.48, 0.64, 0.84)
-				elif arm_mode == "EDIT":
-					body_col = Color(1.0, 0.416, 0.0, 0.98) if b_act else (Color(0.878, 0.310, 0.086, 0.95) if b_sel else Color(0.56, 0.62, 0.70, 0.86)) # Deep saturated orange (#FF6A00)
-				elif is_primary_sel:
-					body_col = Color(1.0, 0.60, 0.0, 0.96) # Primary Active Orange (#FF9900)
-				elif is_secondary_sel:
-					body_col = Color(0.878, 0.310, 0.086, 0.95) # Secondary Multi-Select (#E04F16)
-
 				# 1. Octahedral Bone Body (clickable in Object, Edit, and Pose modes!)
 				var body_sb := StaticBody3D.new()
 				body_sb.name = "BoneBody_%s" % bname.validate_node_name()
@@ -1611,42 +1607,20 @@ func _rebuild_scene_armatures(arms: Array) -> void:
 				body_mi.mesh = _build_octahedral_bone_mesh(length)
 				body_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				var bmat := StandardMaterial3D.new()
-				bmat.albedo_color = body_col
 				bmat.roughness = 0.32
 				bmat.metallic = 0.14
-				if is_primary_sel and arm_mode == "OBJECT":
-					bmat.emission_enabled = true
-					bmat.emission = Color(1.0, 0.60, 0.0)
-					bmat.emission_energy_multiplier = 0.62
-				elif is_secondary_sel and arm_mode == "OBJECT":
-					bmat.emission_enabled = true
-					bmat.emission = Color(0.878, 0.310, 0.086)
-					bmat.emission_energy_multiplier = 0.48
-				elif arm_mode == "EDIT" and (b_act or b_sel):
-					bmat.emission_enabled = true
-					bmat.emission = Color(1.0, 0.416, 0.0)
-					bmat.emission_energy_multiplier = 0.48
 				bmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-				bmat.no_depth_test = use_in_front
-				bmat.render_priority = 52 if use_in_front else 42
 				body_mi.material_override = bmat
 				body_sb.add_child(body_mi)
 
-				# Crisp Emissive Bone-Cage Wireframe Outline (unmistakable edge contrast against both clay and wireframe!)
+				# Crisp Emissive Bone-Cage Wireframe Outline (unmistakable edge contrast over meshes!)
 				var cage_mi := MeshInstance3D.new()
 				cage_mi.name = "BoneCageWire"
 				cage_mi.mesh = _build_octahedral_bone_wire_mesh(length)
 				cage_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 				var cmat := StandardMaterial3D.new()
 				cmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-				cmat.albedo_color = (
-					Color(1.0, 0.72, 0.12, 1.0) if (is_primary_sel and arm_mode == "OBJECT")
-					else (Color(0.96, 0.38, 0.14, 1.0) if (is_secondary_sel and arm_mode == "OBJECT")
-					else (Color(0.14, 0.08, 0.04, 1.0) if (arm_mode == "EDIT" and (b_act or b_sel))
-					else Color(0.10, 0.12, 0.16, 0.92)))
-				)
-				cmat.no_depth_test = use_in_front
-				cmat.render_priority = 54 if use_in_front else 43
+				cmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 				cage_mi.material_override = cmat
 				body_sb.add_child(cage_mi)
 
@@ -1689,47 +1663,30 @@ func _rebuild_scene_armatures(arms: Array) -> void:
 					j_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 					var jmat := StandardMaterial3D.new()
 					jmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-					var j_active: bool = (arm_mode == "EDIT" and (b_act or b_sel) and (sel_part == jpart or sel_part == "body"))
-					var j_hovered: bool = (_hovered_bone_arm == arm_name and _hovered_bone_name == bname and _hovered_bone_part == jpart)
-					if j_active:
-						jmat.albedo_color = Color(1.0, 0.165, 0.102, 1.0) # High-contrast crimson/red-orange (#FF2A1A)
-						j_mi.scale = Vector3(1.25, 1.25, 1.25)
-					elif j_hovered:
-						jmat.albedo_color = Color(1.0, 0.96, 0.72, 1.0) # Bright white-gold hover
-						j_mi.scale = Vector3(1.15, 1.15, 1.15)
-					elif arm_mode == "POSE" and (b_act or b_sel):
-						jmat.albedo_color = Color(1.0, 0.165, 0.102, 1.0)
-						j_mi.scale = Vector3(1.18, 1.18, 1.18)
-					elif is_primary_sel:
-						jmat.albedo_color = Color(1.0, 0.74, 0.16, 0.98)
-					elif is_secondary_sel:
-						jmat.albedo_color = Color(0.92, 0.36, 0.14, 0.96)
-					else:
-						jmat.albedo_color = Color(0.48, 0.72, 0.84, 0.90) # Neutral slate/cyan unselected dot
-					jmat.no_depth_test = use_in_front
-					jmat.render_priority = 56 if use_in_front else 44
+					jmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 					j_mi.material_override = jmat
 					j_sb.add_child(j_mi)
 					holder.add_child(j_sb)
 
 		if has_bounds:
+			var mid_p: Vector3 = (min_p + max_p) * 0.5
 			var sz: Vector3 = (max_p - min_p).max(Vector3(0.24, 0.24, 0.24))
-			_armature_aabbs[arm_name] = AABB(min_p, sz)
+			_armature_aabbs[arm_name] = AABB(mid_p - sz * 0.5, sz)
 			# Floating Armature Label cleanly above top bone
 			var lbl := Label3D.new()
 			lbl.name = "ArmLabel"
-			lbl.text = "RIG: %s (%s)" % [arm_name, arm_mode] if (is_obj_sel or arm_mode != "OBJECT") else arm_name
+			lbl.text = arm_name
 			lbl.position = Vector3((min_p.x + max_p.x) * 0.5, max_p.y + 0.14, (min_p.z + max_p.z) * 0.5)
 			lbl.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 			lbl.font_size = 22
 			lbl.pixel_size = 0.0016
 			lbl.outline_size = 5
 			lbl.no_depth_test = true
-			lbl.render_priority = 46
-			lbl.modulate = Color(1.0, 0.84, 0.24) if arm_mode == "EDIT" else (Color(0.28, 0.94, 1.0) if arm_mode == "POSE" else (Color(1.0, 0.549, 0.102) if is_obj_sel else Color(0.75, 0.84, 0.92)))
+			lbl.render_priority = 58
 			holder.add_child(lbl)
 		else:
 			_armature_aabbs[arm_name] = AABB(Vector3(-0.2, 0.0, -0.2), Vector3(0.4, 0.6, 0.4))
+		_apply_armature_holder_highlights(arm_name, holder, item)
 
 	# Clean up deleted armatures
 	for existing in _armature_nodes.keys():
@@ -1792,7 +1749,7 @@ func pick_armature_bone_by_ray(
 	body_tol: float = 0.050
 ) -> Dictionary:
 	var holder: Node3D = _armature_nodes.get(arm_name, null)
-	if holder == null or not is_instance_valid(holder):
+	if holder == null or not is_instance_valid(holder) or not holder.visible or not holder.is_visible_in_tree():
 		return {"hit": false}
 	var unit_d: Vector3 = ray_dir.normalized()
 	var prefix: String = arm_name + "::"
@@ -2007,14 +1964,53 @@ func get_collections() -> Array:
 	return _last_collections
 
 
-func get_camera_world_transform_by_name(cam_name: String) -> Transform3D:
+func get_active_or_first_camera_name() -> String:
+	var first_name: String = ""
 	for c in _last_cameras:
-		if c is Dictionary and (cam_name.is_empty() or str(c.get("name", "")) == cam_name):
-			var p: Array = c.get("pos", [0.0, 1.6, 2.8])
-			var r: Array = c.get("rot", [0.0, 0.0, 0.0, 1.0])
-			if p.size() == 3 and r.size() == 4:
-				var q := Quaternion(float(r[0]), float(r[1]), float(r[2]), float(r[3])).normalized()
-				return Transform3D(Basis(q), Vector3(float(p[0]), float(p[1]), float(p[2])))
+		if not (c is Dictionary):
+			continue
+		var cname: String = str(c.get("name", ""))
+		if bool(c.get("active", false)):
+			return cname
+		if first_name.is_empty():
+			first_name = cname
+	return first_name
+
+
+func set_camera_proxy_hidden(cam_name: String, hidden: bool) -> void:
+	_hidden_camera_proxy_id = cam_name if (hidden and not cam_name.is_empty()) else ""
+	for cname in _camera_nodes.keys():
+		var holder: Node3D = _camera_nodes[cname]
+		if holder != null and is_instance_valid(holder):
+			holder.visible = (str(cname) != _hidden_camera_proxy_id)
+
+
+func is_camera_proxy_hidden(cam_name: String) -> bool:
+	return not _hidden_camera_proxy_id.is_empty() and _hidden_camera_proxy_id == cam_name
+
+
+func get_camera_world_transform_by_name(cam_name: String) -> Transform3D:
+	var picked: Dictionary = {}
+	for c in _last_cameras:
+		if not (c is Dictionary):
+			continue
+		if not cam_name.is_empty():
+			if str(c.get("name", "")) == cam_name:
+				picked = c
+				break
+		else:
+			if bool(c.get("active", false)):
+				picked = c
+				break
+			if picked.is_empty():
+				picked = c
+	if not picked.is_empty():
+		var p: Array = picked.get("pos", [0.0, 1.6, 2.8])
+		var r: Array = picked.get("rot", [0.0, 0.0, 0.0, 1.0])
+		if p.size() == 3 and r.size() == 4:
+			var q := Quaternion(float(r[0]), float(r[1]), float(r[2]), float(r[3])).normalized()
+			var b_cam: Basis = Basis(q) * Basis(Vector3.RIGHT, -PI * 0.5)
+			return Transform3D(b_cam, Vector3(float(p[0]), float(p[1]), float(p[2])))
 	return Transform3D.IDENTITY
 
 
@@ -2044,16 +2040,25 @@ void fragment() {
 	if _uv_grid_mat == null:
 		_uv_grid_mat = _build_uv_grid_material()
 	if _primary_sel_overlay_mat == null:
-		_primary_sel_overlay_mat = _build_selection_rim_overlay(Color(1.0, 0.60, 0.0, 1.0), 0.78) # Bright Blender orange (#FF9900)
+		_primary_sel_overlay_mat = _build_selection_rim_overlay(Color(1.0, 0.60, 0.0, 1.0), 0.78, false) # Bright Blender orange (#FF9900)
 	if _secondary_sel_overlay_mat == null:
-		_secondary_sel_overlay_mat = _build_selection_rim_overlay(Color(0.878, 0.310, 0.086, 1.0), 0.68) # Deep amber/red-orange (#E04F16)
+		_secondary_sel_overlay_mat = _build_selection_rim_overlay(Color(0.878, 0.310, 0.086, 1.0), 0.68, false) # Deep amber/red-orange (#E04F16)
+	if _primary_sel_xray_overlay_mat == null:
+		_primary_sel_xray_overlay_mat = _build_selection_rim_overlay(Color(1.0, 0.68, 0.06, 1.0), 0.80, true)
+	if _secondary_sel_xray_overlay_mat == null:
+		_secondary_sel_xray_overlay_mat = _build_selection_rim_overlay(Color(0.96, 0.36, 0.10, 1.0), 0.72, true)
 
 
-func _build_selection_rim_overlay(rim_col: Color, rim_strength: float) -> ShaderMaterial:
+func _build_selection_rim_overlay(rim_col: Color, rim_strength: float, xray_in_front: bool = false) -> ShaderMaterial:
 	var sh := Shader.new()
+	var render_flags: String = (
+		"render_mode unshaded, blend_mix, depth_test_disabled, depth_draw_never, cull_back;"
+		if xray_in_front
+		else "render_mode unshaded, blend_mix, depth_draw_never, cull_back;"
+	)
 	sh.code = """
 shader_type spatial;
-render_mode unshaded, blend_mix, depth_draw_never, cull_back;
+%s
 uniform vec4 rim_color : source_color = vec4(1.0, 0.60, 0.0, 1.0);
 uniform float rim_power = 2.0;
 uniform float rim_alpha = 0.78;
@@ -2062,12 +2067,12 @@ void fragment() {
 	ALBEDO = rim_color.rgb;
 	ALPHA = clamp(fresnel * rim_alpha + 0.10, 0.0, 0.88);
 }
-"""
+""" % render_flags
 	var smat := ShaderMaterial.new()
 	smat.shader = sh
 	smat.set_shader_parameter(&"rim_color", rim_col)
 	smat.set_shader_parameter(&"rim_alpha", rim_strength)
-	smat.render_priority = 38
+	smat.render_priority = 47 if xray_in_front else 38
 	return smat
 
 
@@ -2327,95 +2332,251 @@ func _refresh_scene_object_highlights() -> void:
 		if not is_instance_valid(holder):
 			continue
 		var meta: Dictionary = _last_objects_meta.get(aname, {})
-		var arm_mode: String = str(meta.get("mode", "OBJECT")).to_upper()
-		var active_bn: String = str(meta.get("active_bone", ""))
-		var sel_part: String = str(meta.get("selected_part", "body")).to_lower()
-		var sel_bset: Dictionary = {}
-		var sbones: Variant = meta.get("bones", [])
-		if sbones is Array:
-			for sb_d in sbones:
-				if sb_d is Dictionary and bool(sb_d.get("selected", false)):
-					sel_bset[str(sb_d.get("name", ""))] = true
+		_apply_armature_holder_highlights(str(aname), holder, meta)
 
-		var is_primary: bool = (str(aname) == _selected_id)
-		var is_secondary: bool = (not is_primary) and (str(aname) in _selected_ids)
-		var is_sel: bool = is_primary or is_secondary
-		var use_in_front: bool = _armature_in_front or is_sel or (arm_mode != "OBJECT")
-		var obj_col: Color = Color(1.0, 0.60, 0.0, 0.96) if is_primary else Color(0.878, 0.310, 0.086, 0.95)
 
-		for ch in holder.get_children():
-			if ch is StaticBody3D:
-				var sb_part: String = str(ch.get_meta(&"sb_bone_part", ""))
-				var sb_bn: String = str(ch.get_meta(&"sb_bone_name", ""))
-				var b_act: bool = (not active_bn.is_empty()) and (sb_bn == active_bn)
-				var b_sel: bool = b_act or sel_bset.has(sb_bn)
-				if sb_part == "body":
-					var bmi: MeshInstance3D = ch.get_node_or_null("BoneMesh") as MeshInstance3D
-					if bmi != null and bmi.material_override is StandardMaterial3D:
-						var bm: StandardMaterial3D = bmi.material_override as StandardMaterial3D
-						bm.no_depth_test = use_in_front
-						bm.render_priority = 52 if use_in_front else 42
-						if arm_mode == "EDIT":
-							bm.albedo_color = Color(1.0, 0.416, 0.0, 0.98) if b_act else (Color(0.878, 0.310, 0.086, 0.95) if b_sel else Color(0.56, 0.62, 0.70, 0.86))
-							bm.emission_enabled = b_act or b_sel
-							bm.emission = Color(1.0, 0.416, 0.0)
-							bm.emission_energy_multiplier = 0.48 if (b_act or b_sel) else 0.0
-						elif arm_mode == "POSE":
-							bm.albedo_color = Color(0.18, 0.88, 1.0, 0.98) if b_sel else Color(0.36, 0.48, 0.64, 0.84)
-							bm.emission_enabled = b_sel
-							bm.emission = Color(0.18, 0.88, 1.0)
-							bm.emission_energy_multiplier = 0.38 if b_sel else 0.0
-						else:
-							bm.albedo_color = obj_col if is_sel else Color(0.58, 0.64, 0.72, 0.88)
-							bm.emission_enabled = is_sel
-							bm.emission = Color(obj_col.r, obj_col.g, obj_col.b)
-							bm.emission_energy_multiplier = (0.62 if is_primary else 0.48) if is_sel else 0.0
-					var cmi: MeshInstance3D = ch.get_node_or_null("BoneCageWire") as MeshInstance3D
-					if cmi != null and cmi.material_override is StandardMaterial3D:
-						var cm: StandardMaterial3D = cmi.material_override as StandardMaterial3D
-						cm.no_depth_test = use_in_front
-						cm.render_priority = 54 if use_in_front else 43
-						cm.albedo_color = (
-							Color(1.0, 0.72, 0.12, 1.0) if (is_primary and arm_mode == "OBJECT")
-							else (Color(0.96, 0.38, 0.14, 1.0) if (is_secondary and arm_mode == "OBJECT")
-							else (Color(0.14, 0.08, 0.04, 1.0) if (arm_mode == "EDIT" and b_sel)
-							else Color(0.10, 0.12, 0.16, 0.92)))
-						)
-				elif sb_part in ["head", "tail"]:
-					var jmi: MeshInstance3D = ch.get_node_or_null("JointMesh") as MeshInstance3D
-					if jmi != null and jmi.material_override is StandardMaterial3D:
-						var jm: StandardMaterial3D = jmi.material_override as StandardMaterial3D
-						jm.no_depth_test = use_in_front
-						jm.render_priority = 56 if use_in_front else 44
-						var j_active: bool = (arm_mode == "EDIT" and b_sel and (sel_part == sb_part or sel_part == "body"))
-						var j_hov: bool = (_hovered_bone_arm == str(aname) and _hovered_bone_name == sb_bn and _hovered_bone_part == sb_part)
-						if j_active:
-							jm.albedo_color = Color(1.0, 0.165, 0.102, 1.0) # Crimson/red-orange (#FF2A1A)
-							jmi.scale = Vector3(1.25, 1.25, 1.25)
-						elif j_hov:
-							jm.albedo_color = Color(1.0, 0.96, 0.72, 1.0) # White-gold hover
-							jmi.scale = Vector3(1.15, 1.15, 1.15)
-						elif arm_mode == "POSE" and b_sel:
-							jm.albedo_color = Color(1.0, 0.165, 0.102, 1.0)
-							jmi.scale = Vector3(1.18, 1.18, 1.18)
-						elif is_primary and arm_mode == "OBJECT":
-							jm.albedo_color = Color(1.0, 0.74, 0.16, 0.98)
-							jmi.scale = Vector3.ONE
-						elif is_secondary and arm_mode == "OBJECT":
-							jm.albedo_color = Color(0.92, 0.36, 0.14, 0.96)
-							jmi.scale = Vector3.ONE
-						else:
-							jm.albedo_color = Color(0.48, 0.72, 0.84, 0.90) # Neutral slate/cyan
-							jmi.scale = Vector3.ONE
-			elif ch is Label3D and ch.name == "ArmLabel":
-				var albl: Label3D = ch as Label3D
-				albl.text = ("RIG: %s (%s)" % [str(aname), arm_mode]) if (is_sel or arm_mode != "OBJECT") else str(aname)
-				albl.modulate = (
-					Color(1.0, 0.60, 0.0) if (is_primary and arm_mode == "OBJECT")
-					else (Color(0.878, 0.310, 0.086) if (is_secondary and arm_mode == "OBJECT")
-					else (Color(1.0, 0.56, 0.12) if arm_mode == "EDIT"
-					else (Color(0.28, 0.94, 1.0) if arm_mode == "POSE" else Color(0.75, 0.84, 0.92))))
-				)
+func _apply_armature_holder_highlights(aname: String, holder: Node3D, meta: Dictionary) -> void:
+	if not is_instance_valid(holder):
+		return
+	var arm_mode: String = str(meta.get("mode", "OBJECT")).to_upper()
+	var active_bn: String = str(meta.get("active_bone", ""))
+	var sel_part: String = str(meta.get("selected_part", "body")).to_lower()
+	var sel_bset: Dictionary = {}
+	var sbones: Variant = meta.get("bones", [])
+	if sbones is Array:
+		for sb_d in sbones:
+			if sb_d is Dictionary and bool(sb_d.get("selected", false)):
+				sel_bset[str(sb_d.get("name", ""))] = true
+
+	var is_primary: bool = (aname == _selected_id)
+	var is_secondary: bool = (not is_primary) and (aname in _selected_ids)
+	var is_sel: bool = is_primary or is_secondary
+	var use_in_front: bool = _armature_in_front or is_sel or (arm_mode != "OBJECT")
+	var depth_mode: BaseMaterial3D.DepthDrawMode = (
+		BaseMaterial3D.DEPTH_DRAW_DISABLED if use_in_front else BaseMaterial3D.DEPTH_DRAW_OPAQUE_ONLY
+	)
+	var obj_col: Color = Color(1.0, 0.72, 0.08, 0.96) if is_primary else Color(1.0, 0.42, 0.10, 0.94)
+
+	for ch in holder.get_children():
+		if ch is StaticBody3D:
+			var sb_part: String = str(ch.get_meta(&"sb_bone_part", ""))
+			var sb_bn: String = str(ch.get_meta(&"sb_bone_name", ""))
+			var b_act: bool = (not active_bn.is_empty()) and (sb_bn == active_bn)
+			var b_sel: bool = b_act or sel_bset.has(sb_bn)
+			if sb_part == "body":
+				var bmi: MeshInstance3D = ch.get_node_or_null("BoneMesh") as MeshInstance3D
+				if bmi != null and bmi.material_override is StandardMaterial3D:
+					var bm: StandardMaterial3D = bmi.material_override as StandardMaterial3D
+					bm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+					bm.depth_draw_mode = depth_mode
+					bm.no_depth_test = use_in_front
+					bm.render_priority = 52 if use_in_front else 42
+					if arm_mode == "EDIT":
+						bm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED if (b_act or b_sel) else BaseMaterial3D.SHADING_MODE_PER_PIXEL
+						bm.albedo_color = Color(1.0, 0.416, 0.0, 0.98) if b_act else (Color(0.878, 0.310, 0.086, 0.95) if b_sel else Color(0.56, 0.62, 0.70, 0.86))
+						bm.emission_enabled = b_act or b_sel
+						bm.emission = Color(1.0, 0.416, 0.0)
+						bm.emission_energy_multiplier = 0.48 if (b_act or b_sel) else 0.0
+					elif arm_mode == "POSE":
+						bm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED if b_sel else BaseMaterial3D.SHADING_MODE_PER_PIXEL
+						bm.albedo_color = Color(0.18, 0.88, 1.0, 0.98) if b_sel else Color(0.36, 0.48, 0.64, 0.84)
+						bm.emission_enabled = b_sel
+						bm.emission = Color(0.18, 0.88, 1.0)
+						bm.emission_energy_multiplier = 0.38 if b_sel else 0.0
+					else:
+						bm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED if is_sel else BaseMaterial3D.SHADING_MODE_PER_PIXEL
+						bm.albedo_color = obj_col if is_sel else Color(0.58, 0.64, 0.72, 0.88)
+						bm.emission_enabled = is_sel
+						bm.emission = Color(obj_col.r, obj_col.g, obj_col.b)
+						bm.emission_energy_multiplier = (0.78 if is_primary else 0.58) if is_sel else 0.0
+				var cmi: MeshInstance3D = ch.get_node_or_null("BoneCageWire") as MeshInstance3D
+				if cmi != null and cmi.material_override is StandardMaterial3D:
+					var cm: StandardMaterial3D = cmi.material_override as StandardMaterial3D
+					cm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+					cm.depth_draw_mode = depth_mode
+					cm.no_depth_test = use_in_front
+					cm.render_priority = 54 if use_in_front else 43
+					cm.albedo_color = (
+						Color(1.0, 0.94, 0.48, 1.0) if (is_primary and arm_mode == "OBJECT")
+						else (Color(1.0, 0.66, 0.24, 1.0) if (is_secondary and arm_mode == "OBJECT")
+						else (Color(0.14, 0.08, 0.04, 1.0) if (arm_mode == "EDIT" and b_sel)
+						else Color(0.10, 0.12, 0.16, 0.92)))
+					)
+			elif sb_part in ["head", "tail"]:
+				var jmi: MeshInstance3D = ch.get_node_or_null("JointMesh") as MeshInstance3D
+				if jmi != null and jmi.material_override is StandardMaterial3D:
+					var jm: StandardMaterial3D = jmi.material_override as StandardMaterial3D
+					jm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+					jm.depth_draw_mode = depth_mode
+					jm.no_depth_test = use_in_front
+					jm.render_priority = 56 if use_in_front else 44
+					var j_active: bool = (arm_mode == "EDIT" and b_sel and (sel_part == sb_part or sel_part == "body"))
+					var j_hov: bool = (_hovered_bone_arm == aname and _hovered_bone_name == sb_bn and _hovered_bone_part == sb_part)
+					if j_active:
+						jm.albedo_color = Color(1.0, 0.165, 0.102, 1.0)
+						jmi.scale = Vector3(1.25, 1.25, 1.25)
+					elif j_hov:
+						jm.albedo_color = Color(1.0, 0.96, 0.72, 1.0)
+						jmi.scale = Vector3(1.15, 1.15, 1.15)
+					elif arm_mode == "POSE" and b_sel:
+						jm.albedo_color = Color(1.0, 0.165, 0.102, 1.0)
+						jmi.scale = Vector3(1.18, 1.18, 1.18)
+					elif is_primary and arm_mode == "OBJECT":
+						jm.albedo_color = Color(1.0, 0.92, 0.36, 1.0)
+						jmi.scale = Vector3(1.18, 1.18, 1.18)
+					elif is_secondary and arm_mode == "OBJECT":
+						jm.albedo_color = Color(1.0, 0.56, 0.18, 0.98)
+						jmi.scale = Vector3(1.10, 1.10, 1.10)
+					else:
+						jm.albedo_color = Color(0.48, 0.72, 0.84, 0.90)
+						jmi.scale = Vector3.ONE
+		elif ch is Label3D and ch.name == "ArmLabel":
+			var albl: Label3D = ch as Label3D
+			albl.render_priority = 58
+			albl.text = ("RIG: %s (%s)" % [aname, arm_mode]) if (is_sel or arm_mode != "OBJECT") else aname
+			albl.modulate = (
+				Color(1.0, 0.72, 0.14) if (is_primary and arm_mode == "OBJECT")
+				else (Color(0.96, 0.42, 0.12) if (is_secondary and arm_mode == "OBJECT")
+				else (Color(1.0, 0.56, 0.12) if arm_mode == "EDIT"
+				else (Color(0.28, 0.94, 1.0) if arm_mode == "POSE" else Color(0.75, 0.84, 0.92))))
+			)
+
+
+func pick_any_armature_by_ray(
+	ray_origin: Vector3,
+	ray_dir: Vector3,
+	joint_tol: float = 0.058,
+	body_tol: float = 0.050
+) -> Dictionary:
+	var best: Dictionary = {"hit": false}
+	var best_d: float = 1e9
+	for aname in _armature_nodes.keys():
+		var res: Dictionary = pick_armature_bone_by_ray(str(aname), ray_origin, ray_dir, joint_tol, body_tol)
+		if bool(res.get("hit", false)):
+			var d: float = float(res.get("dist", 1e9))
+			if d < best_d:
+				best_d = d
+				best = res.duplicate()
+				best["armature_id"] = str(aname)
+	return best
+
+
+static func resolve_piercing_pick(
+	hits: Array[Dictionary],
+	current_selected_id: String,
+	current_selected_ids: Array[String],
+	additive: bool,
+	prefer_in_front_armature: bool = true
+) -> Dictionary:
+	if hits.is_empty():
+		return {}
+	if prefer_in_front_armature:
+		for h_arm in hits:
+			if bool(h_arm.get("is_armature", false)):
+				var arm_oid: String = str(h_arm.get("oid", ""))
+				if additive:
+					if not (arm_oid in current_selected_ids):
+						return h_arm
+				elif current_selected_id != arm_oid:
+					return h_arm
+				break
+	if additive:
+		for h in hits:
+			var h_oid: String = str(h.get("oid", ""))
+			if not h_oid.is_empty() and not (h_oid in current_selected_ids):
+				return h
+		return hits[0]
+	if hits.size() > 1 and not current_selected_id.is_empty():
+		for i in range(hits.size()):
+			if str(hits[i].get("oid", "")) == current_selected_id:
+				return hits[(i + 1) % hits.size()]
+	return hits[0]
+
+
+func pick_object_by_piercing_ray(
+	ray_origin: Vector3,
+	ray_dir: Vector3,
+	max_dist: float,
+	space_state: PhysicsDirectSpaceState3D,
+	current_selected_id: String,
+	current_selected_ids: Array[String],
+	additive: bool,
+	collision_mask: int = 3
+) -> Dictionary:
+	if space_state == null:
+		return {}
+	var unit_d: Vector3 = ray_dir.normalized()
+	if unit_d.length_squared() < 1e-6:
+		return {}
+	var ray_end: Vector3 = ray_origin + unit_d * max_dist
+	var excluded: Array[RID] = []
+	var hits: Array[Dictionary] = []
+	var seen_oids: Dictionary = {}
+
+	for _step in range(16):
+		var q := PhysicsRayQueryParameters3D.create(ray_origin, ray_end, collision_mask)
+		q.exclude = excluded
+		var h: Dictionary = space_state.intersect_ray(q)
+		if h.is_empty():
+			break
+		var col: Object = h.get("collider", null)
+		if col is CollisionObject3D:
+			excluded.append((col as CollisionObject3D).get_rid())
+		if col == null:
+			break
+		if hits.is_empty() and col.has_meta(&"sb_peer_frustum_id"):
+			return {
+				"is_peer_frustum": true,
+				"peer_frustum_id": str(col.get_meta(&"sb_peer_frustum_id")),
+				"position": h.get("position", ray_end),
+				"normal": h.get("normal", Vector3.UP),
+				"collider": col,
+			}
+		if col.has_meta(&"sb_object_id"):
+			var oid: String = str(col.get_meta(&"sb_object_id"))
+			if not oid.is_empty() and not seen_oids.has(oid) and not is_object_locked(oid):
+				seen_oids[oid] = true
+				var h_pos: Vector3 = h.get("position", ray_end) as Vector3
+				hits.append({
+					"oid": oid,
+					"collider": col,
+					"position": h_pos,
+					"normal": h.get("normal", Vector3.UP),
+					"dist": ray_origin.distance_to(h_pos),
+					"is_armature": col.has_meta(&"sb_bone_name") or _armature_nodes.has(oid),
+					"bone_name": str(col.get_meta(&"sb_bone_name", "")),
+					"bone_part": str(col.get_meta(&"sb_bone_part", "body")),
+					"is_peer_frustum": false,
+				})
+
+	var arm_hit: Dictionary = pick_any_armature_by_ray(ray_origin, unit_d)
+	if bool(arm_hit.get("hit", false)):
+		var arm_id: String = str(arm_hit.get("armature_id", ""))
+		var arm_pos: Vector3 = arm_hit.get("pos", Vector3.ZERO) as Vector3
+		var arm_ray_d: float = ray_origin.distance_to(arm_pos)
+		if not arm_id.is_empty() and arm_ray_d <= max_dist and not is_object_locked(arm_id):
+			if seen_oids.has(arm_id):
+				for i in range(hits.size()):
+					if str(hits[i].get("oid", "")) == arm_id:
+						hits[i]["is_armature"] = true
+						hits[i]["bone_name"] = str(arm_hit.get("bone_name", ""))
+						hits[i]["bone_part"] = str(arm_hit.get("part", "body"))
+						break
+			else:
+				seen_oids[arm_id] = true
+				hits.append({
+					"oid": arm_id,
+					"collider": null,
+					"position": arm_pos,
+					"normal": Vector3.UP,
+					"dist": arm_ray_d,
+					"is_armature": true,
+					"bone_name": str(arm_hit.get("bone_name", "")),
+					"bone_part": str(arm_hit.get("part", "body")),
+					"is_peer_frustum": false,
+				})
+
+	return resolve_piercing_pick(hits, current_selected_id, current_selected_ids, additive, _armature_in_front)
 
 
 func get_selected_object_id() -> String:
@@ -2485,6 +2646,49 @@ func get_object_ids() -> PackedStringArray:
 	for oid in _entries.keys():
 		out.append(str(oid))
 	return out
+
+
+func is_object_locked(object_id: String) -> bool:
+	if object_id.is_empty():
+		return false
+	if _last_objects_meta.has(object_id):
+		var meta: Variant = _last_objects_meta[object_id]
+		if meta is Dictionary and bool((meta as Dictionary).get("locked", false)):
+			return true
+	for entry in _last_outliner:
+		if entry is Dictionary and str((entry as Dictionary).get("id", "")) == object_id:
+			return bool((entry as Dictionary).get("locked", false))
+	return false
+
+
+func get_all_selectable_object_ids() -> PackedStringArray:
+	var seen: Dictionary = {}
+	var out := PackedStringArray()
+	for oid in _entries.keys():
+		var s: String = str(oid)
+		if not seen.has(s) and not is_object_locked(s):
+			seen[s] = true
+			out.append(s)
+	for aid in _armature_nodes.keys():
+		var sa: String = str(aid)
+		if not seen.has(sa) and not is_object_locked(sa):
+			seen[sa] = true
+			out.append(sa)
+	for cid in _camera_nodes.keys():
+		var sc: String = str(cid)
+		if not seen.has(sc) and not is_object_locked(sc):
+			seen[sc] = true
+			out.append(sc)
+	for lid in _light_nodes.keys():
+		var sl: String = str(lid)
+		if not seen.has(sl) and not is_object_locked(sl):
+			seen[sl] = true
+			out.append(sl)
+	return out
+
+
+func is_armature_object(object_id: String) -> bool:
+	return _armature_nodes.has(object_id) or str(get_object_meta(object_id).get("obj_type", "")).to_upper() == "ARMATURE"
 
 
 func get_object_aabb_world(object_id: String) -> AABB:
@@ -2575,6 +2779,35 @@ func _get_or_create_entry(object_id: String) -> MeshEntry:
 	return entry
 
 
+func is_entry_nested_in_another(entry: MeshEntry) -> bool:
+	if entry == null or not is_instance_valid(entry.root) or not entry.root.visible or entry.is_cutter or entry.mesh_instance.mesh == null:
+		return false
+	var entry_aabb: AABB = entry.root.global_transform * entry.mesh_instance.mesh.get_aabb()
+	var entry_vol: float = maxf(1e-7, entry_aabb.size.x * entry_aabb.size.y * entry_aabb.size.z)
+	var entry_ctr: Vector3 = entry_aabb.get_center()
+	for oid_other in _entries.keys():
+		if str(oid_other) == entry.object_id:
+			continue
+		var other: MeshEntry = _entries[oid_other]
+		if other == null or not is_instance_valid(other.root) or not other.root.visible or other.is_cutter or other.mesh_instance.mesh == null:
+			continue
+		var other_aabb: AABB = other.root.global_transform * other.mesh_instance.mesh.get_aabb()
+		if not entry_aabb.intersects(other_aabb):
+			continue
+		var other_vol: float = maxf(1e-7, other_aabb.size.x * other_aabb.size.y * other_aabb.size.z)
+		var strictly_smaller: bool = entry_vol < other_vol * 0.98
+		var equal_concentric: bool = (entry_vol <= other_vol * 1.15) and other_aabb.grow(0.02).has_point(entry_ctr)
+		if strictly_smaller or equal_concentric:
+			return true
+	return false
+
+
+func is_object_nested_visual(object_id: String) -> bool:
+	if not _entries.has(object_id):
+		return false
+	return is_entry_nested_in_another(_entries[object_id])
+
+
 func _update_entry_visual_state(entry: MeshEntry) -> void:
 	var is_primary_sel: bool = (entry.object_id == _selected_id)
 	var is_secondary_sel: bool = (not is_primary_sel) and (entry.object_id in _selected_ids)
@@ -2583,15 +2816,24 @@ func _update_entry_visual_state(entry: MeshEntry) -> void:
 	var has_tex: bool = (entry.texture_type != "solid") or (entry.paint_texture != null)
 	var base_solid_col: Color = Color.WHITE if has_tex else entry.base_color
 	var scope_dimmed: bool = (not _scope_isolated_id.is_empty()) and (entry.object_id != _scope_isolated_id)
+	var is_nested_sel: bool = (
+		is_selected
+		and _selection_mode == "object"
+		and not entry.is_cutter
+		and not has_remote_lease
+		and _v2_shading_mode != "wireframe"
+		and _v2_shading_mode != "xray"
+		and is_entry_nested_in_another(entry)
+	)
 
 	_ensure_shading_materials()
-	# Apply unmistakable high-contrast Fresnel rim overlay in Object Mode:
+	# Apply unmistakable high-contrast Fresnel rim overlay in Object Mode (X-ray depth_test_disabled if nested inside another shape!):
 	# Primary Active = Bright Blender Orange (#FF9900), Secondary Multi-Selected = Deep Amber/Red-Orange (#E04F16)!
 	if _selection_mode == "object" and not entry.is_cutter and not has_remote_lease and _v2_shading_mode != "wireframe":
 		if is_primary_sel:
-			entry.mesh_instance.material_overlay = _primary_sel_overlay_mat
+			entry.mesh_instance.material_overlay = _primary_sel_xray_overlay_mat if is_nested_sel else _primary_sel_overlay_mat
 		elif is_secondary_sel:
-			entry.mesh_instance.material_overlay = _secondary_sel_overlay_mat
+			entry.mesh_instance.material_overlay = _secondary_sel_xray_overlay_mat if is_nested_sel else _secondary_sel_overlay_mat
 		else:
 			entry.mesh_instance.material_overlay = null
 	else:
@@ -2606,6 +2848,9 @@ func _update_entry_visual_state(entry: MeshEntry) -> void:
 		entry.wire_instance.visible = true
 		entry.wire_material.albedo_color = Color(1.0, 0.30, 0.34, 1.0) if not is_selected else Color(1.0, 0.78, 0.18, 1.0)
 		entry.wire_material.no_depth_test = false
+		entry.wire_material.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+		entry.wire_material.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_OPAQUE_ONLY
+		entry.wire_material.render_priority = 0
 		entry.lease_label.visible = false
 		return
 
@@ -2618,6 +2863,9 @@ func _update_entry_visual_state(entry: MeshEntry) -> void:
 			entry.mesh_instance.material_override = null
 			entry.wire_instance.visible = true
 			entry.wire_material.no_depth_test = false
+			entry.wire_material.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+			entry.wire_material.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_OPAQUE_ONLY
+			entry.wire_material.render_priority = 0
 			entry.wire_material.albedo_color = (
 				Color(0.28, 0.88, 1.0, 0.98)
 				if (is_selected and _selection_mode != "object")
@@ -2632,6 +2880,9 @@ func _update_entry_visual_state(entry: MeshEntry) -> void:
 			entry.solid_material.albedo_color = Color(base_solid_col.r, base_solid_col.g, base_solid_col.b, 0.16 if scope_dimmed else 0.32)
 			entry.wire_instance.visible = true
 			entry.wire_material.no_depth_test = true
+			entry.wire_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			entry.wire_material.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+			entry.wire_material.render_priority = 48
 			entry.wire_material.albedo_color = (
 				Color(0.28, 0.88, 1.0, 0.95)
 				if (is_selected and _selection_mode != "object")
@@ -2643,14 +2894,23 @@ func _update_entry_visual_state(entry: MeshEntry) -> void:
 			entry.mesh_instance.visible = true
 			entry.mesh_instance.material_override = _clay_mat
 			entry.wire_material.no_depth_test = false
+			entry.wire_material.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+			entry.wire_material.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_OPAQUE_ONLY
+			entry.wire_material.render_priority = 0
 		"face_orientation":
 			entry.mesh_instance.visible = true
 			entry.mesh_instance.material_override = _face_orient_mat
 			entry.wire_material.no_depth_test = false
+			entry.wire_material.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+			entry.wire_material.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_OPAQUE_ONLY
+			entry.wire_material.render_priority = 0
 		"uv_grid":
 			entry.mesh_instance.visible = true
 			entry.mesh_instance.material_override = _uv_grid_mat
 			entry.wire_material.no_depth_test = false
+			entry.wire_material.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+			entry.wire_material.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_OPAQUE_ONLY
+			entry.wire_material.render_priority = 0
 		_: # "material" or "solid_wire"
 			entry.mesh_instance.visible = true
 			entry.mesh_instance.material_override = null
@@ -2661,6 +2921,9 @@ func _update_entry_visual_state(entry: MeshEntry) -> void:
 				entry.solid_material.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
 				entry.solid_material.albedo_color = base_solid_col
 			entry.wire_material.no_depth_test = false
+			entry.wire_material.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+			entry.wire_material.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_OPAQUE_ONLY
+			entry.wire_material.render_priority = 0
 
 	if has_remote_lease:
 		entry.wire_instance.visible = true
@@ -2674,11 +2937,20 @@ func _update_entry_visual_state(entry: MeshEntry) -> void:
 		entry.lease_label.position = Vector3(0.0, top_y, 0.0)
 	elif is_selected:
 		entry.wire_instance.visible = true
-		entry.wire_material.albedo_color = (
-			Color(0.118, 0.133, 0.161, 0.96) # High-contrast dark charcoal (#1E2229) for Faces+Wire & Edit topology over light surfaces!
-			if (_selection_mode != "object" or _v2_shading_mode == "solid_wire")
-			else (Color(1.0, 0.60, 0.0, 1.0) if is_primary_sel else Color(0.878, 0.310, 0.086, 1.0)) # #FF9900 primary vs #E04F16 secondary!
-		)
+		if is_nested_sel:
+			entry.wire_material.no_depth_test = true
+			entry.wire_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+			entry.wire_material.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+			entry.wire_material.render_priority = 48
+			entry.wire_material.albedo_color = (
+				Color(1.0, 0.72, 0.10, 0.92) if is_primary_sel else Color(0.96, 0.38, 0.14, 0.86)
+			)
+		else:
+			entry.wire_material.albedo_color = (
+				Color(0.118, 0.133, 0.161, 0.96) # High-contrast dark charcoal (#1E2229) for Faces+Wire & Edit topology over light surfaces!
+				if (_selection_mode != "object" or _v2_shading_mode == "solid_wire")
+				else (Color(1.0, 0.60, 0.0, 1.0) if is_primary_sel else Color(0.878, 0.310, 0.086, 1.0)) # #FF9900 primary vs #E04F16 secondary!
+			)
 		entry.lease_label.visible = false
 	else:
 		entry.wire_instance.visible = (_v2_shading_mode == "solid_wire")

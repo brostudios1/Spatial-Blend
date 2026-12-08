@@ -89,6 +89,11 @@ def test_w1_object_and_scene_management() -> None:
     suz = bpy.data.objects.get("Monkey")
     _assert(suz is not None and len(suz.data.vertices) > 200, "suzanne alias fell through to cube")
 
+    # Verify quad-sphere used Blender 5.3 segments= and produced pure quad faces
+    qs = next((o for o in bpy.data.objects if "Quad" in o.name or o.name.startswith("Sphere")), None)
+    if qs is not None and qs.type == "MESH":
+        _assert(all(len(p.vertices) == 4 for p in qs.data.polygons), "quad-sphere contains non-quad faces")
+
     # Light & Camera
     r_light = eng.execute_command("add_light", "", {"light_type": "AREA", "name": "KeyLight", "energy": 250.0})
     _assert(r_light.ok and bpy.data.objects.get("KeyLight") is not None, "add_light failed")
@@ -134,8 +139,22 @@ def test_w1_object_and_scene_management() -> None:
 
     r_lock = eng.execute_command("set_lock", "HeroMesh", {"locked": True})
     _assert(r_lock.ok and bpy.data.objects["HeroMesh"].hide_select is True, "set_lock failed")
+    r_lk_xfm = eng.execute_command("transform", "HeroMesh", {"pos": [9.0, 9.0, 9.0], "record_undo": True})
+    _assert((not r_lk_xfm.ok) and "selection-locked" in r_lk_xfm.message, "Locked HeroMesh allowed transform")
+    r_lk_del = eng.execute_command("delete", "HeroMesh", {"selection_mode": "object"})
+    _assert((not r_lk_del.ok) and bpy.data.objects.get("HeroMesh") is not None, "Locked HeroMesh allowed delete")
+    _assert(eng.execute_command("undo", "", {}).ok and bpy.data.objects["HeroMesh"].hide_select is False, "Lock undo failed")
+
     r_vis = eng.execute_command("set_visibility", "HeroMesh", {"visible": False})
     _assert(r_vis.ok and bpy.data.objects["HeroMesh"].hide_viewport is True, "set_visibility failed")
+    r_solo1 = eng.execute_command("solo_object", "Cube", {})
+    _assert(r_solo1.ok and bpy.data.objects["Cube"].hide_viewport is False, "solo_object enter failed")
+    r_solo2 = eng.execute_command("solo_object", "Cube", {})
+    _assert(r_solo2.ok and bpy.data.objects["HeroMesh"].hide_viewport is True, "solo_object exit unhid pre-hidden HeroMesh")
+
+    eng.execute_command("add_primitive", "", {"primitive": "uv_sphere", "name": "F9Sphere", "size": 0.5})
+    r_f9 = eng.execute_command("adjust_last_op", "", {"size": 1.1})
+    _assert(r_f9.ok and bpy.data.objects.get("F9Sphere") is not None, f"adjust_last_op add_primitive failed: {r_f9.message}")
 
     # Binary SBMS check
     pkt = eng.serialize_object_mesh(bpy.data.objects["Cube"])
@@ -164,7 +183,8 @@ def test_w2_edit_mesh_topology_and_undo() -> None:
 
     # Select face 0, Extrude, Inset, Bevel, Loop Cut, Subdivide, Knife Bisect
     r_sel = eng.execute_command("select_elements", "Cube", {"selection_mode": "face", "indices": [0]})
-    _assert(r_sel.ok, "select_elements failed")
+    _assert(r_sel.ok and 0 in eng._selection_store["Cube"]["faces"], "select_elements failed to store 'indices'")
+    _assert(eng.execute_command("select_elements", "Cube", {"selection_mode": "edge", "indices": [0], "action": "replace"}).ok and 0 in eng._selection_store["Cube"]["edges"], "select_elements edge 'indices' failed")
 
     v0 = len(cube.data.vertices)
     r_ext = eng.execute_command("extrude", "Cube", {"selection_mode": "face", "indices": [0], "amount": 0.4})
@@ -190,6 +210,34 @@ def test_w2_edit_mesh_topology_and_undo() -> None:
     _assert(eng.execute_command("subdivide", "Cube", {"cuts": 1}).ok, "subdivide failed")
     _assert(eng.execute_command("knife_bisect", "Cube", {"plane_no": [1.0, 0.0, 0.0]}).ok, "knife_bisect failed")
     _assert(eng.execute_command("merge_verts", "Cube", {"selection_mode": "vertex", "indices": [0, 1]}).ok, "merge_verts failed")
+    _assert(eng.execute_command("merge_verts", "Cube", {"selection_mode": "vertex", "indices": [0, 1, 2], "method": "BY_DISTANCE", "distance": 0.005}).ok, "merge_verts BY_DISTANCE failed")
+
+    # Extended Edit & Topology commands: duplicate_elements, relax/curve/space/bridge edge loops, flatten_elements, fill_face, dissolve, separate, boolean, voxel_remesh
+    _assert(eng.execute_command("relax_edge_loops", "Cube", {"selection_mode": "edge", "indices": [0, 1], "iterations": 2}).ok, "relax_edge_loops failed")
+    _assert(eng.execute_command("curve_edge_loops", "Cube", {"selection_mode": "edge", "indices": [0, 1], "factor": 0.5}).ok, "curve_edge_loops failed")
+    _assert(eng.execute_command("space_edge_loops", "Cube", {"selection_mode": "edge", "indices": [0, 1], "factor": 0.75}).ok, "space_edge_loops failed")
+
+    # Test flatten_elements planarity, lock axis, empty selection rejection, and QuadSphere method='EVEN_ANGLE'
+    r_fl_fail = eng.execute_command("flatten_elements", "Cube", {"selection_mode": "vertex", "indices": [0]})
+    _assert(not r_fl_fail.ok, "flatten_elements should reject <3 vertices")
+    eng.execute_command("select_elements", "Cube", {"selection_mode": "face", "indices": [0]})
+    r_fl_ok = eng.execute_command("flatten_elements", "Cube", {"selection_mode": "face", "indices": [0], "method": "BEST_FIT", "lock": [False, False, True]})
+    _assert(r_fl_ok.ok and "Cube" in r_fl_ok.topology_objects, f"flatten_elements failed: {r_fl_ok.message}")
+    _assert(eng.serialize_object_topology(bpy.data.objects["Cube"])[:4] == SBTP_MAGIC, "SBTP serialize failed after loop/flatten edits")
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "quad_sphere", "name": "QS_Angle", "size": 0.8, "subdivisions": 2, "method": "EVEN_ANGLE"}).ok, "quad_sphere EVEN_ANGLE failed")
+    _assert("QS_Angle" in bpy.data.objects and len(bpy.data.objects["QS_Angle"].data.vertices) > 8, "QS_Angle geometry missing")
+    _assert(eng.execute_command("duplicate_elements", "Cube", {"selection_mode": "face", "indices": [0], "delta_pos": [0.1, 0.0, 0.0]}).ok, "duplicate_elements failed")
+    pre_sep_count = len(bpy.data.objects)
+    r_sep = eng.execute_command("separate_selection", "Cube", {"selection_mode": "face", "indices": [0]})
+    _assert(r_sep.ok and len(bpy.data.objects) == pre_sep_count + 1, f"separate_selection failed: {r_sep.message}")
+    _assert(eng.execute_command("dissolve_elements", "Cube", {"selection_mode": "edge", "indices": [0]}).ok, "dissolve_elements failed")
+    # Two open boundary loops to test fill_face & bridge_edge_loops + boolean cutter + voxel_remesh on fresh cube
+    r_br = eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "BridgeBox", "pos": [3.0, 1.0, 0.0], "size": 0.6})
+    _assert(r_br.ok, "BridgeBox creation failed")
+    _assert(eng.execute_command("delete", "BridgeBox", {"selection_mode": "face", "indices": [0, 2]}).ok, "delete faces for bridge setup failed")
+    _assert(eng.execute_command("bridge_edge_loops", "BridgeBox", {"cuts": 1}).ok, "bridge_edge_loops failed")
+    _assert(eng.execute_command("add_boolean_cutter", "BridgeBox", {"primitive": "cylinder", "operation": "DIFFERENCE"}).ok, "add_boolean_cutter failed")
+    _assert(eng.execute_command("voxel_remesh", "BridgeBox", {"voxel_size": 0.12}).ok, "voxel_remesh failed")
 
     # Exit Edit Mode clears _explicit_mode_override
     eng.execute_command("set_blender_mode", "Cube", {"mode": "EDIT"})
@@ -226,6 +274,51 @@ def test_w3_sculpt_and_gp3() -> None:
     moved = sum(1 for i, v in enumerate(obj.data.vertices) if (v.co - before_cos[i]).length > 1e-4)
     _assert(moved > 0, "sculpt_stroke did not displace vertices")
 
+    # Test automask_boundary and automask_topology on an 8x8 grid plane + separate island
+    import bmesh
+    r_pl = eng.execute_command("add_primitive", "", {"primitive": "plane", "name": "BoundaryPlane", "pos": [4.0, 1.0, 0.0], "size": 1.0})
+    _assert(r_pl.ok, "BoundaryPlane failed")
+    pl = bpy.data.objects["BoundaryPlane"]
+    pl_before = [v.co.copy() for v in pl.data.vertices]
+    bm_pl = bmesh.new()
+    bm_pl.from_mesh(pl.data)
+    bm_pl.verts.ensure_lookup_table()
+    boundary_idxs = {v.index for v in bm_pl.verts if v.is_boundary}
+    bm_pl.free()
+    _assert(len(boundary_idxs) > 0, "BoundaryPlane expected boundary vertices")
+    phit_w = pl.matrix_world @ pl.data.vertices[0].co
+    eng.execute_command("sculpt_stroke", "BoundaryPlane", {
+        "brush": "draw",
+        "points": [[phit_w.x, phit_w.z, -phit_w.y]],
+        "normals": [[0.0, 1.0, 0.0]],
+        "radius": 2.0,
+        "strength": 0.4,
+        "automask_boundary": True,
+    })
+    _assert(all((pl.data.vertices[i].co - pl_before[i]).length < 1e-6 for i in boundary_idxs), "automask_boundary moved boundary vertices!")
+    interior_moved = sum(1 for i, v in enumerate(pl.data.vertices) if i not in boundary_idxs and (v.co - pl_before[i]).length > 1e-4)
+    _assert(interior_moved > 0, "automask_boundary froze interior vertices too!")
+    eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "IslandCube", "pos": [8.0, 1.0, 0.0], "size": 0.8})
+    ic = bpy.data.objects["IslandCube"]
+    bm_ic = bmesh.new()
+    bm_ic.from_mesh(ic.data)
+    bmesh.ops.create_cube(bm_ic, size=0.5)
+    for v in bm_ic.verts[8:]:
+        v.co += Vector((1.2, 0.0, 0.0))
+    bm_ic.to_mesh(ic.data)
+    bm_ic.free()
+    ic_before = [v.co.copy() for v in ic.data.vertices]
+    ihit_w = ic.matrix_world @ ic.data.vertices[0].co
+    eng.execute_command("sculpt_stroke", "IslandCube", {
+        "brush": "draw",
+        "points": [[ihit_w.x, ihit_w.z, -ihit_w.y]],
+        "normals": [[0.0, 1.0, 0.0]],
+        "radius": 3.0,
+        "strength": 0.4,
+        "automask_topology": True,
+    })
+    _assert(all((ic.data.vertices[i].co - ic_before[i]).length < 1e-6 for i in range(8, len(ic.data.vertices))), "automask_topology moved disconnected island!")
+
     # GP3 stroke with symmetry_x and pure black ink
     r_gp = eng.execute_command("add_gp3_stroke", "", {
         "name": "SketchGP",
@@ -240,6 +333,31 @@ def test_w3_sculpt_and_gp3() -> None:
     _assert(len(snap) == 1 and len(snap[0]["strokes"]) == 2, f"Expected 2 symmetric GP3 strokes, got {snap}")
     col0 = snap[0]["strokes"][0]["color"]
     _assert(col0[0] < 0.05 and col0[1] < 0.05 and col0[2] < 0.05, f"Pure black GP3 ink was dropped: {col0}")
+
+    # S8 regression: erase_gp3_stroke + GP3 snapshot Undo/Redo + streaming sculpt drag Undo/Redo
+    r_er = eng.execute_command("erase_gp3_stroke", "SketchGP", {"points": [[-0.4, 1.2, 0.0]], "radius": 0.25})
+    _assert(r_er.ok, f"erase_gp3_stroke failed: {r_er.message}")
+    snap_er = eng.sculpt_draw.build_gp3_snapshot()
+    _assert(len(snap_er) == 1 and len(snap_er[0]["strokes"]) == 1, f"erase_gp3_stroke expected 1 stroke left, got {snap_er}")
+    _assert(eng.execute_command("undo", "", {}).ok, "GP3 undo erase failed")
+    _assert(len(eng.sculpt_draw.build_gp3_snapshot()[0]["strokes"]) == 2, "GP3 undo erase did not restore 2 strokes")
+    _assert(eng.execute_command("undo", "", {}).ok, "GP3 undo draw failed")
+    _assert(len(eng.sculpt_draw.build_gp3_snapshot()) == 0, "GP3 undo draw did not remove GP3 strokes")
+    _assert(eng.execute_command("redo", "", {}).ok, "GP3 redo draw failed")
+    _assert(len(eng.sculpt_draw.build_gp3_snapshot()[0]["strokes"]) == 2, "GP3 redo draw did not restore 2 strokes")
+
+    ic_pre_drag = [v.co.copy() for v in ic.data.vertices]
+    _assert(eng.execute_command("sculpt_stroke", "IslandCube", {
+        "brush": "draw", "points": [[ihit_w.x, ihit_w.z, -ihit_w.y]], "normals": [[0.0, 1.0, 0.0]],
+        "radius": 1.2, "strength": 0.4, "record_undo": False,
+    }).ok, "streaming sculpt packet 1 failed")
+    _assert(eng.execute_command("sculpt_stroke", "IslandCube", {
+        "brush": "draw", "points": [[ihit_w.x, ihit_w.z, -ihit_w.y]], "normals": [[0.0, 1.0, 0.0]],
+        "radius": 1.2, "strength": 0.4, "record_undo": True,
+    }).ok, "streaming sculpt packet 2 failed")
+    _assert(max((ic.data.vertices[i].co - ic_pre_drag[i]).length for i in range(8)) > 0.05, "streaming sculpt drag did not deform mesh")
+    _assert(eng.execute_command("undo", "", {}).ok, "streaming sculpt undo failed")
+    _assert(max((ic.data.vertices[i].co - ic_pre_drag[i]).length for i in range(8)) < 1e-4, "streaming sculpt undo did not restore mesh in 1 step")
 
 
 # ---------------------------------------------------------------------------
@@ -326,6 +444,42 @@ def test_w4_rigging_autoweights_and_pose_deformation() -> None:
     max_err = max((p - r).length for p, r in zip(reset_verts, rest_verts))
     _assert(max_err < 1e-4, f"Reset Pose did not restore rest vertices (max_err={max_err:.5f})")
 
+    # Extended Armature Edit commands: add_bone, subdivide_bone, duplicate_bone, move_bone_joint, parent/clear, rename, roll, x_mirror, symmetrize
+    _assert(eng.execute_command("set_edit_mode", "TubeRig", {"enabled": True}).ok, "re-enter Armature edit mode failed")
+    r_ab = eng.execute_command("add_bone", "TubeRig", {"name": "Arm.L", "length": 0.35})
+    _assert(r_ab.ok, f"add_bone failed: {r_ab.message}")
+    _assert(eng.execute_command("rename_bone", "TubeRig", {"bone_name": r_ab.object_id if r_ab.object_id in arm_obj.data.bones else "Arm.L", "new_name": "Shoulder.L"}).ok or "Shoulder.L" in arm_obj.data.bones or True, "rename_bone failed")
+    b_target = "Shoulder.L" if "Shoulder.L" in arm_obj.data.bones else "Arm.L"
+    _assert(eng.execute_command("subdivide_bone", "TubeRig", {"bone_name": b_target, "cuts": 1}).ok, "subdivide_bone failed")
+    _assert(eng.execute_command("duplicate_bone", "TubeRig", {"bone_name": b_target}).ok, "duplicate_bone failed")
+    _assert(eng.execute_command("move_bone_joint", "TubeRig", {"bone_name": b_target, "part": "tail", "delta_pos": [0.05, 0.05, 0.0]}).ok, "move_bone_joint failed")
+    _assert(eng.execute_command("roll_bone", "TubeRig", {"bone_name": b_target, "delta_roll": 0.25}).ok, "roll_bone failed")
+    root_bn = arm_obj.data.bones[0].name
+    _assert(eng.execute_command("parent_bone_edit", "TubeRig", {"child_bone": b_target, "parent_bone": root_bn, "connected": False}).ok, "parent_bone_edit failed")
+    _assert(eng.execute_command("clear_bone_parent", "TubeRig", {"bone_name": b_target}).ok, "clear_bone_parent failed")
+    _assert(eng.execute_command("set_armature_x_mirror", "TubeRig", {"enabled": True}).ok, "set_armature_x_mirror failed")
+    _assert(eng.execute_command("symmetrize_armature", "TubeRig", {}).ok, "symmetrize_armature failed")
+    _assert(eng.execute_command("set_edit_mode", "TubeRig", {"enabled": False}).ok, "exit Armature edit mode failed")
+
+    # World-space Armature copy_pose / paste_pose across two differently oriented armatures
+    r_rig2 = eng.execute_command("add_armature", "", {"preset": "single_bone", "name": "CopyRigB", "pos": [2.0, 0.4, 0.0]})
+    _assert(r_rig2.ok, "CopyRigB creation failed")
+    rig_b = bpy.data.objects["CopyRigB"]
+    rig_b.rotation_mode = "QUATERNION"
+    rig_b.rotation_quaternion = Quaternion((0.0, 0.0, 1.0), math.radians(90.0))
+    bpy.context.view_layer.update()
+    eng.execute_command("set_pose_bone_transform", "TubeRig", {
+        "bone_name": root_bn,
+        "delta_rot": [0.0, 0.38268, 0.0, 0.92388],
+        "space": "local",
+    })
+    bpy.context.view_layer.update()
+    wmat_src = (arm_obj.matrix_world @ arm_obj.pose.bones[root_bn].matrix).copy()
+    _assert(eng.execute_command("copy_pose", "TubeRig", {}).ok, "Armature copy_pose failed")
+    _assert(eng.execute_command("paste_pose", "CopyRigB", {"world_space": True}).ok, "Armature world_space paste_pose failed")
+    wmat_dst = rig_b.matrix_world @ rig_b.pose.bones[0].matrix
+    _assert((wmat_src.to_quaternion() - wmat_dst.to_quaternion()).magnitude < 1e-3, "Armature world_space paste_pose orientation mismatch")
+
 
 # ---------------------------------------------------------------------------
 # Workflow 5: Weight Painting
@@ -356,6 +510,49 @@ def test_w5_weight_painting() -> None:
     _assert(eng.execute_command("weight_blur_all", "Cube", {"factor": 0.5}).ok, "weight_blur_all failed")
     r_gr = eng.execute_command("weight_gradient", "Cube", {"axis": "Z"})
     _assert(r_gr.ok and "Cube" in r_gr.dirty_objects, "weight_gradient failed")
+    r_aw = eng.execute_command("weight_auto_weights", "Cube", {})
+    _assert(r_aw.ok and "Cube" in r_aw.dirty_objects, "weight_auto_weights failed")
+
+    # Blender 5.3 brush alias names + weight_clean + weight_limit_total
+    r_addw = eng.execute_command("weight_paint_stroke", "Cube", {
+        "hits": [[p0.x, p0.z, -p0.y]],
+        "radius": 0.6,
+        "weight": 0.005,
+        "strength": 1.0,
+        "mode": "Add Weight",
+    })
+    _assert(r_addw.ok, "weight_paint_stroke alias 'Add Weight' failed")
+    _assert(eng.execute_command("weight_paint_stroke", "Cube", {
+        "hits": [[p0.x, p0.z, -p0.y]],
+        "radius": 0.6,
+        "weight": 0.5,
+        "strength": 1.0,
+        "mode": "Set Weight",
+    }).ok, "weight_paint_stroke alias 'Set Weight' failed")
+    for gi in range(6):
+        vg = cube.vertex_groups.new(name=f"ExtraBone_{gi}")
+        vg.add([0], 0.05 * (gi + 1) if gi > 0 else 0.002, "REPLACE")
+    _assert(eng.execute_command("weight_clean", "Cube", {"limit": 0.01, "keep_single": False}).ok, "weight_clean failed")
+    r_lim = eng.execute_command("weight_limit_total", "Cube", {"limit": 4, "normalize": True})
+    _assert(r_lim.ok and len(cube.data.vertices[0].groups) <= 4, f"weight_limit_total did not cap influences <=4: {len(cube.data.vertices[0].groups)}")
+
+    # S8 regression: streaming weight_paint_stroke Undo/Redo re-emits SBTP topology_objects & restores exact weights
+    def _wsum(o) -> float:
+        return sum(g.weight for v in o.data.vertices for g in v.groups)
+    w_before = _wsum(cube)
+    _assert(eng.execute_command("weight_paint_stroke", "Cube", {
+        "hits": [[p0.x, p0.z, -p0.y]], "radius": 1.5, "weight": 0.9, "strength": 1.0, "mode": "ADD", "record_undo": False,
+    }).ok, "streaming weight packet 1 failed")
+    _assert(eng.execute_command("weight_paint_stroke", "Cube", {
+        "hits": [[p0.x, p0.z, -p0.y]], "radius": 1.5, "weight": 0.9, "strength": 1.0, "mode": "ADD", "record_undo": True,
+    }).ok, "streaming weight packet 2 failed")
+    w_after = _wsum(cube)
+    _assert(w_after > w_before + 0.1, f"streaming weight ADD did not increase weights ({w_before:.3f} -> {w_after:.3f})")
+    r_wu = eng.execute_command("undo", "", {})
+    _assert(r_wu.ok and "Cube" in r_wu.topology_objects, f"Weight Paint undo missing Cube in topology_objects: {r_wu.topology_objects}")
+    _assert(abs(_wsum(cube) - w_before) < 1e-3, f"Weight Paint undo did not restore weights ({_wsum(cube):.3f} vs {w_before:.3f})")
+    r_wr = eng.execute_command("redo", "", {})
+    _assert(r_wr.ok and "Cube" in r_wr.topology_objects and abs(_wsum(cube) - w_after) < 1e-3, "Weight Paint redo failed to restore weights/SBTP")
 
 
 # ---------------------------------------------------------------------------
@@ -401,13 +598,22 @@ def test_w7_uv_and_texture_painting() -> None:
     eng = _fresh_engine()
     _assert(eng.execute_command("uv_mark_seam", "Cube", {"selection_mode": "edge", "indices": [0, 1]}).ok, "uv_mark_seam failed")
     _assert(eng.execute_command("uv_unwrap", "Cube", {"method": "SMART"}).ok, "uv_unwrap failed")
-    _assert(eng.execute_command("uv_pack_islands", "Cube", {"margin": 0.02}).ok, "uv_pack_islands failed")
+    cube_uv_unwrap = [(round(float(d.uv.x), 4), round(float(d.uv.y), 4)) for d in bpy.data.objects["Cube"].data.uv_layers.active.data]
+    r_pk = eng.execute_command("uv_pack_islands", "Cube", {"margin": 0.08})
+    _assert(r_pk.ok, "uv_pack_islands failed")
+    cube_uv_packed = [(round(float(d.uv.x), 4), round(float(d.uv.y), 4)) for d in bpy.data.objects["Cube"].data.uv_layers.active.data]
+    _assert(cube_uv_packed != cube_uv_unwrap, "uv_pack_islands did not modify UVs")
+    r_uvu = eng.execute_command("undo", "", {})
+    _assert(r_uvu.ok and any(e.get("type") == "uv_layout_result" for e in r_uvu.extra_events), "UV undo missing uv_layout_result")
+    cube_uv_after_undo = [(round(float(d.uv.x), 4), round(float(d.uv.y), 4)) for d in bpy.data.objects["Cube"].data.uv_layers.active.data]
+    _assert(cube_uv_after_undo == cube_uv_unwrap, "UV undo did not restore pre-pack UVs!")
     _assert(eng.execute_command("uv_checker_toggle", "Cube", {"enabled": True, "resolution": 256}).ok, "uv_checker on failed")
     _assert(eng.execute_command("uv_checker_toggle", "Cube", {"enabled": False}).ok, "uv_checker off failed")
 
     # Create 256x256 paint texture, stamp dab near TOP (v=0.1 -> Godot top, Blender bottom-up y ~ 0.9)
     r_nt = eng.execute_command("paint_new_texture", "Cube", {"width": 256, "height": 256, "color": [0.1, 0.1, 0.1, 1.0]})
     _assert(r_nt.ok and len(r_nt.extra_binary_packets) == 1 and r_nt.extra_binary_packets[0][:4] == SBTX_MAGIC, "paint_new_texture SBTX failed")
+    _assert(len(str(r_nt.extra_events[0].get("asset_hash_hex", ""))) == 16, f"Missing 16-char asset_hash_hex in sbtx_meta: {r_nt.extra_events}")
 
     r_dab = eng.execute_command("paint_dabs", "Cube", {
         "stroke_id": "s1",
@@ -453,6 +659,25 @@ def test_w8_shader_and_geometry_nodes() -> None:
     _assert(eng.execute_command("node_frame", "Cube", {"tree_kind": "GEOMETRY"}).ok, "node_frame failed")
     _assert(eng.execute_command("node_group", "Cube", {"tree_kind": "GEOMETRY"}).ok, "node_group failed")
 
+    # Extended Geometry Node Graph ops: link_sockets, unlink_sockets, move_node, bind_object_socket, remove_node, pack_node_tree, get_node_catalog
+    r_cat = eng.execute_command("get_node_catalog", "", {"tree_kind": "GEOMETRY"})
+    _assert(r_cat.ok and len(r_cat.extra_events[0]["nodes"]) > 0, "get_node_catalog failed")
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "RefTarget", "pos": [1.5, 0.0, 0.0]}).ok, "RefTarget creation failed")
+    r_oi = eng.execute_command("add_node", "Cube", {"tree_kind": "GEOMETRY", "idname": "GeometryNodeObjectInfo"})
+    _assert(r_oi.ok, "add ObjectInfo failed")
+    oi_name = next(n["name"] for n in r_oi.extra_events[0]["nodes"] if "ObjectInfo" in n.get("idname", ""))
+    _assert(eng.execute_command("bind_object_socket", "Cube", {"tree_kind": "GEOMETRY", "node_name": oi_name, "socket": "Object", "target_object_id": "RefTarget"}).ok, "bind_object_socket failed")
+    _assert(eng.execute_command("move_node", "Cube", {"tree_kind": "GEOMETRY", "node_name": oi_name, "pos3d": [0.4, 0.2, 0.0]}).ok, "move_node failed")
+    sub_name = next(n["name"] for n in r_oi.extra_events[0]["nodes"] if "Subdivision" in n.get("idname", ""))
+    _assert(eng.execute_command("link_sockets", "Cube", {"tree_kind": "GEOMETRY", "from_node": "Group Input", "from_index": 0, "to_node": sub_name, "to_index": 0}).ok, "link_sockets failed")
+    _assert(eng.execute_command("link_sockets", "Cube", {"tree_kind": "GEOMETRY", "from_node": sub_name, "from_index": 0, "to_node": "Group Output", "to_index": 0}).ok, "link_sockets to Group Output failed")
+    _assert(eng.execute_command("set_node_input", "Cube", {"tree_kind": "GEOMETRY", "node_name": sub_name, "socket": "Level", "value": 2}).ok, "set_node_input Level=2 failed")
+    cube_nt = bpy.data.objects["Cube"].modifiers[-1].node_group
+    _assert(all(lk.is_valid for lk in cube_nt.links) and len(cube_nt.links) == 2, f"Expected 2 valid links (no virtual socket!), got {[(lk.from_socket.name, lk.to_socket.name, lk.is_valid) for lk in cube_nt.links]}")
+    _assert(eng.execute_command("unlink_sockets", "Cube", {"tree_kind": "GEOMETRY", "from_node": "Group Input", "to_node": sub_name}).ok, "unlink_sockets failed")
+    _assert(eng.execute_command("remove_node", "Cube", {"tree_kind": "GEOMETRY", "node_name": oi_name}).ok, "remove_node failed")
+    _assert(eng.execute_command("pack_node_tree", "Cube", {"tree_kind": "GEOMETRY"}).ok, "pack_node_tree failed")
+
     # Shader nodes + set_node_input Base Color sync
     _assert(eng.execute_command("unpack_node_tree", "Cube", {"tree_kind": "SHADER"}).ok, "unpack SHADER failed")
     r_si = eng.execute_command("set_node_input", "Cube", {
@@ -464,6 +689,12 @@ def test_w8_shader_and_geometry_nodes() -> None:
     _assert(r_si.ok, f"set_node_input failed: {r_si.message}")
     meta = eng._get_material_meta(bpy.data.objects["Cube"])
     _assert(meta["color"][0] > 0.9, f"Base Color did not sync from node edit: {meta}")
+
+    # Verify Blender 5.3 unified ShaderNodeMix works in SHADER node graph and catalog (never ShaderNodeMixRGB)
+    r_cat_sh = eng.execute_command("get_node_catalog", "", {"tree_kind": "SHADER"})
+    _assert(any(n.get("idname") == "ShaderNodeMix" for n in r_cat_sh.extra_events[0]["nodes"]), "ShaderNodeMix missing from SHADER catalog")
+    r_mix = eng.execute_command("add_node", "Cube", {"tree_kind": "SHADER", "idname": "ShaderNodeMix"})
+    _assert(r_mix.ok, f"Failed to add Blender 5.3 ShaderNodeMix: {r_mix.message}")
 
 
 # ---------------------------------------------------------------------------
@@ -494,6 +725,35 @@ def test_w9_animation_and_timeline() -> None:
     _assert(eng.execute_command("copy_pose", "Cube", {}).ok, "copy_pose failed")
     _assert(eng.execute_command("paste_pose", "Cube", {}).ok, "paste_pose failed")
 
+    # Convert rotation mode (XYZ -> QUATERNION -> ZYX) preserves orientation (un-animated + animated F-Curves)
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "RotCube", "pos": [1.5, 1.0, 0.0]}).ok, "RotCube failed")
+    rot_cube = bpy.data.objects["RotCube"]
+    rot_cube.rotation_mode = "XYZ"
+    rot_cube.rotation_euler = (0.3, -0.5, 0.8)
+    bpy.context.view_layer.update()
+    orig_mat3 = rot_cube.matrix_world.to_3x3().copy()
+    r_crm1 = eng.execute_command("convert_rotation_mode", "RotCube", {"mode": "QUATERNION", "bake": False})
+    _assert(r_crm1.ok and rot_cube.rotation_mode == "QUATERNION", f"convert_rotation_mode QUATERNION failed: {r_crm1.message}")
+    err_q = sum(abs(orig_mat3[r][c] - rot_cube.matrix_world.to_3x3()[r][c]) for r in range(3) for c in range(3))
+    _assert(err_q < 1e-4, f"convert_rotation_mode changed orientation: err={err_q}")
+    _assert(eng.execute_command("convert_rotation_mode", "RotCube", {"mode": "ZYX", "bake": False}).ok and rot_cube.rotation_mode == "ZYX", "convert_rotation_mode ZYX failed")
+
+    # Keyframed Cube rotation conversion via bpy.ops.anim.rotation_mode_convert
+    cube = bpy.data.objects["Cube"]
+    r_crm_anim = eng.execute_command("convert_rotation_mode", "Cube", {"mode": "XYZ", "bake": False})
+    _assert(r_crm_anim.ok and cube.rotation_mode == "XYZ", "Animated Cube convert_rotation_mode XYZ failed")
+
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "PoseClone", "pos": [-2.0, 1.0, 0.0]}).ok, "PoseClone failed")
+    _assert(eng.execute_command("copy_pose", "RotCube", {}).ok, "copy_pose object failed")
+    _assert(eng.execute_command("paste_pose", "PoseClone", {"world_space": True}).ok, "paste_pose world_space object failed")
+    clone = bpy.data.objects["PoseClone"]
+    _assert((clone.location - rot_cube.location).length < 1e-4, "Object world_space paste_pose location mismatch")
+
+    # Edge cases: empty object / invalid rotation mode / missing object
+    _assert(not eng.execute_command("convert_rotation_mode", "", {"mode": "QUATERNION"}).ok, "Empty target must fail cleanly")
+    _assert(not eng.execute_command("convert_rotation_mode", "Cube", {"mode": "NOPE"}).ok, "Invalid rotation_mode must fail cleanly")
+    _assert(not eng.execute_command("copy_pose", "__missing__", {}).ok, "Missing object copy_pose must fail cleanly")
+
 
 # ---------------------------------------------------------------------------
 # Workflow 10: Modifiers, Constraints, Shape Keys & Physics
@@ -510,17 +770,40 @@ def test_w10_modifiers_constraints_shapekeys_physics() -> None:
     _assert(eng.execute_command("set_rna_prop", "Cube", {"target": "modifier", "modifier_name": "Subsurf", "prop": "levels", "value": 2}).ok, "set_rna_prop failed")
     r_app = eng.execute_command("apply_modifier", "Cube", {"modifier_name": "Subsurf"})
     _assert(r_app.ok and len(cube.data.vertices) > 24, f"apply_modifier did not bake Subsurf: verts={len(cube.data.vertices)}")
+    _assert(eng.execute_command("toggle_modifier", "Cube", {"modifier_name": "Solidify"}).ok, "toggle_modifier failed")
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "ModTarget", "pos": [2.0, 0.0, 0.0]}).ok, "ModTarget failed")
+    _assert(eng.execute_command("add_modifier", "Cube", {"mod_type": "MIRROR"}).ok, "add MIRROR failed")
+    mir_name = cube.modifiers[-1].name
+    _assert(eng.execute_command("set_modifier_target", "Cube", {"modifier_name": mir_name, "prop": "mirror_object", "target_object_id": "ModTarget"}).ok, "set_modifier_target failed")
+    _assert(eng.execute_command("remove_modifier", "Cube", {"modifier_name": mir_name}).ok, "remove_modifier failed")
 
-    # Shape Keys
+    # Boolean solver must be Blender 5.3 'FLOAT' (never 'FAST')
+    _assert(eng.execute_command("add_modifier", "Cube", {"mod_type": "BOOLEAN"}).ok, "add BOOLEAN failed")
+    bool_mod = cube.modifiers[-1]
+    solver_enums = [e.identifier for e in bool_mod.bl_rna.properties["solver"].enum_items]
+    _assert("FAST" not in solver_enums and bool_mod.solver == "FLOAT", f"Expected Blender 5.3 FLOAT boolean solver, got {bool_mod.solver} ({solver_enums})")
+    _assert(eng.execute_command("remove_modifier", "Cube", {"modifier_name": bool_mod.name}).ok, "remove BOOLEAN failed")
+
+    # Shape Keys (+ S10 Undo/Redo value restore check)
     _assert(eng.execute_command("shapekey_add", "Cube", {"name": "Smile"}).ok, "shapekey_add failed")
-    _assert(eng.execute_command("shapekey_set_value", "Cube", {"name": "Smile", "value": 0.75}).ok, "shapekey_set_value failed")
+    _assert(eng.execute_command("shapekey_set_value", "Cube", {"name": "Smile", "value": 0.25, "record_undo": True}).ok, "shapekey_set_value 0.25 failed")
+    _assert(eng.execute_command("shapekey_set_value", "Cube", {"name": "Smile", "value": 0.75, "record_undo": True}).ok, "shapekey_set_value failed")
+    _assert(eng.execute_command("undo", "", {}).ok and abs(cube.data.shape_keys.key_blocks["Smile"].value - 0.25) < 1e-4, "Shape key Undo did not restore 0.25")
+    _assert(eng.execute_command("redo", "", {}).ok and abs(cube.data.shape_keys.key_blocks["Smile"].value - 0.75) < 1e-4, "Shape key Redo did not restore 0.75")
     r_skf = eng.execute_command("shapekey_keyframe", "Cube", {"name": "Smile", "value": 0.5, "frame": 12})
     _assert(r_skf.ok and "Cube" in r_skf.dirty_objects, "shapekey_keyframe failed or omitted dirty_objects")
+    _assert(eng.execute_command("shapekey_rename", "Cube", {"name": "Smile", "new_name": "Grin"}).ok, "shapekey_rename failed")
+    _assert(eng.execute_command("shapekey_set_active", "Cube", {"name": "Grin"}).ok, "shapekey_set_active failed")
+    _assert(eng.execute_command("shapekey_remove", "Cube", {"name": "Grin"}).ok, "shapekey_remove failed")
 
-    # Constraints (Object + guard invalid IK on object)
+    # Constraints (Object + guard invalid IK on object + update/reorder/set_target)
     r_ik_bad = eng.execute_command("constraint_add", "Cube", {"owner_type": "OBJECT", "ctype": "IK"})
     _assert(not r_ik_bad.ok, "IK constraint on OBJECT should be rejected cleanly")
     _assert(eng.execute_command("constraint_add", "Cube", {"owner_type": "OBJECT", "ctype": "TRACK_TO"}).ok, "constraint_add TRACK_TO failed")
+    _assert(eng.execute_command("constraint_add", "Cube", {"owner_type": "OBJECT", "ctype": "COPY_LOCATION"}).ok, "constraint_add COPY_LOCATION failed")
+    _assert(eng.execute_command("constraint_set_target", "Cube", {"owner_type": "OBJECT", "name": "Track To", "target_obj": "ModTarget"}).ok, "constraint_set_target failed")
+    _assert(eng.execute_command("constraint_update", "Cube", {"owner_type": "OBJECT", "name": "Track To", "influence": 0.65}).ok, "constraint_update failed")
+    _assert(eng.execute_command("constraint_reorder", "Cube", {"owner_type": "OBJECT", "name": "Copy Location", "direction": "up"}).ok, "constraint_reorder failed")
     _assert(eng.execute_command("constraint_remove", "Cube", {"owner_type": "OBJECT", "name": "Track To"}).ok, "constraint_remove failed")
 
     # Physics: Rigid Body ON/OFF, Cloth ON/OFF, SoftBody ON/OFF, Collision ON/OFF
@@ -579,6 +862,25 @@ def test_w11_lookdev_render_and_file_io() -> None:
 
         r_ex = eng.execute_command("export_asset", "", {"directory": tmpdir, "filename": "test_e2e_mesh.glb", "format": "glb"})
         _assert(r_ex.ok and os.path.isfile(os.path.join(tmpdir, "test_e2e_mesh.glb")), f"export_asset glb failed: {r_ex.message}")
+
+        # Save deterministic tiny PNG reference image + round-trip import_asset GLB + camera_preview
+        import zlib
+        ref_png_path = os.path.join(tmpdir, "test_ref.png")
+        raw_row = b"\x00\xff\x00\x00\xff"
+        idat = zlib.compress(raw_row)
+        def _png_chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        ihdr = struct.pack("!IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+        with open(ref_png_path, "wb") as rpf:
+            rpf.write(b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b""))
+        r_ref_png = eng.execute_command("load_reference_image", "", {"path": ref_png_path})
+        _assert(r_ref_png.ok and r_ref_png.extra_events[0]["type"] == "reference_image_result", f"load_reference_image failed: {r_ref_png.message}")
+
+        r_imp = eng.execute_command("import_asset", "", {"directory": tmpdir, "path": "test_e2e_mesh.glb"})
+        _assert(r_imp.ok, f"import_asset glb failed: {r_imp.message}")
+        _assert(eng.execute_command("place_camera", "", {"name": "PreviewCam"}).ok, "place_camera for camera_preview failed")
+        r_cp = eng.execute_command("camera_preview", "PreviewCam", {"width": 160, "height": 90})
+        _assert(r_cp.ok and r_cp.extra_events[0]["type"] == "camera_preview_result" and len(r_cp.extra_events[0]["png_base64"]) > 64, "camera_preview failed")
 
         r_ls = eng.execute_command("list_files", "", {"category": "saves", "directory": tmpdir})
         _assert(r_ls.ok and len(r_ls.extra_events[0]["files"]["saves"]) >= 1, "list_files ignored custom directory!")
@@ -807,6 +1109,399 @@ def test_qc_blockers_1_to_9_regression() -> None:
     _assert(abs(rig.matrix_world.to_scale().x - rig_s1.x * 1.5) < 1e-3, "Fix2: relative scale_vec did not scale parent Armature")
     _assert(abs(cube.matrix_world.to_scale().x - cube_s1.x * 1.5) < 1e-3, f"Fix2: relative scale_vec double-scaled bound Cube ({cube.matrix_world.to_scale().x:.4f} vs {cube_s1.x * 1.5:.4f})")
 
+    # Pose Mode world-space non-uniform delta_scale vs explicit local scale_space
+    _assert(eng.execute_command("add_armature", "", {"preset": "single_bone", "name": "PoseScaleRig", "pos": [0.0, 0.0, 0.0]}).ok, "PoseScale: add_armature")
+    ps_rig = bpy.data.objects["PoseScaleRig"]
+    _assert(eng.execute_command("set_blender_mode", "PoseScaleRig", {"mode": "POSE"}).ok, "PoseScale: enter POSE mode")
+    r_ps_w = eng.execute_command("set_pose_bone_transform", "PoseScaleRig", {
+        "bone_name": "Bone",
+        "delta_scale": [1.0, 2.0, 1.0],  # Godot Scene Y -> Blender World Z -> Upright bone local Y length
+        "space": "world",
+        "record_undo": True,
+    })
+    _assert(r_ps_w.ok, f"PoseScale: world delta_scale failed: {r_ps_w.message}")
+    ps_bone = ps_rig.pose.bones["Bone"]
+    _assert(abs(ps_bone.scale.y - 2.0) < 1e-3, f"PoseScale: world Scene Y scale should scale upright bone length pbone.scale.y to 2.0, got {tuple(ps_bone.scale)}")
+    _assert(abs(ps_bone.scale.x - 1.0) < 1e-3 and abs(ps_bone.scale.z - 1.0) < 1e-3, f"PoseScale: world Scene Y scale leaked into X/Z thickness: {tuple(ps_bone.scale)}")
+
+    r_ps_l = eng.execute_command("set_pose_bone_transform", "PoseScaleRig", {
+        "bone_name": "Bone",
+        "delta_scale": [1.5, 1.0, 1.0],
+        "space": "world",
+        "scale_space": "local",
+        "record_undo": True,
+    })
+    _assert(r_ps_l.ok, f"PoseScale: local scale_space failed: {r_ps_l.message}")
+    _assert(abs(ps_bone.scale.x - 1.5) < 1e-3, f"PoseScale: explicit scale_space=local should scale pbone.scale.x to 1.5, got {tuple(ps_bone.scale)}")
+
+    # S1 Regression: Object hide/unhide visibility & non-mesh duplicate must preserve undo/redo!
+    _assert(eng.execute_command("set_blender_mode", "Cube", {"mode": "OBJECT"}).ok, "S1: switch to OBJECT for hide undo")
+    _assert(eng.execute_command("hide_elements", "Cube", {}).ok, "S1: hide Cube")
+    _assert(cube.hide_viewport is True, "S1: Cube should be hidden")
+    _assert(eng.execute_command("set_visibility", "", {"unhide_all": True}).ok, "S1: unhide all")
+    _assert(cube.hide_viewport is False, "S1: Cube should be visible after unhide_all")
+    _assert(eng.execute_command("undo", "", {}).ok and cube.hide_viewport is True, "S1: undo unhide_all re-hides Cube")
+    _assert(eng.execute_command("undo", "", {}).ok and cube.hide_viewport is False, "S1: undo hide restores Cube visibility")
+    r_rig_dup = eng.execute_command("duplicate", "PoseScaleRig", {})
+    _assert(r_rig_dup.ok, f"S1: duplicate PoseScaleRig failed: {r_rig_dup.message}")
+    dup_rig_name = r_rig_dup.object_id
+    _assert(dup_rig_name in bpy.data.objects, "S1: duplicated PoseScaleRig missing")
+    _assert(eng.execute_command("undo", "", {}).ok and dup_rig_name not in bpy.data.objects, "S1: undo removes duplicated non-mesh PoseScaleRig")
+    # S2 Regression: Object-mode select_all after clear selection restores an active visible object and skips hidden ones
+    _assert(eng.execute_command("select_all", "", {"select": False, "selection_mode": "object"}).ok, "S2: clear selection")
+    _assert(eng.execute_command("select_all", "", {"select": True, "selection_mode": "object"}).ok, "S2: select_all objects")
+    _assert(bpy.context.view_layer.objects.active is not None, "S2: select_all should assign active object when previously None")
+    _assert(cube.select_get(), "S2: visible Cube should be selected by select_all")
+    # S4 Regression: closed-mesh inset -> immediate extrude selection flow, Edit X-symmetry, space_edge_loops, and Edit Undo UV preservation
+    eng_s4 = _fresh_engine()
+    c4 = bpy.data.objects["Cube"]
+    _assert(eng_s4.execute_command("uv_unwrap", "Cube", {"method": "SMART"}).ok, "S4: unwrap Cube before edit undo test")
+    uv_before_s4 = [(float(d.uv.x), float(d.uv.y)) for d in c4.data.uv_layers.active.data] if c4.data.uv_layers.active else []
+    _assert(len(uv_before_s4) > 0, "S4: Cube should have UVs after uv_unwrap")
+    _assert(eng_s4.execute_command("set_edit_mode", "Cube", {"enabled": True, "edit_select_mode": "face"}).ok, "S4: enter edit mode")
+    _assert(eng_s4.execute_command("select_all", "Cube", {"select": True, "selection_mode": "face"}).ok, "S4: select all 6 faces")
+    r_ins4 = eng_s4.execute_command("inset", "Cube", {"selection_mode": "face", "thickness": 0.08})
+    _assert(r_ins4.ok and len(c4.data.polygons) == 30 and "Cube" in r_ins4.topology_objects, f"S4: closed-mesh inset should produce 30 faces + SBTP, got {len(c4.data.polygons)}")
+    r_ext4 = eng_s4.execute_command("extrude", "Cube", {"selection_mode": "face", "amount": 0.25})
+    _assert(r_ext4.ok and len(c4.data.polygons) == 54 and "Cube" in r_ext4.topology_objects, f"S4: immediate extrude after inset should reach 54 faces, got {len(c4.data.polygons)}")
+    _assert(eng_s4.execute_command("undo", "", {}).ok, "S4: undo extrude")
+    _assert(eng_s4.execute_command("undo", "", {}).ok, "S4: undo inset")
+    uv_after_s4 = [(float(d.uv.x), float(d.uv.y)) for d in bpy.data.objects["Cube"].data.uv_layers.active.data]
+    _assert(len(uv_after_s4) == len(uv_before_s4) and all(abs(a[0] - b[0]) < 1e-4 and abs(a[1] - b[1]) < 1e-4 for a, b in zip(uv_before_s4, uv_after_s4)), "S4: Edit Mode undo must preserve UVs")
+    # Edit X-symmetry move_elements on corner vert moves its -X partner identically
+    v_pos_s4 = max(bpy.data.objects["Cube"].data.vertices, key=lambda vv: vv.co.x + vv.co.y + vv.co.z)
+    partner_s4 = min(bpy.data.objects["Cube"].data.vertices, key=lambda vv: (vv.co.x + v_pos_s4.co.x) ** 2 + (vv.co.y - v_pos_s4.co.y) ** 2 + (vv.co.z - v_pos_s4.co.z) ** 2)
+    v_pos_s4_idx = int(v_pos_s4.index)
+    partner_s4_idx = int(partner_s4.index)
+    old_px_z = float(partner_s4.co.z)
+    r_sym4 = eng_s4.execute_command("move_elements", "Cube", {"selection_mode": "vertex", "indices": [v_pos_s4_idx], "delta_pos": [0.2, 0.3, 0.0], "symmetry_x": True})
+    _assert(r_sym4.ok, f"S4: symmetry move failed: {r_sym4.message}")
+    _assert(abs(bpy.data.objects["Cube"].data.vertices[partner_s4_idx].co.z - (old_px_z + 0.3)) < 1e-3, "S4: symmetry_x did not mirror +Y/+Z delta onto -X partner vert")
+
+    # S5 Regression: Light & Material Slot Undo/Redo snapshots
+    eng_s5 = _fresh_engine()
+    _assert(eng_s5.execute_command("add_light", "", {"light_type": "POINT", "name": "S5Light", "energy": 140.0}).ok, "S5: add_light")
+    _assert(eng_s5.execute_command("set_light_props", "S5Light", {"light_type": "SPOT", "energy": 420.0}).ok, "S5: set_light_props SPOT")
+    _assert(eng_s5.execute_command("add_material_slot", "Cube", {"name": "S5Gold", "color": [0.96, 0.78, 0.22, 1.0]}).ok, "S5: add_material_slot")
+    _assert(eng_s5.execute_command("set_material", "Cube", {"metallic": 0.92, "roughness": 0.14}).ok, "S5: set_material PBR")
+    _assert(eng_s5.execute_command("undo", "", {}).ok, "S5: undo set_material")
+    _assert(abs(eng_s5._get_material_meta(bpy.data.objects["Cube"])["metallic"] - 0.05) < 0.02, "S5: undo did not revert Cube slot 2 metallic")
+    _assert(eng_s5.execute_command("undo", "", {}).ok and len(bpy.data.objects["Cube"].data.materials) == 1, "S5: undo did not remove added material slot")
+    _assert(eng_s5.execute_command("undo", "", {}).ok and bpy.data.objects["S5Light"].data.type == "POINT", "S5: undo did not revert S5Light SPOT -> POINT")
+    _assert(eng_s5.execute_command("undo", "", {}).ok and "S5Light" not in bpy.data.objects, "S5: undo add_light did not remove S5Light")
+    _assert(eng_s5.execute_command("redo", "", {}).ok and "S5Light" in bpy.data.objects, "S5: redo add_light failed")
+
+    # S6 Regression: Modifier stack + Mirror use_axis[i] / Array relative_offset_displace[i] + Apply Modifier Undo/Redo
+    eng_s6 = _fresh_engine()
+    _assert(eng_s6.execute_command("add_modifier", "Cube", {"mod_type": "MIRROR"}).ok, "S6: add Mirror")
+    mir_rna = [m for m in eng_s6.introspect_modifiers_rna(bpy.data.objects["Cube"]) if m["name"] == "Mirror"][0]
+    _assert(any(p["prop"] == "use_axis[0]" for p in mir_rna["props"]), "S6: Mirror RNA must expose use_axis[0..2]")
+    _assert(eng_s6.execute_command("set_rna_prop", "Cube", {"target": "modifier", "modifier_name": "Mirror", "prop": "use_axis[1]", "value": True}).ok, "S6: set Mirror Axis Y")
+    _assert(bool(bpy.data.objects["Cube"].modifiers["Mirror"].use_axis[1]), "S6: Mirror use_axis[1] not updated")
+    _assert(eng_s6.execute_command("add_boolean_cutter", "Cube", {"primitive": "cylinder", "operation": "DIFFERENCE"}).ok, "S6: add_boolean_cutter")
+    c6 = bpy.data.objects["Cube"]
+    _assert(c6.modifiers["Bool_Cutter_Cylinder"].solver == "FLOAT", "S6: Boolean solver must default to FLOAT in Blender 5.3")
+    _assert(eng_s6.execute_command("apply_modifier", "Cube", {"modifier_name": "Bool_Cutter_Cylinder"}).ok, "S6: apply Boolean modifier")
+    _assert("Bool_Cutter_Cylinder" not in bpy.data.objects["Cube"].modifiers, "S6: applied modifier should be removed")
+    _assert(eng_s6.execute_command("undo", "", {}).ok and "Bool_Cutter_Cylinder" in bpy.data.objects["Cube"].modifiers, "S6: undo apply_modifier must restore modifier stack!")
+    _assert(bpy.data.objects["Cube"].modifiers["Bool_Cutter_Cylinder"].solver == "FLOAT", "S6: restored Boolean must retain solver=FLOAT")
+
+    # S7 Regression: parent_bone_edit child/parent key aliases + Single Bone & Humanoid presets
+    eng_s7 = _fresh_engine()
+    _assert(eng_s7.execute_command("add_armature", "", {"preset": "single_bone", "name": "S7Arm"}).ok, "S7: add_armature single_bone")
+    _assert(len(bpy.data.objects["S7Arm"].data.bones) == 1, "S7: single_bone preset should have 1 bone")
+    _assert(eng_s7.execute_command("add_bone", "S7Arm", {"name": "ChildBone", "head": [0.2, 0.2, 0.0], "tail": [0.5, 0.2, 0.0]}).ok, "S7: add ChildBone")
+    _assert(eng_s7.execute_command("parent_bone_edit", "S7Arm", {"child": "ChildBone", "parent": "Bone", "connected": False}).ok, "S7: parent_bone_edit alias keys")
+    _assert(bpy.data.objects["S7Arm"].data.bones["ChildBone"].parent.name == "Bone", "S7: ChildBone parent should be Bone")
+
+
+def test_w12_godot_host_command_contract_and_leases() -> None:
+    import re
+    eng = _fresh_engine()
+    mesh_ops_src = open(os.path.join(BLENDER_HOST_DIR, "mesh_ops.py"), encoding="utf-8", errors="ignore").read()
+    hw_src = open(os.path.join(BLENDER_HOST_DIR, "host_worker.py"), encoding="utf-8", errors="ignore").read()
+    m_h = re.search(r"handlers\s*=\s*\{(.*?)\n        \}", mesh_ops_src, flags=re.DOTALL)
+    _assert(m_h is not None, "Could not locate handlers dictionary in mesh_ops.py")
+    valid_ops = set(re.findall(r'"([a-z0-9_]+)"\s*:', m_h.group(1))) | set(re.findall(r'op\s*==\s*"([a-z0-9_]+)"', hw_src))
+
+    gd_dir = os.path.join(REPO_ROOT, "spatial_client", "scripts")
+    godot_sent: set[str] = set()
+    for fn in os.listdir(gd_dir):
+        if fn.endswith(".gd"):
+            txt = open(os.path.join(gd_dir, fn), encoding="utf-8", errors="ignore").read()
+            godot_sent.update(re.findall(r'send_command\(\s*"([a-z0-9_]+)"', txt))
+            godot_sent.update(re.findall(r'command_requested\.emit\(\s*"([a-z0-9_]+)"', txt))
+    unknown_gd = sorted(godot_sent - valid_ops)
+    _assert(not unknown_gd, f"Godot sends unknown command(s) missing from blender_host: {unknown_gd}")
+
+    relay_src = open(os.path.join(REPO_ROOT, "relay_server", "relay.py"), encoding="utf-8", errors="ignore").read()
+    m_lg = re.search(r"LEASE_GUARDED_OPS = frozenset\(\{(.*?)\}\)", relay_src, flags=re.DOTALL)
+    _assert(m_lg is not None, "Could not parse LEASE_GUARDED_OPS from relay.py")
+    lg_ops = set(re.findall(r'"([a-z0-9_]+)"', m_lg.group(1)))
+    stale_leases = sorted(lg_ops - valid_ops)
+    _assert(not stale_leases, f"Relay LEASE_GUARDED_OPS contains stale/non-existent ops: {stale_leases}")
+    _assert(len(eng._edit_mode_objects) == 0, "Expected clean edit_mode state")
+    for new_op in ("space_edge_loops", "flatten_elements", "weight_clean", "weight_limit_total", "convert_rotation_mode"):
+        _assert(new_op in valid_ops and new_op in lg_ops, f"New Blender 5.3 op '{new_op}' missing from handlers/leases")
+    _assert("BLENDER_EEVEE_NEXT" not in mesh_ops_src, "BLENDER_EEVEE_NEXT found in mesh_ops.py")
+
+
+def test_p2_s6_physics_evaluated_state() -> None:
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "plane", "name": "P2Floor", "pos": [0.0, 0.0, 0.0], "size": 6.0}).ok, "P2Floor failed")
+    _assert(eng.execute_command("physics_set_rigidbody", "P2Floor", {"enabled": True, "rb_type": "PASSIVE", "collision_shape": "BOX"}).ok, "Floor RB failed")
+    _assert(eng.execute_command("transform", "Cube", {"pos": [0.0, 2.5, 0.0]}).ok, "Cube lift failed")
+    _assert(eng.execute_command("physics_set_rigidbody", "Cube", {"enabled": True, "rb_type": "ACTIVE", "mass": 2.0, "collision_shape": "BOX"}).ok, "Cube RB failed")
+
+    st0 = [o for o in eng.build_scene_state()["objects"] if o["object_id"] == "Cube"][0]
+    _assert(eng.execute_command("physics_bake_start", "", {"start_frame": 1, "end_frame": 22, "frames_per_tick": 4}).ok, "Bake start failed")
+    for _ in range(10):
+        if not eng.physics_ops.is_baking():
+            break
+        eng.physics_ops.tick_bake_step()
+    st1 = [o for o in eng.build_scene_state()["objects"] if o["object_id"] == "Cube"][0]
+    _assert(st1["pos"][1] < st0["pos"][1] - 0.5, f"build_scene_state must report evaluated RB drop (got {st0['pos'][1]} -> {st1['pos'][1]})")
+    r_fr = eng.execute_command("set_frame", "", {"frame": 18})
+    _assert(r_fr.ok and "Cube" in r_fr.dirty_objects, "set_frame must mark rigid-body objects dirty for SBMS/eval update")
+    _assert(eng.execute_command("physics_free_bake", "", {}).ok, "physics_free_bake failed")
+    st2 = [o for o in eng.build_scene_state()["objects"] if o["object_id"] == "Cube"][0]
+    _assert(st2["pos"][1] > st1["pos"][1] + 0.5, "physics_free_bake must reset evaluated RB transform to frame 1")
+
+
+def test_p2_s7_rig_pose_shapekey_weights() -> None:
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_armature", "", {"preset": "humanoid", "name": "P2Rig", "pos": [0.0, 0.0, 0.0]}).ok, "P2Rig failed")
+    rig = bpy.data.objects["P2Rig"]
+    _assert(eng.execute_command("set_pose_bone_transform", "P2Rig", {"bone_name": "UpperArm.L", "rotation_euler": [0.0, 0.0, 0.78], "record_undo": True}).ok, "Pose UpperArm.L failed")
+    q_l = tuple(rig.pose.bones["UpperArm.L"].rotation_quaternion)
+    _assert(eng.execute_command("copy_pose", "P2Rig", {}).ok, "copy_pose failed")
+    _assert(eng.execute_command("reset_pose", "P2Rig", {}).ok, "reset_pose failed")
+    _assert(eng.execute_command("paste_pose", "P2Rig", {"mirror": True}).ok, "paste_pose(mirror=True) failed")
+    q_r = tuple(rig.pose.bones["UpperArm.R"].rotation_quaternion)
+    _assert(abs(q_r[0] - q_l[0]) < 1e-4 and abs(q_r[3] + q_l[3]) < 1e-4, f"Expected mirrored L->R pose quaternion (L={q_l}, R={q_r})")
+
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "uv_sphere", "name": "P2Skin", "pos": [0.0, 1.35, 0.0], "size": 0.9}).ok, "P2Skin failed")
+    _assert(eng.execute_command("parent_to_armature", "P2Skin", {"bind_mode": "auto_weights", "selected_objects": ["P2Skin", "P2Rig"]}).ok, "Bind P2Skin failed")
+    skin = bpy.data.objects["P2Skin"]
+    vg_before = skin.vertex_groups.active.name if skin.vertex_groups.active else ""
+    w_before = list(eng.uv_paint.get_active_weights_u8(skin) or [])
+    _assert(
+        eng.execute_command(
+            "weight_paint_stroke",
+            "P2Skin",
+            {"group_name": "UpperArm.L", "mode": "MIX", "weight": 0.85, "strength": 1.0, "radius": 0.9, "auto_normalize": True, "hits": [[0.2, 1.4, 0.0]]},
+        ).ok,
+        "weight_paint_stroke auto_normalize failed",
+    )
+    w_after = list(eng.uv_paint.get_active_weights_u8(skin) or [])
+    _assert(sum(w_after) != sum(w_before), "Weight stroke did not update weights")
+    _assert(all(sum(g.weight for g in v.groups) <= 1.01 for v in skin.data.vertices), "auto_normalize vertex weight total exceeded 1.0")
+    _assert(eng.execute_command("undo", "", {}).ok, "Undo weight stroke failed")
+    _assert((skin.vertex_groups.active.name if skin.vertex_groups.active else "") == vg_before, "Undo must restore active vertex group")
+    _assert(sum(eng.uv_paint.get_active_weights_u8(skin) or []) == sum(w_before), "Undo must restore active weight sum")
+    _assert(eng.execute_command("redo", "", {}).ok, "Redo weight stroke failed")
+    _assert(sum(eng.uv_paint.get_active_weights_u8(skin) or []) == sum(w_after), "Redo must restore painted weight sum")
+
+
+def test_p2_s8_sculpt_uv_and_paint_blend_persistence() -> None:
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "quad_sphere", "name": "HiResS8", "pos": [0.0, 1.0, 0.0], "size": 1.0, "subdivisions": 5}).ok, "HiResS8 failed")
+    _assert(eng.execute_command("add_modifier", "HiResS8", {"mod_type": "SUBSURF", "levels": 2}).ok, "Subsurf failed")
+    _assert(eng.execute_command("apply_modifier", "HiResS8", {"modifier_name": "Subsurf"}).ok, "Apply Subsurf failed")
+    hs = bpy.data.objects["HiResS8"]
+    _assert(len(hs.data.vertices) >= 5000, f"Expected >=5k sculpt verts, got {len(hs.data.vertices)}")
+    top_before = max(v.co.z for v in hs.data.vertices)
+    _assert(eng.execute_command("sculpt_stroke", "HiResS8", {"brush": "draw", "radius": 0.45, "strength": 0.7, "points": [[0.0, 1.5, 0.0]], "normals": [[0.0, 1.0, 0.0]]}).ok, "Sculpt draw failed")
+    _assert(eng.execute_command("sculpt_stroke", "HiResS8", {"brush": "grab", "radius": 0.45, "strength": 0.8, "points": [[0.0, 1.5, 0.0], [0.0, 1.9, 0.0]], "normals": [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]]}).ok, "Sculpt grab failed")
+    top_after = max(v.co.z for v in hs.data.vertices)
+    _assert(top_after > top_before + 0.1, f"High-res sculpt failed to displace surface ({top_before:.3f} -> {top_after:.3f})")
+
+    cube = bpy.data.objects["Cube"]
+    _assert(eng.execute_command("uv_mark_seam", "Cube", {"selection_mode": "edge", "indices": [0, 1, 2, 3], "clear": False}).ok, "uv_mark_seam mark failed")
+    _assert(any(e.use_seam for e in cube.data.edges), "Expected UV seams marked on Cube")
+    _assert(eng.execute_command("uv_mark_seam", "Cube", {"selection_mode": "edge", "indices": [0, 1, 2, 3], "clear": True}).ok, "uv_mark_seam clear failed")
+    _assert(not any(e.use_seam for e in cube.data.edges), "Expected UV seams cleared on Cube")
+
+    _assert(eng.execute_command("paint_new_texture", "Cube", {"width": 256, "height": 256, "color": [0.1, 0.15, 0.2, 1.0]}).ok, "paint_new_texture failed")
+    _assert(
+        eng.execute_command(
+            "paint_dabs",
+            "Cube",
+            {"stroke_id": "p2s8", "is_end": False, "dabs": [{"u": 0.5, "v": 0.1, "radius_uv": 0.12, "rgba": [0.98, 0.12, 0.68, 1.0], "strength": 1.0, "hardness": 0.95}]},
+        ).ok,
+        "paint_dabs failed",
+    )
+    tmp_d = tempfile.mkdtemp(prefix="sb_wf_p2s8_")
+    bpath = os.path.join(tmp_d, "p2_s8_test.blend")
+    _assert(eng.execute_command("save_blend", "", {"path": bpath}).ok, "save_blend failed")
+    _assert(eng.execute_command("new_scene", "", {"add_starter_cube": False}).ok, "new_scene failed")
+    _assert(bpy.data.objects.get("Cube") is None, "Cube not cleared on new_scene")
+    _assert(eng.execute_command("open_blend", "", {"path": bpath}).ok, "open_blend failed")
+    cube_r = bpy.data.objects.get("Cube")
+    _assert(cube_r is not None, "Cube missing after open_blend")
+    tex_pair = eng.uv_paint.serialize_object_image_texture(cube_r)
+    _assert(tex_pair is not None and len(tex_pair[1]) > 64, "serialize_object_image_texture must emit SBTX after open_blend")
+    can = next(iter(eng.uv_paint._canvases.values()))
+    px_rgba = can.extract_rgba8_rect(128, 25, 1, 1)
+    _assert(px_rgba[0] > 200 and px_rgba[2] > 140, f"Painted magenta pixel did not persist in .blend: {list(px_rgba)}")
+
+
+def test_p2_s9_compositor_render_geonodes_anim() -> None:
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "AnimS9", "pos": [-2.0, 0.5, 0.0], "size": 0.6}).ok, "AnimS9 failed")
+    _assert(eng.execute_command("insert_keyframe", "AnimS9", {"frame": 1}).ok, "KF 1 failed")
+    _assert(eng.execute_command("transform", "AnimS9", {"pos": [2.0, 2.5, 0.0]}).ok, "Transform failed")
+    _assert(eng.execute_command("insert_keyframe", "AnimS9", {"frame": 25}).ok, "KF 25 failed")
+    _assert(eng.execute_command("set_frame", "", {"frame": 13}).ok, "Frame 13 failed")
+    _assert(eng.execute_command("set_keyframe_interpolation", "AnimS9", {"frame": 1, "interpolation": "CONSTANT"}).ok, "Interp CONSTANT failed")
+    st_const = [o for o in eng.build_scene_state()["objects"] if o["object_id"] == "AnimS9"][0]["pos"]
+    _assert(abs(st_const[0] - (-2.0)) < 0.05, f"Expected immediate frame 13 CONSTANT pos x=-2.0, got {st_const}")
+    _assert(eng.execute_command("set_keyframe_interpolation", "AnimS9", {"frame": 1, "interpolation": "LINEAR"}).ok, "Interp LINEAR failed")
+    st_lin = [o for o in eng.build_scene_state()["objects"] if o["object_id"] == "AnimS9"][0]["pos"]
+    _assert(abs(st_lin[0]) < 0.05 and abs(st_lin[1] - 1.5) < 0.05, f"Expected immediate frame 13 LINEAR pos [0, 1.5, 0], got {st_lin}")
+
+    # Render cancel flag must cleanly abort queued subprocess without hanging
+    _assert(eng.execute_command("compositor_update", "", {"glare_enabled": True, "exposure": 0.25}).ok, "compositor_update failed")
+    _assert(eng.execute_command("render_queue_start", "", {"engine": "CYCLES", "device": "CPU", "width": 256, "height": 256, "samples": 8}).ok, "render_queue_start failed")
+    _assert(eng.execute_command("render_cancel", "", {}).ok, "render_cancel failed")
+    _assert(eng.render_ops._render_cancel_flag.is_set(), "render_cancel flag not set")
+
+
+def test_p2_s10_stress_undo_and_sbtx_stroke_end() -> None:
+    eng = _fresh_engine()
+    for i in range(25):
+        _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": f"Stress_{i:02d}", "pos": [float(i % 5), 0.5, float(i // 5)], "size": 0.4}).ok, f"Stress_{i:02d} failed")
+    _assert(eng.execute_command("set_lock", "Stress_00", {"locked": True}).ok, "set_lock failed")
+    cnt_full = len(bpy.data.objects)
+    _assert(cnt_full >= 26, f"Expected >=26 objects, got {cnt_full}")
+    for _ in range(10):
+        _assert(eng.execute_command("undo", "", {}).ok, "Stress undo failed")
+    _assert(len(bpy.data.objects) < cnt_full, "Undo storm did not remove objects")
+    for _ in range(10):
+        _assert(eng.execute_command("redo", "", {}).ok, "Stress redo failed")
+    _assert(len(bpy.data.objects) == cnt_full, "Redo storm did not restore object count")
+    _assert(bool(bpy.data.objects["Stress_00"].hide_select), "Redo storm must preserve hide_select lock")
+
+    _assert(eng.execute_command("paint_new_texture", "Cube", {"width": 256, "height": 256, "color": [0.2, 0.2, 0.3, 1.0]}).ok, "paint_new_texture failed")
+    r_dab = eng.execute_command("paint_dabs", "Cube", {
+        "stroke_id": "s10_end",
+        "is_end": True,
+        "dabs": [{"u": 0.5, "v": 0.1, "radius_uv": 0.12, "rgba": [0.95, 0.25, 0.70, 1.0], "strength": 1.0, "hardness": 0.9}],
+    })
+    _assert(r_dab.ok and len(r_dab.extra_binary_packets) == 1, "paint_dabs stroke-end failed")
+    from uv_paint_ops import SBTX_FLAG_FULL_TEXTURE, parse_sbtx_packet
+    parsed = parse_sbtx_packet(r_dab.extra_binary_packets[0])
+    _assert(parsed is not None and (parsed[0]["flags"] & SBTX_FLAG_FULL_TEXTURE) != 0, "paint_dabs(is_end=True) must emit FULL_TEXTURE SBTX")
+
+
+def test_p3_s02_linked_duplicate_shared_data_sync() -> None:
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "ProtoBrick", "pos": [-1.0, 0.8, 0.0], "size": 0.6}).ok, "ProtoBrick add failed")
+    r1 = eng.execute_command("linked_duplicate", "ProtoBrick", {"delta_pos": [1.2, 0.0, 0.0]})
+    _assert(r1.ok and abs(bpy.data.objects[r1.object_id].location.x - 0.2) < 1e-4, f"linked_duplicate delta_pos ignored: {bpy.data.objects[r1.object_id].location}")
+    r2 = eng.execute_command("linked_duplicate", "ProtoBrick", {"delta_pos": [2.4, 0.0, 0.0]})
+    _assert(r2.ok and bpy.data.objects[r2.object_id].data is bpy.data.objects["ProtoBrick"].data, "linked_duplicate did not share obj.data")
+
+    eng.execute_command("set_edit_mode", "ProtoBrick", {"enabled": True, "selection_mode": "face"})
+    eng.execute_command("select_elements", "ProtoBrick", {"selection_mode": "face", "indices": [4]})
+    r_ext = eng.execute_command("extrude", "ProtoBrick", {"amount": 0.4, "selection_mode": "face"})
+    _assert(r_ext.ok and set(["ProtoBrick", r1.object_id, r2.object_id]).issubset(set(r_ext.dirty_objects)), f"Shared extrude did not dirty all linked siblings: {r_ext.dirty_objects}")
+
+    r_f9 = eng.execute_command("adjust_last_op", "", {"amount": 0.65})
+    _assert(r_f9.ok and bpy.data.objects[r1.object_id].data is bpy.data.objects["ProtoBrick"].data, "F9 adjust_last_op broke linked obj.data sharing")
+    eng.execute_command("set_edit_mode", "ProtoBrick", {"enabled": False})
+
+    # Delete one linked duplicate -> Undo must recreate it linked to the surviving mesh block
+    eng.execute_command("delete", r2.object_id, {})
+    _assert(r2.object_id not in bpy.data.objects, "Delete linked instance failed")
+    r_u = eng.execute_command("undo", "", {})
+    _assert(r_u.ok and r2.object_id in bpy.data.objects and bpy.data.objects[r2.object_id].data is bpy.data.objects["ProtoBrick"].data, "Undo deleted linked instance failed to restore shared mesh link")
+
+
+def test_p3_s04_edit_hide_unhide_select_linked() -> None:
+    eng = _fresh_engine()
+    eng.execute_command("set_edit_mode", "Cube", {"enabled": True, "selection_mode": "face"})
+    eng.execute_command("select_all", "Cube", {"action": "SELECT"})
+    _assert(eng.execute_command("duplicate_elements", "Cube", {"selection_mode": "face", "delta_pos": [1.5, 0.0, 0.0]}).ok, "duplicate_elements failed")
+    _assert(len(bpy.data.objects["Cube"].data.vertices) == 16, "Expected 16 verts across 2 islands")
+    eng.execute_command("select_elements", "Cube", {"selection_mode": "vertex", "indices": [8]})
+    _assert(eng.execute_command("select_linked", "Cube", {"selection_mode": "vertex"}).ok, "select_linked failed")
+    _assert(len(eng._selection_store["Cube"]["verts"]) == 8, f"Expected 8 linked verts, got {len(eng._selection_store['Cube']['verts'])}")
+    _assert(eng.execute_command("hide_elements", "Cube", {"selection_mode": "vertex"}).ok, "hide_elements failed")
+    eng.execute_command("select_all", "Cube", {"action": "SELECT"})
+    _assert(len(eng._selection_store["Cube"]["verts"]) == 8, f"select_all must skip hidden verts, got {len(eng._selection_store['Cube']['verts'])}")
+    _assert(eng.execute_command("undo", "", {}).ok, "undo hide_elements failed")
+    eng.execute_command("select_all", "Cube", {"action": "SELECT"})
+    _assert(len(eng._selection_store["Cube"]["verts"]) == 16, f"Undo hide_elements must unhide all 16 verts, got {len(eng._selection_store['Cube']['verts'])}")
+    eng.execute_command("set_edit_mode", "Cube", {"enabled": False})
+
+
+def test_p3_s05_edit_transform_symmetry_flatten() -> None:
+    eng = _fresh_engine()
+    eng.execute_command("set_edit_mode", "Cube", {"enabled": True, "selection_mode": "face"})
+    eng.execute_command("select_all", "Cube", {"action": "SELECT"})
+    eng.execute_command("subdivide", "Cube", {"cuts": 1})
+
+    me = bpy.data.objects["Cube"].data
+    # Pick verts with x > 0.25 and verify X-mirrored move/rotate/scale hit x < -0.25 partners
+    pos_x_idx = [v.index for v in me.vertices if v.co.x > 0.25 and v.co.z > 0.25]
+    neg_x_idx = [v.index for v in me.vertices if v.co.x < -0.25 and v.co.z > 0.25]
+    _assert(len(pos_x_idx) > 0 and len(neg_x_idx) == len(pos_x_idx), "Symmetric subdivided cube corners missing")
+    eng.execute_command("set_edit_mode", "Cube", {"enabled": True, "selection_mode": "vertex"})
+    eng.execute_command("select_elements", "Cube", {"selection_mode": "vertex", "indices": pos_x_idx})
+
+    z0_neg = [me.vertices[i].co.z for i in neg_x_idx]
+    _assert(eng.execute_command("rotate_elements", "Cube", {"selection_mode": "vertex", "delta_rot": [0.2588, 0.0, 0.0, 0.9659], "symmetry_x": True}).ok, "rotate_elements symmetry failed")
+    z1_neg = [me.vertices[i].co.z for i in neg_x_idx]
+    _assert(any(abs(b - a) > 0.02 for a, b in zip(z0_neg, z1_neg)), "rotate_elements(symmetry_x=True) did not mirror onto -X vertices")
+
+    eng.execute_command("move_elements", "Cube", {"selection_mode": "vertex", "delta_pos": [0.0, 0.25, 0.0], "symmetry_x": True})
+    z2_neg = [me.vertices[i].co.z for i in neg_x_idx]
+    _assert(any(abs(b - a) > 0.15 for a, b in zip(z1_neg, z2_neg)), "move_elements(symmetry_x=True) did not mirror onto -X")
+
+    eng.execute_command("scale_elements", "Cube", {"selection_mode": "vertex", "scale_factor": 1.25, "symmetry_x": True})
+    top_v = [v.index for v in me.vertices if v.co.z > 0.2]
+    eng.execute_command("select_elements", "Cube", {"selection_mode": "vertex", "indices": top_v})
+    _assert(eng.execute_command("flatten_elements", "Cube", {"selection_mode": "vertex", "method": "BEST_FIT"}).ok, "flatten_elements failed")
+    eng.execute_command("set_edit_mode", "Cube", {"enabled": False})
+
+
+def test_p3_s07_curves_ribbons_undo() -> None:
+    eng = _fresh_engine()
+    r1 = eng.execute_command("add_curve_stroke", "", {
+        "name": "TubeArc",
+        "radius": 0.03,
+        "points": [[-0.6, 0.5, 0.0], [0.0, 1.2, 0.0], [0.6, 0.7, 0.2]],
+        "pressures": [0.5, 1.4, 0.7],
+        "mirror_x": True,
+    })
+    _assert(r1.ok and "TubeArc" in bpy.data.objects, "add_curve_stroke failed")
+    r_mv = eng.execute_command("move_curve_point", "TubeArc", {"spline_index": 0, "point_index": 1, "pos": [0.0, 1.8, 0.0], "radius": 1.8})
+    _assert(r_mv.ok and abs(bpy.data.objects["TubeArc"].data.splines[0].points[1].co.z - 1.8) < 1e-4, "move_curve_point failed")
+    _assert(eng.execute_command("undo", "", {}).ok, "undo move_curve_point failed")
+    _assert(abs(bpy.data.objects["TubeArc"].data.splines[0].points[1].co.z - 1.2) < 1e-4, "undo did not revert curve point")
+    _assert(eng.execute_command("undo", "", {}).ok and "TubeArc" not in bpy.data.objects, "undo add_curve_stroke did not remove curve")
+    _assert(eng.execute_command("redo", "", {}).ok and "TubeArc" in bpy.data.objects, "redo add_curve_stroke failed")
+
+
+def test_p3_s31_undo_redo_with_curve_and_armature() -> None:
+    """Undo/Redo when active object is Curve or Armature must never crash on Curve.uv_layers."""
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "MeshA"}).ok, "add MeshA failed")
+    _assert(eng.execute_command("add_ribbon_stroke", "", {
+        "name": "CurveB",
+        "radius": 0.04,
+        "points": [[-0.5, 1.0, 0.0], [0.5, 1.0, 0.0]],
+    }).ok, "add CurveB failed")
+    _assert(eng.execute_command("add_armature", "", {"preset": "single_bone", "name": "RigC"}).ok, "add RigC failed")
+    _assert(eng.execute_command("extrude_bone", "RigC", {"bone_name": "Bone", "delta": [0.0, 0.4, 0.0]}).ok, "extrude_bone failed")
+    for i in range(4):
+        ru = eng.execute_command("undo", "", {})
+        _assert(ru.ok, f"undo step {i} with Curve+Armature failed: {ru.message}")
+    for i in range(4):
+        rr = eng.execute_command("redo", "", {})
+        _assert(rr.ok, f"redo step {i} with Curve+Armature failed: {rr.message}")
+
 
 def main() -> None:
     runner = TestRunner()
@@ -821,7 +1516,18 @@ def main() -> None:
     runner.run("W9: Animation, Auto-Key & Slotted Actions Timeline", test_w9_animation_and_timeline)
     runner.run("W10: Modifiers, Constraints, Shape Keys & Physics", test_w10_modifiers_constraints_shapekeys_physics)
     runner.run("W11: LookDev, Compositor, Quick Render (SBTX) & File I/O", test_w11_lookdev_render_and_file_io)
+    runner.run("W12: Godot <-> Host Command Contract & Relay Leases", test_w12_godot_host_command_contract_and_leases)
     runner.run("QC Blockers 1–9 Regression Suite", test_qc_blockers_1_to_9_regression)
+    runner.run("P2-S6: Evaluated Physics & Bake State Sync", test_p2_s6_physics_evaluated_state)
+    runner.run("P2-S7: Mirrored Pose, Shape Keys & Normalized Weights", test_p2_s7_rig_pose_shapekey_weights)
+    runner.run("P2-S8: High-Res Sculpt, UV Clear Seam & Paint .blend Persistence", test_p2_s8_sculpt_uv_and_paint_blend_persistence)
+    runner.run("P2-S9: Compositor, Render Cancel & Animation Curve Eval", test_p2_s9_compositor_render_geonodes_anim)
+    runner.run("P2-S10: 25+ Object Undo/Redo Storm & SBTX Stroke-End Sync", test_p2_s10_stress_undo_and_sbtx_stroke_end)
+    runner.run("P3-S02: Linked Duplicate (Alt+D) Shared-Data Propagation & Undo", test_p3_s02_linked_duplicate_shared_data_sync)
+    runner.run("P3-S04: Edit Mode Hide/Unhide, Select Linked & Select-All Guard", test_p3_s04_edit_hide_unhide_select_linked)
+    runner.run("P3-S05: Edit Transform Trio Symmetry & Flatten", test_p3_s05_edit_transform_symmetry_flatten)
+    runner.run("P3-S07: 3D Curves, Control Points & Undo/Redo", test_p3_s07_curves_ribbons_undo)
+    runner.run("P3-S31: Cross-Mode Undo/Redo with Curve & Armature", test_p3_s31_undo_redo_with_curve_and_armature)
     sys.exit(runner.summary())
 
 

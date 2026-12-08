@@ -89,6 +89,7 @@ var _gizmo_hovered_axis_id: String = ""
 var _gizmo_drag_axis_world: Vector3 = Vector3.RIGHT
 var _gizmo_drag_last_pos: Vector3 = Vector3.ZERO
 var _gizmo_drag_last_rot: Quaternion = Quaternion.IDENTITY
+var _gizmo_drag_start_obj_pos: Vector3 = Vector3.ZERO
 var _gizmo_drag_start_obj_rot: Quaternion = Quaternion.IDENTITY
 var _gizmo_drag_start_obj_scale: Vector3 = Vector3.ONE
 var _gizmo_drag_start_pivot_world: Vector3 = Vector3.ZERO
@@ -1048,6 +1049,34 @@ func _process(delta: float) -> void:
 					input_router.trigger_haptic(true, 210.0, 0.24, 0.016)
 				_prev_dom_trigger = dom_trigger
 				return
+		# Object Mode: use piercing raycast + analytical armature check so enclosed armatures & nested shapes can always be clicked or Shift-selected!
+		if sel_mode == "object" and not _is_editing_armature_bones() and not _is_posing_armature() and _mesh_builder != null:
+			var picked_vr: Dictionary = _mesh_builder.pick_object_by_piercing_ray(
+				ray_origin,
+				ray_dir,
+				RAY_LENGTH,
+				get_world_3d().direct_space_state,
+				_selected_object_id,
+				_mesh_builder.get_selected_object_ids(),
+				additive,
+				1 | 2
+			)
+			if picked_vr.is_empty():
+				if not additive:
+					quick_action_requested.emit("clear_selection")
+			elif bool(picked_vr.get("is_peer_frustum", false)):
+				peer_frustum_clicked.emit(str(picked_vr.get("peer_frustum_id", "")))
+			else:
+				var oid_vr: String = str(picked_vr.get("oid", ""))
+				if not oid_vr.is_empty():
+					_selected_object_id = oid_vr
+					if additive:
+						object_multi_selected.emit(oid_vr, true)
+					else:
+						object_selected.emit(oid_vr)
+			_prev_dom_trigger = dom_trigger
+			return
+
 		if not has_hit:
 			if not additive:
 				quick_action_requested.emit("clear_selection")
@@ -1432,7 +1461,9 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 					var bn_pr: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 					if not bn_pr.is_empty():
 						bone_pose_transform_requested.emit(_selected_object_id, bn_pr, Vector3.ZERO, _stick_rot_pending, Vector3.ONE, false, false)
-				elif not _is_editing_armature_bones() and _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
+				elif _is_editing_armature_bones():
+					pass
+				elif _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
 					_emit_current_selected_objects_transforms(false)
 				else:
 					subobject_rotate_requested.emit(_selected_object_id, _stick_rot_pending, false)
@@ -1443,7 +1474,9 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 				var bn_pr2: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 				if not bn_pr2.is_empty():
 					bone_pose_transform_requested.emit(_selected_object_id, bn_pr2, Vector3.ZERO, _stick_rot_pending, Vector3.ONE, false, true)
-			elif not _is_editing_armature_bones() and _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
+			elif _is_editing_armature_bones():
+				pass
+			elif _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
 				_emit_current_selected_objects_transforms(true)
 			else:
 				subobject_rotate_requested.emit(_selected_object_id, _stick_rot_pending, true)
@@ -1465,18 +1498,22 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 					var bn_ps: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 					if not bn_ps.is_empty():
 						bone_pose_transform_requested.emit(_selected_object_id, bn_ps, Vector3.ZERO, Quaternion.IDENTITY, sv, false, false)
-			elif not _is_editing_armature_bones() and _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
+			elif _is_editing_armature_bones():
+				pass
+			elif _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
 				var scl_ids: Array[String] = _get_active_object_selection_ids()
 				if not was_stick_scaling:
 					_mesh_builder.set_active_grab_ids(scl_ids)
 				var piv_wr_s: Vector3 = _compute_selection_pivot_wr(scl_ids)
+				var axis_wr_ts: Vector3 = Vector3.ZERO if (locked_s.is_empty() or _gizmo == null) else (_world_root.global_transform.basis.inverse() * _gizmo.get_axis_world_direction(locked_s)).normalized()
 				for sid in scl_ids:
 					var obj_s: Node3D = _mesh_builder.get_object_node(sid)
 					if obj_s != null:
+						var local_sv_ts: Vector3 = SpatialTransformGizmo.project_axis_scale_to_local(obj_s.quaternion, axis_wr_ts, sf_step)
 						obj_s.scale = Vector3(
-							clampf(obj_s.scale.x * sv.x, 0.05, 15.0),
-							clampf(obj_s.scale.y * sv.y, 0.05, 15.0),
-							clampf(obj_s.scale.z * sv.z, 0.05, 15.0)
+							clampf(obj_s.scale.x * local_sv_ts.x, 0.05, 15.0),
+							clampf(obj_s.scale.y * local_sv_ts.y, 0.05, 15.0),
+							clampf(obj_s.scale.z * local_sv_ts.z, 0.05, 15.0)
 						)
 						if scl_ids.size() > 1:
 							var rel_s: Vector3 = obj_s.position - piv_wr_s
@@ -1496,7 +1533,9 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 				var bn_ps2: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 				if not bn_ps2.is_empty():
 					bone_pose_transform_requested.emit(_selected_object_id, bn_ps2, Vector3.ZERO, Quaternion.IDENTITY, Vector3.ONE, false, true)
-			elif not _is_editing_armature_bones() and _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
+			elif _is_editing_armature_bones():
+				pass
+			elif _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
 				_emit_current_selected_objects_transforms(true)
 				_mesh_builder.set_active_grab_id("")
 			else:
@@ -1569,7 +1608,7 @@ func _handle_orb_select(
 		_drag_sphere_accum = 0.0
 		return
 
-	# Armature Edit / Pose Mode: Orb Brush picks or deselects bone joints inside sphere radius cleanly!
+	# Armature Edit / Pose Mode: Orb Select picks or deselects bone joints inside sphere radius cleanly!
 	if (_is_editing_armature_bones() or _is_posing_armature()) and not _selected_object_id.is_empty():
 		_drag_sphere_accum += delta
 		if just_pressed or _drag_sphere_accum >= 0.08:
@@ -1589,23 +1628,51 @@ func _handle_orb_select(
 
 	var sel_mode: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
 	if sel_mode == "object":
-		if just_pressed and _mesh_builder != null:
+		_drag_sphere_accum += delta
+		if (just_pressed or _drag_sphere_accum >= 0.08) and _mesh_builder != null:
+			_drag_sphere_accum = 0.0
 			var in_arm_orb: bool = _is_editing_armature_bones() or _is_posing_armature()
-			var orb_add: bool = _multi_select_mode or (input_router != null and input_router.is_modifier_held())
-			for oid in _mesh_builder.get_object_ids():
-				if in_arm_orb and oid != _selected_object_id and _mesh_builder.get_bound_armature_id(oid) == _selected_object_id:
+			var cur_sel_ids: Array[String] = _mesh_builder.get_selected_object_ids()
+			var orb_hits: Array[Dictionary] = []
+			for oid in _mesh_builder.get_all_selectable_object_ids():
+				var oids: String = str(oid)
+				if in_arm_orb and oids != _selected_object_id and _mesh_builder.get_bound_armature_id(oids) == _selected_object_id:
 					continue
-				var aabb: AABB = _mesh_builder.get_object_aabb_world(oid)
+				var node_o: Node3D = _mesh_builder.get_object_node(oids)
+				if node_o == null or not node_o.visible:
+					continue
+				var in_sel: bool = oids in cur_sel_ids
+				if effective_remove and not in_sel:
+					continue
+				if (not effective_remove) and in_sel:
+					continue
+				var aabb: AABB = _mesh_builder.get_object_aabb_world(oids)
 				if aabb.grow(_drag_sphere_radius).has_point(orb_center):
+					var vol: float = maxf(1e-7, aabb.size.x * aabb.size.y * aabb.size.z)
+					orb_hits.append({
+						"oid": oids,
+						"is_armature": _mesh_builder.is_armature_object(oids),
+						"vol": vol,
+					})
+			if not orb_hits.is_empty():
+				orb_hits.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+					var aa: bool = bool(a.get("is_armature", false))
+					var bb: bool = bool(b.get("is_armature", false))
+					if aa != bb:
+						return aa
+					return float(a.get("vol", 1e9)) < float(b.get("vol", 1e9))
+				)
+				var chosen_oid: String = str(orb_hits[0].get("oid", ""))
+				if not chosen_oid.is_empty():
 					if effective_remove:
-						object_multi_selected.emit(oid, true)
-					elif orb_add:
-						_selected_object_id = oid
-						object_multi_selected.emit(oid, true)
+						# Always remove strictly selected objects; update _selected_object_id cleanly.
+						object_multi_selected.emit(chosen_oid, true)
+					elif cur_sel_ids.is_empty():
+						_selected_object_id = chosen_oid
+						object_selected.emit(chosen_oid)
 					else:
-						_selected_object_id = oid
-						object_selected.emit(oid)
-					break
+						_selected_object_id = chosen_oid
+						object_multi_selected.emit(chosen_oid, true)
 		return
 
 	if _selected_object_id.is_empty() or _mesh_builder == null:
@@ -2187,6 +2254,7 @@ func _begin_gizmo_drag(
 	_gizmo_drag_axis_world = (_gizmo.global_basis * local_ax).normalized() if (local_ax.length_squared() > 0.01 and _gizmo != null) else Vector3.UP
 	_gizmo_drag_last_pos = dom_ctrl.global_position
 	_gizmo_drag_last_rot = dom_ctrl.global_transform.basis.orthonormalized().get_rotation_quaternion()
+	_gizmo_drag_start_obj_pos = target_node.position
 	_gizmo_drag_start_obj_rot = target_node.quaternion.normalized()
 	_gizmo_drag_start_obj_scale = target_node.scale
 	_gizmo_drag_start_pivot_world = _gizmo.global_position if _gizmo != null else target_node.global_position
@@ -2210,9 +2278,6 @@ func _begin_gizmo_drag(
 	else:
 		drag_ids = [_selected_object_id]
 
-	# For single-object Scale mode, ALWAYS use the target object's oriented local basis so axis drag aligns 1:1 with local X/Y/Z!
-	if gmode == "scale" and local_ax.length_squared() > 0.01 and _gizmo_multi_start.size() <= 1:
-		_gizmo_drag_axis_world = (target_node.global_basis.orthonormalized() * local_ax).normalized()
 	_gizmo_drag_total_angle = 0.0
 	_gizmo_drag_total_scale = 1.0
 	_gizmo_drag_total_move = 0.0
@@ -2281,7 +2346,7 @@ func _process_v2_gizmo_handles(
 		return false
 	var sel_mode: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
 	# STRICT DISCREET SELECT vs TRANSFORM (with Spring-Loaded Quasimodal Grip exception while Grip is held!):
-	# Gizmo handles ONLY intercept Pick Ray / Orb Brush clicks when Move / Rotate / Scale is active,
+	# Gizmo handles ONLY intercept Point Select / Orb Select clicks when Move / Rotate / Scale is active,
 	# OR while an active Quasimodal Grip drag is in progress!
 	if not (_active_tool in ["move", "rotate", "scale"]) and not _quasimodal_grip_active:
 		_gizmo_dragging = false
@@ -2408,18 +2473,17 @@ func _process_v2_gizmo_handles(
 						bone_pose_transform_requested.emit(_selected_object_id, bname_pm, _gizmo_drag_accum_delta, Quaternion.IDENTITY, Vector3.ONE, false, false)
 					_gizmo_drag_accum_delta = Vector3.ZERO
 			elif sel_mode == "object":
+				_gizmo_drag_accum_delta += d_wr
+				var snap_ax_vr: Vector3 = Vector3.ZERO if is_free else (inv_w_basis * _gizmo_drag_axis_world)
+				var eff_delta: Vector3 = _gizmo.snap_move_delta(_gizmo_drag_accum_delta, snap_ax_vr, is_free)
 				if _gizmo_multi_start.size() > 1:
-					_gizmo_drag_accum_delta += d_wr
-					var eff_delta: Vector3 = _gizmo.snap_position(_gizmo_drag_accum_delta) if _gizmo.snap_enabled else _gizmo_drag_accum_delta
 					for mid in _gizmo_multi_start.keys():
 						var mrec: Dictionary = _gizmo_multi_start[mid]
 						var mn: Node3D = mrec["node"] as Node3D
 						if mn != null and is_instance_valid(mn):
 							mn.position = (mrec["pos"] as Vector3) + eff_delta
 				else:
-					target_node.position += d_wr
-					if _gizmo.snap_enabled:
-						target_node.position = _gizmo.snap_position(target_node.position)
+					target_node.position = _gizmo_drag_start_obj_pos + eff_delta
 				_gizmo_drag_stream_accum += delta
 				if _gizmo_drag_stream_accum >= 0.04:
 					_gizmo_drag_stream_accum = 0.0
@@ -2458,6 +2522,7 @@ func _process_v2_gizmo_handles(
 						bone_pose_transform_requested.emit(_selected_object_id, bname_ps, Vector3.ZERO, Quaternion.IDENTITY, _gizmo_drag_accum_scale_vec, false, false)
 					_gizmo_drag_accum_scale_vec = Vector3.ONE
 			elif sel_mode == "object" and not _is_editing_armature_bones():
+				var axis_wr_s: Vector3 = Vector3.ZERO if is_free else (inv_w_basis * _gizmo_drag_axis_world).normalized()
 				if _gizmo_multi_start.size() > 1:
 					var g_inv: Basis = _gizmo_drag_start_basis_wr.inverse()
 					for sid in _gizmo_multi_start.keys():
@@ -2465,18 +2530,20 @@ func _process_v2_gizmo_handles(
 						var sn: Node3D = srec["node"] as Node3D
 						if sn != null and is_instance_valid(sn):
 							var s_start: Vector3 = srec["scale"] as Vector3
+							var local_sv: Vector3 = SpatialTransformGizmo.project_axis_scale_to_local(srec["rot"] as Quaternion, axis_wr_s, _gizmo_drag_total_scale)
 							sn.scale = Vector3(
-								clampf(s_start.x * total_sv.x, 0.05, 15.0),
-								clampf(s_start.y * total_sv.y, 0.05, 15.0),
-								clampf(s_start.z * total_sv.z, 0.05, 15.0)
+								clampf(s_start.x * local_sv.x, 0.05, 15.0),
+								clampf(s_start.y * local_sv.y, 0.05, 15.0),
+								clampf(s_start.z * local_sv.z, 0.05, 15.0)
 							)
 							var rel_g: Vector3 = g_inv * ((srec["pos"] as Vector3) - _gizmo_drag_start_pivot_wr)
 							sn.position = _gizmo_drag_start_pivot_wr + _gizmo_drag_start_basis_wr * Vector3(rel_g.x * total_sv.x, rel_g.y * total_sv.y, rel_g.z * total_sv.z)
 				else:
+					var local_sv_1: Vector3 = SpatialTransformGizmo.project_axis_scale_to_local(_gizmo_drag_start_obj_rot, axis_wr_s, _gizmo_drag_total_scale)
 					target_node.scale = Vector3(
-						clampf(_gizmo_drag_start_obj_scale.x * total_sv.x, 0.05, 15.0),
-						clampf(_gizmo_drag_start_obj_scale.y * total_sv.y, 0.05, 15.0),
-						clampf(_gizmo_drag_start_obj_scale.z * total_sv.z, 0.05, 15.0)
+						clampf(_gizmo_drag_start_obj_scale.x * local_sv_1.x, 0.05, 15.0),
+						clampf(_gizmo_drag_start_obj_scale.y * local_sv_1.y, 0.05, 15.0),
+						clampf(_gizmo_drag_start_obj_scale.z * local_sv_1.z, 0.05, 15.0)
 					)
 					# Keep scaling strictly centered around the object's current visual pivot (never drift toward spawn/world origin!)
 					if _mesh_builder != null:
@@ -2488,6 +2555,8 @@ func _process_v2_gizmo_handles(
 				if _gizmo_drag_stream_accum >= 0.04:
 					_gizmo_drag_stream_accum = 0.0
 					_emit_gizmo_multi_transforms(false)
+			elif _is_editing_armature_bones():
+				pass
 			else:
 				_gizmo_drag_accum_scale_vec = Vector3(
 					_gizmo_drag_accum_scale_vec.x * step_sv.x,
@@ -2583,6 +2652,8 @@ func _process_v2_gizmo_handles(
 					if _gizmo_drag_stream_accum >= 0.04:
 						_gizmo_drag_stream_accum = 0.0
 						_emit_gizmo_multi_transforms(false)
+				elif _is_editing_armature_bones():
+					pass
 				else:
 					if absf(frame_ang) > 0.0005:
 						var dq_step := Quaternion(axis_wr, frame_ang).normalized()

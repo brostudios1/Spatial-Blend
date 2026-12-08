@@ -123,8 +123,8 @@ func is_armature_x_mirror(arm_id: String) -> bool:
 	return bool((_armature_state.get(arm_id, {}) as Dictionary).get("x_mirror", false))
 
 
-## Compute an orthonormal world-space basis aligned to the active bone's head->tail Y axis (for Pose Local gizmos).
-func get_active_bone_world_basis(arm_id: String, fallback_basis: Basis = Basis.IDENTITY) -> Basis:
+## Compute an orthonormal world_root-local basis aligned to the active bone's head->tail Y axis.
+func get_active_bone_local_basis_wr(arm_id: String, fallback_basis: Basis = Basis.IDENTITY) -> Basis:
 	if arm_id.is_empty():
 		return fallback_basis
 	var bname: String = active_bone_name if (arm_id == active_armature_id and not active_bone_name.is_empty()) else str((_armature_state.get(arm_id, {}) as Dictionary).get("active_bone", ""))
@@ -148,6 +148,14 @@ func get_active_bone_world_basis(arm_id: String, fallback_basis: Basis = Basis.I
 		return fallback_basis
 	var bone_z: Vector3 = bone_x.cross(bone_y).normalized()
 	return Basis(bone_x, bone_y, bone_z).orthonormalized()
+
+
+## Compute an orthonormal world-space basis aligned to the active bone's head->tail Y axis (for Pose Local gizmos).
+func get_active_bone_world_basis(arm_id: String, fallback_basis: Basis = Basis.IDENTITY) -> Basis:
+	var wr_rot: Basis = global_basis.orthonormalized()
+	var fallback_wr: Basis = wr_rot.inverse() * fallback_basis.orthonormalized()
+	var local_b: Basis = get_active_bone_local_basis_wr(arm_id, fallback_wr)
+	return (wr_rot * local_b).orthonormalized()
 
 
 func is_prop_near_bone() -> bool:

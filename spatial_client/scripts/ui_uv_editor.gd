@@ -74,7 +74,7 @@ func toggle_visible(anchor_xform: Transform3D, active_object_id: String) -> void
 	var p: SpatialWindowManager.SpatialPanel = _window_mgr.get_panel(_panel_id)
 	if p == null:
 		return
-	var show_now: bool = not p.visible
+	var show_now: bool = not _window_mgr.is_panel_visible(_panel_id)
 	if show_now:
 		var fwd: Vector3 = -anchor_xform.basis.z
 		fwd.y = 0.0
@@ -94,7 +94,7 @@ func set_active_object(object_id: String) -> void:
 	if _title_label != null:
 		_title_label.text = ("2D UV EDITOR: " + object_id) if not object_id.is_empty() else "2D UV EDITOR (Select Mesh)"
 	var p := _window_mgr.get_panel(_panel_id) if _window_mgr != null else null
-	if changed and not object_id.is_empty() and p != null and p.visible:
+	if changed and not object_id.is_empty() and _window_mgr != null and _window_mgr.is_panel_visible(_panel_id):
 		command_requested.emit("uv_get_layout", object_id, {})
 
 
@@ -120,6 +120,7 @@ func _build_ui(root: Control) -> void:
 	root.add_child(vbox)
 
 	var hdr := HBoxContainer.new()
+	hdr.name = "InnerHeader"
 	vbox.add_child(hdr)
 	_title_label = Label.new()
 	_title_label.text = "2D UV EDITOR"

@@ -48,6 +48,7 @@ var symmetry_axes: Array[String] = []
 # Local Optimistic Texture Cache: object_id -> {image: Image, texture: ImageTexture, width: int, height: int}
 var _local_textures: Dictionary = {}
 var _hash_to_object: Dictionary = {} # int asset_hash -> String object_id
+var _hash_hex_to_object: Dictionary = {} # 16-char lowercase hex asset_hash -> String object_id
 
 # Batched stroke buffers
 var _stroke_counter: int = 0
@@ -132,9 +133,13 @@ func register_sbtx_meta(meta: Dictionary) -> void:
 	if kind != "texture":
 		return
 	var ahash: int = int(meta.get("asset_hash", 0))
+	var hhex: String = str(meta.get("asset_hash_hex", "")).to_lower().strip_edges()
 	var oid: String = str(meta.get("object_id", ""))
-	if ahash != 0 and not oid.is_empty():
-		_hash_to_object[ahash] = oid
+	if not oid.is_empty():
+		if not hhex.is_empty():
+			_hash_hex_to_object[hhex] = oid
+		if ahash != 0:
+			_hash_to_object[ahash] = oid
 
 
 ## Non-blocking SBTX texture ingestion (offloads PNG/RAW parsing onto worker Thread!).
@@ -403,6 +408,9 @@ func _decode_worker_loop() -> void:
 		var flags: int = pkt.decode_u16(4)
 		var enc: int = pkt.decode_u16(6)
 		var ahash: int = pkt.decode_u64(8)
+		var ahash_hex: String = "%02x%02x%02x%02x%02x%02x%02x%02x" % [
+			pkt[15], pkt[14], pkt[13], pkt[12], pkt[11], pkt[10], pkt[9], pkt[8]
+		]
 		var rx: int = pkt.decode_u32(16)
 		var ry: int = pkt.decode_u32(20)
 		var rw: int = pkt.decode_u32(24)
@@ -418,11 +426,13 @@ func _decode_worker_loop() -> void:
 			ok = true
 
 		if ok:
-			call_deferred("_apply_decoded_sbtx_on_main", flags, ahash, rx, ry, rw, rh, img)
+			call_deferred("_apply_decoded_sbtx_on_main", flags, ahash, ahash_hex, rx, ry, rw, rh, img)
 
 
-func _apply_decoded_sbtx_on_main(flags: int, ahash: int, rx: int, ry: int, rw: int, rh: int, tile_img: Image) -> void:
-	var oid: String = str(_hash_to_object.get(ahash, target_object_id))
+func _apply_decoded_sbtx_on_main(flags: int, ahash: int, ahash_hex: String, rx: int, ry: int, rw: int, rh: int, tile_img: Image) -> void:
+	var oid: String = str(_hash_hex_to_object.get(ahash_hex, ""))
+	if oid.is_empty():
+		oid = str(_hash_to_object.get(ahash, target_object_id))
 	if oid.is_empty():
 		return
 	if (flags & SBTX_FLAG_FULL_TEXTURE) != 0:

@@ -7,7 +7,7 @@ extends Node3D
 ##   - Band 1 (Header): Mode Status Pill, [Tab] Mode Switch, Workspace Selector, Swap L/R, Re-Dock
 ##   - Band 2 (Dynamic Context Dock): Mode x Selection controls (Object / Edit / Weight / Anim / Nodes)
 ##   - Band 3 (Core Action Grid + Bottom Strip): 4x2 selection-guarded grid (with Add Shape / Windows / Settings
-##     sub-pages) + Pick Ray, Orb Brush, Clear Sel, + Shape, Windows, Quick Render [F12], Selected readout.
+##     sub-pages) + Point Select, Orb Select, Clear Sel, + Shape, Windows, Quick Render [F12], Selected readout.
 ##
 ## Viewport Shading [Z] lives in the dedicated 8-Way Shading Radial Menu (Support B Hold / Stick Click).
 
@@ -710,8 +710,8 @@ func _build_palette_ui(root: Control) -> void:
 	vbox.add_child(_context_strip)
 
 	for item in [
-		["tool_select", "Pick Ray", "select"],
-		["tool_orb_select", "Orb Brush", "orb_select"],
+		["tool_select", "Point Select", "select"],
+		["tool_orb_select", "Orb Select", "orb_select"],
 		["clear_selection", "Clear Sel", ""],
 		["open_add_primitives", "+ Shape", ""],
 		["open_windows", "Windows / Options", ""],
@@ -1011,6 +1011,13 @@ func _rebuild_mode_context_dock() -> void:
 					var act_c: String = str(ci[0])
 					cb.pressed.connect(func() -> void: action_requested.emit(act_c))
 					_mode_dock_hbox.add_child(cb)
+				for lti in [["flatten_elements", "Flatten"], ["space_edge_loops", "Space"]]:
+					var ltb := _make_animated_button(str(lti[1]), false)
+					ltb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+					ltb.clip_text = true
+					var lt_act: String = str(lti[0])
+					ltb.pressed.connect(func() -> void: action_requested.emit(lt_act))
+					_mode_dock_hbox.add_child(ltb)
 				var prop_btn := _make_animated_button("Proportional (O): %s" % ("ON" if _prop_edit_enabled else "OFF"), true)
 				prop_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 				prop_btn.clip_text = true
@@ -1032,6 +1039,8 @@ func _rebuild_mode_context_dock() -> void:
 				["tool:move", "Move [G]"],
 				["insert_keyframe", "Key [I]"],
 				["reset_pose", "Reset Pose"],
+				["paste_pose_world", "Paste W"],
+				["convert_rotation_mode", "Conv Rot"],
 				["clear_selection", "Clear Sel"],
 				["mode:edit", "Edit Bones"],
 			]:
@@ -1050,7 +1059,7 @@ func _rebuild_mode_context_dock() -> void:
 				_mode_dock_hbox.add_child(pb_pose)
 		"weight_paint":
 			_mode_dock_badge.text = "WEIGHT ▸"
-			for wm in [["ADD", "Add"], ["SUB", "Sub"], ["MIX", "Mix"]]:
+			for wm in [["ADD", "Add Wt"], ["SUB", "Sub Wt"], ["MIX", "Set Wt"], ["BLUR", "Blur"]]:
 				var wb := _make_animated_button(str(wm[1]), true)
 				wb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 				wb.clip_text = true
@@ -1062,6 +1071,13 @@ func _rebuild_mode_context_dock() -> void:
 					_rebuild_mode_context_dock()
 				)
 				_mode_dock_hbox.add_child(wb)
+			for wop in [["weight_clean", "Clean"], ["weight_limit_total", "Limit 4"]]:
+				var wob := _make_animated_button(str(wop[1]), false)
+				wob.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				wob.clip_text = true
+				var wo_act: String = str(wop[0])
+				wob.pressed.connect(func() -> void: action_requested.emit(wo_act))
+				_mode_dock_hbox.add_child(wob)
 			_add_dock_slider("weight_value", "Wt", 0.0, 1.0, 0.05, _weight_val)
 			_add_dock_slider("weight_radius", "Rad", 0.05, 0.80, 0.02, _weight_rad)
 			_add_dock_slider("weight_strength", "Str", 0.05, 1.0, 0.05, _weight_str)

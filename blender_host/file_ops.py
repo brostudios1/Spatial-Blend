@@ -183,7 +183,16 @@ class FileOpsHandler:
         else:
             out_path = _resolve_path(raw_name, target_dir, "spatialblend_scene", ".blend")
 
-        bpy.ops.wm.save_as_mainfile(filepath=out_path)
+        for img in bpy.data.images:
+            if getattr(img, "type", "") == "IMAGE" and getattr(img, "has_data", False):
+                if getattr(img, "is_dirty", False) or getattr(img, "source", "") == "GENERATED" or (getattr(img, "packed_file", None) is None and not getattr(img, "filepath", "")):
+                    try:
+                        img.pack()
+                    except Exception:
+                        pass
+
+        with self.engine._ctx_override():
+            bpy.ops.wm.save_as_mainfile(filepath=out_path)
         return OpResult(
             True,
             "save_as" if save_as else "save_blend",
@@ -233,18 +242,19 @@ class FileOpsHandler:
         before = set(bpy.data.objects.keys())
 
         try:
-            if ext in (".glb", ".gltf"):
-                bpy.ops.import_scene.gltf(filepath=path)
-            elif ext == ".obj":
-                bpy.ops.wm.obj_import(filepath=path)
-            elif ext == ".fbx":
-                bpy.ops.import_scene.fbx(filepath=path)
-            elif ext in (".usd", ".usdc", ".usda"):
-                bpy.ops.wm.usd_import(filepath=path)
-            elif ext == ".stl":
-                bpy.ops.wm.stl_import(filepath=path)
-            else:
-                return OpResult(False, "import_asset", "", f"Unsupported import format '{ext}'", self.engine.revision, [], [])
+            with self.engine._ctx_override():
+                if ext in (".glb", ".gltf"):
+                    bpy.ops.import_scene.gltf(filepath=path)
+                elif ext == ".obj":
+                    bpy.ops.wm.obj_import(filepath=path)
+                elif ext == ".fbx":
+                    bpy.ops.import_scene.fbx(filepath=path)
+                elif ext in (".usd", ".usdc", ".usda"):
+                    bpy.ops.wm.usd_import(filepath=path)
+                elif ext == ".stl":
+                    bpy.ops.wm.stl_import(filepath=path)
+                else:
+                    return OpResult(False, "import_asset", "", f"Unsupported import format '{ext}'", self.engine.revision, [], [])
         except Exception as exc:
             return OpResult(False, "import_asset", "", f"Import failed ({ext}): {exc}", self.engine.revision, [], [])
 
@@ -287,18 +297,19 @@ class FileOpsHandler:
         )
 
         try:
-            if ext == ".glb":
-                bpy.ops.export_scene.gltf(filepath=out_path, export_format="GLB")
-            elif ext == ".gltf":
-                bpy.ops.export_scene.gltf(filepath=out_path, export_format="GLTF_SEPARATE")
-            elif ext == ".obj":
-                bpy.ops.wm.obj_export(filepath=out_path)
-            elif ext == ".fbx":
-                bpy.ops.export_scene.fbx(filepath=out_path)
-            elif ext in (".usdc", ".usda"):
-                bpy.ops.wm.usd_export(filepath=out_path)
-            elif ext == ".stl":
-                bpy.ops.wm.stl_export(filepath=out_path)
+            with self.engine._ctx_override():
+                if ext == ".glb":
+                    bpy.ops.export_scene.gltf(filepath=out_path, export_format="GLB")
+                elif ext == ".gltf":
+                    bpy.ops.export_scene.gltf(filepath=out_path, export_format="GLTF_SEPARATE")
+                elif ext == ".obj":
+                    bpy.ops.wm.obj_export(filepath=out_path)
+                elif ext == ".fbx":
+                    bpy.ops.export_scene.fbx(filepath=out_path)
+                elif ext in (".usdc", ".usda"):
+                    bpy.ops.wm.usd_export(filepath=out_path)
+                elif ext == ".stl":
+                    bpy.ops.wm.stl_export(filepath=out_path)
         except Exception as exc:
             return OpResult(False, "export_asset", "", f"Export failed ({ext}): {exc}", self.engine.revision, [], [])
 

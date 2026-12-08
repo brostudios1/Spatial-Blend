@@ -17,7 +17,7 @@ extends Node3D
 signal radial_action_triggered(action_id: String, from_flick: bool)
 signal radial_slice_hovered(slice_idx: int)
 
-const RADIAL_RING_RADIUS: float = 0.268
+const RADIAL_RING_RADIUS: float = 0.308
 const RADIAL_DEADZONE_M: float = 0.095
 const FLICK_MAX_DURATION: float = 0.15
 const RADIAL_COLLISION_LAYER: int = 64
@@ -78,15 +78,59 @@ func get_highlighted_index() -> int:
 func get_items_for_context(target_kind: String) -> Array[Dictionary]:
 	match target_kind.to_lower().strip_edges():
 		"edit":
+			if _edit_comp_mode == "edge":
+				return [
+					{"id": "select_edge_loop", "icon": "◯", "label": "Edge Loop", "hotkey": "Alt+LMB", "color": Color(0.28, 0.90, 1.0)},
+					{"id": "bridge_edge_loops", "icon": "⊶", "label": "Bridge", "hotkey": "Ctrl+E", "color": Color(0.26, 0.94, 0.78)},
+					{"id": "bevel", "icon": "◪", "label": "Bevel", "hotkey": "Ctrl+B", "color": Color(0.36, 0.76, 1.0)},
+					{"id": "loop_cut", "icon": "✂", "label": "Loop Cut", "hotkey": "Ctrl+R", "color": Color(1.0, 0.72, 0.24)},
+					{"id": "delete", "icon": "✕", "label": "Delete", "hotkey": "X", "color": Color(1.0, 0.36, 0.34)},
+					{"id": "dissolve_elements", "icon": "⊘", "label": "Dissolve", "hotkey": "Ctrl+X", "color": Color(0.76, 0.56, 1.0)},
+					{"id": "subdivide", "icon": "⊞", "label": "Subdivide", "hotkey": "Sub", "color": Color(0.45, 0.88, 1.0)},
+					{"id": "extrude", "icon": "⇪", "label": "Extrude", "hotkey": "E", "color": Color(0.36, 0.96, 0.68)},
+				]
+			elif _edit_comp_mode == "face":
+				return [
+					{"id": "extrude", "icon": "⇪", "label": "Extrude", "hotkey": "E", "color": Color(0.28, 0.90, 1.0)},
+					{"id": "inset", "icon": "回", "label": "Inset", "hotkey": "I", "color": Color(0.26, 0.94, 0.78)},
+					{"id": "fill_face", "icon": "▤", "label": "Fill Face", "hotkey": "F", "color": Color(0.36, 0.76, 1.0)},
+					{"id": "flatten_elements", "icon": "▭", "label": "Flatten", "hotkey": "S Z 0", "color": Color(1.0, 0.72, 0.24)},
+					{"id": "delete", "icon": "✕", "label": "Delete", "hotkey": "X", "color": Color(1.0, 0.36, 0.34)},
+					{"id": "dissolve_elements", "icon": "⊘", "label": "Dissolve", "hotkey": "Ctrl+X", "color": Color(0.76, 0.56, 1.0)},
+					{"id": "subdivide", "icon": "⊞", "label": "Subdivide", "hotkey": "Sub", "color": Color(0.45, 0.88, 1.0)},
+					{"id": "duplicate_elements", "icon": "❐", "label": "Dup Sel", "hotkey": "Shift+D", "color": Color(0.36, 0.96, 0.68)},
+				]
 			return [
 				{"id": "extrude", "icon": "⇪", "label": "Extrude", "hotkey": "E", "color": Color(0.28, 0.90, 1.0)},
-				{"id": "inset", "icon": "回", "label": "Inset", "hotkey": "I", "color": Color(0.26, 0.94, 0.78)},
-				{"id": "bevel", "icon": "◪", "label": "Bevel", "hotkey": "Ctrl+B", "color": Color(0.36, 0.76, 1.0)},
-				{"id": "loop_cut", "icon": "✂", "label": "Loop Cut", "hotkey": "Ctrl+R", "color": Color(1.0, 0.72, 0.24)},
-				{"id": "delete", "icon": "✕", "label": "Delete", "hotkey": "X", "color": Color(1.0, 0.36, 0.34)},
 				{"id": "merge_verts", "icon": "⟁", "label": "Merge", "hotkey": "M", "color": Color(0.76, 0.56, 1.0)},
+				{"id": "bevel", "icon": "◪", "label": "Bevel", "hotkey": "Ctrl+B", "color": Color(0.36, 0.76, 1.0)},
+				{"id": "fill_face", "icon": "▤", "label": "Fill Face", "hotkey": "F", "color": Color(1.0, 0.72, 0.24)},
+				{"id": "delete", "icon": "✕", "label": "Delete", "hotkey": "X", "color": Color(1.0, 0.36, 0.34)},
+				{"id": "dissolve_elements", "icon": "⊘", "label": "Dissolve", "hotkey": "Ctrl+X", "color": Color(0.26, 0.94, 0.78)},
 				{"id": "subdivide", "icon": "⊞", "label": "Subdivide", "hotkey": "Sub", "color": Color(0.45, 0.88, 1.0)},
 				{"id": "duplicate_elements", "icon": "❐", "label": "Dup Sel", "hotkey": "Shift+D", "color": Color(0.36, 0.96, 0.68)},
+			]
+		"sculpt":
+			return [
+				{"id": "sculpt_brush:draw", "icon": "✎", "label": "Draw", "hotkey": "X", "color": Color(0.96, 0.45, 0.68)},
+				{"id": "sculpt_brush:clay_strips", "icon": "▤", "label": "Clay", "hotkey": "C", "color": Color(0.98, 0.58, 0.34)},
+				{"id": "sculpt_brush:inflate", "icon": "◉", "label": "Inflate", "hotkey": "I", "color": Color(0.36, 0.88, 0.98)},
+				{"id": "sculpt_brush:smooth", "icon": "〰", "label": "Smooth", "hotkey": "Shift", "color": Color(0.42, 0.94, 0.72)},
+				{"id": "sculpt_brush:grab", "icon": "✋", "label": "Grab", "hotkey": "G", "color": Color(0.98, 0.78, 0.28)},
+				{"id": "sculpt_brush:crease", "icon": "∨", "label": "Crease", "hotkey": "Shift+C", "color": Color(0.74, 0.54, 1.0)},
+				{"id": "voxel_remesh", "icon": "⊞", "label": "Remesh", "hotkey": "Ctrl+R", "color": Color(0.28, 0.78, 1.0)},
+				{"id": "mode:object", "icon": "◻", "label": "Object", "hotkey": "Ctrl+Tab", "color": Color(0.78, 0.84, 0.92)},
+			]
+		"paint", "texture_paint":
+			return [
+				{"id": "paint_flood_fill", "icon": "▧", "label": "Flood Fill", "hotkey": "Fill", "color": Color(0.32, 0.96, 0.82)},
+				{"id": "paint_new_texture", "icon": "✚", "label": "New 1K Tex", "hotkey": "Tex", "color": Color(0.28, 0.90, 1.0)},
+				{"id": "uv_checker_on", "icon": "▦", "label": "UV Checker", "hotkey": "Chk", "color": Color(1.0, 0.82, 0.22)},
+				{"id": "uv_smart_unwrap", "icon": "◫", "label": "Smart UV", "hotkey": "Ctrl+U", "color": Color(0.76, 0.56, 1.0)},
+				{"id": "toggle_tex_paint", "icon": "✕", "label": "Exit Paint", "hotkey": "Obj", "color": Color(1.0, 0.44, 0.34)},
+				{"id": "paint_undo", "icon": "↶", "label": "Paint Undo", "hotkey": "Ctrl+Z", "color": Color(0.98, 0.72, 0.26)},
+				{"id": "paint_redo", "icon": "↷", "label": "Paint Redo", "hotkey": "Ctrl+Y", "color": Color(0.45, 0.88, 1.0)},
+				{"id": "open_uv_editor", "icon": "▤", "label": "UV Editor", "hotkey": "UV", "color": Color(0.36, 0.96, 0.62)},
 			]
 		"weight_paint":
 			return [
@@ -94,9 +138,9 @@ func get_items_for_context(target_kind: String) -> Array[Dictionary]:
 				{"id": "weight_normalize_all", "icon": "≊", "label": "Normalize", "hotkey": "Norm", "color": Color(0.28, 0.90, 1.0)},
 				{"id": "weight_mirror", "icon": "⇄", "label": "Mirror Wts", "hotkey": "Mir", "color": Color(0.36, 0.76, 1.0)},
 				{"id": "weight_gradient", "icon": "▤", "label": "Gradient", "hotkey": "Alt+A", "color": Color(1.0, 0.76, 0.24)},
-				{"id": "weight_mode:SUB", "icon": "−", "label": "Sub Brush", "hotkey": "Sub", "color": Color(1.0, 0.42, 0.32)},
+				{"id": "weight_mode:SUB", "icon": "−", "label": "Sub Weight", "hotkey": "Sub", "color": Color(1.0, 0.42, 0.32)},
 				{"id": "weight_blur_all", "icon": "◌", "label": "Blur/Smooth", "hotkey": "Blur", "color": Color(0.76, 0.56, 1.0)},
-				{"id": "weight_mode:MIX", "icon": "◐", "label": "Mix Brush", "hotkey": "Mix", "color": Color(0.96, 0.68, 0.28)},
+				{"id": "weight_mode:MIX", "icon": "◐", "label": "Set Weight", "hotkey": "Set", "color": Color(0.96, 0.68, 0.28)},
 				{"id": "weight_cycle_group", "icon": "☍", "label": "Next Bone Wt", "hotkey": "Ctrl+LMB", "color": Color(0.45, 0.88, 1.0)},
 			]
 		"armature_edit":
@@ -146,7 +190,7 @@ func get_items_for_context(target_kind: String) -> Array[Dictionary]:
 		"orb_select":
 			return [
 				{"id": "orb_mode_add", "icon": "⊕", "label": "Orb: Add", "hotkey": "+", "color": Color(0.28, 0.92, 1.0)},
-				{"id": "tool_select", "icon": "➤", "label": "Pick Ray", "hotkey": "Ray", "color": Color(0.26, 0.94, 0.78)},
+				{"id": "tool_select", "icon": "➤", "label": "Point Select", "hotkey": "Pt", "color": Color(0.26, 0.94, 0.78)},
 				{"id": "clear_selection", "icon": "✕", "label": "Clear Sel", "hotkey": "Alt+A", "color": Color(1.0, 0.36, 0.34)},
 				{"id": "orb_mode_remove", "icon": "⊖", "label": "Orb: Remove", "hotkey": "-", "color": Color(1.0, 0.54, 0.26)},
 			]
@@ -189,6 +233,10 @@ func _header_for_context(target_kind: String) -> String:
 	match target_kind.to_lower().strip_edges():
 		"edit":
 			return "EDIT MODE • %s" % _edit_comp_mode.to_upper()
+		"sculpt":
+			return "SCULPT MODE • BRUSH"
+		"paint", "texture_paint":
+			return "TEXTURE PAINT • 3D UV"
 		"weight_paint":
 			return "WEIGHT PAINT • ARMATURE"
 		"armature_edit":

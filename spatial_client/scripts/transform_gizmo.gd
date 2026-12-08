@@ -194,11 +194,9 @@ func resolve_gizmo_basis() -> Basis:
 	var parent_n: Node3D = get_parent() as Node3D
 	var world_basis: Basis = parent_n.global_basis.orthonormalized() if parent_n != null else Basis.IDENTITY
 	var has_target: bool = _target_node != null and is_instance_valid(_target_node)
-	var sel_cnt: int = _mesh_builder.get_selected_object_ids().size() if _mesh_builder != null else 1
 	var use_local_basis: bool = has_target and (
 		orientation == "local"
 		or orientation == "normal"
-		or (mode == "scale" and sel_cnt <= 1)
 	)
 	if not use_local_basis:
 		return world_basis
@@ -206,6 +204,19 @@ func resolve_gizmo_basis() -> Basis:
 	if _context_mode == "pose" and _armature_mgr != null and not _target_object_id.is_empty():
 		return _armature_mgr.get_active_bone_world_basis(_target_object_id, target_b)
 	return target_b
+
+
+## Project a world/gizmo-axis scale factor into an object's local XYZ scale axes (shear-free diagonal of R^T * S * R).
+static func project_axis_scale_to_local(obj_rot_wr: Quaternion, axis_wr: Vector3, scale_factor: float) -> Vector3:
+	if axis_wr.length_squared() < 1e-6:
+		return Vector3(scale_factor, scale_factor, scale_factor)
+	var d: Vector3 = obj_rot_wr.normalized().inverse() * axis_wr.normalized()
+	var dm: float = scale_factor - 1.0
+	return Vector3(
+		clampf(1.0 + dm * d.x * d.x, 0.05, 20.0),
+		clampf(1.0 + dm * d.y * d.y, 0.05, 20.0),
+		clampf(1.0 + dm * d.z * d.z, 0.05, 20.0)
+	)
 
 
 func update_transform() -> void:
@@ -536,8 +547,8 @@ static func _closest_ray_to_ring(ray_o: Vector3, ray_d: Vector3, center: Vector3
 	var ref_v: Vector3 = Vector3.UP if absf(normal.dot(Vector3.UP)) < 0.92 else Vector3.RIGHT
 	var bx: Vector3 = normal.cross(ref_v).normalized()
 	var by: Vector3 = normal.cross(bx).normalized()
-	for i in range(16):
-		var ang: float = (TAU * float(i)) / 16.0
+	for i in range(32):
+		var ang: float = (TAU * float(i)) / 32.0
 		var pt: Vector3 = center + (bx * cos(ang) + by * sin(ang)) * radius
 		var t_proj: float = maxf(0.0, (pt - ray_o).dot(ray_d))
 		var d: float = (ray_o + ray_d * t_proj).distance_to(pt)
@@ -680,6 +691,17 @@ func snap_position(pos: Vector3) -> Vector3:
 		snappedf(pos.y, s),
 		snappedf(pos.z, s)
 	)
+
+
+## Cumulative incremental move snap along the active axis (world or local) or free XYZ.
+func snap_move_delta(accum_delta_wr: Vector3, axis_wr: Vector3, is_free: bool) -> Vector3:
+	if not snap_enabled:
+		return accum_delta_wr
+	var step: float = maxf(0.01, snap_grid_step)
+	if is_free or axis_wr.length_squared() < 1e-6:
+		return snap_position(accum_delta_wr)
+	var ax_n: Vector3 = axis_wr.normalized()
+	return ax_n * snappedf(accum_delta_wr.dot(ax_n), step)
 
 
 ## Cumulative Angle Snapping (NEVER snaps tiny per-frame deltas to 0!).
@@ -1084,7 +1106,7 @@ func _refresh_mode_affordances() -> void:
 				_bbox_corners[i].scale = bsc
 
 	if _pull_normal_area != null and not _single_shot_preview_active:
-		# NEVER show Pull-Normal Extrude handle during Pick Ray / Orb Brush or when 0 sub-elements are selected!
+		# NEVER show Pull-Normal Extrude handle during Point Select / Orb Select or when 0 sub-elements are selected!
 		# Only allow it when Transform Handles are explicitly enabled in Edit Mode with an active sub-selection AND mode == "extrude".
 		var show_pull: bool = has_target and _handles_enabled_for_tool and mode == "extrude" and _context_mode == "edit" and _has_active_selection_for_gizmo() and _mesh_builder.get_selection_mode() != "object"
 		if _pull_normal_area.visible != show_pull:

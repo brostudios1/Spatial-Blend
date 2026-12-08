@@ -171,6 +171,7 @@ RNA_SKIP_PROPS = frozenset({
     "persistent_uid",
     "execution_time",
     "use_apply_on_spline",
+    "debug_options",
 })
 
 
@@ -338,6 +339,30 @@ def unpack_sbms_packet(data: bytes) -> dict[str, Any]:
 
 
 @dataclass
+class _LightSnapshot:
+    name: str
+    light_type: str
+    energy: float
+    color: tuple[float, float, float]
+    size: float
+    spot_size: float
+    location: tuple[float, float, float]
+    rotation_quaternion: tuple[float, float, float, float]
+
+
+@dataclass
+class _ModifierSnapshot:
+    name: str
+    mod_type: str
+    show_viewport: bool
+    scalar_props: dict[str, Any] = field(default_factory=dict)
+    array_props: dict[str, tuple[Any, ...]] = field(default_factory=dict)
+    object_refs: dict[str, str] = field(default_factory=dict)
+    gn_group_name: str = ""
+    gn_inputs: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class _ObjectSnapshot:
     name: str
     location: tuple[float, float, float]
@@ -358,6 +383,14 @@ class _ObjectSnapshot:
     seam_edges: list[bool] = field(default_factory=list)
     uv_layers: list[tuple[str, list[tuple[float, float]]]] = field(default_factory=list)
     shape_keys: list[tuple[str, float, list[tuple[float, float, float]]]] = field(default_factory=list)
+    material_slots: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    active_material_index: int = 0
+    active_vgroup_name: str = ""
+    modifiers: list[_ModifierSnapshot] = field(default_factory=list)
+    data_name: str = ""
+    hidden_verts: list[bool] = field(default_factory=list)
+    hidden_edges: list[bool] = field(default_factory=list)
+    hidden_faces: list[bool] = field(default_factory=list)
 
 
 @dataclass
@@ -385,6 +418,31 @@ class _ArmatureSnapshot:
 
 
 @dataclass
+class _GreasePencilSnapshot:
+    name: str
+    location: tuple[float, float, float]
+    rotation_quaternion: tuple[float, float, float, float]
+    scale: tuple[float, float, float]
+    color: tuple[float, float, float, float]
+    layers: list[tuple[str, list[tuple[int, list[list[tuple[tuple[float, float, float], float, float, tuple[float, float, float, float]]]]]]]]
+
+
+@dataclass
+class _CurveSnapshot:
+    name: str
+    location: tuple[float, float, float]
+    rotation_quaternion: tuple[float, float, float, float]
+    scale: tuple[float, float, float]
+    bevel_depth: float
+    bevel_resolution: int
+    extrude: float
+    use_fill_caps: bool
+    mirror_x: bool
+    color: tuple[float, float, float, float]
+    splines: list[tuple[str, list[tuple[tuple[float, float, float, float], float]]]]
+
+
+@dataclass
 class _SceneSnapshot:
     meshes: list[_ObjectSnapshot]
     armatures: list[_ArmatureSnapshot]
@@ -392,6 +450,11 @@ class _SceneSnapshot:
     edit_objects: list[str] = field(default_factory=list)
     explicit_mode: str = ""
     extra_transforms: list[tuple[str, tuple[float, float, float], tuple[float, float, float, float], tuple[float, float, float]]] = field(default_factory=list)
+    hidden_objects: list[str] = field(default_factory=list)
+    locked_objects: list[str] = field(default_factory=list)
+    lights: list[_LightSnapshot] = field(default_factory=list)
+    grease_pencils: list[_GreasePencilSnapshot] = field(default_factory=list)
+    curves: list[_CurveSnapshot] = field(default_factory=list)
 
 
 @dataclass
@@ -434,6 +497,8 @@ class BlenderMeshEngine:
         self._undo_stack: list[_SceneSnapshot] = []
         self._redo_stack: list[_SceneSnapshot] = []
         self._solo_active: str = ""
+        self._pre_solo_hidden: set[str] | None = None
+        self._pending_renamed: dict[str, str] | None = None
         self._edit_mode_objects: set[str] = set()
         self._edit_select_mode: str = "vertex"
         self._selection_store: dict[str, dict[str, set[int]]] = {}
@@ -461,6 +526,39 @@ class BlenderMeshEngine:
 
     def _view_layer(self) -> Any:
         return getattr(bpy.context, "view_layer", None) or self._scene().view_layers[0]
+
+    def _ctx_override(self, active_obj: Any = None, selected_objs: list[Any] | None = None) -> Any:
+        """Build a headless- & GUI-safe bpy.context.temp_override with VIEW_3D window/area when present."""
+        kwargs: dict[str, Any] = {}
+        try:
+            wm = getattr(bpy.context, "window_manager", None)
+            if wm is not None and wm.windows:
+                for win in wm.windows:
+                    scr = getattr(win, "screen", None)
+                    if scr is None:
+                        continue
+                    for area in scr.areas:
+                        if area.type == "VIEW_3D":
+                            kwargs["window"] = win
+                            kwargs["screen"] = scr
+                            kwargs["area"] = area
+                            for reg in area.regions:
+                                if reg.type == "WINDOW":
+                                    kwargs["region"] = reg
+                                    break
+                            break
+                    if "area" in kwargs:
+                        break
+        except Exception:
+            pass
+        if active_obj is not None:
+            kwargs["object"] = active_obj
+            kwargs["active_object"] = active_obj
+        if selected_objs is not None:
+            sel = [o for o in selected_objs if o is not None]
+            kwargs["selected_objects"] = sel
+            kwargs["selected_editable_objects"] = sel
+        return bpy.context.temp_override(**kwargs)
 
     @staticmethod
     def _ensure_quaternion_rotation(target: Any) -> None:
@@ -590,24 +688,49 @@ class BlenderMeshEngine:
                         })
 
             # Standard Blender RNA properties on every modifier (prioritize primary artist sliders first!)
-            prio_order = {"levels": 0, "render_levels": 1, "thickness": 0, "offset": 1, "width": 0, "segments": 1, "count": 0, "ratio": 0, "voxel_size": 0}
+            prio_order = {
+                "levels": 0, "render_levels": 1, "thickness": 0, "offset": 1,
+                "width": 0, "segments": 1, "count": 0, "ratio": 0, "voxel_size": 0,
+                "operation": 0, "solver": 1, "use_axis": 0, "use_clip": 1,
+                "use_mirror_merge": 2, "relative_offset_displace": 1, "use_relative_offset": 2,
+            }
             ordered_props = sorted(
                 mod.bl_rna.properties,
                 key=lambda pr: (prio_order.get(pr.identifier, 50), pr.identifier),
             )
             for prop in ordered_props:
                 pid = prop.identifier
-                if pid in RNA_SKIP_PROPS or prop.is_readonly:
+                if pid in RNA_SKIP_PROPS or pid.startswith("open_") or prop.is_readonly:
                     continue
                 if len(props_out) >= 12:
                     break
                 ptype = prop.type
+                arr_len = getattr(prop, "array_length", 0)
                 try:
                     val = getattr(mod, pid)
                 except Exception:
                     continue
 
-                if ptype == "FLOAT" and getattr(prop, "array_length", 0) == 0:
+                if pid == "use_axis" and ptype == "BOOLEAN" and arr_len == 3:
+                    for ax_i, ax_lbl in enumerate(("Axis X", "Axis Y", "Axis Z")):
+                        props_out.append({
+                            "prop": f"use_axis[{ax_i}]",
+                            "label": ax_lbl,
+                            "kind": "BOOL",
+                            "value": bool(val[ax_i]),
+                        })
+                elif pid == "relative_offset_displace" and ptype == "FLOAT" and arr_len == 3:
+                    for ax_i, ax_lbl in enumerate(("Rel Offset X", "Rel Offset Y", "Rel Offset Z")):
+                        props_out.append({
+                            "prop": f"relative_offset_displace[{ax_i}]",
+                            "label": ax_lbl,
+                            "kind": "FLOAT",
+                            "value": float(val[ax_i]),
+                            "min": -5.0,
+                            "max": 5.0,
+                            "step": 0.05,
+                        })
+                elif ptype == "FLOAT" and arr_len == 0:
                     smin = float(max(-50.0, getattr(prop, "soft_min", -10.0)))
                     smax = float(min(50.0, getattr(prop, "soft_max", 10.0)))
                     if smax <= smin:
@@ -642,7 +765,7 @@ class BlenderMeshEngine:
                         "kind": "BOOL",
                         "value": bool(val),
                     })
-                elif ptype == "ENUM":
+                elif ptype == "ENUM" and not getattr(prop, "is_enum_flag", False):
                     enum_items = [e.identifier for e in prop.enum_items][:12]
                     if enum_items:
                         props_out.append({
@@ -874,9 +997,108 @@ class BlenderMeshEngine:
     # Undo / Redo Snapshots
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _capture_one_modifier(mod: Any) -> _ModifierSnapshot:
+        scalars: dict[str, Any] = {}
+        arrays: dict[str, tuple[Any, ...]] = {}
+        obj_refs: dict[str, str] = {}
+        for prop in mod.bl_rna.properties:
+            pid = prop.identifier
+            if pid in RNA_SKIP_PROPS or pid.startswith("open_") or prop.is_readonly:
+                continue
+            ptype = prop.type
+            arr_len = getattr(prop, "array_length", 0)
+            try:
+                val = getattr(mod, pid)
+            except Exception:
+                continue
+            if ptype == "FLOAT" and arr_len == 0:
+                scalars[pid] = float(val)
+            elif ptype == "INT" and arr_len == 0:
+                scalars[pid] = int(val)
+            elif ptype == "BOOLEAN" and arr_len == 0:
+                scalars[pid] = bool(val)
+            elif ptype == "ENUM" and not getattr(prop, "is_enum_flag", False):
+                scalars[pid] = str(val)
+            elif ptype in ("FLOAT", "BOOLEAN") and arr_len > 0:
+                arrays[pid] = tuple(bool(x) if ptype == "BOOLEAN" else float(x) for x in val)
+            elif ptype == "POINTER" and getattr(getattr(prop, "fixed_type", None), "identifier", "") == "Object":
+                obj_refs[pid] = val.name if val is not None else ""
+        gn_name = ""
+        gn_ins: dict[str, Any] = {}
+        if mod.type == "NODES" and getattr(mod, "node_group", None) is not None:
+            gn_name = mod.node_group.name
+            iface = getattr(mod.node_group, "interface", None)
+            for item in (getattr(iface, "items_tree", []) if iface else []):
+                sid = getattr(item, "identifier", "")
+                if getattr(item, "item_type", "") == "SOCKET" and getattr(item, "in_out", "") == "INPUT" and sid:
+                    try:
+                        v_gn = mod[sid]
+                        if isinstance(v_gn, (bool, int, float, str)):
+                            gn_ins[sid] = v_gn
+                    except Exception:
+                        pass
+        return _ModifierSnapshot(
+            name=mod.name,
+            mod_type=mod.type,
+            show_viewport=bool(mod.show_viewport),
+            scalar_props=scalars,
+            array_props=arrays,
+            object_refs=obj_refs,
+            gn_group_name=gn_name,
+            gn_inputs=gn_ins,
+        )
+
+    def _capture_modifiers_snapshot(self, obj: Any) -> list[_ModifierSnapshot]:
+        return [self._capture_one_modifier(m) for m in getattr(obj, "modifiers", [])]
+
+    def _restore_modifiers_snapshot(self, obj: Any, mod_snaps: list[_ModifierSnapshot]) -> None:
+        if not hasattr(obj, "modifiers"):
+            return
+        cur_mods = [self._capture_one_modifier(m) for m in obj.modifiers]
+        if cur_mods == mod_snaps:
+            return
+        same_layout = ([(m.name, m.type) for m in obj.modifiers] == [(ms.name, ms.mod_type) for ms in mod_snaps])
+        if not same_layout:
+            obj.modifiers.clear()
+            for ms in mod_snaps:
+                obj.modifiers.new(name=ms.name, type=ms.mod_type)
+        for mod, ms in zip(obj.modifiers, mod_snaps):
+            mod.show_viewport = bool(ms.show_viewport)
+            if ms.mod_type == "NODES" and ms.gn_group_name:
+                ng = bpy.data.node_groups.get(ms.gn_group_name)
+                if ng is not None and mod.node_group != ng:
+                    mod.node_group = ng
+                for sid, v_gn in ms.gn_inputs.items():
+                    try:
+                        mod[sid] = v_gn
+                    except Exception:
+                        pass
+            for pid, v in ms.scalar_props.items():
+                try:
+                    if getattr(mod, pid, v) != v:
+                        setattr(mod, pid, v)
+                except Exception:
+                    pass
+            for pid, arr in ms.array_props.items():
+                try:
+                    setattr(mod, pid, arr)
+                except Exception:
+                    pass
+            for pid, oname in ms.object_refs.items():
+                try:
+                    tgt = bpy.data.objects.get(oname) if oname else None
+                    if getattr(mod, pid, None) != tgt:
+                        setattr(mod, pid, tgt)
+                except Exception:
+                    pass
+
     def _capture_snapshot(self) -> _SceneSnapshot:
         snaps: list[_ObjectSnapshot] = []
         arm_snaps: list[_ArmatureSnapshot] = []
+        light_snaps: list[_LightSnapshot] = []
+        gp_snaps: list[_GreasePencilSnapshot] = []
+        curve_snaps: list[_CurveSnapshot] = []
         extra_xfms: list[tuple[str, tuple[float, float, float], tuple[float, float, float, float], tuple[float, float, float]]] = []
         for obj in self._scene().objects:
             if obj.type == "MESH":
@@ -888,6 +1110,9 @@ class BlenderMeshEngine:
                 smooth_flags = [bool(p.use_smooth) for p in me.polygons]
                 mat_indices = [int(p.material_index) for p in me.polygons]
                 seam_edges = [bool(e.use_seam) for e in me.edges]
+                hidden_verts = [bool(v.hide) for v in me.vertices]
+                hidden_edges = [bool(e.hide) for e in me.edges]
+                hidden_faces = [bool(p.hide) for p in me.polygons]
                 uv_layers_snap: list[tuple[str, list[tuple[float, float]]]] = []
                 for uv_l in me.uv_layers:
                     uv_layers_snap.append((uv_l.name, [(float(d.uv.x), float(d.uv.y)) for d in uv_l.data]))
@@ -906,6 +1131,14 @@ class BlenderMeshEngine:
                         vg_snap.append((vg.name, by_idx.get(vg.index, [])))
                 meta = self._get_material_meta(obj)
                 c = meta["color"]
+                slots_snap: list[tuple[str, dict[str, Any]]] = [
+                    (
+                        slot.material.name if slot.material else "",
+                        self._get_material_meta_from_mat(slot.material) if slot.material else {},
+                    )
+                    for slot in getattr(obj, "material_slots", [])
+                ]
+                mods_snap = self._capture_modifiers_snapshot(obj)
                 snaps.append(
                     _ObjectSnapshot(
                         name=obj.name,
@@ -927,6 +1160,14 @@ class BlenderMeshEngine:
                         seam_edges=seam_edges,
                         uv_layers=uv_layers_snap,
                         shape_keys=sk_snap,
+                        material_slots=slots_snap,
+                        active_material_index=int(getattr(obj, "active_material_index", 0)),
+                        active_vgroup_name=(obj.vertex_groups.active.name if (obj.vertex_groups and obj.vertex_groups.active) else ""),
+                        modifiers=mods_snap,
+                        data_name=(me.name if me is not None else ""),
+                        hidden_verts=hidden_verts,
+                        hidden_edges=hidden_edges,
+                        hidden_faces=hidden_faces,
                     )
                 )
             elif obj.type == "ARMATURE":
@@ -969,6 +1210,93 @@ class BlenderMeshEngine:
                         sel_state=sel_st,
                     )
                 )
+            elif obj.type == "LIGHT" and obj.data is not None:
+                self._ensure_quaternion_rotation(obj)
+                ld = obj.data
+                lc = ld.color
+                light_snaps.append(
+                    _LightSnapshot(
+                        name=obj.name,
+                        light_type=str(ld.type),
+                        energy=float(ld.energy),
+                        color=(float(lc[0]), float(lc[1]), float(lc[2])),
+                        size=float(getattr(ld, "size", 1.2)),
+                        spot_size=float(getattr(ld, "spot_size", 0.7854)),
+                        location=(float(obj.location.x), float(obj.location.y), float(obj.location.z)),
+                        rotation_quaternion=(float(obj.rotation_quaternion.w), float(obj.rotation_quaternion.x), float(obj.rotation_quaternion.y), float(obj.rotation_quaternion.z)),
+                    )
+                )
+            elif obj.type == "GREASEPENCIL" and obj.data is not None:
+                self._ensure_quaternion_rotation(obj)
+                raw_col = obj.get("sb_gp_color", [1.0, 0.85, 0.25, 1.0])
+                gp_col = (
+                    float(raw_col[0]) if len(raw_col) > 0 else 1.0,
+                    float(raw_col[1]) if len(raw_col) > 1 else 0.85,
+                    float(raw_col[2]) if len(raw_col) > 2 else 0.25,
+                    float(raw_col[3]) if len(raw_col) > 3 else 1.0,
+                )
+                layers_snap: list[tuple[str, list[tuple[int, list[list[tuple[tuple[float, float, float], float, float, tuple[float, float, float, float]]]]]]]] = []
+                for gp_layer in obj.data.layers:
+                    frames_snap = []
+                    for gp_fr in gp_layer.frames:
+                        drw = getattr(gp_fr, "drawing", None)
+                        strokes_snap = []
+                        if drw is not None:
+                            for st in drw.strokes:
+                                pts_snap = []
+                                for pt in st.points:
+                                    pco = tuple(float(c) for c in pt.position)
+                                    prad = float(getattr(pt, "radius", 0.018))
+                                    popa = float(getattr(pt, "opacity", 1.0))
+                                    pvc_raw = getattr(pt, "vertex_color", (1.0, 1.0, 1.0, 1.0))
+                                    pvc = (
+                                        float(pvc_raw[0]),
+                                        float(pvc_raw[1]),
+                                        float(pvc_raw[2]),
+                                        float(pvc_raw[3]) if len(pvc_raw) > 3 else 1.0,
+                                    )
+                                    pts_snap.append((pco, prad, popa, pvc))
+                                strokes_snap.append(pts_snap)
+                        frames_snap.append((int(gp_fr.frame_number), strokes_snap))
+                    layers_snap.append((str(gp_layer.name), frames_snap))
+                gp_snaps.append(
+                    _GreasePencilSnapshot(
+                        name=obj.name,
+                        location=(float(obj.location.x), float(obj.location.y), float(obj.location.z)),
+                        rotation_quaternion=(float(obj.rotation_quaternion.w), float(obj.rotation_quaternion.x), float(obj.rotation_quaternion.y), float(obj.rotation_quaternion.z)),
+                        scale=(float(obj.scale.x), float(obj.scale.y), float(obj.scale.z)),
+                        color=gp_col,
+                        layers=layers_snap,
+                    )
+                )
+            elif obj.type == "CURVE" and obj.data is not None:
+                self._ensure_quaternion_rotation(obj)
+                cd = obj.data
+                c_meta = self._get_material_meta(obj)
+                cc = c_meta["color"]
+                spl_snap: list[tuple[str, list[tuple[tuple[float, float, float, float], float]]]] = []
+                for spl in cd.splines:
+                    if spl.type == "BEZIER":
+                        pts_s = [((float(bp.co.x), float(bp.co.y), float(bp.co.z), 1.0), float(bp.radius)) for bp in spl.bezier_points]
+                    else:
+                        pts_s = [((float(pt.co.x), float(pt.co.y), float(pt.co.z), float(pt.co.w)), float(pt.radius)) for pt in spl.points]
+                    spl_snap.append((str(spl.type), pts_s))
+                has_mir_x = any(m.type == "MIRROR" and bool(m.use_axis[0]) for m in obj.modifiers)
+                curve_snaps.append(
+                    _CurveSnapshot(
+                        name=obj.name,
+                        location=(float(obj.location.x), float(obj.location.y), float(obj.location.z)),
+                        rotation_quaternion=(float(obj.rotation_quaternion.w), float(obj.rotation_quaternion.x), float(obj.rotation_quaternion.y), float(obj.rotation_quaternion.z)),
+                        scale=(float(obj.scale.x), float(obj.scale.y), float(obj.scale.z)),
+                        bevel_depth=float(cd.bevel_depth),
+                        bevel_resolution=int(cd.bevel_resolution),
+                        extrude=float(cd.extrude),
+                        use_fill_caps=bool(getattr(cd, "use_fill_caps", True)),
+                        mirror_x=has_mir_x,
+                        color=(cc[0], cc[1], cc[2], cc[3]),
+                        splines=spl_snap,
+                    )
+                )
             else:
                 self._ensure_quaternion_rotation(obj)
                 extra_xfms.append((
@@ -979,6 +1307,8 @@ class BlenderMeshEngine:
                 ))
         vl = self._view_layer()
         cur_act = vl.objects.active.name if (vl is not None and vl.objects.active is not None) else ""
+        hidden_objs = [o.name for o in self._scene().objects if o.hide_viewport]
+        locked_objs = [o.name for o in self._scene().objects if bool(getattr(o, "hide_select", False))]
         return _SceneSnapshot(
             meshes=snaps,
             armatures=arm_snaps,
@@ -986,6 +1316,11 @@ class BlenderMeshEngine:
             edit_objects=sorted(self._edit_mode_objects),
             explicit_mode=self._explicit_mode_override,
             extra_transforms=extra_xfms,
+            hidden_objects=hidden_objs,
+            locked_objects=locked_objs,
+            lights=light_snaps,
+            grease_pencils=gp_snaps,
+            curves=curve_snaps,
         )
 
     def _push_undo(self) -> None:
@@ -1036,9 +1371,12 @@ class BlenderMeshEngine:
         keep_edit_objects = set(self._edit_mode_objects)
         keep_explicit_mode = self._explicit_mode_override
 
-        old_names = {o.name for o in self._scene().objects if o.type in ("MESH", "ARMATURE")}
+        old_names = {o.name for o in self._scene().objects if o.type in ("MESH", "ARMATURE", "CURVE")}
         snap_mesh_names = {s.name for s in scene_snap.meshes}
         snap_arm_names = {s.name for s in scene_snap.armatures}
+        snap_light_names = {ls.name for ls in scene_snap.lights}
+        snap_gp_names = {gs.name for gs in scene_snap.grease_pencils}
+        snap_curve_names = {cs.name for cs in scene_snap.curves}
 
         # Remove only objects that did not exist in the snapshot; update surviving objects IN-PLACE
         # so modifiers, constraints, parenting, material slots, UVs, and armature links survive Undo/Redo!
@@ -1052,6 +1390,21 @@ class BlenderMeshEngine:
             bpy.data.objects.remove(obj, do_unlink=True)
             if ad.users == 0:
                 bpy.data.armatures.remove(ad)
+        for obj in [o for o in list(self._scene().objects) if o.type == "LIGHT" and o.name not in snap_light_names]:
+            ld = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if ld is not None and ld.users == 0:
+                bpy.data.lights.remove(ld)
+        for obj in [o for o in list(self._scene().objects) if o.type == "GREASEPENCIL" and o.name not in snap_gp_names]:
+            gd = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if gd is not None and gd.users == 0:
+                bpy.data.grease_pencils.remove(gd)
+        for obj in [o for o in list(self._scene().objects) if o.type == "CURVE" and o.name not in snap_curve_names]:
+            cd = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if cd is not None and cd.users == 0:
+                bpy.data.curves.remove(cd)
 
         new_names: set[str] = set()
         for snap in scene_snap.meshes:
@@ -1077,6 +1430,12 @@ class BlenderMeshEngine:
                         me.polygons.foreach_set("material_index", snap.mat_indices)
                     if len(me.edges) == len(snap.seam_edges):
                         me.edges.foreach_set("use_seam", snap.seam_edges)
+                    if len(me.vertices) == len(snap.hidden_verts):
+                        me.vertices.foreach_set("hide", snap.hidden_verts)
+                    if len(me.edges) == len(snap.hidden_edges):
+                        me.edges.foreach_set("hide", snap.hidden_edges)
+                    if len(me.polygons) == len(snap.hidden_faces):
+                        me.polygons.foreach_set("hide", snap.hidden_faces)
                     me.update()
                 else:
                     rebuilt_topology = True
@@ -1111,29 +1470,51 @@ class BlenderMeshEngine:
                         bm.edges.index_update()
                         bm.edges.ensure_lookup_table()
                         bm.to_mesh(me)
+                        if len(me.vertices) == len(snap.hidden_verts):
+                            me.vertices.foreach_set("hide", snap.hidden_verts)
+                        if len(me.edges) == len(snap.hidden_edges):
+                            me.edges.foreach_set("hide", snap.hidden_edges)
+                        if len(me.polygons) == len(snap.hidden_faces):
+                            me.polygons.foreach_set("hide", snap.hidden_faces)
                         me.update()
                     finally:
                         bm.free()
             else:
                 rebuilt_topology = True
-                me = bpy.data.meshes.new(name=snap.name)
-                me.from_pydata(snap.verts, snap.edges if not snap.faces else [], snap.faces)
-                if len(me.polygons) == len(snap.smooth_flags):
-                    me.polygons.foreach_set("use_smooth", snap.smooth_flags)
-                if len(me.polygons) == len(snap.mat_indices):
-                    me.polygons.foreach_set("material_index", snap.mat_indices)
-                if len(me.edges) == len(snap.seam_edges):
-                    me.edges.foreach_set("use_seam", snap.seam_edges)
-                me.update()
+                shared_me = None
+                if snap.data_name:
+                    for other_o in self._scene().objects:
+                        if other_o.type == "MESH" and other_o.data is not None and other_o.data.name == snap.data_name:
+                            shared_me = other_o.data
+                            break
+                if shared_me is not None:
+                    me = shared_me
+                else:
+                    me = bpy.data.meshes.new(name=snap.data_name or snap.name)
+                    me.from_pydata(snap.verts, snap.edges if not snap.faces else [], snap.faces)
+                    if len(me.polygons) == len(snap.smooth_flags):
+                        me.polygons.foreach_set("use_smooth", snap.smooth_flags)
+                    if len(me.polygons) == len(snap.mat_indices):
+                        me.polygons.foreach_set("material_index", snap.mat_indices)
+                    if len(me.edges) == len(snap.seam_edges):
+                        me.edges.foreach_set("use_seam", snap.seam_edges)
+                    if len(me.vertices) == len(snap.hidden_verts):
+                        me.vertices.foreach_set("hide", snap.hidden_verts)
+                    if len(me.edges) == len(snap.hidden_edges):
+                        me.edges.foreach_set("hide", snap.hidden_edges)
+                    if len(me.polygons) == len(snap.hidden_faces):
+                        me.polygons.foreach_set("hide", snap.hidden_faces)
+                    me.update()
                 obj = bpy.data.objects.new(snap.name, me)
                 self._scene().collection.objects.link(obj)
-                mat = self._ensure_material(obj)
-                self._apply_material_props(
-                    mat, color=list(snap.color), metallic=snap.metallic, roughness=snap.roughness,
-                    emission_strength=snap.emission, texture_type=snap.texture_type, texture_scale=snap.texture_scale,
-                )
+                if shared_me is None:
+                    mat = self._ensure_material(obj)
+                    self._apply_material_props(
+                        mat, color=list(snap.color), metallic=snap.metallic, roughness=snap.roughness,
+                        emission_strength=snap.emission, texture_type=snap.texture_type, texture_scale=snap.texture_scale,
+                    )
 
-            if rebuilt_topology and snap.uv_layers:
+            if snap.uv_layers:
                 n_loops = len(obj.data.loops)
                 for uv_name, uv_coords in snap.uv_layers:
                     if len(uv_coords) == n_loops and n_loops > 0:
@@ -1164,6 +1545,33 @@ class BlenderMeshEngine:
             obj.location = Vector(snap.location)
             obj.rotation_quaternion = Quaternion(snap.rotation_quaternion)
             obj.scale = Vector(snap.scale)
+            if snap.material_slots and getattr(obj, "data", None) is not None and hasattr(obj.data, "materials"):
+                cur_slot_names = [s.material.name if s.material else "" for s in obj.material_slots]
+                snap_slot_names = [sn for sn, _ in snap.material_slots]
+                if cur_slot_names != snap_slot_names:
+                    obj.data.materials.clear()
+                    for mname, mmeta in snap.material_slots:
+                        if mname:
+                            mat_r = bpy.data.materials.get(mname) or bpy.data.materials.new(name=mname)
+                            obj.data.materials.append(mat_r)
+                        else:
+                            obj.data.materials.append(None)
+                for s_idx, (mname, mmeta) in enumerate(snap.material_slots):
+                    if s_idx < len(obj.data.materials) and obj.data.materials[s_idx] is not None and mmeta:
+                        mat_r = obj.data.materials[s_idx]
+                        if self._get_material_meta_from_mat(mat_r) != mmeta:
+                            self._apply_material_props(
+                                mat_r,
+                                color=mmeta.get("color"),
+                                metallic=mmeta.get("metallic"),
+                                roughness=mmeta.get("roughness"),
+                                emission_strength=mmeta.get("emission"),
+                                transmission=mmeta.get("transmission"),
+                                texture_type=mmeta.get("texture_type"),
+                                texture_scale=mmeta.get("texture_scale"),
+                            )
+                if len(obj.data.materials) > 0:
+                    obj.active_material_index = max(0, min(len(obj.data.materials) - 1, snap.active_material_index))
             if snap.vgroup_weights:
                 obj.vertex_groups.clear()
                 v_limit = len(obj.data.vertices)
@@ -1172,6 +1580,12 @@ class BlenderMeshEngine:
                     for vi, wt in vw_list:
                         if 0 <= vi < v_limit:
                             vg.add([vi], wt, "REPLACE")
+                if snap.active_vgroup_name and snap.active_vgroup_name in obj.vertex_groups:
+                    obj.vertex_groups.active_index = obj.vertex_groups[snap.active_vgroup_name].index
+                    self.uv_paint._active_weight_group[obj.name] = snap.active_vgroup_name
+                elif obj.name in self.uv_paint._active_weight_group:
+                    self.uv_paint._active_weight_group.pop(obj.name, None)
+            self._restore_modifiers_snapshot(obj, snap.modifiers)
             new_names.add(obj.name)
 
         for asnap in scene_snap.armatures:
@@ -1214,6 +1628,140 @@ class BlenderMeshEngine:
             self.rig_ops._bone_sel[arm_obj.name] = dict(asnap.sel_state)
             new_names.add(arm_obj.name)
 
+        for gs in scene_snap.grease_pencils:
+            gp_obj = bpy.data.objects.get(gs.name)
+            if gp_obj is not None and gp_obj.type == "GREASEPENCIL" and gp_obj.data is not None:
+                if gp_obj.name not in self._scene().objects:
+                    self._scene().collection.objects.link(gp_obj)
+                gp_data = gp_obj.data
+            else:
+                gp_data = bpy.data.grease_pencils.new(gs.name)
+                gp_obj = bpy.data.objects.new(gs.name, gp_data)
+                self._scene().collection.objects.link(gp_obj)
+            gp_obj.location = gs.location
+            gp_obj.rotation_mode = "QUATERNION"
+            gp_obj.rotation_quaternion = gs.rotation_quaternion
+            gp_obj.scale = gs.scale
+            gp_obj["sb_gp_color"] = list(gs.color)
+            if len(gp_data.materials) == 0:
+                gp_mat = bpy.data.materials.get("SB_GP3_Ink")
+                if gp_mat is None:
+                    gp_mat = bpy.data.materials.new("SB_GP3_Ink")
+                    if hasattr(bpy.data.materials, "create_gpencil_data"):
+                        bpy.data.materials.create_gpencil_data(gp_mat)
+                    if getattr(gp_mat, "grease_pencil", None) is not None:
+                        gp_mat.grease_pencil.color = (1.0, 1.0, 1.0, 1.0)
+                gp_data.materials.append(gp_mat)
+            snap_layer_map = {lname: frames_list for lname, frames_list in gs.layers}
+            for cur_layer in list(gp_data.layers):
+                if cur_layer.name not in snap_layer_map:
+                    for fr in list(cur_layer.frames):
+                        drw = getattr(fr, "drawing", None)
+                        if drw is not None and len(drw.strokes) > 0:
+                            drw.remove_strokes(indices=list(range(len(drw.strokes))))
+                        try:
+                            cur_layer.frames.remove(fr.frame_number)
+                        except Exception:
+                            pass
+            for lname, frames_list in gs.layers:
+                gp_layer = gp_data.layers.get(lname) or gp_data.layers.new(lname)
+                target_fnums = {fnum for fnum, _ in frames_list}
+                for fr in list(gp_layer.frames):
+                    if fr.frame_number not in target_fnums:
+                        drw = getattr(fr, "drawing", None)
+                        if drw is not None and len(drw.strokes) > 0:
+                            drw.remove_strokes(indices=list(range(len(drw.strokes))))
+                        try:
+                            gp_layer.frames.remove(fr.frame_number)
+                        except Exception:
+                            pass
+                for fnum, strokes_list in frames_list:
+                    fr = gp_layer.get_frame_at(fnum)
+                    if fr is None:
+                        fr = gp_layer.frames.new(fnum)
+                    drw = getattr(fr, "drawing", None)
+                    if drw is None:
+                        continue
+                    if len(drw.strokes) > 0:
+                        drw.remove_strokes(indices=list(range(len(drw.strokes))))
+                    if strokes_list:
+                        drw.add_strokes([len(pts) for pts in strokes_list])
+                        for s_idx, pts in enumerate(strokes_list):
+                            st = drw.strokes[s_idx]
+                            for p_idx, (pco, prad, popa, pvc) in enumerate(pts):
+                                pt = st.points[p_idx]
+                                pt.position = pco
+                                pt.radius = prad
+                                if hasattr(pt, "opacity"):
+                                    pt.opacity = popa
+                                if hasattr(pt, "vertex_color"):
+                                    pt.vertex_color = pvc
+                    if hasattr(drw, "tag_positions_changed"):
+                        drw.tag_positions_changed()
+            new_names.add(gp_obj.name)
+
+        for cs in scene_snap.curves:
+            c_obj = bpy.data.objects.get(cs.name)
+            if c_obj is not None and c_obj.type == "CURVE" and c_obj.data is not None:
+                if c_obj.name not in self._scene().objects:
+                    self._scene().collection.objects.link(c_obj)
+                c_data = c_obj.data
+            else:
+                c_data = bpy.data.curves.new(name=f"{cs.name}_Curve", type="CURVE")
+                c_data.dimensions = "3D"
+                c_obj = bpy.data.objects.new(cs.name, c_data)
+                self._scene().collection.objects.link(c_obj)
+            c_data.bevel_depth = float(cs.bevel_depth)
+            c_data.bevel_resolution = int(cs.bevel_resolution)
+            c_data.extrude = float(cs.extrude)
+            c_data.use_fill_caps = bool(cs.use_fill_caps)
+            c_data.splines.clear()
+            for stype, pts_s in cs.splines:
+                if not pts_s:
+                    continue
+                sp = c_data.splines.new(type="POLY" if stype not in ("POLY", "NURBS") else stype)
+                sp.points.add(len(pts_s) - 1)
+                for pi, (co4, rad) in enumerate(pts_s):
+                    sp.points[pi].co = co4
+                    sp.points[pi].radius = float(rad)
+            c_obj.rotation_mode = "QUATERNION"
+            c_obj.location = Vector(cs.location)
+            c_obj.rotation_quaternion = Quaternion(cs.rotation_quaternion)
+            c_obj.scale = Vector(cs.scale)
+            self._ensure_material(c_obj, list(cs.color))
+            has_mx = any(m.type == "MIRROR" and bool(m.use_axis[0]) for m in c_obj.modifiers)
+            if cs.mirror_x and not has_mx:
+                m_x = c_obj.modifiers.new(name="MirrorX", type="MIRROR")
+                m_x.use_axis[0] = True
+            elif not cs.mirror_x and has_mx:
+                for m in list(c_obj.modifiers):
+                    if m.type == "MIRROR":
+                        c_obj.modifiers.remove(m)
+            c_data.update_tag()
+            new_names.add(c_obj.name)
+
+        for ls in scene_snap.lights:
+            lobj = bpy.data.objects.get(ls.name)
+            if lobj is not None and lobj.type == "LIGHT" and lobj.data is not None:
+                if lobj.name not in self._scene().objects:
+                    self._scene().collection.objects.link(lobj)
+                ldata = lobj.data
+            else:
+                ldata = bpy.data.lights.new(name=ls.name, type=ls.light_type if ls.light_type in ("POINT", "SUN", "SPOT", "AREA") else "POINT")
+                lobj = bpy.data.objects.new(name=ls.name, object_data=ldata)
+                self._scene().collection.objects.link(lobj)
+            if ldata.type != ls.light_type and ls.light_type in ("POINT", "SUN", "SPOT", "AREA"):
+                ldata.type = ls.light_type
+            ldata.energy = float(ls.energy)
+            ldata.color = tuple(ls.color)
+            if hasattr(ldata, "size"):
+                ldata.size = float(ls.size)
+            if hasattr(ldata, "spot_size"):
+                ldata.spot_size = float(ls.spot_size)
+            lobj.rotation_mode = "QUATERNION"
+            lobj.location = Vector(ls.location)
+            lobj.rotation_quaternion = Quaternion(ls.rotation_quaternion)
+
         for ename, eloc, erot, eslc in scene_snap.extra_transforms:
             eobj = bpy.data.objects.get(ename)
             if eobj is not None and eobj.name in self._scene().objects:
@@ -1221,6 +1769,14 @@ class BlenderMeshEngine:
                 eobj.location = Vector(eloc)
                 eobj.rotation_quaternion = Quaternion(erot)
                 eobj.scale = Vector(eslc)
+
+        hidden_set = set(scene_snap.hidden_objects)
+        locked_set = set(scene_snap.locked_objects)
+        for o_vis in self._scene().objects:
+            o_vis.hide_viewport = o_vis.name in hidden_set
+            o_vis.hide_select = o_vis.name in locked_set
+        self._solo_active = ""
+        self._pre_solo_hidden = None
 
         # Keep Edit Mode active for objects that still exist after undo/redo!
         self._edit_mode_objects = {n for n in keep_edit_objects if n in new_names}
@@ -1237,7 +1793,11 @@ class BlenderMeshEngine:
                 vl.objects.active = restored_active
                 restored_active.select_set(True)
                 if keep_explicit_mode == "POSE" and restored_active.type == "ARMATURE" and getattr(restored_active, "mode", "OBJECT") != "POSE":
-                    bpy.ops.object.mode_set(mode="POSE")
+                    with self._ctx_override(active_obj=restored_active, selected_objs=[restored_active]):
+                        bpy.ops.object.mode_set(mode="POSE")
+                elif keep_explicit_mode in ("WEIGHT_PAINT", "SCULPT") and restored_active.type == "MESH" and not bpy.app.background:
+                    with self._ctx_override(active_obj=restored_active, selected_objs=[restored_active]):
+                        bpy.ops.object.mode_set(mode=keep_explicit_mode)
             except Exception:
                 pass
         try:
@@ -1534,9 +2094,11 @@ class BlenderMeshEngine:
         lights_meta: list[dict[str, Any]] = []
         armatures_meta: list[dict[str, Any]] = self.rig_ops.serialize_armatures()
 
+        depsgraph = bpy.context.evaluated_depsgraph_get() if (scene.rigidbody_world is not None or any(len(getattr(o, "constraints", [])) > 0 for o in scene.objects)) else None
         for obj in scene.objects:
             self._ensure_quaternion_rotation(obj)
-            w_loc, w_rot, w_scl = obj.matrix_world.decompose()
+            eval_src = obj.evaluated_get(depsgraph) if (depsgraph is not None and (getattr(obj, "rigid_body", None) is not None or len(getattr(obj, "constraints", [])) > 0)) else obj
+            w_loc, w_rot, w_scl = eval_src.matrix_world.decompose()
             loc_g = blender_vec_to_godot((w_loc.x, w_loc.y, w_loc.z))
             rot_g = blender_quat_to_godot((w_rot.w, w_rot.x, w_rot.y, w_rot.z))
             scale_g = blender_scale_to_godot((w_scl.x, w_scl.y, w_scl.z))
@@ -1632,6 +2194,9 @@ class BlenderMeshEngine:
                     l_info["spot_size"] = float(getattr(obj.data, "spot_size", 0.785))
                 lights_meta.append(l_info)
 
+        ren_meta = dict(self._pending_renamed) if self._pending_renamed else None
+        self._pending_renamed = None
+
         return {
             "type": "scene_state",
             "revision": self.revision,
@@ -1664,6 +2229,7 @@ class BlenderMeshEngine:
             "compositor": self.render_ops.build_compositor_state(),
             "blender_context": self._build_blender_context_state(),
             "removed": removed or [],
+            "renamed": ren_meta,
         }
 
     def _build_blender_context_state(self) -> dict[str, Any]:
@@ -1834,11 +2400,14 @@ class BlenderMeshEngine:
             "bridge_edge_loops": self._op_bridge_edge_loops,
             "relax_edge_loops": self._op_relax_edge_loops,
             "curve_edge_loops": self._op_curve_edge_loops,
+            "space_edge_loops": self._op_space_edge_loops,
+            "flatten_elements": self._op_flatten_elements,
             "add_boolean_cutter": self._op_add_boolean_cutter,
             "add_curve_stroke": lambda _oid, p: self.sculpt_draw.op_add_ribbon_stroke(p),
             "add_ribbon_stroke": lambda _oid, p: self.sculpt_draw.op_add_ribbon_stroke(p),
             "move_curve_point": lambda oid, p: self.sculpt_draw.op_move_curve_point(oid, p),
             "add_gp3_stroke": lambda oid, p: self.sculpt_draw.op_add_gp3_stroke(oid, p),
+            "erase_gp3_stroke": lambda oid, p: self.sculpt_draw.op_erase_gp3_stroke(oid, p),
             "sculpt_stroke": lambda oid, p: self.sculpt_draw.op_sculpt_stroke(oid, p),
             "voxel_remesh": self._op_voxel_remesh,
             # Phase 3: Spatial 3D Node Editor (GeoNodes / Shader / Compositor)
@@ -1867,6 +2436,7 @@ class BlenderMeshEngine:
             "set_keyframe_interpolation": lambda oid, p: self.anim_ops.op_set_keyframe_interpolation(oid, p),
             "copy_pose": lambda oid, p: self.anim_ops.op_copy_pose(oid, p),
             "paste_pose": lambda oid, p: self.anim_ops.op_paste_pose(oid, p),
+            "convert_rotation_mode": lambda oid, p: self.anim_ops.op_convert_rotation_mode(oid, p),
             "get_motion_path": lambda oid, p: self.anim_ops.op_get_motion_path(oid, p),
             "slide_clip": lambda oid, p: self.anim_ops.op_slide_clip(oid, p),
             "get_onion_skin": lambda oid, p: self.anim_ops.op_get_onion_skin(oid, p),
@@ -1905,6 +2475,8 @@ class BlenderMeshEngine:
             "weight_auto_weights": lambda oid, p: self.uv_paint.op_weight_auto_weights(oid, p),
             "weight_blur_all": lambda oid, p: self.uv_paint.op_weight_blur_all(oid, p),
             "weight_gradient": lambda oid, p: self.uv_paint.op_weight_gradient(oid, p),
+            "weight_clean": lambda oid, p: self.uv_paint.op_weight_clean(oid, p),
+            "weight_limit_total": lambda oid, p: self.uv_paint.op_weight_limit_total(oid, p),
             "shapekey_add": lambda oid, p: self.deform_ops.op_shapekey_add(oid, p),
             "shapekey_remove": lambda oid, p: self.deform_ops.op_shapekey_remove(oid, p),
             "shapekey_rename": lambda oid, p: self.deform_ops.op_shapekey_rename(oid, p),
@@ -1952,7 +2524,8 @@ class BlenderMeshEngine:
 
         adjustable_ops = {
             "extrude", "inset", "bevel", "subdivide", "loop_cut", "smooth",
-            "relax_edge_loops", "curve_edge_loops", "add_primitive", "voxel_remesh",
+            "relax_edge_loops", "curve_edge_loops", "space_edge_loops", "flatten_elements",
+            "add_primitive", "voxel_remesh",
         }
         pre_snap = None
         pre_mesh_geo = None
@@ -1963,11 +2536,21 @@ class BlenderMeshEngine:
                 tgt_obj = self._find_object(object_id)
                 if tgt_obj is not None and tgt_obj.type == "MESH":
                     me = tgt_obj.data
+                    st_map = self._selection_store.get(tgt_obj.name, {})
+                    uv_snap: list[tuple[str, list[tuple[float, float]]]] = []
+                    for uvl in getattr(me, "uv_layers", []):
+                        uv_snap.append((
+                            uvl.name,
+                            [(float(uvl.uv[li].vector.x), float(uvl.uv[li].vector.y)) for li in range(len(me.loops))],
+                        ))
                     pre_mesh_geo = {
                         "verts": [(float(v.co.x), float(v.co.y), float(v.co.z)) for v in me.vertices],
                         "edges": [(int(e.vertices[0]), int(e.vertices[1])) for e in me.edges],
                         "faces": [tuple(int(vi) for vi in p.vertices) for p in me.polygons],
                         "smooth_flags": [bool(p.use_smooth) for p in me.polygons],
+                        "uv_layers": uv_snap,
+                        "selection": {k: set(v) for k, v in st_map.items()},
+                        "edit_select_mode": self._edit_select_mode,
                     }
 
         # Guard against Blender GUI native EDIT mode colliding with BMesh bm.to_mesh(obj.data)
@@ -1982,7 +2565,8 @@ class BlenderMeshEngine:
                 and op_lower != "set_blender_mode"
             ):
                 _gui_edit_obj_name = str(act_chk.name)
-                bpy.ops.object.mode_set(mode="OBJECT")
+                with self._ctx_override(active_obj=act_chk, selected_objs=[act_chk]):
+                    bpy.ops.object.mode_set(mode="OBJECT")
         except Exception:
             _gui_edit_obj_name = ""
 
@@ -2002,7 +2586,8 @@ class BlenderMeshEngine:
                         vl_fin = self._view_layer()
                         vl_fin.objects.active = _restore_edit_obj
                         _restore_edit_obj.select_set(True)
-                        bpy.ops.object.mode_set(mode="EDIT")
+                        with self._ctx_override(active_obj=_restore_edit_obj, selected_objs=[_restore_edit_obj]):
+                            bpy.ops.object.mode_set(mode="EDIT")
                     except Exception:
                         pass
 
@@ -2014,6 +2599,23 @@ class BlenderMeshEngine:
                 "pre_snapshot": pre_snap,
                 "pre_mesh_geo": pre_mesh_geo,
             }
+
+        # Propagate dirty_objects across linked instances sharing the same mesh/curve data-block
+        if res.ok and res.dirty_objects and op_lower not in ("add_primitive", "duplicate", "clone_pull", "linked_duplicate", "separate_selection"):
+            dirty_data_ids: set[int] = set()
+            for dn in res.dirty_objects:
+                d_obj = self._find_object(dn, allow_curve=True)
+                if d_obj is not None and d_obj.type in ("MESH", "CURVE") and getattr(d_obj, "data", None) is not None:
+                    dirty_data_ids.add(id(d_obj.data))
+            if dirty_data_ids:
+                for scene_obj in self._scene().objects:
+                    if (
+                        scene_obj.type in ("MESH", "CURVE")
+                        and getattr(scene_obj, "data", None) is not None
+                        and id(scene_obj.data) in dirty_data_ids
+                        and scene_obj.name not in res.dirty_objects
+                    ):
+                        res.dirty_objects.append(scene_obj.name)
 
         # Auto-stream SBTP Edit-Mode topology for any dirty object currently in Edit Mode!
         if res.ok and res.dirty_objects:
@@ -2339,6 +2941,8 @@ class BlenderMeshEngine:
                 pos_g,
                 size,
                 int(params.get("subdivisions", 3)),
+                method=str(params.get("method", "EVEN_AREA")).upper(),
+                segments=params.get("segments"),
             )
         elif prim in ("gaussian_splat", "splat", "splat_proxy"):
             obj = self.scene_tree.create_gaussian_splat_proxy(
@@ -2430,6 +3034,8 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_curve=True, allow_any=True)
         if obj is None:
             return OpResult(False, "transform", object_id, f"Object '{object_id}' not found", self.revision, [], [])
+        if bool(getattr(obj, "hide_select", False)):
+            return OpResult(False, "transform", obj.name, f"Object '{obj.name}' is selection-locked", self.revision, [], [])
         rec_undo = bool(params.get("record_undo", True))
         self._record_drag_undo("transform", obj.name, rec_undo)
 
@@ -2481,12 +3087,12 @@ class BlenderMeshEngine:
             if not oid:
                 continue
             obj = self._find_object(oid, allow_curve=True, allow_any=True)
-            if obj is not None:
+            if obj is not None and not bool(getattr(obj, "hide_select", False)):
                 resolved.append((obj, rec))
                 batch_names.add(obj.name)
 
         if not resolved:
-            return OpResult(False, "transform_multi", object_id, "No valid objects in transform_multi", self.revision, [], [])
+            return OpResult(False, "transform_multi", object_id, "No unlocked targets in transform_multi", self.revision, [], [])
 
         rec_undo = bool(params.get("record_undo", True))
         self._record_drag_undo("transform_multi", ",".join(sorted(batch_names)), rec_undo)
@@ -2555,6 +3161,54 @@ class BlenderMeshEngine:
     # Sub-Object Transforms with Proportional Editing (Milestone 2)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _mirror_edit_partners(
+        bm: Any, weights: dict[Any, float], params: dict[str, Any], tol: float = 0.025
+    ) -> list[tuple[Any, float, tuple[float, float, float]]]:
+        """Expand Edit Mode vertex transform weights onto mirrored partner vertices for X/Y/Z symmetry."""
+        sym_x = bool(params.get("symmetry_x", False))
+        # Godot Y symmetry == Blender Z; Godot Z symmetry == Blender Y.
+        sym_zb = bool(params.get("symmetry_y", False))
+        sym_yb = bool(params.get("symmetry_z", False))
+        base_set = set(weights.keys())
+        out: list[tuple[Any, float, tuple[float, float, float]]] = [
+            (v, w, (1.0, 1.0, 1.0)) for v, w in weights.items()
+        ]
+        if not (sym_x or sym_yb or sym_zb):
+            return out
+        xs = (1.0, -1.0) if sym_x else (1.0,)
+        ybs = (1.0, -1.0) if sym_yb else (1.0,)
+        zbs = (1.0, -1.0) if sym_zb else (1.0,)
+        seen_mv = set(base_set)
+        tol_sq = tol * tol
+        for v, w in weights.items():
+            for sx in xs:
+                for syb in ybs:
+                    for szb in zbs:
+                        if sx > 0 and syb > 0 and szb > 0:
+                            continue
+                        target_co = Vector((v.co.x * sx, v.co.y * syb, v.co.z * szb))
+                        best_mv = min(bm.verts, key=lambda cand: (cand.co - target_co).length_squared, default=None)
+                        if best_mv is not None and best_mv not in seen_mv and (best_mv.co - target_co).length_squared <= tol_sq:
+                            seen_mv.add(best_mv)
+                            out.append((best_mv, w, (sx, syb, szb)))
+        return out
+
+    def _apply_bmesh_selection_store(
+        self, obj_name: str, bm: Any, verts: Any = (), edges: Any = (), faces: Any = ()
+    ) -> None:
+        """Update per-object Edit Mode selection cache from live BMesh elements."""
+        bm.verts.index_update()
+        bm.edges.index_update()
+        bm.faces.index_update()
+        store = self._selection_store.setdefault(obj_name, {"verts": set(), "edges": set(), "faces": set()})
+        store["verts"] = {v.index for v in verts if getattr(v, "is_valid", False)}
+        store["edges"] = {e.index for e in edges if getattr(e, "is_valid", False)}
+        store["faces"] = {f.index for f in faces if getattr(f, "is_valid", False)}
+
+    def _edit_topo_list(self, obj: Any) -> list[str]:
+        return [obj.name] if obj.name in self._edit_mode_objects else []
+
     def _op_move_elements(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id)
         if obj is None:
@@ -2591,8 +3245,9 @@ class BlenderMeshEngine:
             if not verts:
                 return OpResult(False, "move_elements", object_id, f"No {mode} elements matched", self.revision, [], [])
             weights = self._compute_proportional_weights(bm, verts, proportional, prop_radius_local, prop_falloff)
-            for v, w in weights.items():
-                v.co += delta_local_b * w
+            sym_targets = self._mirror_edit_partners(bm, weights, params)
+            for v, w, signs in sym_targets:
+                v.co += Vector((delta_local_b.x * signs[0], delta_local_b.y * signs[1], delta_local_b.z * signs[2])) * w
             if use_sk:
                 for v in bm.verts:
                     active_sk.data[v.index].co = v.co.copy()
@@ -2606,7 +3261,7 @@ class BlenderMeshEngine:
 
         self.revision += 1
         tag = f" (proportional {len(weights)} verts)" if proportional else ""
-        return OpResult(True, "move_elements", obj.name, f"Moved {len(verts)} {mode} vert(s){tag}", self.revision, [obj.name], [])
+        return OpResult(True, "move_elements", obj.name, f"Moved {len(verts)} {mode} vert(s){tag}", self.revision, [obj.name], [], topology_objects=self._edit_topo_list(obj))
 
     def _op_scale_elements(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id)
@@ -2655,12 +3310,13 @@ class BlenderMeshEngine:
 
             pivot = Vector((0.0, 0.0, 0.0)) if len(verts) == 1 else sum((v.co for v in verts), Vector((0.0, 0.0, 0.0))) / float(len(verts))
             weights = self._compute_proportional_weights(bm, verts, proportional, prop_radius_local, prop_falloff)
-            for v, w in weights.items():
+            for v, w, signs in self._mirror_edit_partners(bm, weights, params):
                 sx = 1.0 + (sv_b[0] - 1.0) * w
                 sy = 1.0 + (sv_b[1] - 1.0) * w
                 sz = 1.0 + (sv_b[2] - 1.0) * w
-                rel = v.co - pivot
-                v.co = pivot + Vector((rel.x * sx, rel.y * sy, rel.z * sz))
+                p_mir = Vector((pivot.x * signs[0], pivot.y * signs[1], pivot.z * signs[2]))
+                rel = v.co - p_mir
+                v.co = p_mir + Vector((rel.x * sx, rel.y * sy, rel.z * sz))
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
             bm.to_mesh(obj.data)
             obj.data.update()
@@ -2668,7 +3324,7 @@ class BlenderMeshEngine:
             bm.free()
 
         self.revision += 1
-        return OpResult(True, "scale_elements", obj.name, f"Scaled {len(weights)} vert(s) ({sv_b[0]:.2f},{sv_b[1]:.2f},{sv_b[2]:.2f})", self.revision, [obj.name], [])
+        return OpResult(True, "scale_elements", obj.name, f"Scaled {len(weights)} vert(s) ({sv_b[0]:.2f},{sv_b[1]:.2f},{sv_b[2]:.2f})", self.revision, [obj.name], [], topology_objects=self._edit_topo_list(obj))
 
     def _op_rotate_elements(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id)
@@ -2697,9 +3353,12 @@ class BlenderMeshEngine:
                 return OpResult(False, "rotate_elements", object_id, f"No {mode} elements matched", self.revision, [], [])
             pivot = sum((v.co for v in verts), Vector((0.0, 0.0, 0.0))) / float(len(verts))
             weights = self._compute_proportional_weights(bm, verts, proportional, prop_radius_local, prop_falloff)
-            for v, w in weights.items():
-                rm = ident.slerp(dq, w).to_matrix()
-                v.co = pivot + rm @ (v.co - pivot)
+            for v, w, signs in self._mirror_edit_partners(bm, weights, params):
+                det = signs[0] * signs[1] * signs[2]
+                dq_m = Quaternion((dq.w, dq.x * det * signs[0], dq.y * det * signs[1], dq.z * det * signs[2])).normalized()
+                p_mir = Vector((pivot.x * signs[0], pivot.y * signs[1], pivot.z * signs[2]))
+                rm = ident.slerp(dq_m, w).to_matrix()
+                v.co = p_mir + rm @ (v.co - p_mir)
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
             bm.to_mesh(obj.data)
             obj.data.update()
@@ -2707,7 +3366,7 @@ class BlenderMeshEngine:
             bm.free()
 
         self.revision += 1
-        return OpResult(True, "rotate_elements", obj.name, f"Rotated {len(weights)} vert(s)", self.revision, [obj.name], [])
+        return OpResult(True, "rotate_elements", obj.name, f"Rotated {len(weights)} vert(s)", self.revision, [obj.name], [], topology_objects=self._edit_topo_list(obj))
 
     # ------------------------------------------------------------------
     # Core & Pro Quad-Flow Topology Ops (Milestone 2)
@@ -2843,16 +3502,21 @@ class BlenderMeshEngine:
             if seed is None:
                 return OpResult(False, "loop_cut", object_id, "No edge found for loop cut", self.revision, [], [])
             ring = self._walk_edge_ring(seed)
-            bmesh.ops.subdivide_edges(bm, edges=ring, cuts=cuts, use_grid_fill=True)
+            ret_lc = bmesh.ops.subdivide_edges(bm, edges=ring, cuts=cuts, use_grid_fill=True)
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+            inner_e = [g for g in ret_lc.get("geom_inner", []) if isinstance(g, bmesh.types.BMEdge)]
+            inner_v = [g for g in ret_lc.get("geom_inner", []) if isinstance(g, bmesh.types.BMVert)]
+            if inner_e or inner_v:
+                self._apply_bmesh_selection_store(obj.name, bm, verts=inner_v, edges=inner_e)
+            else:
+                self._clear_selection_store(obj.name)
             bm.to_mesh(obj.data)
             obj.data.update()
         finally:
             bm.free()
 
-        self._clear_selection_store(obj.name)
         self.revision += 1
-        return OpResult(True, "loop_cut", obj.name, f"Inserted {cuts} loop cut(s) across {len(ring)} ring edges", self.revision, [obj.name], [])
+        return OpResult(True, "loop_cut", obj.name, f"Inserted {cuts} loop cut(s) across {len(ring)} ring edges", self.revision, [obj.name], [], topology_objects=self._edit_topo_list(obj))
 
     def _op_fill_face(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id)
@@ -2867,15 +3531,19 @@ class BlenderMeshEngine:
             geom = edges if edges else verts
             if len(geom) < 2:
                 return OpResult(False, "fill_face", object_id, "Select 2+ edges or 3+ vertices to fill/bridge", self.revision, [], [])
-            bmesh.ops.contextual_create(bm, geom=geom)
+            ret_f = bmesh.ops.contextual_create(bm, geom=geom)
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+            new_f = [g for g in ret_f.get("faces", []) if isinstance(g, bmesh.types.BMFace)]
+            new_e = [g for g in ret_f.get("edges", []) if isinstance(g, bmesh.types.BMEdge)]
+            if new_f or new_e:
+                self._apply_bmesh_selection_store(obj.name, bm, edges=new_e, faces=new_f)
             bm.to_mesh(obj.data)
             obj.data.update()
         finally:
             bm.free()
 
         self.revision += 1
-        return OpResult(True, "fill_face", obj.name, f"Filled/bridged geometry on '{obj.name}'", self.revision, [obj.name], [])
+        return OpResult(True, "fill_face", obj.name, f"Filled/bridged geometry on '{obj.name}'", self.revision, [obj.name], [], topology_objects=self._edit_topo_list(obj))
 
     def _op_dissolve_elements(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id)
@@ -3021,19 +3689,13 @@ class BlenderMeshEngine:
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
             # Carry Edit-Mode selection forward to the newly extruded tip (matching native Blender!)
             if new_v:
-                bm.verts.index_update()
-                bm.edges.index_update()
-                bm.faces.index_update()
-                store = self._selection_store.setdefault(obj.name, {"verts": set(), "edges": set(), "faces": set()})
-                store["verts"] = {v.index for v in new_v if v.is_valid}
-                store["edges"] = {e.index for e in new_e if e.is_valid}
-                store["faces"] = {f.index for f in new_f if f.is_valid}
+                self._apply_bmesh_selection_store(obj.name, bm, verts=new_v, edges=new_e, faces=new_f)
             bm.to_mesh(obj.data)
             obj.data.update()
         finally:
             bm.free()
         self.revision += 1
-        return OpResult(True, "extrude", obj.name, msg, self.revision, [obj.name], [])
+        return OpResult(True, "extrude", obj.name, msg, self.revision, [obj.name], [], topology_objects=self._edit_topo_list(obj))
 
     def _op_inset(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id)
@@ -3049,15 +3711,21 @@ class BlenderMeshEngine:
             _, _, faces = self._resolve_bmesh_targets(obj, bm, mode if mode in ("vertex", "face") else "face", params)
             if not faces:
                 return OpResult(False, "inset", object_id, "No faces to inset", self.revision, [], [])
-            bmesh.ops.inset_region(bm, faces=faces, thickness=thickness, depth=depth, use_boundary=True, use_even_offset=True)
+            ret_ir = bmesh.ops.inset_region(bm, faces=faces, thickness=thickness, depth=depth, use_boundary=True, use_even_offset=True)
+            # Closed shell with all faces selected has no region boundary -> fall back to per-face inset_individual!
+            if not ret_ir.get("faces"):
+                bmesh.ops.inset_individual(bm, faces=faces, thickness=thickness, depth=depth, use_even_offset=True)
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+            live_faces = [f for f in faces if f.is_valid]
+            live_verts = {v for f in live_faces for v in f.verts}
+            live_edges = {e for f in live_faces for e in f.edges}
+            self._apply_bmesh_selection_store(obj.name, bm, verts=live_verts, edges=live_edges, faces=live_faces)
             bm.to_mesh(obj.data)
             obj.data.update()
         finally:
             bm.free()
-        self._clear_selection_store(obj.name)
         self.revision += 1
-        return OpResult(True, "inset", obj.name, f"Inset {len(faces)} face(s)", self.revision, [obj.name], [])
+        return OpResult(True, "inset", obj.name, f"Inset {len(faces)} face(s)", self.revision, [obj.name], [], topology_objects=self._edit_topo_list(obj))
 
     def _op_bevel(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id)
@@ -3077,15 +3745,17 @@ class BlenderMeshEngine:
                 geom, affect = edges, "EDGES"
             else:
                 geom, affect = list(bm.edges), "EDGES"
-            bmesh.ops.bevel(bm, geom=geom, offset=offset, offset_type="OFFSET", segments=segments, profile=0.5, affect=affect, clamp_overlap=True)
+            ret_bv = bmesh.ops.bevel(bm, geom=geom, offset=offset, offset_type="OFFSET", segments=segments, profile=0.5, affect=affect, clamp_overlap=True)
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+            self._apply_bmesh_selection_store(
+                obj.name, bm, verts=ret_bv.get("verts", ()), edges=ret_bv.get("edges", ()), faces=ret_bv.get("faces", ())
+            )
             bm.to_mesh(obj.data)
             obj.data.update()
         finally:
             bm.free()
-        self._clear_selection_store(obj.name)
         self.revision += 1
-        return OpResult(True, "bevel", obj.name, f"Beveled {len(geom)} {affect.lower()}", self.revision, [obj.name], [])
+        return OpResult(True, "bevel", obj.name, f"Beveled {len(geom)} {affect.lower()}", self.revision, [obj.name], [], topology_objects=self._edit_topo_list(obj))
 
     def _op_subdivide(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id)
@@ -3102,15 +3772,22 @@ class BlenderMeshEngine:
             bm.from_mesh(obj.data)
             _, edges, _ = self._resolve_bmesh_targets(obj, bm, mode, params)
             target_edges = edges if (mode in ("vertex", "edge", "face") and edges) else list(bm.edges)
-            bmesh.ops.subdivide_edges(bm, edges=target_edges, cuts=cuts, smooth=smoothness, use_grid_fill=True)
+            ret_sub = bmesh.ops.subdivide_edges(bm, edges=target_edges, cuts=cuts, smooth=smoothness, use_grid_fill=True)
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+            sub_g = list(ret_sub.get("geom", ())) + list(ret_sub.get("geom_inner", ()))
+            sub_v = [g for g in sub_g if isinstance(g, bmesh.types.BMVert)]
+            sub_e = [g for g in sub_g if isinstance(g, bmesh.types.BMEdge)]
+            sub_f = [g for g in sub_g if isinstance(g, bmesh.types.BMFace)]
+            if sub_v or sub_e or sub_f:
+                self._apply_bmesh_selection_store(obj.name, bm, verts=sub_v, edges=sub_e, faces=sub_f)
+            else:
+                self._clear_selection_store(obj.name)
             bm.to_mesh(obj.data)
             obj.data.update()
         finally:
             bm.free()
-        self._clear_selection_store(obj.name)
         self.revision += 1
-        return OpResult(True, "subdivide", obj.name, f"Subdivided {len(target_edges)} edge(s)", self.revision, [obj.name], [])
+        return OpResult(True, "subdivide", obj.name, f"Subdivided {len(target_edges)} edge(s)", self.revision, [obj.name], [], topology_objects=self._edit_topo_list(obj))
 
     def _op_smooth(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id, allow_curve=True)
@@ -3160,6 +3837,8 @@ class BlenderMeshEngine:
         if obj is None:
             return OpResult(False, "merge_verts", object_id, f"Object '{object_id}' not found", self.revision, [], [])
         mode = str(params.get("selection_mode", "vertex")).lower()
+        method = str(params.get("method", "CENTER")).upper()
+        thresh = max(1e-5, float(params.get("distance", params.get("threshold", 0.01))))
         self._push_undo()
         bm = bmesh.new()
         try:
@@ -3167,8 +3846,14 @@ class BlenderMeshEngine:
             verts, _, _ = self._resolve_bmesh_targets(obj, bm, mode if mode != "object" else "vertex", params)
             if len(verts) < 2:
                 return OpResult(False, "merge_verts", object_id, "Select at least 2 vertices to merge", self.revision, [], [])
-            center = sum((v.co for v in verts), Vector((0.0, 0.0, 0.0))) / float(len(verts))
-            bmesh.ops.pointmerge(bm, verts=verts, merge_co=center)
+            n_before = len(verts)
+            if method == "BY_DISTANCE":
+                bmesh.ops.remove_doubles(bm, verts=verts, dist=thresh)
+                msg_m = f"Merged vertices within {thresh:.4f}m"
+            else:
+                center = sum((v.co for v in verts), Vector((0.0, 0.0, 0.0))) / float(n_before)
+                bmesh.ops.pointmerge(bm, verts=verts, merge_co=center)
+                msg_m = f"Merged {n_before} vertices"
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
             bm.to_mesh(obj.data)
             obj.data.update()
@@ -3180,7 +3865,7 @@ class BlenderMeshEngine:
             True,
             "merge_verts",
             obj.name,
-            f"Merged {len(verts)} vertices",
+            msg_m,
             self.revision,
             [obj.name],
             [],
@@ -3195,6 +3880,8 @@ class BlenderMeshEngine:
         if in_edit and obj.type == "ARMATURE":
             return self.rig_ops.op_delete_bone(obj.name, params)
         if not in_edit or obj.type != "MESH":
+            if bool(getattr(obj, "hide_select", False)):
+                return OpResult(False, "delete", obj.name, f"Object '{obj.name}' is selection-locked", self.revision, [], [])
             if obj.type == "MESH":
                 self._push_undo()
             name = obj.name
@@ -3256,8 +3943,7 @@ class BlenderMeshEngine:
             merged = dict(params)
             merged["selection_mode"] = self._resolve_edit_selection_mode(params)
             return self._op_duplicate_elements(obj.name, merged)
-        if obj.type == "MESH":
-            self._push_undo()
+        self._push_undo()
         new_obj = obj.copy()
         if obj.data is not None:
             new_obj.data = obj.data.copy()
@@ -3578,6 +4264,8 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_any=True)
         if obj is None or obj.type not in ("MESH", "ARMATURE") or obj.data is None:
             return OpResult(False, "origin_to_geometry", object_id, f"Mesh or Armature '{object_id}' not found", self.revision, [], [])
+        if bool(getattr(obj, "hide_select", False)):
+            return OpResult(False, "origin_to_geometry", obj.name, f"Object '{obj.name}' is selection-locked", self.revision, [], [])
         if obj.type == "ARMATURE":
             if len(obj.data.bones) == 0:
                 return OpResult(False, "origin_to_geometry", object_id, "Armature has no bones", self.revision, [], [])
@@ -3670,6 +4358,8 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_any=True)
         if obj is None:
             return OpResult(False, "snap_to_grid", object_id, f"Object '{object_id}' not found", self.revision, [], [])
+        if not self._is_object_in_edit_mode(obj, params) and bool(getattr(obj, "hide_select", False)):
+            return OpResult(False, "snap_to_grid", obj.name, f"Object '{obj.name}' is selection-locked", self.revision, [], [])
         step = max(0.01, float(params.get("step", 0.25)))
         if self._is_object_in_edit_mode(obj, params):
             if obj.type == "ARMATURE":
@@ -3768,7 +4458,8 @@ class BlenderMeshEngine:
         if obj is not None:
             try:
                 if vl.objects.active is not None and getattr(vl.objects.active, "mode", "OBJECT") != "OBJECT" and vl.objects.active != obj:
-                    bpy.ops.object.mode_set(mode="OBJECT")
+                    with self._ctx_override(active_obj=vl.objects.active, selected_objs=[vl.objects.active]):
+                        bpy.ops.object.mode_set(mode="OBJECT")
             except Exception:
                 pass
             try:
@@ -3791,7 +4482,8 @@ class BlenderMeshEngine:
 
         try:
             if obj is not None and (not bpy.app.background or target_mode in ("POSE", "OBJECT")):
-                bpy.ops.object.mode_set(mode=target_mode)
+                with self._ctx_override(active_obj=obj, selected_objs=[obj]):
+                    bpy.ops.object.mode_set(mode=target_mode)
         except Exception:
             pass
         try:
@@ -3809,6 +4501,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_any=True)
         if obj is None or obj.type != "LIGHT" or obj.data is None:
             return OpResult(False, "set_light_props", object_id, f"Light '{object_id}' not found", self.revision, [], [])
+        self._record_drag_undo("light", obj.name, bool(params.get("record_undo", True)))
         ldata = obj.data
         if "light_type" in params:
             lt = str(params["light_type"]).upper()
@@ -3830,6 +4523,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_any=True)
         if obj is None or obj.type != "CAMERA" or obj.data is None:
             return OpResult(False, "set_camera_props", object_id, f"Camera '{object_id}' not found", self.revision, [], [])
+        self._record_drag_undo("camera", obj.name, bool(params.get("record_undo", True)))
         if "lens" in params:
             obj.data.lens = max(8.0, min(250.0, float(params["lens"])))
         if bool(params.get("set_active", False)):
@@ -3847,6 +4541,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_curve=True)
         if obj is None:
             return OpResult(False, "mirror_x", object_id, f"Object '{object_id}' not found", self.revision, [], [])
+        self._push_undo()
         existing = obj.modifiers.get("SB_MirrorX")
         if existing is not None:
             obj.modifiers.remove(existing)
@@ -3863,6 +4558,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_curve=True)
         if obj is None:
             return OpResult(False, "subsurf", object_id, f"Object '{object_id}' not found", self.revision, [], [])
+        self._push_undo()
         mod = obj.modifiers.get("SB_Subsurf")
         if mod is None:
             mod = obj.modifiers.new(name="SB_Subsurf", type="SUBSURF")
@@ -3886,6 +4582,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_curve=True)
         if obj is None:
             return OpResult(False, "add_modifier", object_id, f"Object '{object_id}' not found", self.revision, [], [])
+        self._push_undo()
         mtype = str(params.get("mod_type") or params.get("modifier_type") or "SOLIDIFY").upper()
         mname = str(params.get("name") or mtype.title())
         mod = obj.modifiers.new(name=mname, type=mtype)
@@ -3945,6 +4642,7 @@ class BlenderMeshEngine:
         mod = obj.modifiers.get(str(params.get("modifier_name", "")))
         if mod is None:
             return OpResult(False, "remove_modifier", object_id, "Modifier not found", self.revision, [], [])
+        self._push_undo()
         mname = mod.name
         obj.modifiers.remove(mod)
         self.revision += 1
@@ -3957,6 +4655,7 @@ class BlenderMeshEngine:
         mod = obj.modifiers.get(str(params.get("modifier_name", "")))
         if mod is None:
             return OpResult(False, "toggle_modifier", object_id, "Modifier not found", self.revision, [], [])
+        self._push_undo()
         mod.show_viewport = not bool(mod.show_viewport)
         self.revision += 1
         return OpResult(True, "toggle_modifier", obj.name, f"{'Enabled' if mod.show_viewport else 'Muted'} '{mod.name}'", self.revision, [obj.name], [])
@@ -3970,6 +4669,7 @@ class BlenderMeshEngine:
         idx = next((i for i, m in enumerate(obj.modifiers) if m.name == mname), -1)
         if idx < 0:
             return OpResult(False, "move_modifier", object_id, "Modifier not found", self.revision, [], [])
+        self._push_undo()
         new_idx = max(0, min(len(obj.modifiers) - 1, idx - 1 if direction == "up" else idx + 1))
         obj.modifiers.move(idx, new_idx)
         self.revision += 1
@@ -4022,11 +4722,21 @@ class BlenderMeshEngine:
             mod = obj.modifiers.get(str(params.get("modifier_name", "")))
             if mod is None:
                 return OpResult(False, "set_rna_prop", object_id, "Modifier not found", self.revision, [], [])
+            self._record_drag_undo("rna", obj.name, bool(params.get("record_undo", True)))
             if prop_name.startswith("gn:"):
                 sid = prop_name[3:]
                 cur = mod[sid]
                 mod[sid] = bool(raw_val) if isinstance(cur, bool) else (int(raw_val) if isinstance(cur, int) else float(raw_val))
                 obj.update_tag()
+            elif "[" in prop_name and prop_name.endswith("]"):
+                base_prop, idx_s = prop_name[:-1].split("[", 1)
+                arr_idx = int(idx_s)
+                rprop = mod.bl_rna.properties.get(base_prop)
+                if rprop is None or arr_idx < 0 or arr_idx >= getattr(rprop, "array_length", 0):
+                    return OpResult(False, "set_rna_prop", object_id, f"Unknown array property '{prop_name}'", self.revision, [], [])
+                cur_vec = list(getattr(mod, base_prop))
+                cur_vec[arr_idx] = bool(raw_val) if rprop.type == "BOOLEAN" else (int(round(float(raw_val))) if rprop.type == "INT" else float(raw_val))
+                setattr(mod, base_prop, tuple(cur_vec))
             else:
                 rprop = mod.bl_rna.properties.get(prop_name)
                 if rprop is None:
@@ -4040,6 +4750,7 @@ class BlenderMeshEngine:
                 else:
                     setattr(mod, prop_name, str(raw_val))
         else:
+            self._record_drag_undo("rna", obj.name, bool(params.get("record_undo", True)))
             tgt = obj.data if target_kind == "data" else obj
             rprop = tgt.bl_rna.properties.get(prop_name)
             if rprop is None:
@@ -4059,6 +4770,7 @@ class BlenderMeshEngine:
 
     def _op_set_visibility(self, object_id: str, params: dict[str, Any]) -> OpResult:
         if params.get("unhide_all"):
+            self._push_undo()
             for o in self._scene().objects:
                 o.hide_viewport = False
             self._solo_active = ""
@@ -4068,6 +4780,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_any=True)
         if obj is None:
             return OpResult(False, "set_visibility", object_id, f"Object '{object_id}' not found", self.revision, [], [])
+        self._push_undo()
         if "visible" in params:
             obj.hide_viewport = not bool(params["visible"])
         else:
@@ -4079,15 +4792,18 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_any=True)
         if obj is None:
             return OpResult(False, "solo_object", object_id, f"Object '{object_id}' not found", self.revision, [], [])
+        self._push_undo()
         if self._solo_active == obj.name:
+            restore_hidden = self._pre_solo_hidden if self._pre_solo_hidden is not None else set()
             for o in self._scene().objects:
-                o.hide_viewport = False
+                o.hide_viewport = o.name in restore_hidden
             self._solo_active = ""
+            self._pre_solo_hidden = None
             msg = "Exited Solo mode"
         else:
+            self._pre_solo_hidden = {o.name for o in self._scene().objects if o.hide_viewport}
             for o in self._scene().objects:
-                if o.type in ("MESH", "CURVE"):
-                    o.hide_viewport = (o.name != obj.name)
+                o.hide_viewport = (o.name != obj.name)
             self._solo_active = obj.name
             msg = f"Soloing '{obj.name}'"
         self.revision += 1
@@ -4112,7 +4828,8 @@ class BlenderMeshEngine:
         if not fname.endswith(".blend"):
             fname += ".blend"
         out_path = os.path.join(SAVES_DIR, fname)
-        bpy.ops.wm.save_as_mainfile(filepath=out_path, copy=True)
+        with self._ctx_override():
+            bpy.ops.wm.save_as_mainfile(filepath=out_path, copy=True)
         return OpResult(True, "save_blend", "", f"Saved Blender project: {out_path}", self.revision, [], [])
 
     def _op_export_glb(self, _object_id: str, params: dict[str, Any]) -> OpResult:
@@ -4122,7 +4839,8 @@ class BlenderMeshEngine:
         if not fname.endswith(".glb"):
             fname += ".glb"
         out_path = os.path.join(EXPORTS_DIR, fname)
-        bpy.ops.export_scene.gltf(filepath=out_path, export_format="GLB")
+        with self._ctx_override():
+            bpy.ops.export_scene.gltf(filepath=out_path, export_format="GLB")
         return OpResult(True, "export_glb", "", f"Exported GLB: {out_path}", self.revision, [], [])
 
     # ------------------------------------------------------------------
@@ -4174,83 +4892,6 @@ class BlenderMeshEngine:
 
         self.revision += 1
         return OpResult(True, "add_curve_stroke", obj.name, f"Created 3D curve tube '{obj.name}' ({len(pts_b)} pts)", self.revision, [obj.name], [])
-
-    def _op_sculpt_stroke(self, object_id: str, params: dict[str, Any]) -> OpResult:
-        obj = self._find_object(object_id)
-        if obj is None:
-            return OpResult(False, "sculpt_stroke", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
-
-        brush = str(params.get("brush", "clay")).lower()
-        raw_pts = params.get("points")
-        if not isinstance(raw_pts, list) or not raw_pts:
-            return OpResult(False, "sculpt_stroke", object_id, "No sculpt points provided", self.revision, [], [])
-
-        avg_scale = max(0.01, (obj.scale.x + obj.scale.y + obj.scale.z) / 3.0)
-        radius = max(0.03, float(params.get("radius", 0.22))) / avg_scale
-        strength = max(0.01, min(2.0, float(params.get("strength", 0.45))))
-        sign = -1.0 if bool(params.get("invert", False)) else 1.0
-        symmetry_x = bool(params.get("symmetry_x", False))
-        r2 = radius * radius
-
-        if params.get("record_undo", True):
-            self._push_undo()
-
-        inv_mat = obj.matrix_world.inverted()
-        inv_3x3 = inv_mat.to_3x3()
-        pts_local = [inv_mat @ Vector(godot_vec_to_blender(p)) for p in raw_pts if isinstance(p, list) and len(p) == 3]
-        raw_norms = params.get("normals") or []
-        norms_local = [
-            (inv_3x3.transposed().inverted() @ Vector(godot_vec_to_blender(n))).normalized()
-            for n in raw_norms if isinstance(n, list) and len(n) == 3
-        ]
-
-        bm = bmesh.new()
-        try:
-            bm.from_mesh(obj.data)
-            bm.verts.ensure_lookup_table()
-            bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-
-            passes = [1.0, -1.0] if symmetry_x else [1.0]
-            touched = 0
-            for sym in passes:
-                for idx, center in enumerate(pts_local):
-                    c = Vector((center.x * sym, center.y, center.z))
-                    n_vec = norms_local[idx] if idx < len(norms_local) else Vector((0.0, 0.0, 1.0))
-                    n_vec = Vector((n_vec.x * sym, n_vec.y, n_vec.z)).normalized()
-                    prev_c = Vector((pts_local[idx - 1].x * sym, pts_local[idx - 1].y, pts_local[idx - 1].z)) if idx > 0 else c
-                    move_vec = c - prev_c
-
-                    for v in bm.verts:
-                        d2 = (v.co - c).length_squared
-                        if d2 >= r2:
-                            continue
-                        t = 1.0 - (d2 / r2)
-                        w = t * t * strength
-                        touched += 1
-                        if brush == "clay":
-                            v.co += n_vec * (sign * w * radius * 0.34)
-                        elif brush == "inflate":
-                            v.co += v.normal * (sign * w * radius * 0.34)
-                        elif brush == "crease":
-                            v.co -= n_vec * (sign * w * radius * 0.30)
-                            v.co = v.co.lerp(c, min(0.45, w * 0.14))
-                        elif brush == "pinch":
-                            v.co = v.co.lerp(c, min(0.5, w * 0.35))
-                        elif brush == "grab":
-                            v.co += move_vec * (t * t)
-                        elif brush == "smooth":
-                            if v.link_edges:
-                                avg_nb = sum((e.other_vert(v).co for e in v.link_edges), Vector((0.0, 0.0, 0.0))) / float(len(v.link_edges))
-                                v.co = v.co.lerp(avg_nb, min(0.65, w * 0.8))
-
-            bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-            bm.to_mesh(obj.data)
-            obj.data.update()
-        finally:
-            bm.free()
-
-        self.revision += 1
-        return OpResult(True, "sculpt_stroke", obj.name, f"Sculpted '{obj.name}' ({brush})", self.revision, [obj.name], [])
 
     def _op_voxel_remesh(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id)
@@ -4343,6 +4984,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id)
         if obj is None:
             return OpResult(False, "add_shape_key", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
+        self._push_undo()
         if getattr(obj.data, "shape_keys", None) is None:
             obj.shape_key_add(name="Basis", from_mix=False)
         key_name = str(params.get("name", f"Key_{len(obj.data.shape_keys.key_blocks)}"))
@@ -4360,6 +5002,7 @@ class BlenderMeshEngine:
         kb = obj.data.shape_keys.key_blocks.get(key_name)
         if kb is None:
             return OpResult(False, "set_shape_key", object_id, f"Shape key '{key_name}' not found", self.revision, [], [])
+        self._record_drag_undo("shape_key", f"{obj.name}:{key_name}", bool(params.get("record_undo", True)))
         kb.value = max(0.0, min(1.0, float(params.get("value", 0.0))))
         self.revision += 1
         return OpResult(True, "set_shape_key", obj.name, f"Shape Key '{kb.name}' = {kb.value:.2f}", self.revision, [obj.name], [])
@@ -4372,6 +5015,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_curve=True)
         if obj is None:
             return OpResult(False, "set_material", object_id, f"Object '{object_id}' not found", self.revision, [], [])
+        self._record_drag_undo("material", obj.name, bool(params.get("record_undo", True)))
         if "slot_index" in params and obj.data.materials:
             sidx = max(0, min(len(obj.data.materials) - 1, int(params["slot_index"])))
             obj.active_material_index = sidx
@@ -4390,6 +5034,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_curve=True)
         if obj is None or obj.data is None:
             return OpResult(False, "add_material_slot", object_id, f"Object '{object_id}' not found", self.revision, [], [])
+        self._push_undo()
         slot_num = len(obj.data.materials) + 1
         mat_name = str(params.get("name") or f"Mat_{obj.name}_{slot_num}")
         mat = bpy.data.materials.new(name=mat_name)
@@ -4406,6 +5051,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_curve=True)
         if obj is None or obj.data is None or len(obj.data.materials) <= 1:
             return OpResult(False, "remove_material_slot", object_id, "Cannot remove last material slot", self.revision, [], [])
+        self._push_undo()
         idx = int(params.get("slot_index", obj.active_material_index))
         idx = max(0, min(len(obj.data.materials) - 1, idx))
         obj.data.materials.pop(index=idx)
@@ -4426,6 +5072,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id)
         if obj is None or obj.type != "MESH" or not obj.data.materials:
             return OpResult(False, "assign_material_slot", object_id, f"Mesh '{object_id}' has no material slots", self.revision, [], [])
+        self._push_undo()
         idx = max(0, min(len(obj.data.materials) - 1, int(params.get("slot_index", obj.active_material_index))))
         obj.active_material_index = idx
         sel_faces = self._selection_store.get(obj.name, {}).get("faces", set())
@@ -4466,6 +5113,7 @@ class BlenderMeshEngine:
         return OpResult(True, "place_camera", cam_obj.name, f"Placed active camera '{cam_obj.name}'", self.revision, [], [])
 
     def _op_add_light(self, _object_id: str, params: dict[str, Any]) -> OpResult:
+        self._push_undo()
         scene = self._scene()
         ltype = str(params.get("light_type", "POINT")).upper()
         if ltype not in ("POINT", "AREA", "SPOT", "SUN"):
@@ -4545,19 +5193,21 @@ class BlenderMeshEngine:
                 ("IK_Control.L", None, (0.72 * s, -0.10 * s, 1.38 * s), (0.86 * s, -0.10 * s, 1.38 * s)),
             ]
         try:
-            bpy.ops.object.mode_set(mode="EDIT")
-            created: dict[str, Any] = {}
-            for bname, pname, hco, tco in bone_specs:
-                eb = arm_data.edit_bones.new(bname)
-                eb.head = Vector(hco)
-                eb.tail = Vector(tco)
-                if pname and pname in created:
-                    eb.parent = created[pname]
-                    eb.use_connect = (eb.head - created[pname].tail).length < 0.01
-                created[bname] = eb
+            with self._ctx_override(active_obj=arm_obj, selected_objs=[arm_obj]):
+                bpy.ops.object.mode_set(mode="EDIT")
+                created: dict[str, Any] = {}
+                for bname, pname, hco, tco in bone_specs:
+                    eb = arm_data.edit_bones.new(bname)
+                    eb.head = Vector(hco)
+                    eb.tail = Vector(tco)
+                    if pname and pname in created:
+                        eb.parent = created[pname]
+                        eb.use_connect = (eb.head - created[pname].tail).length < 0.01
+                    created[bname] = eb
         finally:
             try:
-                bpy.ops.object.mode_set(mode="OBJECT")
+                with self._ctx_override(active_obj=arm_obj, selected_objs=[arm_obj]):
+                    bpy.ops.object.mode_set(mode="OBJECT")
             except Exception:
                 pass
             vl.objects.active = arm_obj
@@ -4589,7 +5239,8 @@ class BlenderMeshEngine:
                 and (self._explicit_mode_override == "POSE" or getattr(vl.objects.active, "mode", "") == "POSE")
             )
             if vl.objects.active is not None and getattr(vl.objects.active, "mode", "OBJECT") != "OBJECT" and not self._edit_mode_objects and not in_arm_pose:
-                bpy.ops.object.mode_set(mode="OBJECT")
+                with self._ctx_override(active_obj=vl.objects.active, selected_objs=[vl.objects.active]):
+                    bpy.ops.object.mode_set(mode="OBJECT")
         except Exception:
             pass
 
@@ -4676,7 +5327,8 @@ class BlenderMeshEngine:
         # Ensure OBJECT mode, select all target MESH objects + Armature, and pin Armature as ACTIVE!
         try:
             if vl.objects.active is not None and getattr(vl.objects.active, "mode", "OBJECT") != "OBJECT":
-                bpy.ops.object.mode_set(mode="OBJECT")
+                with self._ctx_override(active_obj=vl.objects.active, selected_objs=[vl.objects.active]):
+                    bpy.ops.object.mode_set(mode="OBJECT")
         except Exception:
             pass
         self._edit_mode_objects.clear()
@@ -4702,7 +5354,8 @@ class BlenderMeshEngine:
         native_ok = False
         try:
             ptype = "ARMATURE_NAME" if bind_mode == "empty_groups" else "ARMATURE_AUTO"
-            res_set = bpy.ops.object.parent_set(type=ptype, keep_transform=True)
+            with self._ctx_override(active_obj=arm_obj, selected_objs=[*mesh_objs, arm_obj]):
+                res_set = bpy.ops.object.parent_set(type=ptype, keep_transform=True)
             native_ok = ("FINISHED" in res_set)
         except Exception:
             native_ok = False
@@ -4764,7 +5417,8 @@ class BlenderMeshEngine:
             for o in scene.objects:
                 o.select_set(o == arm_obj)
             vl.objects.active = arm_obj
-            bpy.ops.object.mode_set(mode="POSE")
+            with self._ctx_override(active_obj=arm_obj, selected_objs=[arm_obj]):
+                bpy.ops.object.mode_set(mode="POSE")
             vl.update()
             bpy.context.evaluated_depsgraph_get().update()
         except Exception:
@@ -4806,7 +5460,8 @@ class BlenderMeshEngine:
         scene.render.resolution_percentage = 100
         scene.render.image_settings.file_format = "PNG"
         scene.render.filepath = out_path
-        bpy.ops.render.render(write_still=True)
+        with self._ctx_override():
+            bpy.ops.render.render(write_still=True)
 
         png_b64 = ""
         extra_bins: list[bytes] = []
@@ -4837,16 +5492,38 @@ class BlenderMeshEngine:
             extra_binary_packets=extra_bins,
         )
 
+    def _collect_undo_topology_objects(self) -> list[str]:
+        topo_objs = [
+            n for n in sorted(self._edit_mode_objects)
+            if bpy.data.objects.get(n) is not None and bpy.data.objects[n].type == "MESH"
+        ]
+        if self._explicit_mode_override == "WEIGHT_PAINT":
+            vl = self._view_layer()
+            act = vl.objects.active if vl is not None else None
+            if act is not None and act.type == "MESH" and act.name not in topo_objs:
+                topo_objs.append(act.name)
+            for m in self._get_mesh_objects():
+                if m.type == "MESH" and len(m.vertex_groups) > 0 and m.name not in topo_objs:
+                    topo_objs.append(m.name)
+        return topo_objs
+
+    def _collect_undo_extra_events(self) -> list[dict[str, Any]]:
+        vl = self._view_layer()
+        act = vl.objects.active if vl is not None else None
+        if act is not None and act.type == "MESH" and act.data.uv_layers.active is not None:
+            return [self.uv_paint._build_uv_layout_event(act)]
+        for mo in self._get_mesh_objects():
+            if mo.type == "MESH" and mo.data is not None and mo.data.uv_layers.active is not None:
+                return [self.uv_paint._build_uv_layout_event(mo)]
+        return []
+
     def _op_undo(self, _object_id: str, _params: dict[str, Any]) -> OpResult:
         if not self._undo_stack:
             return OpResult(False, "undo", "", "Nothing to undo", self.revision, [], [])
         self._redo_stack.append(self._capture_snapshot())
         removed = self._restore_snapshot(self._undo_stack.pop())
         self.revision += 1
-        topo_objs = [
-            n for n in sorted(self._edit_mode_objects)
-            if bpy.data.objects.get(n) is not None and bpy.data.objects[n].type == "MESH"
-        ]
+        topo_objs = self._collect_undo_topology_objects()
         return OpResult(
             True,
             "undo",
@@ -4856,6 +5533,7 @@ class BlenderMeshEngine:
             [o.name for o in self._get_mesh_objects()],
             removed,
             full_sync=True,
+            extra_events=self._collect_undo_extra_events(),
             topology_objects=topo_objs,
         )
 
@@ -4865,10 +5543,7 @@ class BlenderMeshEngine:
         self._undo_stack.append(self._capture_snapshot())
         removed = self._restore_snapshot(self._redo_stack.pop())
         self.revision += 1
-        topo_objs = [
-            n for n in sorted(self._edit_mode_objects)
-            if bpy.data.objects.get(n) is not None and bpy.data.objects[n].type == "MESH"
-        ]
+        topo_objs = self._collect_undo_topology_objects()
         return OpResult(
             True,
             "redo",
@@ -4878,6 +5553,7 @@ class BlenderMeshEngine:
             [o.name for o in self._get_mesh_objects()],
             removed,
             full_sync=True,
+            extra_events=self._collect_undo_extra_events(),
             topology_objects=topo_objs,
         )
 
@@ -4891,7 +5567,7 @@ class BlenderMeshEngine:
             [o.name for o in self._get_mesh_objects()],
             [],
             full_sync=True,
-            topology_objects=sorted(self._edit_mode_objects),
+            topology_objects=self._collect_undo_topology_objects(),
         )
 
     # ------------------------------------------------------------------
@@ -4923,7 +5599,8 @@ class BlenderMeshEngine:
             self._explicit_mode_override = ""
             try:
                 if getattr(obj, "mode", "OBJECT") != "OBJECT":
-                    bpy.ops.object.mode_set(mode="OBJECT")
+                    with self._ctx_override(active_obj=obj, selected_objs=[obj]):
+                        bpy.ops.object.mode_set(mode="OBJECT")
                 self._view_layer().update()
             except Exception:
                 pass
@@ -4989,16 +5666,20 @@ class BlenderMeshEngine:
             hit_edges: set[int] = set()
             hit_faces: set[int] = set()
 
-            # Direct indices from Godot SBTP pick or Drag-Sphere paint select
-            for vi in params.get("vert_indices") or []:
+            # Direct indices from Godot SBTP pick, Drag-Sphere paint select, or explicit index params
+            raw_gen_indices = params.get("indices") or []
+            raw_vi = params.get("vert_indices") or params.get("selected_vert_indices") or (raw_gen_indices if mode == "vertex" else [])
+            raw_ei = params.get("edge_indices") or params.get("selected_edge_indices") or (raw_gen_indices if mode == "edge" else [])
+            raw_fi = params.get("face_indices") or params.get("selected_face_indices") or (raw_gen_indices if mode == "face" else [])
+            for vi in raw_vi:
                 idx = int(vi)
                 if 0 <= idx < len(bm.verts):
                     hit_verts.add(idx)
-            for ei in params.get("edge_indices") or []:
+            for ei in raw_ei:
                 idx = int(ei)
                 if 0 <= idx < len(bm.edges):
                     hit_edges.add(idx)
-            for fi in params.get("face_indices") or []:
+            for fi in raw_fi:
                 idx = int(fi)
                 if 0 <= idx < len(bm.faces):
                     hit_faces.add(idx)
@@ -5096,19 +5777,31 @@ class BlenderMeshEngine:
 
         if sel_mode == "object" or (not object_id and not self._edit_mode_objects):
             scene = self._scene()
+            first_visible = None
             for o in scene.objects:
+                if select_flag and (bool(o.hide_viewport) or bool(getattr(o, "hide_select", False))):
+                    continue
                 try:
                     o.select_set(select_flag)
+                    if select_flag and first_visible is None and o.select_get():
+                        first_visible = o
                 except Exception:
                     pass
                 if not select_flag and o.name in self._selection_store:
                     self._selection_store[o.name]["verts"].clear()
                     self._selection_store[o.name]["edges"].clear()
                     self._selection_store[o.name]["faces"].clear()
+            if select_flag:
+                try:
+                    vl = self._view_layer()
+                    if (vl.objects.active is None or vl.objects.active.hide_viewport) and first_visible is not None:
+                        vl.objects.active = first_visible
+                except Exception:
+                    pass
             if not select_flag:
                 self._explicit_mode_override = ""
                 try:
-                    bpy.context.view_layer.objects.active = None
+                    self._view_layer().objects.active = None
                 except Exception:
                     pass
             return OpResult(
@@ -5126,17 +5819,17 @@ class BlenderMeshEngine:
             return OpResult(False, "select_all", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
         store = self._selection_store.setdefault(obj.name, {"verts": set(), "edges": set(), "faces": set()})
         if select_flag:
-            store["verts"] = set(range(len(obj.data.vertices)))
-            store["edges"] = set(range(len(obj.data.edges)))
-            store["faces"] = set(range(len(obj.data.polygons)))
+            store["verts"] = {i for i, v in enumerate(obj.data.vertices) if not bool(v.hide)}
+            store["edges"] = {i for i, e in enumerate(obj.data.edges) if not bool(e.hide)}
+            store["faces"] = {i for i, p in enumerate(obj.data.polygons) if not bool(p.hide)}
         else:
             store["verts"].clear()
             store["edges"].clear()
             store["faces"].clear()
         try:
-            obj.data.vertices.foreach_set("select", [select_flag] * len(obj.data.vertices))
-            obj.data.edges.foreach_set("select", [select_flag] * len(obj.data.edges))
-            obj.data.polygons.foreach_set("select", [select_flag] * len(obj.data.polygons))
+            obj.data.vertices.foreach_set("select", [select_flag and not bool(v.hide) for v in obj.data.vertices])
+            obj.data.edges.foreach_set("select", [select_flag and not bool(e.hide) for e in obj.data.edges])
+            obj.data.polygons.foreach_set("select", [select_flag and not bool(p.hide) for p in obj.data.polygons])
             obj.data.update()
         except Exception:
             pass
@@ -5161,23 +5854,26 @@ class BlenderMeshEngine:
         try:
             bm.from_mesh(obj.data)
             verts, _, _ = self._resolve_bmesh_targets(obj, bm, mode if mode != "object" else "vertex", params)
-            if not verts and bm.verts:
-                verts = [bm.verts[0]]
+            verts = [v for v in verts if not v.hide]
+            if not verts:
+                verts = [v for v in bm.verts if not v.hide][:1]
             visited: set[int] = set()
             stack = list(verts)
             while stack:
                 v = stack.pop()
-                if v.index in visited:
+                if v.hide or v.index in visited:
                     continue
                 visited.add(v.index)
                 for e in v.link_edges:
+                    if e.hide:
+                        continue
                     ov = e.other_vert(v)
-                    if ov.index not in visited:
+                    if not ov.hide and ov.index not in visited:
                         stack.append(ov)
             store = self._selection_store.setdefault(obj.name, {"verts": set(), "edges": set(), "faces": set()})
             store["verts"] = visited
-            store["edges"] = {e.index for e in bm.edges if e.verts[0].index in visited and e.verts[1].index in visited}
-            store["faces"] = {f.index for f in bm.faces if all(v.index in visited for v in f.verts)}
+            store["edges"] = {e.index for e in bm.edges if not e.hide and e.verts[0].index in visited and e.verts[1].index in visited}
+            store["faces"] = {f.index for f in bm.faces if not f.hide and all(v.index in visited for v in f.verts)}
             count = len(visited)
         finally:
             bm.free()
@@ -5223,15 +5919,21 @@ class BlenderMeshEngine:
                 self._push_undo()
                 if sel_mode == "face" and faces:
                     for f in faces:
-                        f.hide = True
+                        f.hide_set(True)
+                    for e in bm.edges:
+                        if e.link_faces and all(lf.hide for lf in e.link_faces):
+                            e.hide_set(True)
+                    for v in bm.verts:
+                        if v.link_faces and all(lf.hide for lf in v.link_faces):
+                            v.hide_set(True)
                     n_hid = len(faces)
                 elif sel_mode == "edge" and edges:
                     for e in edges:
-                        e.hide = True
+                        e.hide_set(True)
                     n_hid = len(edges)
                 else:
                     for v in verts:
-                        v.hide = True
+                        v.hide_set(True)
                     n_hid = len(verts)
                 bm.to_mesh(obj.data)
                 obj.data.update()
@@ -5250,6 +5952,7 @@ class BlenderMeshEngine:
                 topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
             )
 
+        self._push_undo()
         obj.hide_viewport = True
         self.revision += 1
         return OpResult(True, "hide_elements", obj.name, f"Hid '{obj.name}'", self.revision, [], [])
@@ -5258,6 +5961,7 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_any=True) if object_id else None
         if obj is not None and self._is_object_in_edit_mode(obj, params):
             if obj.type == "ARMATURE":
+                self._push_undo()
                 with self.rig_ops._edit_armature(obj) as edit_bones:
                     for eb in edit_bones:
                         eb.hide = False
@@ -5265,15 +5969,16 @@ class BlenderMeshEngine:
                 return OpResult(True, "unhide_elements", obj.name, f"Unhid all bones on '{obj.name}'", self.revision, [], [])
             if obj.type != "MESH":
                 return OpResult(False, "unhide_elements", obj.name, f"Edit-mode unhide unsupported on {obj.type}", self.revision, [], [])
+            self._push_undo()
             bm = bmesh.new()
             try:
                 bm.from_mesh(obj.data)
                 for v in bm.verts:
-                    v.hide = False
+                    v.hide_set(False)
                 for e in bm.edges:
-                    e.hide = False
+                    e.hide_set(False)
                 for f in bm.faces:
-                    f.hide = False
+                    f.hide_set(False)
                 bm.to_mesh(obj.data)
                 obj.data.update()
             finally:
@@ -5289,6 +5994,7 @@ class BlenderMeshEngine:
                 [],
                 topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
             )
+        self._push_undo()
         for o in self._scene().objects:
             o.hide_viewport = False
         self.revision += 1
@@ -5459,7 +6165,14 @@ class BlenderMeshEngine:
                             seen_v.add(v.index)
                             ordered_v.append(v)
                 n = len(ordered_v)
-                if n >= 3:
+                is_closed_loop = n >= 3 and any(ordered_v[0] in e.verts for e in ordered_v[-1].link_edges)
+                if is_closed_loop:
+                    orig_cos = [v.co.copy() for v in ordered_v]
+                    for i in range(n):
+                        prev_c = orig_cos[(i - 1) % n]
+                        next_c = orig_cos[(i + 1) % n]
+                        ordered_v[i].co = orig_cos[i].lerp((prev_c + next_c) * 0.5, factor * 0.5)
+                elif n >= 3:
                     start_co = ordered_v[0].co.copy()
                     end_co = ordered_v[-1].co.copy()
                     mid_co = ordered_v[n // 2].co.copy()
@@ -5492,6 +6205,197 @@ class BlenderMeshEngine:
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
 
+    def _op_space_edge_loops(self, object_id: str, params: dict[str, Any]) -> OpResult:
+        """Blender 5.3 Built-in Space Edge Loops Evenly (uniform arc-length redistribution)."""
+        obj = self._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "space_edge_loops", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
+        factor = max(0.05, min(1.0, float(params.get("factor", 1.0))))
+        self._push_undo()
+
+        moved = 0
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            verts, edges, _ = self._resolve_bmesh_targets(obj, bm, str(params.get("selection_mode", "edge")), params)
+            if not edges:
+                _, edges, _ = self._resolve_bmesh_targets(obj, bm, "edge", params)
+            ordered_v: list[Any] = []
+            is_closed = False
+            if edges:
+                walked = self._walk_edge_loop(edges[0])
+                loop_edges = edges if (len(edges) >= 2 and len(edges) >= len(walked)) else walked
+                edge_set = set(loop_edges)
+                # Build adjacency over loop edges and walk from an endpoint (or arbitrary start if closed)
+                adj: dict[Any, list[Any]] = {}
+                for e in loop_edges:
+                    v0, v1 = e.verts[0], e.verts[1]
+                    adj.setdefault(v0, []).append(v1)
+                    adj.setdefault(v1, []).append(v0)
+                endpoints = [v for v, nbrs in adj.items() if len(nbrs) == 1]
+                start_v = endpoints[0] if endpoints else (loop_edges[0].verts[0] if loop_edges else None)
+                is_closed = len(endpoints) == 0 and len(adj) >= 3
+                if start_v is not None:
+                    cur = start_v
+                    prev = None
+                    visited: set[int] = set()
+                    while cur is not None and cur.index not in visited:
+                        ordered_v.append(cur)
+                        visited.add(cur.index)
+                        nxt = None
+                        for cand in adj.get(cur, []):
+                            if cand != prev and cand.index not in visited:
+                                # Ensure traversing loop edges
+                                if any(e in edge_set for e in cur.link_edges if cand in e.verts):
+                                    nxt = cand
+                                    break
+                        prev = cur
+                        cur = nxt
+            elif len(verts) >= 3:
+                ordered_v = list(verts)
+
+            n = len(ordered_v)
+            if n < 3:
+                return OpResult(False, "space_edge_loops", obj.name, "Need >=3 vertices in edge loop to space evenly", self.revision, [], [])
+
+            pts = [v.co.copy() for v in ordered_v]
+            if is_closed:
+                pts.append(ordered_v[0].co.copy())
+            cum = [0.0]
+            for i in range(1, len(pts)):
+                cum.append(cum[-1] + float((pts[i] - pts[i - 1]).length))
+            total_len = cum[-1]
+            if total_len > 1e-8:
+                def _sample_at(target_d: float) -> Vector:
+                    for seg_i in range(len(pts) - 1):
+                        d0, d1 = cum[seg_i], cum[seg_i + 1]
+                        if target_d <= d1 or seg_i == len(pts) - 2:
+                            span = max(1e-8, d1 - d0)
+                            alpha = max(0.0, min(1.0, (target_d - d0) / span))
+                            return pts[seg_i].lerp(pts[seg_i + 1], alpha)
+                    return pts[-1].copy()
+
+                denom = float(n if is_closed else (n - 1))
+                end_idx = n if is_closed else (n - 1)
+                new_positions: list[tuple[Any, Vector]] = []
+                for i in range(1, end_idx):
+                    target_co = _sample_at(total_len * (float(i) / denom))
+                    new_positions.append((ordered_v[i], ordered_v[i].co.lerp(target_co, factor)))
+                for v, co in new_positions:
+                    v.co = co
+                    moved += 1
+            bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+            bm.to_mesh(obj.data)
+            obj.data.update()
+        finally:
+            bm.free()
+
+        self.revision += 1
+        return OpResult(
+            True,
+            "space_edge_loops",
+            obj.name,
+            f"Spaced {moved} interior loop vertices evenly on '{obj.name}'",
+            self.revision,
+            [obj.name],
+            [],
+            topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
+        )
+
+    def _op_flatten_elements(self, object_id: str, params: dict[str, Any]) -> OpResult:
+        """Blender 5.3 Built-in Flatten (`bpy.ops.mesh.flatten` parity: BEST_FIT/NORMAL + axis lock)."""
+        obj = self._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "flatten_elements", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
+
+        sel_mode = self._resolve_edit_selection_mode(params)
+        factor = max(0.0, min(1.0, float(params.get("factor", 1.0))))
+        method = str(params.get("method", "BEST_FIT")).upper()
+        if method not in ("BEST_FIT", "NORMAL", "VIEW"):
+            method = "BEST_FIT"
+        raw_lock = params.get("lock", [False, False, False])
+        lock = [
+            bool(raw_lock[i]) if isinstance(raw_lock, (list, tuple)) and i < len(raw_lock) else False
+            for i in range(3)
+        ]
+
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            verts, edges, faces = self._resolve_bmesh_targets(obj, bm, sel_mode, params)
+            seen_ids: set[int] = set()
+            target_verts: list[Any] = []
+            for v in verts:
+                if v.index not in seen_ids:
+                    seen_ids.add(v.index)
+                    target_verts.append(v)
+            for e in edges:
+                for v in e.verts:
+                    if v.index not in seen_ids:
+                        seen_ids.add(v.index)
+                        target_verts.append(v)
+            for f in faces:
+                for v in f.verts:
+                    if v.index not in seen_ids:
+                        seen_ids.add(v.index)
+                        target_verts.append(v)
+
+            if len(target_verts) < 3:
+                return OpResult(False, "flatten_elements", obj.name, "Select >=3 vertices/edges or >=1 face to flatten", self.revision, [], [])
+
+            self._push_undo()
+            centroid = sum((v.co for v in target_verts), Vector((0.0, 0.0, 0.0))) / float(len(target_verts))
+            avg_n = Vector((0.0, 0.0, 0.0))
+            if faces:
+                for f in faces:
+                    avg_n += f.normal
+            if avg_n.length <= 1e-6:
+                for v in target_verts:
+                    avg_n += v.normal
+            plane_n = avg_n.normalized() if avg_n.length > 1e-6 else Vector((0.0, 0.0, 1.0))
+
+            if method == "BEST_FIT":
+                try:
+                    import numpy as _np
+                    pts = _np.array([[v.co.x - centroid.x, v.co.y - centroid.y, v.co.z - centroid.z] for v in target_verts], dtype=_np.float64)
+                    cov = pts.T @ pts
+                    eigvals, eigvecs = _np.linalg.eigh(cov)
+                    cand = Vector(tuple(float(x) for x in eigvecs[:, int(_np.argmin(eigvals))]))
+                    if cand.length > 1e-6:
+                        if cand.dot(plane_n) < 0.0:
+                            cand = -cand
+                        plane_n = cand.normalized()
+                except Exception:
+                    pass
+
+            for v in target_verts:
+                signed_d = (v.co - centroid).dot(plane_n)
+                proj = v.co - plane_n * signed_d
+                blended = v.co.lerp(proj, factor)
+                v.co = Vector((
+                    v.co.x if lock[0] else blended.x,
+                    v.co.y if lock[1] else blended.y,
+                    v.co.z if lock[2] else blended.z,
+                ))
+
+            bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+            bm.to_mesh(obj.data)
+            obj.data.update()
+        finally:
+            bm.free()
+
+        self.revision += 1
+        return OpResult(
+            True,
+            "flatten_elements",
+            obj.name,
+            f"Flattened {len(target_verts)} vertices ({method}) on '{obj.name}'",
+            self.revision,
+            [obj.name],
+            [],
+            topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
+        )
+
     def _op_clone_pull(self, object_id: str, params: dict[str, Any]) -> OpResult:
         """Spatial Clone-Pull: X + Dominant Grip pulls a Shift+D duplicate or Alt+D linked instance."""
         obj = self._find_object(object_id, allow_curve=True, allow_any=True)
@@ -5518,6 +6422,8 @@ class BlenderMeshEngine:
 
         if "pos" in params and isinstance(params["pos"], list) and len(params["pos"]) == 3:
             dup.location = Vector(godot_vec_to_blender(params["pos"]))
+        elif "delta_pos" in params and isinstance(params["delta_pos"], list) and len(params["delta_pos"]) == 3:
+            dup.location = obj.location + Vector(godot_vec_to_blender(params["delta_pos"]))
         else:
             dup.location = obj.location + Vector((0.25, 0.0, 0.0))
 
@@ -5544,17 +6450,21 @@ class BlenderMeshEngine:
         if pre_geo is not None:
             tgt = self._find_object(rec["object_id"])
             if tgt is not None and tgt.type == "MESH":
-                old_me = tgt.data
-                new_me = bpy.data.meshes.new(name=old_me.name)
-                new_me.from_pydata(pre_geo["verts"], pre_geo["edges"] if not pre_geo["faces"] else [], pre_geo["faces"])
-                if len(new_me.polygons) == len(pre_geo["smooth_flags"]):
-                    new_me.polygons.foreach_set("use_smooth", pre_geo["smooth_flags"])
-                for mat in old_me.materials:
-                    new_me.materials.append(mat)
-                new_me.update()
-                tgt.data = new_me
-                if old_me.users == 0:
-                    bpy.data.meshes.remove(old_me)
+                me_tgt = tgt.data
+                me_tgt.clear_geometry()
+                me_tgt.from_pydata(pre_geo["verts"], pre_geo["edges"] if not pre_geo["faces"] else [], pre_geo["faces"])
+                if len(me_tgt.polygons) == len(pre_geo["smooth_flags"]):
+                    me_tgt.polygons.foreach_set("use_smooth", pre_geo["smooth_flags"])
+                for uv_name, uv_coords in pre_geo.get("uv_layers", []):
+                    uvl = me_tgt.uv_layers.get(uv_name) or me_tgt.uv_layers.new(name=uv_name)
+                    if len(me_tgt.loops) == len(uv_coords):
+                        for li, (u_v, v_v) in enumerate(uv_coords):
+                            uvl.uv[li].vector = (u_v, v_v)
+                me_tgt.update()
+                if "selection" in pre_geo:
+                    self._selection_store[tgt.name] = {k: set(v) for k, v in pre_geo["selection"].items()}
+                if "edit_select_mode" in pre_geo:
+                    self._edit_select_mode = str(pre_geo["edit_select_mode"])
         elif rec.get("pre_snapshot") is not None:
             removed = self._restore_snapshot(rec["pre_snapshot"])
         self._in_adjust_last_op = True

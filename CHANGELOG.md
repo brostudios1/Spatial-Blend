@@ -4,6 +4,27 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.6] — 2026-12-08
+
+> **Platform Note:** Standalone packages are built for **Windows (x64)** and **Linux (x64)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
+
+### Added
+- **Multiplayer Voice Chat & Peer Roster Controls:** Added built-in low-latency binary voice chat (`VoiceChatManager`, 16 kHz mono PCM16 `SBVA` frames with RMS voice-activity detection) plus per-peer mute, per-peer UI visibility toggles, and logged-in user roster controls across the Network and Desktop panels.
+- **VR Context Radial Menus for Texture Paint & Sculpt:** Added dedicated 8-slice **Texture Paint (`TEXTURE PAINT • 3D UV`)** and **Sculpt** radial rings in `ContextRadialMenu`, alongside vertex/edge/face specialization in Edit Mode.
+- **Expanded Modeling, Weight Paint, Rigging & Desktop Gizmo Tools:** Added `flatten_elements`, `space_edge_loops`, `quad_sphere` (`EVEN_ANGLE`), `merge_verts` (`BY_DISTANCE`), `erase_gp3_stroke`, `weight_clean`, `weight_limit_total`, `convert_rotation_mode`, `paste_pose(mirror=True)`, and Desktop 3D Transform Gizmo drag with World/Local axis locking.
+
+### Changed
+- **VR Radial Spacing & Feedback:** Widened `ContextRadialMenu` ring radius (`0.268` → `0.308 m`) to eliminate collider overlap across all 8 slices while preserving `1.08x` hover feedback.
+- **Desktop UI Ergonomics:** Flattened `Outliner` and `Virtual Keyboard` panels without duplicate inner headers, improved `Shift+A` Add Pie LMB/RMB/`Esc` handling, normalized `F3` command-search aliases with auto-focus, guarded material sliders during drags, and unified the `Esc` dismissal stack.
+- **First-Party UI/Doc Naming:** Renamed the VR volume-select label from "Orb Brush" to **Orb Select** in documentation and UI.
+
+### Fixed
+- **Linked Duplicates (`Alt+D`) & Edit Mode Visibility:** Propagated live shared mesh data across linked instances, preserved UV/selection state across `F9` Adjust Last Op, and fixed Edit Mode `H`/`Alt+H`/`L`/`A` visibility guards with Undo/Redo snapshot persistence.
+- **Edit Transform Symmetry & 3D Curves:** Fixed X/Y/Z mirrored quaternion rotation in `rotate_elements`, added full 3D Curve/Ribbon Undo/Redo (`_CurveSnapshot` + `move_curve_point` undo), and fixed a cross-mode Undo/Redo crash (`'Curve' object has no attribute 'uv_layers'`) when Curves coexist with Armatures or non-mesh active objects.
+- **Outliner, Selection Lock & Solo Mode:** Enforced selection lock (`hide_select`) on both host mutations and client ray-picking/gizmos with Undo/Redo, preserved active selection across `rename_object`, and preserved pre-solo hidden objects on Solo (`/`) exit.
+- **Camera View (`Numpad 0`):** Aligned `snap_to_camera` to the active camera's `-Z` optical axis and hid the active camera wireframe proxy/label during look-through so it no longer self-occludes the viewport.
+- **Physics, Textures & Multiplayer Resync:** Streamed evaluated depsgraph transforms for Rigid Body/constrained objects, fixed physics bake completion state payloads, auto-packed dirty/generated textures on `.blend` save and render queue start, force-loaded packed textures in background mode on `.blend` reopen, fixed render-cancel race conditions, stopped remote peer `blender_context` events from hijacking local mode, and cached stroke-end `SBTX` textures on the relay for clean reconnect parity.
+
 ## [0.1.0-alpha.5] — 2026-12-04
 
 ### Added

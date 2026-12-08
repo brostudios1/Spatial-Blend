@@ -94,7 +94,7 @@ func open_at_tab(tab_idx: int, anchor_xform: Transform3D) -> void:
 	var p: SpatialWindowManager.SpatialPanel = _window_mgr.get_panel(_panel_id)
 	if p == null:
 		return
-	var was_open_on_tab: bool = p.visible and _tabs != null and _tabs.current_tab == tab_idx
+	var was_open_on_tab: bool = _window_mgr.is_panel_visible(_panel_id) and _tabs != null and _tabs.current_tab == tab_idx
 	if was_open_on_tab:
 		_window_mgr.set_panel_visible(_panel_id, false)
 		return
@@ -133,7 +133,7 @@ func try_drop_object_onto_slot(dropped_object_id: String, controller_world_pos: 
 	if _window_mgr == null or _selected_id.is_empty():
 		return false
 	var p: SpatialWindowManager.SpatialPanel = _window_mgr.get_panel(_panel_id)
-	if p == null or not p.visible:
+	if p == null or not _window_mgr.is_panel_visible(_panel_id):
 		return false
 	if p.global_position.distance_to(controller_world_pos) > 0.48:
 		return false
@@ -647,6 +647,7 @@ func _build_ui(root: Control) -> void:
 	root.add_child(vbox)
 
 	var top_hdr := HBoxContainer.new()
+	top_hdr.name = "InnerHeader"
 	top_hdr.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	vbox.add_child(top_hdr)
 
@@ -923,11 +924,19 @@ func _build_ui(root: Control) -> void:
 	var wmode_bar := HBoxContainer.new()
 	wmode_bar.add_theme_constant_override(&"separation", 3)
 	tab_sk.add_child(wmode_bar)
-	for wm in ["MIX", "ADD", "SUB", "BLUR"]:
-		var wm_str: String = str(wm)
-		_add_mini(wmode_bar, "Wgt:" + wm_str.capitalize(), func() -> void:
+	for wm in [["MIX", "Set Weight"], ["ADD", "Add Weight"], ["SUB", "Sub Weight"], ["BLUR", "Blur"]]:
+		var wm_str: String = str(wm[0])
+		_add_mini(wmode_bar, str(wm[1]), func() -> void:
 			weight_mode_selected.emit(wm_str)
 		)
+	_add_mini(wmode_bar, "Clean Wts", func() -> void:
+		if not _selected_id.is_empty():
+			command_requested.emit("weight_clean", _selected_id, {"limit": 0.01, "keep_single": false})
+	)
+	_add_mini(wmode_bar, "Limit 4", func() -> void:
+		if not _selected_id.is_empty():
+			command_requested.emit("weight_limit_total", _selected_id, {"limit": 4, "normalize": true})
+	)
 
 	var sk_scroll := ScrollContainer.new()
 	sk_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -1075,6 +1084,7 @@ func _add_mat_slider(parent: Control, lbl_txt: String, min_v: float, max_v: floa
 	sl.step = (max_v - min_v) / 60.0
 	sl.value = init_v
 	sl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_bind_drag_guard(sl)
 	sl.value_changed.connect(cb)
 	row.add_child(sl)
 	return sl

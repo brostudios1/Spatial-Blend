@@ -22,15 +22,21 @@ from typing import Any
 try:
     import bpy
     import bpy_extras.anim_utils as anim_utils
+    from mathutils import Euler, Matrix, Quaternion, Vector
 
     HAS_BPY = True
 except ImportError:
     bpy = None  # type: ignore[assignment]
     anim_utils = None  # type: ignore[assignment]
+    Euler = None  # type: ignore[assignment]
+    Matrix = None  # type: ignore[assignment]
+    Quaternion = None  # type: ignore[assignment]
+    Vector = None  # type: ignore[assignment]
     HAS_BPY = False
 
 
 INTERP_MODES = ("CONSTANT", "LINEAR", "BEZIER")
+ROTATION_MODES = ("QUATERNION", "XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX", "AXIS_ANGLE")
 
 
 def _ensure_slotted_channelbag(obj: Any) -> tuple[Any, Any, Any]:
@@ -253,13 +259,19 @@ class AnimOpsHandler:
         fr = max(0, min(100000, int(params.get("frame", scene.frame_current))))
         scene.frame_set(fr)
         self.engine._view_layer().update()
+        try:
+            bpy.context.evaluated_depsgraph_get().update()
+        except Exception:
+            pass
         self.engine.revision += 1
-        # Any armature-deformed, shape-keyed, or physics-simulated meshes need fresh SBMS streaming on frame change
+        # Any armature-deformed, shape-keyed, constrained, or physics-simulated meshes need fresh SBMS streaming on frame change
         dirty = [
             o.name
             for o in self.engine._get_mesh_objects()
             if (
                 any(m.type in ("ARMATURE", "CLOTH", "SOFT_BODY") for m in o.modifiers)
+                or getattr(o, "rigid_body", None) is not None
+                or len(getattr(o, "constraints", [])) > 0
                 or (o.type == "MESH" and getattr(o.data, "shape_keys", None) is not None)
             )
         ]
@@ -480,6 +492,9 @@ class AnimOpsHandler:
         if updated == 0:
             return OpResult(False, "set_keyframe_interpolation", object_id, f"No keyframe at frame {fr}", self.engine.revision, [], [])
 
+        scene = self.engine._scene()
+        scene.frame_set(scene.frame_current)
+        self.engine._view_layer().update()
         self.engine.revision += 1
         return OpResult(
             True,
@@ -575,35 +590,160 @@ class AnimOpsHandler:
             }],
         )
 
+    @staticmethod
+    def _set_target_rotation_preserving_orientation(target: Any, target_mode: str) -> None:
+        """Convert rotation_mode on an Object or PoseBone without losing current orientation."""
+        cur_mode = str(getattr(target, "rotation_mode", "QUATERNION"))
+        if cur_mode == target_mode:
+            return
+        if cur_mode == "QUATERNION":
+            q = Quaternion(target.rotation_quaternion)
+        elif cur_mode == "AXIS_ANGLE":
+            aa = target.rotation_axis_angle
+            q = Quaternion(Vector((aa[1], aa[2], aa[3])), aa[0])
+        else:
+            q = target.rotation_euler.to_quaternion()
+
+        target.rotation_mode = target_mode
+        if target_mode == "QUATERNION":
+            target.rotation_quaternion = q
+        elif target_mode == "AXIS_ANGLE":
+            axis, ang = q.to_axis_angle()
+            target.rotation_axis_angle = (ang, axis.x, axis.y, axis.z)
+        else:
+            target.rotation_euler = q.to_euler(target_mode)
+
+    def op_convert_rotation_mode(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Convert rotation_mode (and existing keyframes) using Blender 5.3 anim.rotation_mode_convert."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id, allow_any=True)
+        if obj is None:
+            return OpResult(False, "convert_rotation_mode", object_id, f"Object '{object_id}' not found", self.engine.revision, [], [])
+        target_mode = str(params.get("mode", "QUATERNION")).upper()
+        if target_mode not in ROTATION_MODES:
+            return OpResult(False, "convert_rotation_mode", obj.name, f"Invalid rotation_mode '{target_mode}'", self.engine.revision, [], [])
+        bake = bool(params.get("bake", False))
+        bone_name = str(params.get("bone_name", "")).strip()
+
+        self.engine._push_undo()
+        scene = self.engine._scene()
+        vl = self.engine._view_layer()
+
+        if obj.type == "ARMATURE" and bone_name and obj.pose is not None:
+            pb = obj.pose.bones.get(bone_name)
+            if pb is None:
+                return OpResult(False, "convert_rotation_mode", obj.name, f"PoseBone '{bone_name}' not found", self.engine.revision, [], [])
+            prev_mode = getattr(obj, "mode", "OBJECT")
+            try:
+                for o in scene.objects:
+                    o.select_set(o == obj)
+                vl.objects.active = obj
+                with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
+                    if prev_mode != "POSE":
+                        bpy.ops.object.mode_set(mode="POSE")
+                    for b in obj.data.bones:
+                        b.select = (b.name == pb.name)
+                    if hasattr(obj.pose, "bones"):
+                        for p in obj.pose.bones:
+                            if hasattr(p, "select"):
+                                p.select = (p.name == pb.name)
+                    obj.data.bones.active = obj.data.bones.get(pb.name)
+                    bpy.ops.anim.rotation_mode_convert(mode=target_mode, bake=bake)
+            except Exception:
+                pass
+            finally:
+                if prev_mode in ("OBJECT", "POSE") and obj.mode != prev_mode:
+                    try:
+                        with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
+                            bpy.ops.object.mode_set(mode=prev_mode)
+                    except Exception:
+                        pass
+            if pb.rotation_mode != target_mode:
+                self._set_target_rotation_preserving_orientation(pb, target_mode)
+            vl.update()
+            self.engine.revision += 1
+            return OpResult(True, "convert_rotation_mode", obj.name, f"Converted '{obj.name}:{pb.name}' rotation_mode -> {target_mode}", self.engine.revision, [], [])
+
+        has_source_rot_fcurves = False
+        cbag = _get_existing_channelbag(obj)
+        if cbag is not None:
+            src_mode = str(obj.rotation_mode)
+            src_dp = (
+                "rotation_quaternion"
+                if src_mode == "QUATERNION"
+                else ("rotation_axis_angle" if src_mode == "AXIS_ANGLE" else "rotation_euler")
+            )
+            has_source_rot_fcurves = any(fc.data_path == src_dp for fc in cbag.fcurves)
+
+        if has_source_rot_fcurves:
+            try:
+                for o in scene.objects:
+                    o.select_set(o == obj)
+                vl.objects.active = obj
+                with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
+                    if bpy.ops.anim.rotation_mode_convert.poll():
+                        bpy.ops.anim.rotation_mode_convert(mode=target_mode, bake=bake)
+            except Exception:
+                pass
+        if obj.rotation_mode != target_mode:
+            self._set_target_rotation_preserving_orientation(obj, target_mode)
+        vl.update()
+        self.engine.revision += 1
+        return OpResult(True, "convert_rotation_mode", obj.name, f"Converted '{obj.name}' rotation_mode -> {target_mode}", self.engine.revision, [], [])
+
     def op_copy_pose(self, object_id: str, _params: dict[str, Any]) -> Any:
-        """Copy active Armature pose (or active Object transform) into clipboard."""
+        """Copy active Armature pose (or active Object transform) into clipboard (local + world space)."""
         from mesh_ops import OpResult
 
         obj = self.engine._find_object(object_id, allow_any=True)
         if obj is None:
             return OpResult(False, "copy_pose", object_id, f"Object '{object_id}' not found", self.engine.revision, [], [])
         if obj.type == "ARMATURE" and obj.pose is not None:
+            self.engine._view_layer().update()
             bones_data: dict[str, Any] = {}
-            for pb in obj.pose.bones:
+            bones_world: dict[str, list[list[float]]] = {}
+
+            def _depth(pb_item: Any) -> int:
+                d = 0
+                cur = pb_item.parent
+                while cur is not None:
+                    d += 1
+                    cur = cur.parent
+                return d
+
+            ordered_pbs = sorted(obj.pose.bones, key=_depth)
+            bone_order: list[str] = []
+            for pb in ordered_pbs:
                 self.engine._ensure_quaternion_rotation(pb)
                 bones_data[pb.name] = {
                     "loc": list(pb.location),
                     "rot": list(pb.rotation_quaternion),
                     "scl": list(pb.scale),
                 }
-            self._pose_clipboard = {"kind": "armature", "bones": bones_data}
+                wmat = obj.matrix_world @ pb.matrix
+                bones_world[pb.name] = [list(row) for row in wmat]
+                bone_order.append(pb.name)
+            self._pose_clipboard = {
+                "kind": "armature",
+                "bones": bones_data,
+                "bones_world": bones_world,
+                "bone_order": bone_order,
+            }
             return OpResult(True, "copy_pose", obj.name, f"Copied pose ({len(bones_data)} bones) from '{obj.name}'", self.engine.revision, [], [])
+        self.engine._view_layer().update()
         self.engine._ensure_quaternion_rotation(obj)
         self._pose_clipboard = {
             "kind": "object",
             "loc": list(obj.location),
             "rot": list(obj.rotation_quaternion),
             "scl": list(obj.scale),
+            "matrix_world": [list(row) for row in obj.matrix_world],
         }
         return OpResult(True, "copy_pose", obj.name, f"Copied transform pose from '{obj.name}'", self.engine.revision, [], [])
 
-    def op_paste_pose(self, object_id: str, _params: dict[str, Any]) -> Any:
-        """Paste stored pose onto active Armature or Object."""
+    def op_paste_pose(self, object_id: str, params: dict[str, Any] | None = None) -> Any:
+        """Paste stored pose onto active Armature or Object (supports local or world_space=True)."""
         from mesh_ops import OpResult
 
         if not self._pose_clipboard:
@@ -611,17 +751,46 @@ class AnimOpsHandler:
         obj = self.engine._find_object(object_id, allow_any=True)
         if obj is None:
             return OpResult(False, "paste_pose", object_id, f"Object '{object_id}' not found", self.engine.revision, [], [])
+        world_space = bool((params or {}).get("world_space", False))
+        mirror = bool((params or {}).get("mirror", (params or {}).get("flipped", False)))
         self.engine._push_undo()
         if self._pose_clipboard.get("kind") == "armature" and obj.type == "ARMATURE" and obj.pose is not None:
+            from rig_ops import _mirror_bone_name
+
             applied = 0
-            for bname, bval in self._pose_clipboard.get("bones", {}).items():
-                pb = obj.pose.bones.get(bname)
-                if pb is not None:
-                    pb.rotation_mode = "QUATERNION"
-                    pb.location = tuple(bval["loc"])
-                    pb.rotation_quaternion = tuple(bval["rot"])
-                    pb.scale = tuple(bval["scl"])
-                    applied += 1
+            bones_map = self._pose_clipboard.get("bones", {})
+            bones_world = self._pose_clipboard.get("bones_world", {})
+            bone_order = self._pose_clipboard.get("bone_order") or list(bones_map.keys())
+            if world_space and bones_world and not mirror:
+                inv_mw = obj.matrix_world.inverted()
+                for bname in bone_order:
+                    pb = obj.pose.bones.get(bname)
+                    w_rows = bones_world.get(bname)
+                    if pb is not None and w_rows is not None:
+                        self.engine._ensure_quaternion_rotation(pb)
+                        pb.matrix = inv_mw @ Matrix(w_rows)
+                        self.engine._view_layer().update()
+                        self.engine._ensure_quaternion_rotation(pb)
+                        applied += 1
+            else:
+                for bname in bone_order:
+                    bval = bones_map.get(bname)
+                    if bval is None:
+                        continue
+                    target_name = (_mirror_bone_name(bname) or bname) if mirror else bname
+                    pb = obj.pose.bones.get(target_name)
+                    if pb is not None:
+                        pb.rotation_mode = "QUATERNION"
+                        loc = bval["loc"]
+                        rot = bval["rot"]
+                        if mirror:
+                            pb.location = (-float(loc[0]), float(loc[1]), float(loc[2]))
+                            pb.rotation_quaternion = (float(rot[0]), float(rot[1]), -float(rot[2]), -float(rot[3]))
+                        else:
+                            pb.location = tuple(loc)
+                            pb.rotation_quaternion = tuple(rot)
+                        pb.scale = tuple(bval["scl"])
+                        applied += 1
             self.engine._view_layer().update()
             try:
                 bpy.context.evaluated_depsgraph_get().update()
@@ -629,16 +798,22 @@ class AnimOpsHandler:
                 pass
             dirty = self.engine.rig_ops._find_skinned_children(obj)
             self.engine.revision += 1
-            return OpResult(True, "paste_pose", obj.name, f"Pasted pose onto {applied} bone(s) of '{obj.name}'", self.engine.revision, dirty, [])
+            mode_lbl = "world-space" if (world_space and bones_world) else "local"
+            return OpResult(True, "paste_pose", obj.name, f"Pasted {mode_lbl} pose onto {applied} bone(s) of '{obj.name}'", self.engine.revision, dirty, [])
         if self._pose_clipboard.get("kind") == "object":
             self.engine._ensure_quaternion_rotation(obj)
-            obj.location = tuple(self._pose_clipboard["loc"])
-            obj.rotation_quaternion = tuple(self._pose_clipboard["rot"])
-            obj.scale = tuple(self._pose_clipboard["scl"])
+            if world_space and "matrix_world" in self._pose_clipboard:
+                obj.matrix_world = Matrix(self._pose_clipboard["matrix_world"])
+                self.engine._ensure_quaternion_rotation(obj)
+            else:
+                obj.location = tuple(self._pose_clipboard["loc"])
+                obj.rotation_quaternion = tuple(self._pose_clipboard["rot"])
+                obj.scale = tuple(self._pose_clipboard["scl"])
             self.engine._view_layer().update()
             dirty = [obj.name] if obj.type in ("MESH", "CURVE") else []
             self.engine.revision += 1
-            return OpResult(True, "paste_pose", obj.name, f"Pasted transform pose onto '{obj.name}'", self.engine.revision, dirty, [])
+            mode_lbl = "world-space" if world_space else "local"
+            return OpResult(True, "paste_pose", obj.name, f"Pasted {mode_lbl} transform pose onto '{obj.name}'", self.engine.revision, dirty, [])
         return OpResult(False, "paste_pose", obj.name, "Copied pose type does not match target object", self.engine.revision, [], [])
 
     def op_get_motion_path(self, object_id: str, params: dict[str, Any]) -> Any:

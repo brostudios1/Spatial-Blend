@@ -693,6 +693,18 @@ class UVPaintOpsHandler:
             self._canvases[img.name] = canvas
         return img, canvas
 
+    def _sbtx_meta_event(self, object_id: str, ahash: int, image_name: str, width: int, height: int) -> dict[str, Any]:
+        return {
+            "type": "sbtx_meta",
+            "asset_hash": ahash,
+            "asset_hash_hex": f"{ahash:016x}",
+            "object_id": object_id,
+            "image_name": image_name,
+            "width": width,
+            "height": height,
+            "kind": "texture",
+        }
+
     def _emit_full_texture_result(self, op: str, obj: Any, img: Any, message: str) -> Any:
         from mesh_ops import OpResult
 
@@ -722,17 +734,55 @@ class UVPaintOpsHandler:
             self.engine.revision,
             [],
             [],
-            extra_events=[{
-                "type": "sbtx_meta",
-                "asset_hash": ahash,
-                "object_id": obj.name,
-                "image_name": img.name,
-                "width": canvas.width,
-                "height": canvas.height,
-                "kind": "texture",
-            }],
+            extra_events=[self._sbtx_meta_event(obj.name, ahash, img.name, canvas.width, canvas.height)],
             extra_binary_packets=[pkt],
         )
+
+    def serialize_object_image_texture(self, obj: Any) -> tuple[dict[str, Any], bytes] | None:
+        """Read an existing connected ShaderNodeTexImage on obj without mutating materials, returning (sbtx_meta, SBTX)."""
+        if obj is None or obj.type != "MESH":
+            return None
+        mat = getattr(obj, "active_material", None)
+        if mat is None and getattr(obj, "material_slots", None):
+            mat = next((s.material for s in obj.material_slots if s.material is not None), None)
+        nt = getattr(mat, "node_tree", None) if mat is not None else None
+        if nt is None:
+            return None
+        tex_node = next((n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image is not None), None)
+        if tex_node is None:
+            return None
+        img = tex_node.image
+        if img.name.startswith("SB_UVChecker_"):
+            return None
+        if not getattr(img, "has_data", False):
+            try:
+                _ = img.pixels[0]
+            except Exception:
+                pass
+        if not getattr(img, "has_data", False):
+            return None
+        w = int(img.size[0])
+        h = int(img.size[1])
+        if w <= 0 or h <= 0:
+            return None
+        canvas = self._canvases.get(img.name)
+        if canvas is None or canvas.width != w or canvas.height != h:
+            canvas = PaintCanvasBuffer(w, h)
+            canvas.load_from_blender_image(img)
+            self._canvases[img.name] = canvas
+        ahash = compute_asset_hash(obj.name)
+        rgba8 = canvas.extract_rgba8_rect(0, 0, canvas.width, canvas.height)
+        pkt = pack_sbtx_packet(
+            SBTX_FLAG_FULL_TEXTURE,
+            SBTX_ENC_RAW_RGBA8,
+            ahash,
+            0,
+            0,
+            canvas.width,
+            canvas.height,
+            rgba8,
+        )
+        return self._sbtx_meta_event(obj.name, ahash, img.name, canvas.width, canvas.height), pkt
 
     def op_paint_new_texture(self, object_id: str, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
@@ -782,7 +832,7 @@ class UVPaintOpsHandler:
         canvas.write_to_blender_image(img, pack=is_end)
         rx, ry, rw, rh, rgba8 = tile
         ahash = compute_asset_hash(obj.name)
-        if newly_created:
+        if newly_created or is_end:
             full_rgba = canvas.extract_rgba8_rect(0, 0, canvas.width, canvas.height)
             pkt = pack_sbtx_packet(SBTX_FLAG_FULL_TEXTURE, SBTX_ENC_RAW_RGBA8, ahash, 0, 0, canvas.width, canvas.height, full_rgba)
         else:
@@ -796,15 +846,7 @@ class UVPaintOpsHandler:
             self.engine.revision,
             [],
             [],
-            extra_events=[{
-                "type": "sbtx_meta",
-                "asset_hash": ahash,
-                "object_id": obj.name,
-                "image_name": img.name,
-                "width": canvas.width,
-                "height": canvas.height,
-                "kind": "texture",
-            }],
+            extra_events=[self._sbtx_meta_event(obj.name, ahash, img.name, canvas.width, canvas.height)],
             extra_binary_packets=[pkt],
         )
 
@@ -830,15 +872,7 @@ class UVPaintOpsHandler:
             self.engine.revision,
             [],
             [],
-            extra_events=[{
-                "type": "sbtx_meta",
-                "asset_hash": ahash,
-                "object_id": obj.name,
-                "image_name": img.name,
-                "width": canvas.width,
-                "height": canvas.height,
-                "kind": "texture",
-            }],
+            extra_events=[self._sbtx_meta_event(obj.name, ahash, img.name, canvas.width, canvas.height)],
             extra_binary_packets=[pkt],
         )
 
@@ -865,15 +899,7 @@ class UVPaintOpsHandler:
             self.engine.revision,
             [],
             [],
-            extra_events=[{
-                "type": "sbtx_meta",
-                "asset_hash": ahash,
-                "object_id": obj.name,
-                "image_name": img.name,
-                "width": canvas.width,
-                "height": canvas.height,
-                "kind": "texture",
-            }],
+            extra_events=[self._sbtx_meta_event(obj.name, ahash, img.name, canvas.width, canvas.height)],
             extra_binary_packets=[pkt],
         )
 
@@ -911,6 +937,7 @@ class UVPaintOpsHandler:
         vg = obj.vertex_groups.get(gname) or obj.vertex_groups.new(name=gname)
         obj.vertex_groups.active_index = vg.index
         self._active_weight_group[obj.name] = vg.name
+        self.engine._record_drag_undo("weight_paint", f"{obj.name}:{vg.name}", bool(params.get("record_undo", True)))
         self.engine.revision += 1
         return OpResult(
             True,
@@ -934,6 +961,7 @@ class UVPaintOpsHandler:
             return OpResult(False, "weight_paint_stroke", object_id, "No weight hits provided", self.engine.revision, [], [])
 
         gname = str(params.get("group_name") or self._active_weight_group.get(obj.name) or "Group")
+        self.engine._record_drag_undo("weight_paint", f"{obj.name}:{gname}", bool(params.get("record_undo", True)))
         vg = obj.vertex_groups.get(gname) or obj.vertex_groups.new(name=gname)
         obj.vertex_groups.active_index = vg.index
         self._active_weight_group[obj.name] = vg.name
@@ -941,7 +969,22 @@ class UVPaintOpsHandler:
         radius = max(0.02, min(4.0, float(params.get("radius", 0.25))))
         target_w = max(0.0, min(1.0, float(params.get("weight", 1.0))))
         strength = max(0.01, min(1.0, float(params.get("strength", 0.5))))
-        mode = str(params.get("mode", "MIX")).upper()
+        raw_mode = str(params.get("mode", "MIX")).strip().upper().replace(" ", "_").replace("-", "_")
+        mode_aliases = {
+            "SET_WEIGHT": "MIX",
+            "SET": "MIX",
+            "MIX": "MIX",
+            "DRAW": "MIX",
+            "ADD_WEIGHT": "ADD",
+            "ADD": "ADD",
+            "SUBTRACT_WEIGHT": "SUB",
+            "SUB_WEIGHT": "SUB",
+            "SUB": "SUB",
+            "SUBTRACT": "SUB",
+            "BLUR": "BLUR",
+            "SMOOTH": "BLUR",
+        }
+        mode = mode_aliases.get(raw_mode, "MIX")
         sym_axes = params.get("symmetry_axes") or []
         sym_x = ("x" in sym_axes) or ("X" in sym_axes) or bool(params.get("symmetry_x", False))
         sym_y = ("y" in sym_axes) or ("Y" in sym_axes)
@@ -979,6 +1022,8 @@ class UVPaintOpsHandler:
                 neighbors.setdefault(a, []).append(b)
                 neighbors.setdefault(b, []).append(a)
 
+        auto_normalize = bool(params.get("auto_normalize", False))
+        touched_verts: set[int] = set()
         updated = 0
         for sx, sy, sz in mirror_combos:
             for lh in local_hits:
@@ -1005,7 +1050,25 @@ class UVPaintOpsHandler:
                         new_w = old_w * (1.0 - falloff) + target_w * falloff
                     cur_weights[v.index] = max(0.0, min(1.0, new_w))
                     vg.add([v.index], cur_weights[v.index], "REPLACE")
+                    touched_verts.add(v.index)
                     updated += 1
+
+        if auto_normalize and touched_verts and len(obj.vertex_groups) > 1:
+            vg_by_idx = {x.index: x for x in obj.vertex_groups}
+            for vi in touched_verts:
+                v = obj.data.vertices[vi]
+                w_act = cur_weights.get(vi, 0.0)
+                others = [(g.group, float(g.weight)) for g in v.groups if g.group != vg_idx and g.weight > 1e-6]
+                if not others:
+                    continue
+                other_sum = sum(w for _, w in others)
+                rem_target = max(0.0, 1.0 - w_act)
+                if other_sum > 1e-6:
+                    scale = rem_target / other_sum
+                    for g_id, gw in others:
+                        tgt_vg = vg_by_idx.get(g_id)
+                        if tgt_vg is not None:
+                            tgt_vg.add([vi], max(0.0, min(1.0, gw * scale)), "REPLACE")
 
         self.engine.revision += 1
         return OpResult(
@@ -1137,10 +1200,12 @@ class UVPaintOpsHandler:
                     edges_uv.append([round(float(a.x), 4), round(1.0 - float(a.y), 4), round(float(b.x), 4), round(1.0 - float(b.y), 4)])
                 if len(edges_uv) >= 4096:
                     break
+        ahash = compute_asset_hash(obj.name)
         return {
             "type": "uv_layout_result",
             "object_id": obj.name,
-            "asset_hash": compute_asset_hash(obj.name),
+            "asset_hash": ahash,
+            "asset_hash_hex": f"{ahash:016x}",
             "edge_count": len(edges_uv),
             "edges": edges_uv,
         }
@@ -1341,3 +1406,104 @@ class UVPaintOpsHandler:
         obj.data.update()
         self.engine.revision += 1
         return OpResult(True, "weight_gradient", obj.name, f"Applied {axis}-axis weight gradient on '{vg.name}'", self.engine.revision, self._weight_dirty_objects(obj), [], topology_objects=[obj.name])
+
+    def op_weight_clean(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Blender 5.3 `vertex_group_clean` parity: prune near-zero weights safely."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return OpResult(False, "weight_clean", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        if len(obj.vertex_groups) == 0:
+            return OpResult(False, "weight_clean", obj.name, f"No vertex groups on '{obj.name}'", self.engine.revision, [], [])
+
+        limit = max(0.0, min(1.0, float(params.get("limit", 0.01))))
+        keep_single = bool(params.get("keep_single", False))
+        select_mode = str(params.get("group_select_mode", "ALL")).upper()
+        if select_mode == "ACTIVE":
+            active_vg = self._resolve_weight_group(obj, params)
+            allowed_indices = {active_vg.index}
+        else:
+            allowed_indices = {vg.index for vg in obj.vertex_groups}
+
+        self.engine._push_undo()
+        removed = 0
+        vg_by_idx = {vg.index: vg for vg in obj.vertex_groups}
+        for v in obj.data.vertices:
+            candidates = [(g.group, float(g.weight)) for g in v.groups if g.group in allowed_indices]
+            if not candidates:
+                continue
+            below = [(gi, w) for gi, w in candidates if w <= limit]
+            if not below:
+                continue
+            protected_gi = -1
+            if keep_single and len(below) == len(v.groups):
+                protected_gi = max(candidates, key=lambda item: item[1])[0]
+            for gi, _w in below:
+                if gi == protected_gi:
+                    continue
+                vg = vg_by_idx.get(gi)
+                if vg is not None:
+                    vg.remove([v.index])
+                    removed += 1
+
+        obj.data.update()
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "weight_clean",
+            obj.name,
+            f"Cleaned {removed} weight entries (<= {limit:.3f}) on '{obj.name}'",
+            self.engine.revision,
+            self._weight_dirty_objects(obj),
+            [],
+            topology_objects=[obj.name],
+        )
+
+    def op_weight_limit_total(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Blender 5.3 `vertex_group_limit_total` parity: cap max influences per vertex."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return OpResult(False, "weight_limit_total", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        if len(obj.vertex_groups) == 0:
+            return OpResult(False, "weight_limit_total", obj.name, f"No vertex groups on '{obj.name}'", self.engine.revision, [], [])
+
+        limit = max(1, min(16, int(params.get("limit", 4))))
+        normalize = bool(params.get("normalize", True))
+        self.engine._push_undo()
+        pruned_verts = 0
+        vg_by_idx = {vg.index: vg for vg in obj.vertex_groups}
+        for v in obj.data.vertices:
+            if len(v.groups) <= limit:
+                continue
+            sorted_g = sorted(((g.group, float(g.weight)) for g in v.groups), key=lambda item: item[1], reverse=True)
+            keep = sorted_g[:limit]
+            drop = sorted_g[limit:]
+            for gi, _w in drop:
+                vg = vg_by_idx.get(gi)
+                if vg is not None:
+                    vg.remove([v.index])
+            if normalize:
+                total = sum(w for _gi, w in keep)
+                if total > 1e-6:
+                    inv = 1.0 / total
+                    for gi, w in keep:
+                        vg = vg_by_idx.get(gi)
+                        if vg is not None:
+                            vg.add([v.index], min(1.0, w * inv), "REPLACE")
+            pruned_verts += 1
+
+        obj.data.update()
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "weight_limit_total",
+            obj.name,
+            f"Limited weights to max {limit} per vertex ({pruned_verts} verts pruned)",
+            self.engine.revision,
+            self._weight_dirty_objects(obj),
+            [],
+            topology_objects=[obj.name],
+        )

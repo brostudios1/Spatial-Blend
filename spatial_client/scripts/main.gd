@@ -45,6 +45,9 @@ var armature_mgr: SpatialArmatureManager = null
 var uv_editor: UIUVEditorPanel = null
 var uv_paint: SpatialUVPaintController = null
 var render_lookdev: UIRenderLookDevPanel = null
+var voice_chat: VoiceChatManager = null
+var _hidden_peer_ui: Dictionary = {} # peer_id -> true
+var _last_users_ui_sig: String = ""
 var _pinned_shape_key_obj: String = ""
 var _pinned_shape_key_name: String = ""
 var _gp3_color: Color = Color(1.0, 0.85, 0.25, 1.0)
@@ -81,6 +84,7 @@ var _cached_active_runtime_path: String = ""
 
 # Programmatic HUD references
 var _hud_layer: CanvasLayer
+var _desktop_panel_layer: CanvasLayer = null
 var _connect_card: PanelContainer
 var _network_config_btn: Button
 var _role_option: OptionButton
@@ -102,6 +106,10 @@ var _local_gui_check: CheckBox
 var _dep_status_lbl: Label
 var _dep_setup_row: HBoxContainer
 var _blender_file_dialog: FileDialog
+var _desktop_users_count_lbl: Label = null
+var _desktop_self_user_lbl: Label = null
+var _desktop_self_mute_btn: Button = null
+var _desktop_users_list_box: VBoxContainer = null
 var _mode_badge: Button
 var _status_pill: Label
 var _stats_label: Label
@@ -150,9 +158,6 @@ func _ready() -> void:
 		if has_handoff and bool(_handoff_state.get("requested_vr", false)):
 			var rt_label: String = _detect_active_openxr_runtime_label(true)
 			_show_toast("OpenXR failed on launch (active runtime: %s) — verify headset/runtime and press F9 to retry" % rt_label, Color(1.0, 0.62, 0.25))
-		else:
-			_show_toast("Auto-connecting to %s (%s)..." % [DEFAULT_RELAY_URL, DEFAULT_ROOM], Color(0.36, 0.84, 1.0))
-
 	# Allow environment overrides (useful for LAN deployments & automated UI stress suites)
 	var env_url: String = OS.get_environment("SB_RELAY_URL").strip_edges()
 	if not env_url.is_empty():
@@ -163,6 +168,9 @@ func _ready() -> void:
 	var env_pw: String = OS.get_environment("SB_PASSWORD").strip_edges()
 	if not env_pw.is_empty() and _password_edit != null:
 		_password_edit.text = env_pw
+
+	if not xr_ready and not (has_handoff and bool(_handoff_state.get("requested_vr", false))):
+		_show_toast("Auto-connecting to %s (%s)..." % [_url_edit.text, _room_edit.text], Color(0.36, 0.84, 1.0))
 
 	# Restore session settings across seamless VR hot-relaunch handoff without restarting Blender/Relay.
 	var deps: Dictionary = local_stack.get_last_dependencies()
@@ -295,6 +303,7 @@ func _save_vr_handoff_state(prev_cam: Transform3D) -> bool:
 		"cam_basis_x": [prev_cam.basis.x.x, prev_cam.basis.x.y, prev_cam.basis.x.z],
 		"cam_basis_y": [prev_cam.basis.y.x, prev_cam.basis.y.y, prev_cam.basis.y.z],
 		"cam_basis_z": [prev_cam.basis.z.x, prev_cam.basis.z.y, prev_cam.basis.z.z],
+		"open_panel_ids": window_mgr.get_open_local_panel_ids() if window_mgr != null else [],
 	}
 	var hpath: String = _get_vr_handoff_path()
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(hpath).get_base_dir())
@@ -365,6 +374,23 @@ func _apply_vr_handoff_state(state: Dictionary, xr_ready: bool) -> void:
 				Vector3(float(o[0]), float(o[1]), float(o[2]))
 			)
 			vr_rig.align_rig_to_camera_transform(cam_xf)
+	var open_ids_v: Variant = state.get("open_panel_ids", [])
+	if window_mgr != null and open_ids_v is Array:
+		var restore_anchor: Transform3D = vr_rig.get_camera_world_transform() if (xr_ready and vr_rig != null) else desktop_ctrl.get_camera_world_transform()
+		var rfwd: Vector3 = -restore_anchor.basis.z
+		rfwd.y = 0.0
+		rfwd = rfwd.normalized() if rfwd.length() > 0.01 else Vector3(0.0, 0.0, -1.0)
+		for idx_p in range((open_ids_v as Array).size()):
+			var pid: String = str((open_ids_v as Array)[idx_p])
+			if pid.is_empty():
+				continue
+			var rp: SpatialWindowManager.SpatialPanel = window_mgr.get_panel(pid)
+			if rp != null:
+				rp.global_position = restore_anchor.origin + rfwd * 0.92 + Vector3(float(idx_p) * 0.14, 0.04, 0.0)
+				rp.look_at(restore_anchor.origin, Vector3.UP)
+				rp.rotate_object_local(Vector3.UP, PI)
+				rp.is_pinned = true
+				window_mgr.set_panel_visible(pid, true)
 
 
 func _build_vr_relaunch_args(input_args: PackedStringArray = PackedStringArray()) -> PackedStringArray:
@@ -395,6 +421,8 @@ func _build_vr_relaunch_args(input_args: PackedStringArray = PackedStringArray()
 
 func _trigger_vr_hot_relaunch(prev_cam: Transform3D) -> bool:
 	if _relaunching_for_vr:
+		return false
+	if OS.get_environment("SB_NO_XR_RELAUNCH") == "1" or ("--script" in OS.get_cmdline_args()):
 		return false
 	if not _save_vr_handoff_state(prev_cam):
 		return false
@@ -444,15 +472,17 @@ func _refresh_vr_recovery_button() -> void:
 		return
 	var st := StyleBoxFlat.new()
 	st.set_corner_radius_all(5)
-	st.content_margin_left = 10
-	st.content_margin_right = 10
+	st.content_margin_left = 7
+	st.content_margin_right = 7
+	st.content_margin_top = 3
+	st.content_margin_bottom = 3
 	if _is_vr_mode:
 		_mode_badge.text = "Exit VR -> Flat [F9]"
 		st.bg_color = Color(0.16, 0.24, 0.36, 0.95)
 		st.border_color = Color(0.34, 0.78, 1.0, 0.90)
 		st.set_border_width_all(1)
 	else:
-		_mode_badge.text = "Enter VR (OpenXR) Ready! [F9]" if _xr_runtime_detected else "Enter VR (OpenXR) [F9]"
+		_mode_badge.text = "Enter VR Ready! [F9]" if _xr_runtime_detected else "Enter VR [F9]"
 		st.bg_color = Color(0.08, 0.48, 0.36, 0.98) if _xr_runtime_detected else Color(0.10, 0.36, 0.44, 0.96)
 		st.border_color = Color(0.28, 1.0, 0.74, 1.0)
 		st.set_border_width_all(2)
@@ -473,6 +503,37 @@ func _input(event: InputEvent) -> void:
 		if kev.pressed and not kev.echo and (kev.keycode == KEY_F9 or kev.physical_keycode == KEY_F9) and not kev.shift_pressed and not kev.ctrl_pressed and not kev.alt_pressed:
 			_toggle_vr_mode()
 			get_viewport().set_input_as_handled()
+			return
+		if kev.pressed and not kev.echo and kev.keycode == KEY_ESCAPE and not _is_vr_mode:
+			if desktop_ctrl != null and desktop_ctrl._pie_menu != null and desktop_ctrl._pie_menu.is_open:
+				desktop_ctrl._pie_menu.cancel()
+				get_viewport().set_input_as_handled()
+				return
+			var fo_esc: Control = get_viewport().gui_get_focus_owner()
+			if fo_esc is LineEdit or fo_esc is TextEdit:
+				fo_esc.release_focus()
+				if virtual_keyboard != null and window_mgr != null and window_mgr.is_panel_visible("virtual_keyboard"):
+					virtual_keyboard.close()
+				get_viewport().set_input_as_handled()
+				return
+			var in_modal_xfm: bool = desktop_ctrl != null and not desktop_ctrl._modal_mode.is_empty()
+			if not in_modal_xfm:
+				if render_lookdev != null and render_lookdev.is_result_visible() and render_lookdev.is_result_owned_by_local():
+					render_lookdev.set_result_quad_visible(false)
+					get_viewport().set_input_as_handled()
+					return
+				if window_mgr != null and window_mgr.close_top_desktop_panel():
+					get_viewport().set_input_as_handled()
+					return
+				if spatial_env != null and spatial_env.close_top_desktop_ref_board():
+					get_viewport().set_input_as_handled()
+					return
+				if _connect_card != null and _connect_card.visible:
+					_connect_card.visible = false
+					if _network_config_btn != null:
+						_network_config_btn.set_pressed_no_signal(false)
+					get_viewport().set_input_as_handled()
+					return
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -565,6 +626,11 @@ func _reset_desktop_viewport_scale() -> void:
 		_hud_layer.offset = Vector2.ZERO
 		_hud_layer.transform = Transform2D.IDENTITY
 		_hud_layer.follow_viewport_enabled = false
+	if _desktop_panel_layer != null:
+		_desktop_panel_layer.scale = Vector2.ONE
+		_desktop_panel_layer.offset = Vector2.ZERO
+		_desktop_panel_layer.transform = Transform2D.IDENTITY
+		_desktop_panel_layer.follow_viewport_enabled = false
 
 
 func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void:
@@ -633,6 +699,10 @@ func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void
 			window_mgr.set_vr_mode(true)
 			window_mgr.set_dock_hand(vr_rig.get_palette_controller(), vr_rig.is_palette_on_right())
 			window_mgr.set_panel_visible("workspace_palette", true)
+		if render_lookdev != null:
+			render_lookdev.set_vr_mode(true)
+		if spatial_env != null:
+			spatial_env.set_vr_mode(true)
 		_xr_runtime_detected = true
 		_refresh_vr_recovery_button()
 		if notify:
@@ -663,6 +733,10 @@ func _apply_desktop_active_state() -> void:
 		window_mgr.set_vr_mode(false)
 		window_mgr.set_panel_visible("workspace_palette", false)
 		window_mgr.set_panel_visible("network_panel", false)
+	if render_lookdev != null:
+		render_lookdev.set_vr_mode(false)
+	if spatial_env != null:
+		spatial_env.set_vr_mode(false)
 	_reset_desktop_viewport_scale()
 	call_deferred("_reset_desktop_viewport_scale")
 	desktop_ctrl.set_active(true)
@@ -773,6 +847,10 @@ func _build_network_and_controllers() -> void:
 	network = SpatialNetworkClient.new()
 	network.name = "NetworkClient"
 	add_child(network)
+
+	voice_chat = VoiceChatManager.new()
+	voice_chat.name = "VoiceChatManager"
+	add_child(voice_chat)
 
 	local_stack = LocalStackManager.new()
 	local_stack.name = "LocalStackManager"
@@ -891,31 +969,61 @@ func _build_hud_overlay() -> void:
 	_hud_layer.layer = 10
 	add_child(_hud_layer)
 
+	_desktop_panel_layer = CanvasLayer.new()
+	_desktop_panel_layer.name = "DesktopPanelOverlay"
+	_desktop_panel_layer.layer = 20
+	add_child(_desktop_panel_layer)
+	if window_mgr != null:
+		window_mgr.set_desktop_overlay_layer(_desktop_panel_layer)
+	if render_lookdev != null:
+		render_lookdev.set_desktop_overlay_layer(_desktop_panel_layer)
+	if spatial_env != null:
+		spatial_env.set_desktop_overlay_layer(_desktop_panel_layer)
+
 	desktop_ctrl.setup(world_root, mesh_builder, _hud_layer)
 
 	var top_bar := PanelContainer.new()
+	top_bar.name = "DesktopTopBar"
 	top_bar.set_anchors_preset(Control.PRESET_TOP_WIDE)
 	top_bar.offset_left = 10
 	top_bar.offset_right = -10
 	top_bar.offset_top = 8
-	top_bar.offset_bottom = 54
+	top_bar.offset_bottom = 52
 	var bar_style := StyleBoxFlat.new()
 	bar_style.bg_color = Color(0.07, 0.09, 0.14, 0.88)
 	bar_style.border_color = Color(0.22, 0.30, 0.44, 0.8)
 	bar_style.set_border_width_all(1)
 	bar_style.set_corner_radius_all(10)
-	bar_style.content_margin_left = 10
-	bar_style.content_margin_right = 10
+	bar_style.content_margin_left = 8
+	bar_style.content_margin_right = 8
 	top_bar.add_theme_stylebox_override(&"panel", bar_style)
 	_hud_layer.add_child(top_bar)
 
 	var hbox := HBoxContainer.new()
-	hbox.add_theme_constant_override(&"separation", 6)
+	hbox.name = "DesktopTopHBox"
+	hbox.add_theme_constant_override(&"separation", 2)
 	top_bar.add_child(hbox)
+
+	var _style_top_btn := func(b: Button) -> void:
+		b.add_theme_font_size_override(&"font_size", 12)
+		var bs_n := StyleBoxFlat.new()
+		bs_n.bg_color = Color(0.14, 0.17, 0.24, 0.92)
+		bs_n.border_color = Color(0.28, 0.36, 0.50, 0.75)
+		bs_n.set_border_width_all(1)
+		bs_n.set_corner_radius_all(5)
+		bs_n.content_margin_left = 6
+		bs_n.content_margin_right = 6
+		bs_n.content_margin_top = 3
+		bs_n.content_margin_bottom = 3
+		b.add_theme_stylebox_override(&"normal", bs_n)
+		var bs_p := bs_n.duplicate() as StyleBoxFlat
+		bs_p.bg_color = Color(0.18, 0.36, 0.52, 0.98)
+		bs_p.border_color = Color(0.38, 0.88, 1.0, 0.95)
+		b.add_theme_stylebox_override(&"pressed", bs_p)
 
 	var brand := Label.new()
 	brand.text = "SPATIALBLEND"
-	brand.add_theme_font_size_override(&"font_size", 14)
+	brand.add_theme_font_size_override(&"font_size", 13)
 	brand.add_theme_color_override(&"font_color", Color(0.45, 0.86, 1.0))
 	hbox.add_child(brand)
 
@@ -924,21 +1032,26 @@ func _build_hud_overlay() -> void:
 	_network_config_btn.toggle_mode = true
 	_network_config_btn.button_pressed = true
 	_network_config_btn.tooltip_text = "Open or close Network Config (Host / Client / Local, Password & TLS)"
+	_network_config_btn.add_theme_font_size_override(&"font_size", 12)
 	var nc_norm := StyleBoxFlat.new()
 	nc_norm.bg_color = Color(0.11, 0.22, 0.34, 0.96)
 	nc_norm.border_color = Color(0.32, 0.78, 1.0, 0.92)
 	nc_norm.set_border_width_all(1)
 	nc_norm.set_corner_radius_all(5)
-	nc_norm.content_margin_left = 8
-	nc_norm.content_margin_right = 8
+	nc_norm.content_margin_left = 6
+	nc_norm.content_margin_right = 6
+	nc_norm.content_margin_top = 3
+	nc_norm.content_margin_bottom = 3
 	_network_config_btn.add_theme_stylebox_override(&"normal", nc_norm)
 	var nc_press := StyleBoxFlat.new()
 	nc_press.bg_color = Color(0.14, 0.34, 0.50, 0.98)
 	nc_press.border_color = Color(0.36, 0.92, 1.0, 1.0)
 	nc_press.set_border_width_all(1)
 	nc_press.set_corner_radius_all(5)
-	nc_press.content_margin_left = 8
-	nc_press.content_margin_right = 8
+	nc_press.content_margin_left = 6
+	nc_press.content_margin_right = 6
+	nc_press.content_margin_top = 3
+	nc_press.content_margin_bottom = 3
 	_network_config_btn.add_theme_stylebox_override(&"pressed", nc_press)
 	_network_config_btn.toggled.connect(func(on: bool) -> void:
 		if _connect_card != null:
@@ -949,6 +1062,7 @@ func _build_hud_overlay() -> void:
 	_mode_badge = Button.new()
 	_mode_badge.text = "Enter VR (OpenXR) [F9]"
 	_mode_badge.tooltip_text = "Initialize OpenXR & Enter VR Mode (F9 or Ctrl+Shift+V)"
+	_style_top_btn.call(_mode_badge)
 	_mode_badge.pressed.connect(_request_toggle_vr_mode)
 	hbox.add_child(_mode_badge)
 	_refresh_vr_recovery_button()
@@ -961,6 +1075,7 @@ func _build_hud_overlay() -> void:
 		var sbtn := Button.new()
 		sbtn.text = str(sm[1])
 		sbtn.toggle_mode = true
+		_style_top_btn.call(sbtn)
 		sbtn.pressed.connect(func() -> void: _set_selection_mode(sid))
 		hbox.add_child(sbtn)
 		_sel_mode_buttons[sid] = sbtn
@@ -970,12 +1085,14 @@ func _build_hud_overlay() -> void:
 	for item in [
 		["select", "Sel"],
 		["move", "Move"],
+		["rotate", "Rot"],
 		["scale", "Scale"],
 	]:
 		var tid: String = str(item[0])
 		var btn := Button.new()
 		btn.text = str(item[1])
 		btn.toggle_mode = true
+		_style_top_btn.call(btn)
 		btn.pressed.connect(func() -> void: _set_active_tool(tid))
 		hbox.add_child(btn)
 		_tool_buttons[tid] = btn
@@ -991,6 +1108,7 @@ func _build_hud_overlay() -> void:
 		var aid: String = str(aitem[0])
 		var abtn := Button.new()
 		abtn.text = str(aitem[1])
+		_style_top_btn.call(abtn)
 		abtn.pressed.connect(func() -> void: _handle_quick_action(aid))
 		hbox.add_child(abtn)
 
@@ -998,6 +1116,8 @@ func _build_hud_overlay() -> void:
 
 	var add_menu := MenuButton.new()
 	add_menu.text = "+ Add"
+	add_menu.flat = false
+	_style_top_btn.call(add_menu)
 	var popup: PopupMenu = add_menu.get_popup()
 	var add_items: Array[Array] = [
 		["cube", "Cube"],
@@ -1030,12 +1150,14 @@ func _build_hud_overlay() -> void:
 
 	var render_btn := Button.new()
 	render_btn.text = "Render [F12]"
+	_style_top_btn.call(render_btn)
 	render_btn.pressed.connect(func() -> void: _handle_quick_action("render_still"))
 	hbox.add_child(render_btn)
 
 	_param_label = Label.new()
 	_param_label.text = "Amt: 0.25"
-	_param_label.custom_minimum_size = Vector2(72, 0)
+	_param_label.custom_minimum_size = Vector2(56, 0)
+	_param_label.add_theme_font_size_override(&"font_size", 11)
 	hbox.add_child(_param_label)
 
 	_param_slider = HSlider.new()
@@ -1043,7 +1165,7 @@ func _build_hud_overlay() -> void:
 	_param_slider.max_value = 1.0
 	_param_slider.step = 0.01
 	_param_slider.value = spatial_palette.get_parameter_value()
-	_param_slider.custom_minimum_size = Vector2(78, 20)
+	_param_slider.custom_minimum_size = Vector2(58, 18)
 	_param_slider.value_changed.connect(func(v: float) -> void:
 		spatial_palette.set_parameter_value(v)
 		_refresh_param_hud_label()
@@ -1062,7 +1184,7 @@ func _build_hud_overlay() -> void:
 
 	_status_pill = Label.new()
 	_status_pill.text = "Offline"
-	_status_pill.add_theme_font_size_override(&"font_size", 12)
+	_status_pill.add_theme_font_size_override(&"font_size", 11)
 	_status_pill.add_theme_color_override(&"font_color", Color(0.95, 0.72, 0.30))
 	hbox.add_child(_status_pill)
 
@@ -1081,7 +1203,7 @@ func _build_hud_overlay() -> void:
 	_connect_card.set_anchors_preset(Control.PRESET_TOP_LEFT)
 	_connect_card.offset_left = 14
 	_connect_card.offset_top = 66
-	_connect_card.custom_minimum_size = Vector2(360, 0)
+	_connect_card.custom_minimum_size = Vector2(390, 0)
 	var card_style := StyleBoxFlat.new()
 	card_style.bg_color = Color(0.07, 0.09, 0.14, 0.94)
 	card_style.border_color = Color(0.28, 0.72, 0.96, 0.75)
@@ -1286,7 +1408,7 @@ func _build_hud_overlay() -> void:
 	_name_edit.text = "Artist-%03d" % (randi() % 900 + 100)
 	_name_edit.placeholder_text = "Display Name"
 	_name_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_name_edit.text_changed.connect(func(_t: String) -> void: _sync_network_panel_ui())
+	_name_edit.text_changed.connect(func(_t: String) -> void: _refresh_logged_in_users_ui(false))
 	row_rm.add_child(_name_edit)
 
 	# Host Password + Random Generator + Show/Copy controls
@@ -1385,11 +1507,68 @@ func _build_hud_overlay() -> void:
 	hint.add_theme_color_override(&"font_color", Color(0.62, 0.72, 0.84))
 	cvbox.add_child(hint)
 
+	cvbox.add_child(HSeparator.new())
+
+	var d_users_hdr := HBoxContainer.new()
+	d_users_hdr.add_theme_constant_override(&"separation", 8)
+	cvbox.add_child(d_users_hdr)
+
+	var d_users_title := Label.new()
+	d_users_title.text = "Logged-In Users & Voice Chat"
+	d_users_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	d_users_title.add_theme_font_size_override(&"font_size", 12)
+	d_users_title.add_theme_color_override(&"font_color", Color(0.45, 0.90, 1.0))
+	d_users_hdr.add_child(d_users_title)
+
+	_desktop_users_count_lbl = Label.new()
+	_desktop_users_count_lbl.text = "1 online"
+	_desktop_users_count_lbl.add_theme_font_size_override(&"font_size", 11)
+	_desktop_users_count_lbl.add_theme_color_override(&"font_color", Color(0.68, 0.82, 0.94))
+	d_users_hdr.add_child(_desktop_users_count_lbl)
+
+	var d_self_row := HBoxContainer.new()
+	d_self_row.add_theme_constant_override(&"separation", 6)
+	cvbox.add_child(d_self_row)
+
+	_desktop_self_user_lbl = Label.new()
+	_desktop_self_user_lbl.text = "You (%s)" % (_name_edit.text if _name_edit != null else "Artist")
+	_desktop_self_user_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_desktop_self_user_lbl.clip_text = true
+	_desktop_self_user_lbl.add_theme_font_size_override(&"font_size", 11)
+	_desktop_self_user_lbl.add_theme_color_override(&"font_color", Color(0.88, 0.95, 1.0))
+	d_self_row.add_child(_desktop_self_user_lbl)
+
+	_desktop_self_mute_btn = Button.new()
+	_desktop_self_mute_btn.name = "DesktopVoiceSelfMuteBtn"
+	_desktop_self_mute_btn.text = "Mic: Muted"
+	_desktop_self_mute_btn.toggle_mode = true
+	_desktop_self_mute_btn.button_pressed = true
+	_desktop_self_mute_btn.custom_minimum_size = Vector2(96, 26)
+	_desktop_self_mute_btn.add_theme_font_size_override(&"font_size", 11)
+	_desktop_self_mute_btn.toggled.connect(func(on: bool) -> void:
+		_set_self_voice_muted(on)
+	)
+	d_self_row.add_child(_desktop_self_mute_btn)
+
+	var d_users_scroll := ScrollContainer.new()
+	d_users_scroll.custom_minimum_size = Vector2(0, 96)
+	d_users_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	d_users_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	cvbox.add_child(d_users_scroll)
+
+	_desktop_users_list_box = VBoxContainer.new()
+	_desktop_users_list_box.name = "DesktopLoggedInUsersList"
+	_desktop_users_list_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_desktop_users_list_box.add_theme_constant_override(&"separation", 4)
+	d_users_scroll.add_child(_desktop_users_list_box)
+	_refresh_logged_in_users_ui(true)
+
 	_toast_box = VBoxContainer.new()
+	_toast_box.name = "DesktopToastBox"
 	_toast_box.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
-	_toast_box.offset_left = -420
+	_toast_box.offset_left = -430
 	_toast_box.offset_right = -16
-	_toast_box.offset_top = -240
+	_toast_box.offset_top = -260
 	_toast_box.offset_bottom = -16
 	_toast_box.alignment = BoxContainer.ALIGNMENT_END
 	_toast_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -1432,13 +1611,32 @@ func _wire_signals() -> void:
 				_local_start_btn.text = "Stop Local Studio" if running else "Start Local Studio (Relay + Blender)"
 			_show_toast(st_txt, Color(0.28, 0.94, 0.68) if running else Color(0.85, 0.72, 0.35))
 		)
-	network.presence_received.connect(peer_presence.update_presence)
+	network.presence_received.connect(_on_presence_received)
+	network.voice_packet_received.connect(func(pkt: PackedByteArray) -> void:
+		if voice_chat != null:
+			voice_chat.receive_voice_packet(pkt)
+	)
+	if voice_chat != null:
+		voice_chat.voice_frame_ready.connect(network.send_binary)
+		voice_chat.speaking_state_changed.connect(func(_pid: String, _spk: bool) -> void:
+			_refresh_logged_in_users_ui(false)
+		)
 	network.scene_state_received.connect(_on_v2_scene_state_received)
 	network.mesh_packet_received.connect(_on_mesh_packet_received)
 	network.topology_packet_received.connect(_on_topology_packet_received)
 	network.texture_packet_received.connect(_on_texture_packet_received)
-	network.sbtx_meta_received.connect(uv_paint.register_sbtx_meta)
-	network.uv_layout_received.connect(uv_editor.apply_uv_layout)
+	network.sbtx_meta_received.connect(func(meta: Dictionary) -> void:
+		uv_paint.register_sbtx_meta(meta)
+		if render_lookdev != null and str(meta.get("kind", "")) == "render_result":
+			render_lookdev.set_pending_render_owner(str(meta.get("sender_id", "")))
+	)
+	network.uv_layout_received.connect(func(layout: Dictionary) -> void:
+		var sid: String = str(layout.get("sender_id", ""))
+		if not sid.is_empty() and not network.peer_id.is_empty() and sid != network.peer_id:
+			if window_mgr == null or not window_mgr.is_panel_visible("uv_editor"):
+				return
+		uv_editor.apply_uv_layout(layout)
+	)
 	network.physics_progress_received.connect(properties_panel.update_physics_progress)
 	network.render_progress_received.connect(render_lookdev.apply_render_progress)
 	network.world_state_received.connect(render_lookdev.apply_world_state)
@@ -1451,6 +1649,9 @@ func _wire_signals() -> void:
 		_show_toast("Exported %s: %s" % [str(info.get("format", "")).to_upper(), str(info.get("filename", ""))], Color(0.32, 0.92, 1.0))
 	)
 	network.node_tree_state_received.connect(func(st: Dictionary) -> void:
+		var sid: String = str(st.get("sender_id", ""))
+		if not sid.is_empty() and not network.peer_id.is_empty() and sid != network.peer_id and not node_graph.visible:
+			return
 		var anchor: Vector3 = _get_selected_anchor_world()
 		node_graph.apply_node_tree_state(st, anchor)
 	)
@@ -1467,15 +1668,25 @@ func _wire_signals() -> void:
 		var cam_xf: Transform3D = world_root.global_transform * mesh_builder.get_camera_world_transform_by_name(str(prev.get("camera_id", "")))
 		spatial_env.update_camera_viewfinder(prev, cam_xf)
 	)
-	network.file_list_received.connect(file_menu.refresh_file_list)
+	network.file_list_received.connect(func(listing: Dictionary) -> void:
+		var sid: String = str(listing.get("sender_id", ""))
+		if not sid.is_empty() and not network.peer_id.is_empty() and sid != network.peer_id:
+			return
+		file_menu.refresh_file_list(listing)
+	)
 	network.reference_image_received.connect(func(ref_d: Dictionary) -> void:
+		var sid: String = str(ref_d.get("sender_id", ""))
+		var is_local_ref: bool = sid.is_empty() or network.peer_id.is_empty() or sid == network.peer_id
 		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		if (not is_local_ref) and peer_presence.has_peer(sid):
+			cam_xf = peer_presence.get_peer_camera_world_transform(sid)
 		var fwd: Vector3 = -cam_xf.basis.z
 		fwd.y = 0.0
 		fwd = fwd.normalized() if fwd.length() > 0.01 else Vector3(0.0, 0.0, -1.0)
 		var b_xf := Transform3D(Basis.IDENTITY, cam_xf.origin + fwd * 1.15)
-		spatial_env.spawn_reference_board(ref_d, b_xf)
-		_show_toast("Pinned Reference Board: %s" % str(ref_d.get("name", "")), Color(0.32, 0.94, 0.80))
+		spatial_env.spawn_reference_board(ref_d, b_xf, sid)
+		if is_local_ref:
+			_show_toast("Pinned Reference Board: %s" % str(ref_d.get("name", "")), Color(0.32, 0.94, 0.80))
 	)
 	network.lease_updated.connect(_on_lease_updated)
 	network.lease_denied.connect(_on_lease_denied)
@@ -1593,6 +1804,7 @@ func _wire_signals() -> void:
 			p["delta_rot"] = [q.x, q.y, q.z, q.w]
 		if ds.distance_to(Vector3.ONE) > 1e-4:
 			p["delta_scale"] = [ds.x, ds.y, ds.z]
+			p["scale_space"] = "local" if (transform_gizmo != null and transform_gizmo.orientation in ["local", "normal"]) else "world"
 		network.send_command("set_pose_bone_transform", arm, p)
 	)
 	vr_rig.bone_selected.connect(_on_bone_selected)
@@ -1618,6 +1830,7 @@ func _wire_signals() -> void:
 	vr_rig.quick_action_requested.connect(_handle_quick_action)
 
 	desktop_ctrl.set_armature_manager(armature_mgr)
+	desktop_ctrl.set_transform_gizmo(transform_gizmo)
 	desktop_ctrl.object_selected.connect(func(oid: String) -> void: _on_local_object_selected(oid, false))
 	desktop_ctrl.object_multi_selected.connect(func(oid: String, additive: bool) -> void: _on_local_object_selected(oid, additive))
 	desktop_ctrl.bone_selected.connect(_on_bone_selected)
@@ -1638,6 +1851,7 @@ func _wire_signals() -> void:
 			p["delta_rot"] = [q.x, q.y, q.z, q.w]
 		if ds.distance_to(Vector3.ONE) > 1e-4:
 			p["delta_scale"] = [ds.x, ds.y, ds.z]
+			p["scale_space"] = "local" if desktop_ctrl.is_pose_scale_local() else "world"
 		network.send_command("set_pose_bone_transform", arm, p)
 	)
 	desktop_ctrl.subobject_picked.connect(_on_subobject_picked)
@@ -1653,6 +1867,10 @@ func _wire_signals() -> void:
 	desktop_ctrl.tool_selected_from_pie.connect(_set_active_tool)
 	desktop_ctrl.primitive_requested.connect(_request_add_primitive)
 	desktop_ctrl.quick_action_requested.connect(_handle_v2_action)
+	desktop_ctrl.camera_view_exited.connect(func() -> void:
+		if mesh_builder != null:
+			mesh_builder.set_camera_proxy_hidden("", false)
+	)
 	desktop_ctrl.modal_hint_changed.connect(func(txt: String) -> void:
 		_modal_banner.text = txt
 		_modal_banner.visible = not txt.is_empty()
@@ -1668,7 +1886,7 @@ func _wire_v2_signals() -> void:
 		ir.palette_toggle_requested.connect(func() -> void:
 			var p := window_mgr.get_panel("workspace_palette")
 			if p != null:
-				window_mgr.set_panel_visible("workspace_palette", not p.visible)
+				window_mgr.set_panel_visible("workspace_palette", not window_mgr.is_panel_visible("workspace_palette"))
 		)
 		ir.deep_options_opened.connect(func(anchor: Transform3D) -> void:
 			var cam_p: Vector3 = vr_rig.xr_camera.global_position if vr_rig.xr_camera != null else Vector3.ZERO
@@ -1854,6 +2072,7 @@ func _wire_v2_signals() -> void:
 	network_panel.display_name_changed.connect(func(dn: String) -> void:
 		if _name_edit != null:
 			_name_edit.text = dn
+		_refresh_logged_in_users_ui(false)
 	)
 	network_panel.password_changed.connect(func(pw: String) -> void:
 		if _password_edit != null:
@@ -1897,6 +2116,9 @@ func _wire_v2_signals() -> void:
 		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
 		virtual_keyboard.open_for(purpose, prompt, init_t, cam_xf)
 	)
+	network_panel.self_mute_toggled.connect(_set_self_voice_muted)
+	network_panel.peer_ui_hidden_toggled.connect(_set_peer_ui_hidden)
+	network_panel.peer_voice_mute_toggled.connect(_set_peer_voice_muted)
 
 	outliner_panel.object_selected.connect(_on_local_object_selected)
 	outliner_panel.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
@@ -2008,7 +2230,22 @@ func _wire_v2_signals() -> void:
 
 
 func _on_v2_scene_state_received(state: Dictionary) -> void:
+	var sel_remapped: bool = false
+	var renamed_v: Variant = state.get("renamed", null)
+	if renamed_v is Dictionary:
+		var old_rn: String = str((renamed_v as Dictionary).get("old_id", ""))
+		var new_rn: String = str((renamed_v as Dictionary).get("new_id", ""))
+		if not old_rn.is_empty() and not new_rn.is_empty():
+			for i_rn in range(_selected_object_ids.size()):
+				if _selected_object_ids[i_rn] == old_rn:
+					_selected_object_ids[i_rn] = new_rn
+					sel_remapped = true
+			if _selected_object_id == old_rn:
+				_selected_object_id = new_rn
+				sel_remapped = true
 	mesh_builder.apply_scene_state(state)
+	if sel_remapped:
+		_apply_local_selection_state(_selected_object_id)
 	outliner_panel.refresh(mesh_builder.get_outliner_entries(), mesh_builder.get_collections(), _selected_object_id)
 	if not _selected_object_id.is_empty():
 		properties_panel.refresh_for_object(mesh_builder.get_object_meta(_selected_object_id))
@@ -2019,7 +2256,7 @@ func _on_v2_scene_state_received(state: Dictionary) -> void:
 			if not arm_st.is_empty() and workspace_palette != null:
 				workspace_palette.sync_armature_dock_state(str(arm_st.get("selected_part", "body")), bool(arm_st.get("x_mirror", false)))
 	if state.get("blender_context") is Dictionary:
-		_apply_blender_context(state.get("blender_context") as Dictionary)
+		_apply_blender_context(state.get("blender_context") as Dictionary, str(state.get("sender_id", "")))
 	var last_op_v: Variant = state.get("last_op", null)
 	if last_op_v is Dictionary:
 		var lop: String = str(last_op_v.get("op", "extrude"))
@@ -2087,7 +2324,7 @@ func _on_virtual_keyboard_submitted(purpose: String, text: String) -> void:
 			var save_dir: String = file_menu.get_current_directory() if file_menu != null else ""
 			network.send_command("save_as", "", {"filename": text, "directory": save_dir})
 		"search":
-			_handle_v2_action(text.to_lower().replace(" ", "_"))
+			_execute_command_search(text)
 		"net_url":
 			if _url_edit != null:
 				_url_edit.text = text.strip_edges()
@@ -2104,6 +2341,49 @@ func _on_virtual_keyboard_submitted(purpose: String, text: String) -> void:
 			if _password_edit != null:
 				_password_edit.text = text.strip_edges()
 			_sync_network_panel_ui()
+
+
+func _execute_command_search(raw_query: String) -> void:
+	var q: String = raw_query.strip_edges().to_lower().replace(" ", "_")
+	if q.is_empty():
+		return
+	var oid: String = _get_target_object_id()
+	match q:
+		"shade_smooth", "smooth_shading":
+			if not oid.is_empty():
+				network.send_command("shade_smooth", oid, mesh_builder.get_selection_params())
+				return
+		"shade_flat", "flat_shading":
+			if not oid.is_empty():
+				network.send_command("shade_flat", oid, mesh_builder.get_selection_params())
+				return
+		"add_cube", "cube":
+			_request_add_primitive("cube")
+			return
+		"add_sphere", "add_uv_sphere", "uv_sphere", "sphere":
+			_request_add_primitive("uv_sphere")
+			return
+		"add_quad_sphere", "quad_sphere":
+			_request_add_primitive("quad_sphere")
+			return
+		"add_cylinder", "cylinder":
+			_request_add_primitive("cylinder")
+			return
+		"add_torus", "torus":
+			_request_add_primitive("torus")
+			return
+		"add_monkey", "suzanne", "monkey":
+			_request_add_primitive("monkey")
+			return
+	if q in [
+		"undo", "redo", "sync", "extrude", "inset", "bevel", "loop_cut", "subdivide",
+		"smooth", "delete", "select_edge_loop", "fill_face", "dissolve_elements",
+		"merge_verts", "add_bool_cyl", "voxel_remesh", "reset_pose", "add_shape_key",
+		"solo_object", "unhide_all", "add_area_light", "add_armature", "clear_selection"
+	]:
+		_handle_quick_action(q)
+		return
+	_handle_v2_action(q)
 
 
 func _handle_v2_action(action_id: String) -> void:
@@ -2129,6 +2409,8 @@ func _handle_v2_action(action_id: String) -> void:
 	if action_id.begins_with("mode:"):
 		var md: String = action_id.substr(5)
 		var is_arm_sel: bool = _is_selected_object_armature()
+		if md != "weight_paint" and md != "weight":
+			_set_weight_paint_mode(false, oid, false)
 		if md == "edit":
 			_in_edit_mode = true
 			_active_blender_ui_mode = "edit"
@@ -2179,6 +2461,9 @@ func _handle_v2_action(action_id: String) -> void:
 				workspace_palette.set_blender_context_mode("pose", "ARMATURE", "vertex")
 			_set_active_tool("rotate")
 			network.send_command("set_blender_mode", arm_target, {"mode": "POSE"})
+		elif md == "weight_paint" or md == "weight":
+			_set_weight_paint_mode(true, oid, true)
+			return
 		else:
 			_in_edit_mode = false
 			_active_blender_ui_mode = "object"
@@ -2296,10 +2581,18 @@ func _handle_v2_action(action_id: String) -> void:
 					network.send_command("select_all", oid, {"select": true, "selection_mode": _selection_mode})
 			else:
 				_selection_explicitly_cleared = false
+				var all_vis_ids: Array[String] = []
+				for cand_oid in mesh_builder.get_all_selectable_object_ids():
+					var n_cand: Node3D = mesh_builder.get_object_node(str(cand_oid))
+					if n_cand != null and n_cand.visible:
+						all_vis_ids.append(str(cand_oid))
+				if not all_vis_ids.is_empty():
+					_selected_object_ids = all_vis_ids
+					if _selected_object_id.is_empty() or not (_selected_object_id in _selected_object_ids):
+						_selected_object_id = _selected_object_ids[0]
+					_apply_local_selection_state(_selected_object_id)
+					_show_toast("Selected All (%d Visible Objects)" % _selected_object_ids.size(), Color(0.36, 0.90, 1.0))
 				network.send_command("select_all", "", {"select": true, "selection_mode": "object"})
-				var all_ids: PackedStringArray = mesh_builder.get_object_ids()
-				if _selected_object_id.is_empty() and not all_ids.is_empty():
-					_on_local_object_selected(all_ids[0])
 		"select_none":
 			_handle_quick_action("clear_selection")
 		"select_linked":
@@ -2355,32 +2648,32 @@ func _handle_v2_action(action_id: String) -> void:
 			_set_active_tool("select")
 			if workspace_palette != null:
 				workspace_palette.set_orb_brush_active(false, vr_rig.is_orb_select_remove_mode())
-			_show_toast("Tool: Select (Trigger picks • Transform is separate)", Color(0.36, 0.88, 1.0))
+			_show_toast("Tool: Point Select (Trigger picks • Transform is separate)", Color(0.36, 0.88, 1.0))
 		"tool_orb_select":
 			if _active_tool == "orb_select":
 				vr_rig.set_orb_select_remove_mode(not vr_rig.is_orb_select_remove_mode())
 			_set_active_tool("orb_select")
 			if workspace_palette != null:
 				workspace_palette.set_orb_brush_active(true, vr_rig.is_orb_select_remove_mode())
-			_show_toast("Orb Brush: %s (Support X = invert • Stick U/D = Resize)" % ("REMOVE (-)" if vr_rig.is_orb_select_remove_mode() else "ADD (+)"), Color(0.28, 0.92, 1.0))
+			_show_toast("Orb Select: %s (Support X = invert • Stick U/D = Resize)" % ("REMOVE (-)" if vr_rig.is_orb_select_remove_mode() else "ADD (+)"), Color(0.28, 0.92, 1.0))
 		"orb_toggle_mode":
 			vr_rig.set_orb_select_remove_mode(not vr_rig.is_orb_select_remove_mode())
 			_set_active_tool("orb_select")
 			if workspace_palette != null:
 				workspace_palette.set_orb_brush_active(true, vr_rig.is_orb_select_remove_mode())
-			_show_toast("Orb Brush Mode: %s" % ("REMOVE (-)" if vr_rig.is_orb_select_remove_mode() else "ADD (+)"), Color(1.0, 0.42, 0.34) if vr_rig.is_orb_select_remove_mode() else Color(0.28, 0.92, 1.0))
+			_show_toast("Orb Select Mode: %s" % ("REMOVE (-)" if vr_rig.is_orb_select_remove_mode() else "ADD (+)"), Color(1.0, 0.42, 0.34) if vr_rig.is_orb_select_remove_mode() else Color(0.28, 0.92, 1.0))
 		"orb_mode_add":
 			vr_rig.set_orb_select_remove_mode(false)
 			_set_active_tool("orb_select")
 			if workspace_palette != null:
 				workspace_palette.set_orb_brush_active(true, false)
-			_show_toast("Orb Brush Mode: ADD (+)", Color(0.28, 0.92, 1.0))
+			_show_toast("Orb Select Mode: ADD (+)", Color(0.28, 0.92, 1.0))
 		"orb_mode_remove":
 			vr_rig.set_orb_select_remove_mode(true)
 			_set_active_tool("orb_select")
 			if workspace_palette != null:
 				workspace_palette.set_orb_brush_active(true, true)
-			_show_toast("Orb Brush Mode: REMOVE (-)", Color(1.0, 0.42, 0.34))
+			_show_toast("Orb Select Mode: REMOVE (-)", Color(1.0, 0.42, 0.34))
 		"open_uv_editor":
 			uv_editor.toggle_visible(cam_xf, oid)
 		"open_lookdev":
@@ -2392,15 +2685,8 @@ func _handle_v2_action(action_id: String) -> void:
 			_set_active_tool("texture_paint" if on_tp else "select")
 			_show_toast("3D Texture Paint: %s" % ("ON (Trigger paints, Stick U/D radius)" if on_tp else "OFF"), Color(0.32, 0.96, 0.84))
 		"toggle_weight_paint":
-			var on_wp: bool = uv_paint.active_mode != "weight_paint"
-			uv_paint.set_paint_mode("weight_paint" if on_wp else "", oid)
-			topo_overlay.set_weight_overlay_enabled(on_wp)
-			_set_active_tool("weight_paint" if on_wp else "select")
-			if not oid.is_empty():
-				network.send_command("set_blender_mode", oid, {"mode": "WEIGHT_PAINT" if on_wp else "OBJECT"})
-				if on_wp:
-					network.send_command("weight_set_active_group", oid, {})
-			_show_toast("3D Weight Paint: %s" % ("ON (Blue->Red Heat Map)" if on_wp else "OFF"), Color(1.0, 0.72, 0.24))
+			var on_wp: bool = uv_paint.active_mode != "weight_paint" and _active_blender_ui_mode != "weight_paint"
+			_set_weight_paint_mode(on_wp, oid, true)
 		"toggle_measure":
 			var on_m: bool = _active_tool != "measure"
 			_set_active_tool("measure" if on_m else "select")
@@ -2436,6 +2722,25 @@ func _handle_v2_action(action_id: String) -> void:
 		"uv_smart_unwrap":
 			if not oid.is_empty():
 				network.send_command("uv_unwrap", oid, {"method": "SMART", "margin": 0.02})
+		"paint_flood_fill":
+			if not oid.is_empty():
+				var pcol: Color = uv_paint.brush_color if uv_paint != null else Color(0.2, 0.75, 0.98, 1.0)
+				network.send_command("paint_flood_fill", oid, {"color": [pcol.r, pcol.g, pcol.b, 1.0]})
+		"paint_new_texture":
+			if not oid.is_empty():
+				network.send_command("paint_new_texture", oid, {"width": 1024, "height": 1024})
+		"paint_undo":
+			if not oid.is_empty():
+				network.send_command("paint_undo", oid, {})
+		"paint_redo":
+			if not oid.is_empty():
+				network.send_command("paint_redo", oid, {})
+		"uv_checker_on":
+			if not oid.is_empty():
+				network.send_command("uv_checker_toggle", oid, {"enabled": true, "resolution": 1024})
+		"uv_checker_off":
+			if not oid.is_empty():
+				network.send_command("uv_checker_toggle", oid, {"enabled": false})
 		"open_keyboard":
 			virtual_keyboard.open_for("search", "F3 Universal Command Search:", "", cam_xf)
 		"open_search":
@@ -2445,11 +2750,11 @@ func _handle_v2_action(action_id: String) -> void:
 		"toggle_toolbar":
 			var wp := window_mgr.get_panel("workspace_palette")
 			if wp != null:
-				window_mgr.set_panel_visible("workspace_palette", not wp.visible)
+				window_mgr.set_panel_visible("workspace_palette", not window_mgr.is_panel_visible("workspace_palette"))
 		"toggle_properties":
 			var pp := window_mgr.get_panel("properties")
 			if pp != null:
-				if pp.visible:
+				if window_mgr.is_panel_visible("properties"):
 					window_mgr.set_panel_visible("properties", false)
 				else:
 					properties_panel.open_at_tab(0, cam_xf)
@@ -2467,6 +2772,12 @@ func _handle_v2_action(action_id: String) -> void:
 		"curve_loops":
 			if not oid.is_empty():
 				network.send_command("curve_edge_loops", oid, mesh_builder.get_selection_params())
+		"space_edge_loops":
+			if not oid.is_empty():
+				network.send_command("space_edge_loops", oid, mesh_builder.get_selection_params())
+		"flatten_elements":
+			if not oid.is_empty():
+				network.send_command("flatten_elements", oid, mesh_builder.get_selection_params())
 		"unpack_geonodes":
 			if not oid.is_empty():
 				network.send_command("unpack_node_tree", oid, {"tree_kind": "GEOMETRY"})
@@ -2636,7 +2947,7 @@ func _handle_v2_action(action_id: String) -> void:
 		"toggle_outliner":
 			var opnl := window_mgr.get_panel("outliner")
 			if opnl != null:
-				if opnl.visible:
+				if window_mgr.is_panel_visible("outliner"):
 					window_mgr.set_panel_visible("outliner", false)
 				else:
 					var fwd_o: Vector3 = -cam_xf.basis.z
@@ -2657,7 +2968,7 @@ func _handle_v2_action(action_id: String) -> void:
 		"weight_cycle_group":
 			if not oid.is_empty():
 				network.send_command("weight_set_active_group", oid, {"cycle": true})
-		"weight_normalize_all", "weight_mirror", "weight_auto_weights", "weight_blur_all", "weight_gradient":
+		"weight_normalize_all", "weight_mirror", "weight_auto_weights", "weight_blur_all", "weight_gradient", "weight_clean", "weight_limit_total":
 			if not oid.is_empty():
 				network.send_command(action_id, oid, {})
 		"delete_keyframe":
@@ -2672,6 +2983,12 @@ func _handle_v2_action(action_id: String) -> void:
 		"paste_pose":
 			if not oid.is_empty():
 				network.send_command("paste_pose", oid, {})
+		"paste_pose_world":
+			if not oid.is_empty():
+				network.send_command("paste_pose", oid, {"world_space": true})
+		"convert_rotation_mode":
+			if not oid.is_empty():
+				network.send_command("convert_rotation_mode", oid, {"mode": "QUATERNION", "bake": false})
 		"step_frame_prev":
 			spatial_timeline.frame_current = maxi(spatial_timeline.frame_start, spatial_timeline.frame_current - 1)
 			network.send_command("set_frame", "", {"frame": spatial_timeline.frame_current})
@@ -2712,8 +3029,12 @@ func _handle_v2_action(action_id: String) -> void:
 		"add_quad_sphere":
 			_request_add_primitive("quad_sphere")
 		"snap_to_camera":
-			var cxf: Transform3D = world_root.global_transform * mesh_builder.get_camera_world_transform_by_name("")
+			var cam_id: String = mesh_builder.get_active_or_first_camera_name()
+			if not cam_id.is_empty():
+				mesh_builder.set_camera_proxy_hidden(cam_id, true)
+			var cxf: Transform3D = world_root.global_transform * mesh_builder.get_camera_world_transform_by_name(cam_id)
 			desktop_ctrl.snap_to_world_transform(cxf)
+			desktop_ctrl.set_camera_view_active(not cam_id.is_empty())
 		_:
 			if action_id.begins_with("sculpt_brush:"):
 				var sb_name: String = action_id.substr(13).to_lower()
@@ -2794,7 +3115,11 @@ func _resolve_active_radial_context_kind() -> String:
 		return "nodes"
 	if _active_blender_ui_mode == "weight_paint" or (uv_paint != null and uv_paint.active_mode == "weight_paint"):
 		return "weight_paint"
-	# Keep full Edit / Armature radial actions available even while Orb Brush is active!
+	if _active_blender_ui_mode == "sculpt" or _active_tool == "sculpt":
+		return "sculpt"
+	if _active_blender_ui_mode == "texture_paint" or _active_tool == "texture_paint" or (uv_paint != null and uv_paint.active_mode == "texture_paint"):
+		return "paint"
+	# Keep full Edit / Armature radial actions available even while Orb Select is active!
 	if _is_selected_object_armature() and (_in_edit_mode or _active_blender_ui_mode == "edit"):
 		return "armature_edit"
 	if _is_selected_object_armature() and (_active_blender_ui_mode == "pose" or _active_tool == "pose"):
@@ -2810,7 +3135,9 @@ func _resolve_active_radial_context_kind() -> String:
 	return vr_rig.get_hovered_context_kind()
 
 
-func _apply_blender_context(ctx: Dictionary) -> void:
+func _apply_blender_context(ctx: Dictionary, originator_id: String = "") -> void:
+	if not originator_id.is_empty() and not network.peer_id.is_empty() and originator_id != network.peer_id:
+		return
 	var aobj: String = str(ctx.get("active_object", ""))
 	var ui_mode: String = str(ctx.get("ui_context_mode", "object")).to_lower()
 	var sel_type: String = str(ctx.get("selection_type", "MESH")).to_upper()
@@ -3012,6 +3339,28 @@ func open_flatscreen_vr_audit_view(mode_name: String, edit_comp: String = "face"
 # Selection Mode, Tools, Materials, Sub-Objects, & Scene Pipeline Actions
 # ---------------------------------------------------------------------------
 
+func _set_weight_paint_mode(on_wp: bool, oid: String, sync_blender: bool = true) -> void:
+	if uv_paint != null:
+		uv_paint.set_paint_mode("weight_paint" if on_wp else "", oid if on_wp else "")
+	if topo_overlay != null:
+		topo_overlay.set_weight_overlay_enabled(on_wp)
+	if mesh_builder != null:
+		mesh_builder.set_active_bone_highlight(on_wp)
+	if not sync_blender:
+		return
+	_in_edit_mode = false
+	_active_blender_ui_mode = "weight_paint" if on_wp else "object"
+	_set_selection_mode("object")
+	_set_active_tool("weight_paint" if on_wp else "select")
+	if workspace_palette != null:
+		workspace_palette.set_blender_context_mode(_active_blender_ui_mode, "ARMATURE" if on_wp else "MESH", "object")
+	if not oid.is_empty():
+		network.send_command("set_blender_mode", oid, {"mode": "WEIGHT_PAINT" if on_wp else "OBJECT"})
+		if on_wp:
+			network.send_command("weight_set_active_group", oid, {})
+	_show_toast("3D Weight Paint: %s" % ("ON (Blue->Red Heat Map)" if on_wp else "OFF"), Color(1.0, 0.72, 0.24))
+
+
 func _set_selection_mode(mode_name: String) -> void:
 	_selection_mode = mode_name
 	mesh_builder.set_selection_mode(mode_name)
@@ -3100,25 +3449,7 @@ func _refresh_param_hud_label() -> void:
 			_param_label.text = "Amt: %.2f" % spatial_palette.get_parameter_value()
 
 
-func _on_local_object_selected(object_id: String, additive: bool = false) -> void:
-	var use_add: bool = additive and (not _in_edit_mode) and (_selection_mode == "object")
-	if object_id.is_empty():
-		_selected_object_id = ""
-		_selected_object_ids.clear()
-	elif use_add:
-		_selection_explicitly_cleared = false
-		if object_id in _selected_object_ids:
-			_selected_object_ids.erase(object_id)
-			_selected_object_id = _selected_object_ids[_selected_object_ids.size() - 1] if not _selected_object_ids.is_empty() else ""
-		else:
-			_selected_object_ids.append(object_id)
-			_selected_object_id = object_id
-	else:
-		_selection_explicitly_cleared = false
-		_selected_object_id = object_id
-		_selected_object_ids = [object_id]
-
-	var active_id: String = _selected_object_id
+func _apply_local_selection_state(active_id: String) -> void:
 	mesh_builder.set_selected_objects(active_id, _selected_object_ids)
 	vr_rig.set_selected_object(active_id)
 	desktop_ctrl.set_selected_object(active_id)
@@ -3144,6 +3475,28 @@ func _on_local_object_selected(object_id: String, additive: bool = false) -> voi
 		workspace_palette.set_blender_context_mode(_active_blender_ui_mode, sel_otype, _selection_mode if _selection_mode != "object" else "vertex")
 		if sel_otype == "ARMATURE":
 			workspace_palette.sync_armature_dock_state(armature_mgr.active_bone_part, armature_mgr.is_armature_x_mirror(active_id))
+
+
+func _on_local_object_selected(object_id: String, additive: bool = false) -> void:
+	var use_add: bool = additive and (not _in_edit_mode) and (_selection_mode == "object")
+	if object_id.is_empty():
+		_selected_object_id = ""
+		_selected_object_ids.clear()
+	elif use_add:
+		_selection_explicitly_cleared = false
+		if object_id in _selected_object_ids:
+			_selected_object_ids.erase(object_id)
+			_selected_object_id = _selected_object_ids[_selected_object_ids.size() - 1] if not _selected_object_ids.is_empty() else ""
+		else:
+			_selected_object_ids.append(object_id)
+			_selected_object_id = object_id
+	else:
+		_selection_explicitly_cleared = false
+		_selected_object_id = object_id
+		_selected_object_ids = [object_id]
+
+	var active_id: String = _selected_object_id
+	_apply_local_selection_state(active_id)
 	if not _in_edit_mode and _selection_mode == "object" and not active_id.is_empty() and network.is_connected_and_ready():
 		network.send_command("select_objects", active_id, {"selected_objects": _selected_object_ids})
 	if _selected_object_ids.size() > 1:
@@ -3185,7 +3538,8 @@ func _execute_explicit_selection_op(op: String, object_id: String) -> void:
 	network.send_command(op, object_id, params)
 	if _selection_mode != "object" and op in ["extrude", "delete", "bevel", "subdivide", "loop_cut", "inset"]:
 		mesh_builder.clear_subobject_selection()
-		_refresh_selection_ui_state()
+		if op == "delete":
+			_refresh_selection_ui_state()
 
 
 func _on_tool_applied(op: String, object_id: String, hit_point_local: Vector3, hit_normal_local: Vector3) -> void:
@@ -3217,6 +3571,15 @@ func _on_tool_applied(op: String, object_id: String, hit_point_local: Vector3, h
 	network.send_command(op, object_id, params)
 
 
+func _apply_edit_subobject_modifiers(params: Dictionary) -> void:
+	params["proportional"] = spatial_palette.is_proportional_enabled()
+	params["proportional_radius"] = vr_rig.get_proportional_radius()
+	if transform_gizmo != null:
+		params["symmetry_x"] = transform_gizmo.symmetry_x
+		params["symmetry_y"] = transform_gizmo.symmetry_y
+		params["symmetry_z"] = transform_gizmo.symmetry_z
+
+
 func _on_subobject_move_requested(object_id: String, delta_world_root: Vector3, record_undo: bool) -> void:
 	if not network.is_connected_and_ready():
 		return
@@ -3224,8 +3587,7 @@ func _on_subobject_move_requested(object_id: String, delta_world_root: Vector3, 
 	params["delta_pos"] = [delta_world_root.x, delta_world_root.y, delta_world_root.z]
 	params["space"] = "world"
 	params["record_undo"] = record_undo
-	params["proportional"] = spatial_palette.is_proportional_enabled()
-	params["proportional_radius"] = vr_rig.get_proportional_radius()
+	_apply_edit_subobject_modifiers(params)
 	network.send_command("move_elements", object_id, params)
 	mesh_builder.offset_selected_faces_local(object_id, delta_world_root)
 
@@ -3236,8 +3598,7 @@ func _on_subobject_scale_requested(object_id: String, scale_factor: float, recor
 	var params: Dictionary = mesh_builder.get_selection_params()
 	params["scale_factor"] = scale_factor
 	params["record_undo"] = record_undo
-	params["proportional"] = spatial_palette.is_proportional_enabled()
-	params["proportional_radius"] = vr_rig.get_proportional_radius()
+	_apply_edit_subobject_modifiers(params)
 	network.send_command("scale_elements", object_id, params)
 
 
@@ -3248,8 +3609,7 @@ func _on_subobject_scale_vec_requested(object_id: String, scale_vec: Vector3, re
 	params["scale_vec"] = [scale_vec.x, scale_vec.y, scale_vec.z]
 	params["scale_factor"] = (scale_vec.x + scale_vec.y + scale_vec.z) / 3.0
 	params["record_undo"] = record_undo
-	params["proportional"] = spatial_palette.is_proportional_enabled()
-	params["proportional_radius"] = vr_rig.get_proportional_radius()
+	_apply_edit_subobject_modifiers(params)
 	network.send_command("scale_elements", object_id, params)
 
 
@@ -3260,9 +3620,23 @@ func _on_subobject_rotate_requested(object_id: String, delta_rot: Quaternion, re
 	var params: Dictionary = mesh_builder.get_selection_params()
 	params["delta_rot"] = [q.x, q.y, q.z, q.w]
 	params["record_undo"] = record_undo
-	params["proportional"] = spatial_palette.is_proportional_enabled()
-	params["proportional_radius"] = vr_rig.get_proportional_radius()
+	_apply_edit_subobject_modifiers(params)
 	network.send_command("rotate_elements", object_id, params)
+
+
+func _restore_locked_node_visual(object_id: String) -> void:
+	var meta: Dictionary = mesh_builder.get_object_meta(object_id)
+	var node: Node3D = mesh_builder.get_object_node(object_id)
+	if node != null and not meta.is_empty():
+		var p_a: Variant = meta.get("pos", null)
+		if p_a is Array and (p_a as Array).size() == 3:
+			node.position = Vector3(float(p_a[0]), float(p_a[1]), float(p_a[2]))
+		var r_a: Variant = meta.get("rot", null)
+		if r_a is Array and (r_a as Array).size() == 4:
+			node.quaternion = Quaternion(float(r_a[0]), float(r_a[1]), float(r_a[2]), float(r_a[3])).normalized()
+		var s_a: Variant = meta.get("scale", null)
+		if s_a is Array and (s_a as Array).size() == 3:
+			node.scale = Vector3(float(s_a[0]), float(s_a[1]), float(s_a[2]))
 
 
 func _on_object_transform_committed(
@@ -3272,6 +3646,11 @@ func _on_object_transform_committed(
 	local_scale: Vector3,
 	record_undo: bool
 ) -> void:
+	if mesh_builder.is_object_locked(object_id):
+		_restore_locked_node_visual(object_id)
+		if record_undo:
+			_show_toast("'%s' is selection-locked" % object_id, Color(1.0, 0.56, 0.28))
+		return
 	if not network.is_connected_and_ready():
 		return
 	var q: Quaternion = local_rot.normalized()
@@ -3292,6 +3671,9 @@ func _on_objects_transform_committed(transforms: Array, record_undo: bool) -> vo
 			continue
 		var oid: String = str(rec.get("object_id", ""))
 		if oid.is_empty():
+			continue
+		if mesh_builder.is_object_locked(oid):
+			_restore_locked_node_visual(oid)
 			continue
 		var p: Vector3 = rec.get("pos", Vector3.ZERO) as Vector3
 		var q: Quaternion = (rec.get("rot", Quaternion.IDENTITY) as Quaternion).normalized()
@@ -3365,7 +3747,10 @@ func _handle_quick_action(action_name: String) -> void:
 
 	match action_name:
 		"undo", "redo":
-			network.send_command(action_name)
+			if uv_paint != null and uv_paint.active_mode == "texture_paint" and not uv_paint.target_object_id.is_empty():
+				network.send_command("paint_undo" if action_name == "undo" else "paint_redo", uv_paint.target_object_id, {})
+			else:
+				network.send_command(action_name)
 		"sync":
 			network.send_command("sync_all")
 		"toggle_wireframe":
@@ -3380,6 +3765,8 @@ func _handle_quick_action(action_name: String) -> void:
 			_request_toggle_vr_mode()
 		"open_network":
 			_handle_v2_action("open_network")
+		"insert_keyframe", "play_pause", "toggle_timeline", "toggle_autokey", "toggle_onion":
+			_handle_v2_action(action_name)
 		"toggle_portal":
 			if blender_portal.is_portal_open:
 				blender_portal.close_portal()
@@ -3542,6 +3929,8 @@ func _handle_quick_action(action_name: String) -> void:
 				"cam_pos": [cam_pos.x, cam_pos.y, cam_pos.z],
 				"cam_rot": [cam_rot.x, cam_rot.y, cam_rot.z, cam_rot.w],
 			})
+		"snap_to_camera":
+			_handle_v2_action("snap_to_camera")
 		_:
 			push_warning("[SpatialBlend] Unknown quick action: '%s'" % action_name)
 			_show_toast("Unknown action: %s" % action_name, Color(1.0, 0.56, 0.32))
@@ -3636,7 +4025,193 @@ func _sync_network_panel_ui() -> void:
 		"password": _password_edit.text if _password_edit != null else "",
 		"tls_encrypt": _tls_encrypt_check == null or _tls_encrypt_check.button_pressed,
 		"tls_self_signed": _tls_self_signed_check == null or _tls_self_signed_check.button_pressed,
+		"self_muted": voice_chat.is_self_muted() if voice_chat != null else true,
+		"self_speaking": voice_chat.is_self_speaking() if voice_chat != null else false,
+		"users": _build_logged_in_users_snapshot(),
 	})
+
+
+func _build_logged_in_users_snapshot() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	if peer_presence == null:
+		return out
+	for u in peer_presence.get_peer_list():
+		var pid: String = str(u.get("peer_id", ""))
+		if pid.is_empty():
+			continue
+		var entry: Dictionary = u.duplicate()
+		entry["ui_hidden"] = _hidden_peer_ui.has(pid)
+		entry["voice_muted"] = voice_chat.is_peer_muted(pid) if voice_chat != null else false
+		entry["speaking"] = voice_chat.is_peer_speaking(pid) if voice_chat != null else false
+		out.append(entry)
+	return out
+
+
+func _set_self_voice_muted(muted: bool) -> void:
+	if voice_chat != null:
+		voice_chat.set_self_muted(muted)
+	_refresh_logged_in_users_ui(true)
+	_show_toast("Voice Mic: Muted" if muted else "Voice Mic: LIVE", Color(0.70, 0.80, 0.90) if muted else Color(0.30, 0.96, 0.70))
+
+
+func _set_peer_ui_hidden(peer_id: String, hidden: bool) -> void:
+	if peer_id.is_empty():
+		return
+	if hidden:
+		_hidden_peer_ui[peer_id] = true
+	else:
+		_hidden_peer_ui.erase(peer_id)
+	if peer_presence != null:
+		peer_presence.set_peer_ui_hidden(peer_id, hidden)
+	if window_mgr != null:
+		window_mgr.set_peer_ui_hidden(peer_id, hidden)
+	if render_lookdev != null:
+		render_lookdev.set_peer_ui_hidden(peer_id, hidden)
+	if spatial_env != null:
+		spatial_env.set_peer_ui_hidden(peer_id, hidden)
+	_refresh_logged_in_users_ui(true)
+	var pname: String = peer_presence.get_peer_name(peer_id) if peer_presence != null else peer_id
+	_show_toast("%s UI: %s" % [pname, "Hidden" if hidden else "Shown"], Color(0.84, 0.88, 0.96))
+
+
+func _set_peer_voice_muted(peer_id: String, muted: bool) -> void:
+	if peer_id.is_empty():
+		return
+	if voice_chat != null:
+		voice_chat.set_peer_muted(peer_id, muted)
+	_refresh_logged_in_users_ui(true)
+	var pname: String = peer_presence.get_peer_name(peer_id) if peer_presence != null else peer_id
+	_show_toast("%s Voice: %s" % [pname, "Muted" if muted else "Unmuted"], Color(0.84, 0.88, 0.96))
+
+
+func _apply_desktop_voice_btn_style(btn: Button, active_green: bool, danger_red: bool = false) -> void:
+	if btn == null:
+		return
+	var st := StyleBoxFlat.new()
+	if danger_red:
+		st.bg_color = Color(0.36, 0.14, 0.16, 0.95)
+		st.border_color = Color(0.95, 0.42, 0.42, 0.92)
+	elif active_green:
+		st.bg_color = Color(0.10, 0.38, 0.28, 0.96)
+		st.border_color = Color(0.30, 0.94, 0.68, 0.95)
+	else:
+		st.bg_color = Color(0.14, 0.18, 0.26, 0.95)
+		st.border_color = Color(0.42, 0.56, 0.72, 0.85)
+	st.set_border_width_all(1)
+	st.set_corner_radius_all(4)
+	btn.add_theme_stylebox_override(&"normal", st)
+	btn.add_theme_stylebox_override(&"pressed", st)
+
+
+func _refresh_logged_in_users_ui(force: bool = false) -> void:
+	var users: Array[Dictionary] = _build_logged_in_users_snapshot()
+	var self_muted: bool = voice_chat.is_self_muted() if voice_chat != null else true
+	var self_speaking: bool = voice_chat.is_self_speaking() if voice_chat != null else false
+	var my_name: String = _name_edit.text if _name_edit != null else "Artist"
+
+	if _desktop_users_count_lbl != null:
+		_desktop_users_count_lbl.text = "%d remote • %d total" % [users.size(), users.size() + 1]
+	if _desktop_self_user_lbl != null:
+		var spk_tag: String = " • LIVE" if (self_speaking and not self_muted) else ""
+		_desktop_self_user_lbl.text = "You (%s)%s" % [my_name, spk_tag]
+	if _desktop_self_mute_btn != null:
+		_desktop_self_mute_btn.set_pressed_no_signal(self_muted)
+		_desktop_self_mute_btn.text = "Mic: Muted" if self_muted else "Mic: LIVE"
+		_apply_desktop_voice_btn_style(_desktop_self_mute_btn, not self_muted, false)
+
+	var sig_parts: Array[String] = []
+	for u in users:
+		sig_parts.append("%s|%s|%s|%s|%s|%s|%s" % [
+			str(u.get("peer_id", "")),
+			str(u.get("name", "Peer")),
+			str(u.get("mode", "desktop")),
+			str(u.get("color", "#4CC9F0")),
+			"1" if bool(u.get("ui_hidden", false)) else "0",
+			"1" if bool(u.get("voice_muted", false)) else "0",
+			"1" if bool(u.get("speaking", false)) else "0",
+		])
+	var sig: String = ";".join(sig_parts)
+	var list_changed: bool = force or (sig != _last_users_ui_sig)
+	_last_users_ui_sig = sig
+
+	if list_changed and _desktop_users_list_box != null:
+		for ch in _desktop_users_list_box.get_children():
+			_desktop_users_list_box.remove_child(ch)
+			ch.queue_free()
+		if users.is_empty():
+			var empty_lbl := Label.new()
+			empty_lbl.name = "DesktopEmptyUsersLabel"
+			empty_lbl.text = "No other users currently in room"
+			empty_lbl.add_theme_font_size_override(&"font_size", 11)
+			empty_lbl.add_theme_color_override(&"font_color", Color(0.60, 0.70, 0.82))
+			_desktop_users_list_box.add_child(empty_lbl)
+		else:
+			for u in users:
+				var pid: String = str(u.get("peer_id", ""))
+				if pid.is_empty():
+					continue
+				var safe_pid: String = pid.validate_node_name()
+				var uname: String = str(u.get("name", "Peer"))
+				var mode_tag: String = "VR" if str(u.get("mode", "desktop")) == "vr" else "PC"
+				var ucol: Color = Color.from_string(str(u.get("color", "#4CC9F0")), Color(0.3, 0.8, 1.0))
+				var ui_hidden: bool = bool(u.get("ui_hidden", false))
+				var v_muted: bool = bool(u.get("voice_muted", false))
+				var speaking: bool = bool(u.get("speaking", false)) and (not v_muted)
+
+				var row := HBoxContainer.new()
+				row.name = "DesktopUserRow_" + safe_pid
+				row.add_theme_constant_override(&"separation", 5)
+				_desktop_users_list_box.add_child(row)
+
+				var sw := ColorRect.new()
+				sw.color = ucol
+				sw.custom_minimum_size = Vector2(8, 20)
+				row.add_child(sw)
+
+				var ulbl := Label.new()
+				ulbl.text = "%s [%s]%s" % [uname, mode_tag, " • Speaking" if speaking else ""]
+				ulbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				ulbl.clip_text = true
+				ulbl.add_theme_font_size_override(&"font_size", 11)
+				ulbl.add_theme_color_override(&"font_color", Color(0.32, 0.98, 0.72) if speaking else Color(0.88, 0.94, 1.0))
+				row.add_child(ulbl)
+
+				var ui_btn := Button.new()
+				ui_btn.name = "DesktopUserUIBtn_" + safe_pid
+				ui_btn.toggle_mode = true
+				ui_btn.button_pressed = ui_hidden
+				ui_btn.text = "UI: Hidden" if ui_hidden else "UI: Shown"
+				ui_btn.custom_minimum_size = Vector2(76, 24)
+				ui_btn.add_theme_font_size_override(&"font_size", 10)
+				_apply_desktop_voice_btn_style(ui_btn, not ui_hidden, ui_hidden)
+				ui_btn.toggled.connect(_on_desktop_user_ui_toggled.bind(pid))
+				row.add_child(ui_btn)
+
+				var mute_btn := Button.new()
+				mute_btn.name = "DesktopUserMuteBtn_" + safe_pid
+				mute_btn.toggle_mode = true
+				mute_btn.button_pressed = v_muted
+				mute_btn.text = "Muted" if v_muted else "Mute"
+				mute_btn.custom_minimum_size = Vector2(58, 24)
+				mute_btn.add_theme_font_size_override(&"font_size", 10)
+				_apply_desktop_voice_btn_style(mute_btn, not v_muted, v_muted)
+				mute_btn.toggled.connect(_on_desktop_user_mute_toggled.bind(pid))
+				row.add_child(mute_btn)
+
+	_sync_network_panel_ui()
+
+
+func _on_desktop_user_ui_toggled(on: bool, target_pid: String) -> void:
+	_set_peer_ui_hidden(target_pid, on)
+
+
+func _on_desktop_user_mute_toggled(on: bool, target_pid: String) -> void:
+	_set_peer_voice_muted(target_pid, on)
+
+
+func _on_presence_received(presence: Dictionary) -> void:
+	peer_presence.update_presence(presence)
+	_refresh_logged_in_users_ui(false)
 
 
 func _on_start_local_studio_pressed() -> void:
@@ -3675,6 +4250,16 @@ func _on_connect_button_pressed() -> void:
 		network.disconnect_from_relay()
 		_connect_btn.text = "Connect"
 		peer_presence.clear_all()
+		_hidden_peer_ui.clear()
+		if voice_chat != null:
+			voice_chat.clear_all()
+		if window_mgr != null:
+			window_mgr.clear_hidden_peers()
+		if render_lookdev != null:
+			render_lookdev.clear_hidden_peers()
+		if spatial_env != null:
+			spatial_env.clear_hidden_peers()
+		_refresh_logged_in_users_ui(true)
 		return
 	var pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
 	var allow_ss: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
@@ -3687,17 +4272,32 @@ func _on_connection_state_changed(label: String) -> void:
 	if _status_pill == null:
 		return
 	var host_tag: String = " • Host Online" if network.host_connected else " • No Host"
-	_status_pill.text = label + (host_tag if network.is_connected_and_ready() else "")
+	var full_status: String = label + (host_tag if network.is_connected_and_ready() else "")
+	_status_pill.tooltip_text = full_status
+	if network.is_connected_and_ready():
+		_status_pill.text = "Host: Live" if network.host_connected else "No Host"
+	else:
+		_status_pill.text = label
 	_status_pill.add_theme_color_override(
 		&"font_color",
 		Color(0.32, 0.94, 0.68) if network.is_connected_and_ready() else Color(0.95, 0.72, 0.30)
 	)
-	spatial_palette.set_status_text(_status_pill.text)
+	spatial_palette.set_status_text(full_status)
 	_sync_network_panel_ui()
 
 
 func _on_connected_to_relay(welcome: Dictionary) -> void:
 	peer_presence.clear_all()
+	_hidden_peer_ui.clear()
+	if voice_chat != null:
+		voice_chat.clear_all()
+		voice_chat.set_local_peer_id(network.peer_id)
+	if window_mgr != null:
+		window_mgr.clear_hidden_peers()
+	if render_lookdev != null:
+		render_lookdev.clear_hidden_peers()
+	if spatial_env != null:
+		spatial_env.clear_hidden_peers()
 	var peers: Variant = welcome.get("peers", [])
 	if peers is Array:
 		for p in peers:
@@ -3715,7 +4315,14 @@ func _on_connected_to_relay(welcome: Dictionary) -> void:
 				)
 
 	_connect_btn.text = "Disconnect"
+	if window_mgr != null:
+		window_mgr.set_local_peer_id(network.peer_id)
+	if render_lookdev != null:
+		render_lookdev.set_local_peer_id(network.peer_id)
+	if spatial_env != null:
+		spatial_env.set_local_peer_id(network.peer_id)
 	_on_connection_state_changed("Connected (%s)" % network.room_name)
+	_refresh_logged_in_users_ui(true)
 	print("[SpatialBlend] Joined room '%s' as '%s' (host_connected=%s)" % [
 		network.room_name, network.display_name, str(network.host_connected)
 	])
@@ -3724,7 +4331,16 @@ func _on_connected_to_relay(welcome: Dictionary) -> void:
 
 func _on_disconnected_from_relay(reason: String) -> void:
 	peer_presence.clear_all()
-	_sync_network_panel_ui()
+	_hidden_peer_ui.clear()
+	if voice_chat != null:
+		voice_chat.clear_all()
+	if window_mgr != null:
+		window_mgr.clear_hidden_peers()
+	if render_lookdev != null:
+		render_lookdev.clear_hidden_peers()
+	if spatial_env != null:
+		spatial_env.clear_hidden_peers()
+	_refresh_logged_in_users_ui(true)
 	_show_toast("Disconnected: %s" % reason, Color(1.0, 0.62, 0.28))
 
 
@@ -3736,15 +4352,26 @@ func _on_peer_joined(peer_info: Dictionary) -> void:
 		_show_toast("Blender host '%s' connected" % pname, Color(0.30, 0.92, 0.68))
 	else:
 		peer_presence.upsert_peer_info(peer_info)
+		_refresh_logged_in_users_ui(true)
 		_show_toast("%s joined the studio" % pname, Color.from_string(str(peer_info.get("color", "#4CC9F0")), Color.CYAN))
 
 
 func _on_peer_left(left_id: String, _host_connected: bool) -> void:
+	_hidden_peer_ui.erase(left_id)
+	if voice_chat != null:
+		voice_chat.remove_peer(left_id)
+	if window_mgr != null:
+		window_mgr.set_peer_ui_hidden(left_id, false)
+	if render_lookdev != null:
+		render_lookdev.set_peer_ui_hidden(left_id, false)
+	if spatial_env != null:
+		spatial_env.set_peer_ui_hidden(left_id, false)
 	if peer_presence.has_peer(left_id):
 		var pname: String = peer_presence.get_peer_name(left_id)
 		peer_presence.remove_peer(left_id)
 		_show_toast("%s left the studio" % pname, Color(0.70, 0.76, 0.85))
 	_on_connection_state_changed("Connected (%s)" % network.room_name if network.is_connected_and_ready() else "Offline")
+	_refresh_logged_in_users_ui(true)
 
 
 func _on_mesh_packet_received(packet: PackedByteArray) -> void:
@@ -3779,6 +4406,8 @@ func _on_cmd_ack(ack: Dictionary) -> void:
 				workspace_palette.set_enter_pose_prompt(false)
 			_handle_v2_action("mode:pose")
 			_show_toast("%s — Pose Mode active!" % msg, Color(0.28, 0.96, 0.78))
+		elif op_name in ["set_pose_bone_transform", "move_bone_joint", "set_transforms", "sculpt_stroke", "paint_stroke"]:
+			pass
 		else:
 			_show_toast(msg, Color(0.64, 0.90, 1.0))
 
@@ -3786,12 +4415,19 @@ func _on_cmd_ack(ack: Dictionary) -> void:
 func _on_render_result(result: Dictionary) -> void:
 	var png_b64: String = str(result.get("png_base64", ""))
 	var saved_path: String = str(result.get("path", ""))
-	spatial_palette.display_render_preview(png_b64, saved_path)
-	spatial_palette.set_status_text("Render complete!")
+	var sid: String = str(result.get("sender_id", ""))
+	var is_local_origin: bool = sid.is_empty() or network.peer_id.is_empty() or sid == network.peer_id
+	if is_local_origin:
+		spatial_palette.display_render_preview(png_b64, saved_path)
+		spatial_palette.set_status_text("Render complete!")
 	if render_lookdev != null:
 		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
-		render_lookdev.display_base64_preview(png_b64, saved_path, cam_xf)
-	_show_toast("Render ready: %s" % saved_path.get_file(), Color(0.28, 0.96, 0.68))
+		if (not is_local_origin) and peer_presence.has_peer(sid):
+			cam_xf = peer_presence.get_peer_camera_world_transform(sid)
+		var eff_owner: String = sid if not sid.is_empty() else network.peer_id
+		render_lookdev.display_base64_preview(png_b64, saved_path, cam_xf, eff_owner)
+	if is_local_origin and render_lookdev == null:
+		_show_toast("Render ready: %s" % saved_path.get_file(), Color(0.28, 0.96, 0.68))
 
 
 func _on_peer_frustum_clicked(target_peer_id: String) -> void:
@@ -3849,6 +4485,7 @@ func _show_toast(message: String, color: Color) -> void:
 		return
 	var panel := PanelContainer.new()
 	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var style := StyleBoxFlat.new()
 	style.bg_color = Color(0.06, 0.08, 0.13, 0.90)
 	style.border_color = color
@@ -3862,7 +4499,9 @@ func _show_toast(message: String, color: Color) -> void:
 
 	var lbl := Label.new()
 	lbl.text = message
-	lbl.add_theme_font_size_override(&"font_size", 13)
+	lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	lbl.add_theme_font_size_override(&"font_size", 12)
 	lbl.add_theme_color_override(&"font_color", Color(0.92, 0.96, 1.0))
 	panel.add_child(lbl)
 

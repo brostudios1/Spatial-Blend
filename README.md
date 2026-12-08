@@ -37,8 +37,9 @@ No Godot or separate Python installation is required—only **Blender 5.3+** (Sp
 
 1. **Install Blender 5.3+** from [blender.org/download](https://www.blender.org/download/) *(or `flatpak install flathub org.blender.Blender` on Linux / `winget install BlenderFoundation.Blender` on Windows)*.
 2. **Download the latest alpha package** from **[GitHub Releases](https://github.com/brostudios1/Spatial-Blend/releases)**:
-   - **Windows (x64):** Extract `SpatialBlend-v0.1.0-alpha.4-windows-x64.zip` and double-click **`SpatialBlend.exe`**
-   - **Linux (x64):** Extract `SpatialBlend-v0.1.0-alpha.4-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
+   - **Windows (x64):** Extract `SpatialBlend-v0.1.0-alpha.6-windows-x64.zip` and double-click **`SpatialBlend.exe`**
+   - **Linux (x64):** Extract `SpatialBlend-v0.1.0-alpha.6-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
+   - **macOS:** A macOS release will be provided on request since this project is still small and early (macOS users can also run from source below).
 3. **Network Config & Server/Client Setup:** On launch, the **Server & Client Setup** panel stays open in the upper-left corner until you click **OK**. Reopen it anytime by clicking **Network Config ▾** next to **SPATIALBLEND** at the top-left:
    - **Use Locally Only (Single-User):** Checked by default — automatically starts a `127.0.0.1`-only encrypted (`wss://`) Relay + Blender Host with a random session password.
    - **Host Server (Multiplayer):** Uncheck **Use Locally Only**, set or **Generate** a host password, and share your **Share URL** (`wss://<lan-ip>:8765`) + password with collaborators.
@@ -108,7 +109,7 @@ Left-handed mode swaps Support and Dominant hands cleanly from the Settings pane
 | **Support Trigger** | Axis/Snap Lock during transforms; **Wire Slicing** in 3D Spatial Node Graph |
 | **Dominant `A` Tap** | **Context Radial Menu** (bound dynamically to Object / Edit / Pose / Weight Paint / Nodes); when holding a prop near an Armature, locks **Bone Parenting Snap** |
 | **Dominant Grip** | Direct object/bone/node grab, reel-in hand-lock (twist to rotate, stick L/R to scale), **Drag-to-Slot** target binding onto Inspector/Node slots |
-| **Dominant Trigger** | Primary UI click, tool apply, analog-pressure sculpt, 3D Ribbon / Grease Pencil 3 stroke, 3D Node wire pull, **Orb Brush** paint-select |
+| **Dominant Trigger** | Primary UI click, tool apply, analog-pressure sculpt, 3D Ribbon / Grease Pencil 3 stroke, 3D Node wire pull, **Orb Select** volume-select |
 | **Back of Support Hand** | **Diegetic HUD Strip** showing Mode, Snap, Symmetry `X/Y/Z`, Scale (`Diorama` vs `1:1`), and MR Passthrough status |
 
 ---
@@ -135,7 +136,7 @@ Left-handed mode swaps Support and Dominant hands cleanly from the Settings pane
 ## Key Features
 
 - **Workspace & Ergonomics:** Conflict-free `VRInputRouter`, crisp `OpenXRCompositionLayerQuad` spatial panels (with Desktop fallback), progressive workspaces (`Simple`, `Layout`, `Modeling`, `Sculpt & Draw`, `Shading`, `GeoNodes`, `Animation`), World/Local transform gizmos with dual-ring angle snapping, Diorama vs 1:1 Walk Mode, Mixed Reality Passthrough, 2D Reference Boards, VR QWERTY Keyboard, and full file I/O (`.blend`, `.glb`, `.obj`, `.fbx`, `.usd`, `.stl`).
-- **Edit Mesh Topology (`SBTP`), Sculpt & GP3:** Raw BMesh quad/n-gon wireframe streaming with GPU-instanced vertices, Orb Brush select, Knife Bisect, Bridge Edge Loops, LoopTools relax/curve, 7 pressure-sensitive Sculpt brushes with X/Y/Z symmetry, Voxel Remesh, 3D Ribbons, and native Blender 5.3 Grease Pencil 3 strokes.
+- **Edit Mesh Topology (`SBTP`), Sculpt & GP3:** Raw BMesh quad/n-gon wireframe streaming with GPU-instanced vertices, Orb Select, Knife Bisect, Bridge Edge Loops, LoopTools relax/curve, 7 pressure-sensitive Sculpt brushes with X/Y/Z symmetry, Voxel Remesh, 3D Ribbons, and native Blender 5.3 Grease Pencil 3 strokes.
 - **3D Spatial Node Editor:** Real Blender Geometry Nodes & Shader Nodes unpacked into a 3D arc of Node Cards (or packed into a Node Orb), official Blender socket colors, 3D Bezier wire pulling, type-filtered Add Node Browser, wire slicing, and Drag-to-Slot `Object Info` binding.
 - **Spatial Timeline & Armature Rigging:** Backed by Blender 5.3 **Slotted Actions** with Clip Bars, color-coded Diamond Keyframes, draggable Playhead, Loop Brackets, Auto-Key, `frame±1` Onion Skinning, full Armature Edit/Pose Mode with `Bind Auto Weights` and live evaluated depsgraph mesh deformation streaming.
 - **UV, Texture/Weight Paint, Deformation, Physics & Look-Dev:** UV seam marking, unwrapping, island packing & 2D UV Editor; zero-latency 3D Texture Paint (`SBTX`) and Weight Paint heat-map (`SBTP_HAS_WEIGHTS`); Shape Keys + Object/Bone Constraints; non-blocking Rigid Body, Cloth, Soft Body & Collision baking; Solid / Nishita Sky / HDRI world lighting, Blender 5.3 Compositor, and non-blocking EEVEE/Cycles rendering.

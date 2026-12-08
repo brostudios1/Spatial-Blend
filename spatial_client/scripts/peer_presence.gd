@@ -1,7 +1,7 @@
 class_name PeerPresenceManager
 extends Node3D
 
-## Cursor-Only Collaborator Presence (No Avatars, No Voice Chat).
+## Cursor-Only Collaborator Presence (No Avatars).
 ## Renders every remote peer using three lightweight, color-coded primitives:
 ##   1. Clickable wireframe camera frustum (click/trigger to snap view to peer)
 ##   2. Blender-style 3D crosshair cursor + laser ray
@@ -39,6 +39,7 @@ class RemotePeerVisual:
 	var has_pose: bool = false
 
 var _peers: Dictionary = {} # peer_id (String) -> RemotePeerVisual
+var _hidden_peers: Dictionary = {} # peer_id (String) -> true
 
 
 func _process(delta: float) -> void:
@@ -119,6 +120,7 @@ func update_presence(presence: Dictionary) -> void:
 
 
 func remove_peer(peer_id: String) -> void:
+	_hidden_peers.erase(peer_id)
 	if not _peers.has(peer_id):
 		return
 	var p: RemotePeerVisual = _peers[peer_id]
@@ -128,11 +130,63 @@ func remove_peer(peer_id: String) -> void:
 
 
 func clear_all() -> void:
+	_hidden_peers.clear()
 	for pid in _peers.keys():
 		var p: RemotePeerVisual = _peers[pid]
 		if is_instance_valid(p.root):
 			p.root.queue_free()
 	_peers.clear()
+
+
+func set_peer_ui_hidden(peer_id: String, hidden: bool) -> void:
+	if peer_id.is_empty():
+		return
+	if hidden:
+		_hidden_peers[peer_id] = true
+	else:
+		_hidden_peers.erase(peer_id)
+	if _peers.has(peer_id):
+		_apply_peer_visibility(_peers[peer_id])
+
+
+func is_peer_ui_hidden(peer_id: String) -> bool:
+	return _hidden_peers.has(peer_id)
+
+
+func get_peer_list() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for pid in _peers.keys():
+		var p: RemotePeerVisual = _peers[pid]
+		if p == null:
+			continue
+		out.append({
+			"peer_id": p.peer_id,
+			"name": p.display_name,
+			"mode": p.mode,
+			"tool": p.tool_name,
+			"color": "#" + p.color.to_html(false),
+		})
+	out.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var an: String = str(a.get("name", "")).to_lower()
+		var bn: String = str(b.get("name", "")).to_lower()
+		if an == bn:
+			return str(a.get("peer_id", "")) < str(b.get("peer_id", ""))
+		return an < bn
+	)
+	return out
+
+
+func _apply_peer_visibility(p: RemotePeerVisual) -> void:
+	if p == null:
+		return
+	var vis: bool = not _hidden_peers.has(p.peer_id)
+	if is_instance_valid(p.root):
+		p.root.visible = vis
+	if is_instance_valid(p.frustum_body):
+		p.frustum_body.collision_layer = COLLISION_LAYER_FRUSTUM if vis else 0
+		for ch in p.frustum_body.get_children():
+			if ch is CollisionShape3D:
+				(ch as CollisionShape3D).disabled = not vis
 
 
 func has_peer(peer_id: String) -> bool:
@@ -232,6 +286,7 @@ func _get_or_create_peer(peer_id: String) -> RemotePeerVisual:
 
 	_peers[peer_id] = p
 	_refresh_peer_appearance(p)
+	_apply_peer_visibility(p)
 	return p
 
 

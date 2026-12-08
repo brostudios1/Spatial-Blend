@@ -105,7 +105,7 @@ func toggle_visible(anchor_xform: Transform3D) -> void:
 	var p := _window_mgr.get_panel(_panel_id)
 	if p == null:
 		return
-	var show_now: bool = not p.visible
+	var show_now: bool = not _window_mgr.is_panel_visible(_panel_id)
 	if show_now:
 		var fwd: Vector3 = -anchor_xform.basis.z
 		fwd.y = 0.0
@@ -183,9 +183,10 @@ func _rebuild_directory_list() -> void:
 
 		for fname in files:
 			var full_p: String = _current_dir.path_join(fname)
+			var norm_key: String = full_p.replace("\\", "/").to_lower()
 			var ext: String = fname.get_extension().to_lower()
 			if ext == "blend":
-				seen_paths[full_p.to_lower()] = true
+				seen_paths[norm_key] = true
 				var bbtn := Button.new()
 				bbtn.text = "Open .blend: %s" % fname
 				bbtn.alignment = HORIZONTAL_ALIGNMENT_LEFT
@@ -193,7 +194,7 @@ func _rebuild_directory_list() -> void:
 				bbtn.pressed.connect(func() -> void: command_requested.emit("open_blend", "", {"path": full_p}))
 				_files_list.add_child(bbtn)
 			elif ext in ["glb", "gltf", "obj", "fbx", "usd", "usdc", "usda", "stl"]:
-				seen_paths[full_p.to_lower()] = true
+				seen_paths[norm_key] = true
 				var ibtn := Button.new()
 				ibtn.text = "Import Asset: %s" % fname
 				ibtn.alignment = HORIZONTAL_ALIGNMENT_LEFT
@@ -201,7 +202,7 @@ func _rebuild_directory_list() -> void:
 				ibtn.pressed.connect(func() -> void: command_requested.emit("import_asset", "", {"path": full_p}))
 				_files_list.add_child(ibtn)
 			elif ext in ["png", "jpg", "jpeg"]:
-				seen_paths[full_p.to_lower()] = true
+				seen_paths[norm_key] = true
 				var rbtn := Button.new()
 				rbtn.text = "Pin Ref Image: %s" % fname
 				rbtn.alignment = HORIZONTAL_ALIGNMENT_LEFT
@@ -215,9 +216,10 @@ func _rebuild_directory_list() -> void:
 		if not (save_item is Dictionary):
 			continue
 		var fpath: String = str(save_item.get("path", ""))
-		if fpath.is_empty() or seen_paths.has(fpath.to_lower()):
+		var fnorm: String = fpath.replace("\\", "/").to_lower()
+		if fpath.is_empty() or seen_paths.has(fnorm):
 			continue
-		seen_paths[fpath.to_lower()] = true
+		seen_paths[fnorm] = true
 		var fn: String = str(save_item.get("name", ""))
 		var btn := Button.new()
 		btn.text = "Open .blend: " + fn
@@ -230,9 +232,10 @@ func _rebuild_directory_list() -> void:
 		if not (ref_item is Dictionary):
 			continue
 		var rpath: String = str(ref_item.get("path", ""))
-		if rpath.is_empty() or seen_paths.has(rpath.to_lower()):
+		var rnorm: String = rpath.replace("\\", "/").to_lower()
+		if rpath.is_empty() or seen_paths.has(rnorm):
 			continue
-		seen_paths[rpath.to_lower()] = true
+		seen_paths[rnorm] = true
 		var rname: String = str(ref_item.get("name", ""))
 		var rbtn2 := Button.new()
 		rbtn2.text = "Pin Ref Image: " + rname
@@ -249,6 +252,7 @@ func _build_ui(root: Control) -> void:
 	root.add_child(vbox)
 
 	var hdr := HBoxContainer.new()
+	hdr.name = "InnerHeader"
 	vbox.add_child(hdr)
 	var title := Label.new()
 	title.text = "FILES & I/O (.blend • Directory Browser • Import/Export • Ref Images)"
