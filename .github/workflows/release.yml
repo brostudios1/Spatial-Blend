@@ -77,35 +77,9 @@ jobs:
 
       - name: Build release notes from CHANGELOG.md
         run: |
-          python3 - <<'PY'
-          import os, re
-          from pathlib import Path
-
-          tag = os.environ["TAG"]
-          ver = os.environ["VER"]
-          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
-          pattern = rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
-          m = re.search(pattern, changelog, flags=re.MULTILINE | re.DOTALL)
-          notes = m.group(1).strip() if m else f"See [CHANGELOG.md](https://github.com/brostudios1/Spatial-Blend/blob/main/CHANGELOG.md) for full details."
-
-          body = f"""> **Alpha Pre-Release (`{tag}`)** — SpatialBlend is in active alpha development (primarily developed with Gemini) and bugs are still being worked out.
-
-### Quick Start (No Godot or Python Install Required)
-1. Install **Blender 5.3+** from [blender.org](https://www.blender.org/download/) *(Python is bundled inside Blender)*.
-2. Download and extract the package for your OS below:
-   - **Windows (x64):** `SpatialBlend-{tag}-windows-x64.zip` → double-click **`SpatialBlend.exe`**
-   - **Linux (x64):** `SpatialBlend-{tag}-linux-x64.tar.gz` → run **`./SpatialBlend.sh`**
-   - **macOS:** A macOS release will be done on request since this project is still small and early *(macOS users can also run from source — see [`README.md`](https://github.com/brostudios1/Spatial-Blend/blob/main/README.md))*.
-3. SpatialBlend automatically starts the local WebSocket Relay and Blender Host in the background and connects. If Blender isn't detected automatically, click **Install Blender** or **Locate...** inside the startup panel.
-
-### Changelog ({ver})
-{notes}
-"""
-          Path("/tmp/release_body.md").write_text(body, encoding="utf-8")
-          PY
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          VER: ${{ steps.meta.outputs.version }}
+          python3 scripts/build_release_notes.py \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --output /tmp/release_body.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
