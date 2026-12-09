@@ -68,7 +68,7 @@ func _process(_delta: float) -> bool:
 	if _tick == 3:
 		_run_assertions(_main_node)
 		return false
-	if _tick >= 5:
+	if (_assertions_completed and _tick >= 5) or _tick >= 30:
 		if is_instance_valid(_main_node):
 			_main_node.queue_free()
 		_finish()
@@ -1090,6 +1090,117 @@ func _run_assertions(main_node: Node) -> void:
 	var hcam_xf: Transform3D = main_node.mesh_builder.get_camera_world_transform_by_name("")
 	var hcam_fwd: Vector3 = (-hcam_xf.basis.z).normalized()
 	_check(hcam_xf.origin.distance_to(Vector3(0.0, 1.5, 4.2)) < 0.05 and hcam_fwd.z < -0.9, "P2-S4: snap_to_camera prefers active camera and aligns optical -Z forward")
+
+	# Part B: Lightweight Avatars, Scale Clamping, Collaboration UI Bounds & Host Kick Teardown
+	var av_prov: AvatarProvider = main_node.peer_presence.get_avatar_provider()
+	_check(av_prov != null and av_prov.get_provider_id() == "spatialblend_lightweight", "PartB: PeerPresenceManager exposes modular AvatarProvider")
+	_check(is_equal_approx(RemotePeerAvatar.clamp_scale(0.01), 0.1) and is_equal_approx(RemotePeerAvatar.clamp_scale(99.0), 10.0), "PartB: RemotePeerAvatar clamps avatar_scale strictly to [0.1, 10.0]")
+
+	main_node.peer_presence.upsert_peer_info({
+		"peer_id": "p_vr_test",
+		"display_name": "VR_Alice",
+		"is_host": true,
+		"mode": "VR",
+		"avatar_scale": 2.0,
+		"color": "#4CC9F0",
+	})
+	main_node.peer_presence.upsert_peer_info({
+		"peer_id": "p_pc_test",
+		"display_name": "PC_Bob",
+		"is_host": false,
+		"mode": "DESKTOP",
+		"avatar_scale": 0.05,
+		"color": "#F72585",
+	})
+	var av_vr: RemotePeerAvatar = main_node.peer_presence.get_peer_avatar("p_vr_test")
+	var av_pc: RemotePeerAvatar = main_node.peer_presence.get_peer_avatar("p_pc_test")
+	_check(av_vr != null and av_pc != null, "PartB: Upserting VR & Desktop peers spawns RemotePeerAvatar nodes")
+	_check(av_vr != null and "[HOST]" in av_vr.badge.text, "PartB: Host RemotePeerAvatar nameplate displays [HOST] tag")
+	_check(av_vr != null and av_vr.head_scale_root.scale.is_equal_approx(Vector3(2.0, 2.0, 2.0)), "PartB: Avatar head_scale_root scales proportionally with avatar_scale")
+	_check(av_pc != null and is_equal_approx(av_pc.avatar_scale, 0.1), "PartB: Too-small avatar_scale 0.05 clamps to 0.1")
+
+	main_node.peer_presence.update_presence({
+		"peer_id": "p_vr_test",
+		"mode": "VR",
+		"avatar_scale": 2.0,
+		"head_transform": {"pos": [2.0, 1.8, -1.0], "rot": [0.0, 0.0, 0.0, 1.0]},
+		"primary_pointer": {"active": true, "origin": [2.2, 1.3, -1.2], "end_point": [0.0, 1.0, 0.0], "is_interacting": true},
+		"secondary_pointer": {"active": true, "origin": [1.8, 1.3, -1.2], "end_point": [-0.4, 1.0, 0.0], "is_interacting": false},
+	})
+	main_node.peer_presence.step_all(0.5)
+	_check(av_vr != null and av_vr.head_pivot.position.distance_to(Vector3(2.0, 1.8, -1.0)) < 0.05, "PartB: RemotePeerAvatar interpolates head_pivot toward target pose")
+	_check(av_vr != null and av_vr.primary_hand.visible and av_vr.primary_ray.visible and av_vr.secondary_hand.visible and av_vr.secondary_ray.visible, "PartB: VR mode renders both hands and both pointer beams")
+
+	main_node.peer_presence.update_presence({
+		"peer_id": "p_vr_test",
+		"mode": "DESKTOP",
+		"avatar_scale": 1.0,
+		"head_transform": {"pos": [2.0, 1.8, -1.0], "rot": [0.0, 0.0, 0.0, 1.0]},
+		"primary_pointer": {"active": true, "origin": [2.0, 1.8, -1.0], "end_point": [0.0, 0.5, 0.0], "is_interacting": false},
+		"secondary_pointer": {"active": true, "origin": [1.8, 1.3, -1.2], "end_point": [-0.4, 1.0, 0.0], "is_interacting": false},
+	})
+	main_node.peer_presence.step_all(0.5)
+	_check(av_vr != null and (not av_vr.primary_hand.visible) and av_vr.primary_ray.visible and (not av_vr.secondary_hand.visible) and (not av_vr.secondary_ray.visible), "PartB: Switching VR -> DESKTOP renders single beam only and hides both hand gizmos")
+
+	# Collaboration UI: Avatar Scale controls, Host-Only Kick Button & Card Bounds
+	main_node.network.is_session_host = true
+	main_node._refresh_logged_in_users_ui(true)
+	var d_kick_bob: Button = main_node._desktop_users_list_box.find_child("DesktopUserKickBtn_p_pc_test", true, false) as Button
+	var vr_net_p2: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("network_panel")
+	var vr_kick_bob: Button = vr_net_p2.root_control.find_child("VRUserKickBtn_p_pc_test", true, false) as Button if (vr_net_p2 != null and vr_net_p2.root_control != null) else null
+	_check(d_kick_bob != null and vr_kick_bob != null, "PartB: Session host sees Kick button for non-host peer in Desktop & VR panels")
+	var d_kick_self_host: Button = main_node._desktop_users_list_box.find_child("DesktopUserKickBtn_p_vr_test", true, false) as Button
+	_check(d_kick_self_host == null, "PartB: Session host Kick button is NOT shown next to host peer")
+
+	main_node.network.is_session_host = false
+	main_node._refresh_logged_in_users_ui(true)
+	_check(main_node._desktop_users_list_box.find_child("DesktopUserKickBtn_p_pc_test", true, false) == null, "PartB: Non-host client hides Kick buttons")
+
+	main_node.set_local_avatar_scale(2.5)
+	_check(is_equal_approx(main_node._local_avatar_scale, 2.5) and "2.50x" in main_node._desktop_avatar_scale_lbl.text, "PartB: set_local_avatar_scale(2.5) updates local scale & Desktop label")
+	main_node.set_local_avatar_scale(1.0)
+	_check(is_equal_approx(main_node._local_avatar_scale, 1.0) and "1.00x" in main_node._desktop_avatar_scale_lbl.text, "PartB: set_local_avatar_scale(1.0) resets local scale & label")
+
+	if main_node._connect_card != null:
+		main_node._connect_card.visible = true
+		await main_node.get_tree().process_frame
+		await main_node.get_tree().process_frame
+		_check(main_node._connect_card.size.y <= 680.0 and main_node._connect_card.size.x >= 380.0, "PartB: Desktop Setup card fits safely within 720p viewport (size=%s)" % str(main_node._connect_card.size))
+		var p025: Button = main_node._connect_card.find_child("DesktopAvatarPreset_0_25", true, false) as Button
+		_check(p025 != null and p025.get_parent() != null and p025.get_parent().get_child_count() == 5, "PartB: Avatar Scale preset row exposes all 5 preset buttons")
+		if p025 != null and p025.get_parent() != null:
+			var p_row: Node = p025.get_parent()
+			var prev_r: float = -1.0
+			var row_bad: bool = false
+			for pb in p_row.get_children():
+				if pb is Control:
+					var c_rect: Rect2 = (pb as Control).get_rect()
+					if c_rect.size.x <= 4.0 or c_rect.size.y <= 4.0 or c_rect.position.x < prev_r - 0.5:
+						row_bad = true
+					prev_r = c_rect.position.x + c_rect.size.x
+			_check(not row_bad, "PartB: Avatar Scale preset buttons have positive size and zero horizontal overlap")
+		main_node._connect_card.visible = false
+
+	# KICKED Packet Teardown (clears peers, stops auto-reconnect, shows kicked banner)
+	var kicked_reasons: Array[String] = []
+	var kick_spy := func(r: String) -> void: kicked_reasons.append(r)
+	main_node.network.kicked_from_session.connect(kick_spy)
+	main_node.network._want_connected = true
+	main_node.network._welcome_received = true
+	main_node.network.is_session_host = false
+	main_node.network._handle_text_packet('{"type":"KICKED","reason":"Removed by session host"}')
+	main_node.network.kicked_from_session.disconnect(kick_spy)
+	_check(kicked_reasons.size() == 1 and kicked_reasons[0] == "Removed by session host", "PartB: KICKED packet emits kicked_from_session signal with reason")
+	_check((not main_node.network.is_connected_and_ready()) and (not main_node.network._want_connected), "PartB: KICKED packet closes session & disables auto-reconnect")
+	_check(main_node.peer_presence.get_peer_list().is_empty(), "PartB: KICKED teardown clears remote peer avatars")
+	_check(main_node._desktop_kicked_banner != null and main_node._desktop_kicked_banner.visible, "PartB: KICKED teardown reveals Desktop kicked banner")
+	if main_node._desktop_kicked_banner != null:
+		main_node._desktop_kicked_banner.visible = false
+	if main_node.network_panel != null:
+		main_node.network_panel.clear_kicked_banner()
+	if main_node._connect_card != null:
+		main_node._connect_card.visible = false
+	main_node.peer_presence.clear_all()
 
 	_assertions_completed = true
 

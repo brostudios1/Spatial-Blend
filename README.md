@@ -37,8 +37,8 @@ No Godot or separate Python installation is required—only **Blender 5.3+** (Sp
 
 1. **Install Blender 5.3+** from [blender.org/download](https://www.blender.org/download/) *(or `flatpak install flathub org.blender.Blender` on Linux / `winget install BlenderFoundation.Blender` on Windows)*.
 2. **Download the latest alpha package** from **[GitHub Releases](https://github.com/brostudios1/Spatial-Blend/releases)**:
-   - **Windows (x64):** Extract `SpatialBlend-v0.1.0-alpha.6-windows-x64.zip` and double-click **`SpatialBlend.exe`**
-   - **Linux (x64):** Extract `SpatialBlend-v0.1.0-alpha.6-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
+   - **Windows (x64):** Extract `SpatialBlend-v0.1.0-alpha.7-windows-x64.zip` and double-click **`SpatialBlend.exe`**
+   - **Linux (x64):** Extract `SpatialBlend-v0.1.0-alpha.7-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
    - **macOS:** A macOS release will be provided on request since this project is still small and early (macOS users can also run from source below).
 3. **Network Config & Server/Client Setup:** On launch, the **Server & Client Setup** panel stays open in the upper-left corner until you click **OK**. Reopen it anytime by clicking **Network Config ▾** next to **SPATIALBLEND** at the top-left:
    - **Use Locally Only (Single-User):** Checked by default — automatically starts a `127.0.0.1`-only encrypted (`wss://`) Relay + Blender Host with a random session password.

@@ -98,6 +98,8 @@ var _password_edit: LineEdit
 var _tls_encrypt_check: CheckBox
 var _tls_self_signed_check: CheckBox
 var _active_tls_cert_path: String = ""
+var _active_host_token: String = ""
+var _local_avatar_scale: float = 1.0
 var _connect_btn: Button
 var _connect_ack_btn: Button
 var _local_row: HBoxContainer
@@ -110,6 +112,12 @@ var _desktop_users_count_lbl: Label = null
 var _desktop_self_user_lbl: Label = null
 var _desktop_self_mute_btn: Button = null
 var _desktop_users_list_box: VBoxContainer = null
+var _desktop_avatar_scale_lbl: Label = null
+var _desktop_avatar_scale_slider: HSlider = null
+var _desktop_kick_confirm_deadline: Dictionary = {}
+var _desktop_kicked_banner: PanelContainer = null
+var _desktop_kicked_lbl: Label = null
+var _kicked_dialog: AcceptDialog = null
 var _mode_badge: Button
 var _status_pill: Label
 var _stats_label: Label
@@ -180,7 +188,7 @@ func _ready() -> void:
 		_refresh_local_stack_ui(local_stack.get_last_dependencies())
 		var h_pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
 		var h_allow_ss: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
-		var h_err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", h_pw, _active_tls_cert_path, h_allow_ss)
+		var h_err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", h_pw, _active_tls_cert_path, h_allow_ss, _is_host_role_selected(), _active_host_token)
 		if h_err == OK:
 			_connect_btn.text = "Disconnect"
 		return
@@ -203,7 +211,7 @@ func _ready() -> void:
 	# Auto-connect to local relay_server on startup for immediate Blender sync.
 	var start_pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
 	var allow_ss: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
-	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", start_pw, _active_tls_cert_path, allow_ss)
+	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", start_pw, _active_tls_cert_path, allow_ss, _is_host_role_selected(), _active_host_token)
 	if err == OK:
 		_connect_btn.text = "Disconnect"
 
@@ -692,6 +700,7 @@ func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void
 
 		if sync_pose:
 			vr_rig.align_rig_to_camera_transform(prev_cam)
+		vr_rig.set_avatar_scale(_local_avatar_scale)
 		spatial_palette.set_vr_mode(true)
 		spatial_palette.visible = false # v2 uses UIWorkspacePalette via SpatialWindowManager!
 		if window_mgr != null:
@@ -705,6 +714,7 @@ func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void
 			spatial_env.set_vr_mode(true)
 		_xr_runtime_detected = true
 		_refresh_vr_recovery_button()
+		_publish_local_presence(true)
 		if notify:
 			_show_toast("Switched to OpenXR VR mode [F9]", Color(0.26, 0.92, 0.72))
 	else:
@@ -720,6 +730,7 @@ func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void
 		_apply_desktop_active_state()
 		if sync_pose:
 			desktop_ctrl.align_to_camera_transform(prev_vr_cam)
+		_publish_local_presence(true)
 		if notify:
 			_show_toast("Switched to Desktop Mode (press F9 to return to VR)", Color(0.36, 0.84, 1.0))
 
@@ -1203,26 +1214,26 @@ func _build_hud_overlay() -> void:
 	_connect_card.set_anchors_preset(Control.PRESET_TOP_LEFT)
 	_connect_card.offset_left = 14
 	_connect_card.offset_top = 66
-	_connect_card.custom_minimum_size = Vector2(390, 0)
+	_connect_card.custom_minimum_size = Vector2(420, 0)
 	var card_style := StyleBoxFlat.new()
 	card_style.bg_color = Color(0.07, 0.09, 0.14, 0.94)
 	card_style.border_color = Color(0.28, 0.72, 0.96, 0.75)
 	card_style.set_border_width_all(2)
 	card_style.set_corner_radius_all(12)
-	card_style.content_margin_left = 16
-	card_style.content_margin_right = 16
-	card_style.content_margin_top = 14
-	card_style.content_margin_bottom = 14
+	card_style.content_margin_left = 14
+	card_style.content_margin_right = 14
+	card_style.content_margin_top = 12
+	card_style.content_margin_bottom = 12
 	_connect_card.add_theme_stylebox_override(&"panel", card_style)
 	_hud_layer.add_child(_connect_card)
 
-	var cvbox := VBoxContainer.new()
-	cvbox.add_theme_constant_override(&"separation", 8)
-	_connect_card.add_child(cvbox)
+	var card_outer := VBoxContainer.new()
+	card_outer.add_theme_constant_override(&"separation", 6)
+	_connect_card.add_child(card_outer)
 
 	var desktop_header := HBoxContainer.new()
 	desktop_header.add_theme_constant_override(&"separation", 8)
-	cvbox.add_child(desktop_header)
+	card_outer.add_child(desktop_header)
 
 	var ctitle := Label.new()
 	ctitle.text = "Server & Client Setup (v%s)" % LocalStackManager.APP_VERSION
@@ -1248,6 +1259,40 @@ func _build_hud_overlay() -> void:
 			_network_config_btn.set_pressed_no_signal(false)
 	)
 	desktop_header.add_child(close_net_btn)
+
+	var card_scroll := ScrollContainer.new()
+	card_scroll.name = "DesktopSetupScroll"
+	card_scroll.custom_minimum_size = Vector2(392, 540)
+	card_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	card_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	card_outer.add_child(card_scroll)
+
+	var cvbox := VBoxContainer.new()
+	cvbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	cvbox.add_theme_constant_override(&"separation", 7)
+	card_scroll.add_child(cvbox)
+
+	_desktop_kicked_banner = PanelContainer.new()
+	_desktop_kicked_banner.name = "DesktopKickedBanner"
+	_desktop_kicked_banner.visible = false
+	var dk_st := StyleBoxFlat.new()
+	dk_st.bg_color = Color(0.38, 0.10, 0.12, 0.96)
+	dk_st.border_color = Color(1.0, 0.36, 0.36, 0.96)
+	dk_st.set_border_width_all(2)
+	dk_st.set_corner_radius_all(6)
+	dk_st.content_margin_left = 8
+	dk_st.content_margin_right = 8
+	dk_st.content_margin_top = 6
+	dk_st.content_margin_bottom = 6
+	_desktop_kicked_banner.add_theme_stylebox_override(&"panel", dk_st)
+	cvbox.add_child(_desktop_kicked_banner)
+
+	_desktop_kicked_lbl = Label.new()
+	_desktop_kicked_lbl.text = ""
+	_desktop_kicked_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_desktop_kicked_lbl.add_theme_font_size_override(&"font_size", 12)
+	_desktop_kicked_lbl.add_theme_color_override(&"font_color", Color(1.0, 0.86, 0.86))
+	_desktop_kicked_banner.add_child(_desktop_kicked_lbl)
 
 	# Role Selector (Host Server vs Client) + Use Locally Only toggle
 	var role_row := HBoxContainer.new()
@@ -1509,6 +1554,57 @@ func _build_hud_overlay() -> void:
 
 	cvbox.add_child(HSeparator.new())
 
+	# Collaboration Avatar Scale Section
+	var d_scale_hdr := HBoxContainer.new()
+	d_scale_hdr.add_theme_constant_override(&"separation", 6)
+	cvbox.add_child(d_scale_hdr)
+
+	_desktop_avatar_scale_lbl = Label.new()
+	_desktop_avatar_scale_lbl.name = "DesktopAvatarScaleLabel"
+	_desktop_avatar_scale_lbl.text = "Avatar Scale: 1.00x"
+	_desktop_avatar_scale_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_desktop_avatar_scale_lbl.add_theme_font_size_override(&"font_size", 12)
+	_desktop_avatar_scale_lbl.add_theme_color_override(&"font_color", Color(0.45, 0.90, 1.0))
+	d_scale_hdr.add_child(_desktop_avatar_scale_lbl)
+
+	var d_scale_reset_btn := Button.new()
+	d_scale_reset_btn.name = "DesktopAvatarScaleResetBtn"
+	d_scale_reset_btn.text = "Reset"
+	d_scale_reset_btn.custom_minimum_size = Vector2(54, 24)
+	d_scale_reset_btn.add_theme_font_size_override(&"font_size", 11)
+	d_scale_reset_btn.pressed.connect(func() -> void: set_local_avatar_scale(1.0))
+	d_scale_hdr.add_child(d_scale_reset_btn)
+
+	_desktop_avatar_scale_slider = HSlider.new()
+	_desktop_avatar_scale_slider.name = "DesktopAvatarScaleSlider"
+	_desktop_avatar_scale_slider.min_value = 0.1
+	_desktop_avatar_scale_slider.max_value = 10.0
+	_desktop_avatar_scale_slider.step = 0.05
+	_desktop_avatar_scale_slider.value = 1.0
+	_desktop_avatar_scale_slider.custom_minimum_size = Vector2(0, 20)
+	_desktop_avatar_scale_slider.value_changed.connect(func(v: float) -> void:
+		if not is_equal_approx(_local_avatar_scale, float(v)):
+			set_local_avatar_scale(float(v))
+	)
+	cvbox.add_child(_desktop_avatar_scale_slider)
+
+	var d_preset_row := HBoxContainer.new()
+	d_preset_row.add_theme_constant_override(&"separation", 4)
+	cvbox.add_child(d_preset_row)
+	for preset_val in UINetworkPanel.AVATAR_SCALE_PRESETS:
+		var pbtn := Button.new()
+		pbtn.name = "DesktopAvatarPreset_%s" % str(preset_val).replace(".", "_")
+		pbtn.text = "%.2fx" % preset_val if preset_val < 0.4 else "%.1fx" % preset_val
+		pbtn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		pbtn.custom_minimum_size = Vector2(0, 24)
+		pbtn.add_theme_font_size_override(&"font_size", 11)
+		pbtn.pressed.connect(func(pv: float = preset_val) -> void:
+			set_local_avatar_scale(pv)
+		)
+		d_preset_row.add_child(pbtn)
+
+	cvbox.add_child(HSeparator.new())
+
 	var d_users_hdr := HBoxContainer.new()
 	d_users_hdr.add_theme_constant_override(&"separation", 8)
 	cvbox.add_child(d_users_hdr)
@@ -1574,6 +1670,12 @@ func _build_hud_overlay() -> void:
 	_toast_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_hud_layer.add_child(_toast_box)
 
+	_kicked_dialog = AcceptDialog.new()
+	_kicked_dialog.name = "KickedFromSessionDialog"
+	_kicked_dialog.title = "Removed from Session"
+	_kicked_dialog.dialog_text = "You were removed from the session by the host."
+	_hud_layer.add_child(_kicked_dialog)
+
 	_set_selection_mode("object")
 	_set_active_tool("select")
 
@@ -1586,6 +1688,7 @@ func _wire_signals() -> void:
 	network.connection_state_changed.connect(_on_connection_state_changed)
 	network.connected_to_relay.connect(_on_connected_to_relay)
 	network.disconnected_from_relay.connect(_on_disconnected_from_relay)
+	network.kicked_from_session.connect(_on_kicked_from_session)
 	network.auth_failed.connect(func(reason: String) -> void:
 		if _connect_btn != null:
 			_connect_btn.text = "Connect"
@@ -2119,6 +2222,8 @@ func _wire_v2_signals() -> void:
 	network_panel.self_mute_toggled.connect(_set_self_voice_muted)
 	network_panel.peer_ui_hidden_toggled.connect(_set_peer_ui_hidden)
 	network_panel.peer_voice_mute_toggled.connect(_set_peer_voice_muted)
+	network_panel.avatar_scale_changed.connect(set_local_avatar_scale)
+	network_panel.kick_peer_requested.connect(_on_kick_peer_requested)
 
 	outliner_panel.object_selected.connect(_on_local_object_selected)
 	outliner_panel.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
@@ -4010,6 +4115,7 @@ func _sync_network_panel_ui() -> void:
 	var dep_txt: String = _dep_status_lbl.text if _dep_status_lbl != null else ""
 	network_panel.sync_state({
 		"is_host": _is_host_role_selected(),
+		"is_session_host": network != null and network.is_session_host,
 		"is_vr_mode": _is_vr_mode,
 		"local_only": _local_only_check != null and _local_only_check.button_pressed,
 		"connected": network != null and network.is_connected_and_ready(),
@@ -4027,6 +4133,7 @@ func _sync_network_panel_ui() -> void:
 		"tls_self_signed": _tls_self_signed_check == null or _tls_self_signed_check.button_pressed,
 		"self_muted": voice_chat.is_self_muted() if voice_chat != null else true,
 		"self_speaking": voice_chat.is_self_speaking() if voice_chat != null else false,
+		"avatar_scale": _local_avatar_scale,
 		"users": _build_logged_in_users_snapshot(),
 	})
 
@@ -4120,15 +4227,19 @@ func _refresh_logged_in_users_ui(force: bool = false) -> void:
 		_apply_desktop_voice_btn_style(_desktop_self_mute_btn, not self_muted, false)
 
 	var sig_parts: Array[String] = []
+	var local_is_host: bool = network != null and network.is_session_host
 	for u in users:
-		sig_parts.append("%s|%s|%s|%s|%s|%s|%s" % [
+		sig_parts.append("%s|%s|%s|%s|%s|%s|%s|%s|%s|%.2f" % [
 			str(u.get("peer_id", "")),
 			str(u.get("name", "Peer")),
-			str(u.get("mode", "desktop")),
+			str(u.get("mode", "DESKTOP")),
 			str(u.get("color", "#4CC9F0")),
+			"1" if bool(u.get("is_host", false)) else "0",
+			"1" if local_is_host else "0",
 			"1" if bool(u.get("ui_hidden", false)) else "0",
 			"1" if bool(u.get("voice_muted", false)) else "0",
 			"1" if bool(u.get("speaking", false)) else "0",
+			float(u.get("avatar_scale", 1.0)),
 		])
 	var sig: String = ";".join(sig_parts)
 	var list_changed: bool = force or (sig != _last_users_ui_sig)
@@ -4152,7 +4263,10 @@ func _refresh_logged_in_users_ui(force: bool = false) -> void:
 					continue
 				var safe_pid: String = pid.validate_node_name()
 				var uname: String = str(u.get("name", "Peer"))
-				var mode_tag: String = "VR" if str(u.get("mode", "desktop")) == "vr" else "PC"
+				var peer_is_host: bool = bool(u.get("is_host", false))
+				var p_scale: float = float(u.get("avatar_scale", 1.0))
+				var mode_tag: String = "VR" if str(u.get("mode", "DESKTOP")).to_upper() == "VR" else "PC"
+				var host_tag: String = " [HOST]" if peer_is_host else ""
 				var ucol: Color = Color.from_string(str(u.get("color", "#4CC9F0")), Color(0.3, 0.8, 1.0))
 				var ui_hidden: bool = bool(u.get("ui_hidden", false))
 				var v_muted: bool = bool(u.get("voice_muted", false))
@@ -4169,7 +4283,7 @@ func _refresh_logged_in_users_ui(force: bool = false) -> void:
 				row.add_child(sw)
 
 				var ulbl := Label.new()
-				ulbl.text = "%s [%s]%s" % [uname, mode_tag, " • Speaking" if speaking else ""]
+				ulbl.text = "%s%s [%s] • %.2fx%s" % [uname, host_tag, mode_tag, p_scale, " • Speaking" if speaking else ""]
 				ulbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 				ulbl.clip_text = true
 				ulbl.add_theme_font_size_override(&"font_size", 11)
@@ -4192,11 +4306,21 @@ func _refresh_logged_in_users_ui(force: bool = false) -> void:
 				mute_btn.toggle_mode = true
 				mute_btn.button_pressed = v_muted
 				mute_btn.text = "Muted" if v_muted else "Mute"
-				mute_btn.custom_minimum_size = Vector2(58, 24)
+				mute_btn.custom_minimum_size = Vector2(54, 24)
 				mute_btn.add_theme_font_size_override(&"font_size", 10)
 				_apply_desktop_voice_btn_style(mute_btn, not v_muted, v_muted)
 				mute_btn.toggled.connect(_on_desktop_user_mute_toggled.bind(pid))
 				row.add_child(mute_btn)
+
+				if local_is_host and not peer_is_host:
+					var kick_btn := Button.new()
+					kick_btn.name = "DesktopUserKickBtn_" + safe_pid
+					kick_btn.text = "Kick"
+					kick_btn.custom_minimum_size = Vector2(54, 24)
+					kick_btn.add_theme_font_size_override(&"font_size", 10)
+					_apply_desktop_voice_btn_style(kick_btn, false, true)
+					kick_btn.pressed.connect(_on_desktop_user_kick_pressed.bind(pid, kick_btn))
+					row.add_child(kick_btn)
 
 	_sync_network_panel_ui()
 
@@ -4207,6 +4331,39 @@ func _on_desktop_user_ui_toggled(on: bool, target_pid: String) -> void:
 
 func _on_desktop_user_mute_toggled(on: bool, target_pid: String) -> void:
 	_set_peer_voice_muted(target_pid, on)
+
+
+func _on_desktop_user_kick_pressed(target_pid: String, btn: Button) -> void:
+	var now_ms: int = Time.get_ticks_msec()
+	var deadline: int = int(_desktop_kick_confirm_deadline.get(target_pid, 0))
+	if now_ms <= deadline:
+		_desktop_kick_confirm_deadline.erase(target_pid)
+		_on_kick_peer_requested(target_pid)
+	else:
+		_desktop_kick_confirm_deadline[target_pid] = now_ms + 3500
+		if is_instance_valid(btn):
+			btn.text = "Confirm?"
+
+
+func _on_kick_peer_requested(target_pid: String) -> void:
+	if network == null or not network.is_session_host or target_pid == network.peer_id:
+		return
+	var pname: String = peer_presence.get_peer_name(target_pid) if peer_presence != null else target_pid
+	network.send_kick_peer(target_pid, "Removed by session host")
+	_show_toast("Kicking %s..." % pname, Color(1.0, 0.52, 0.32))
+
+
+func set_local_avatar_scale(new_scale: float) -> void:
+	var clamped: float = clampf(new_scale, 0.1, 10.0)
+	_local_avatar_scale = clamped
+	if _is_vr_mode and vr_rig != null:
+		vr_rig.set_avatar_scale(clamped)
+	if _desktop_avatar_scale_lbl != null:
+		_desktop_avatar_scale_lbl.text = "Avatar Scale: %.2fx" % clamped
+	if _desktop_avatar_scale_slider != null:
+		_desktop_avatar_scale_slider.set_value_no_signal(clamped)
+	_sync_network_panel_ui()
+	_publish_local_presence(true)
 
 
 func _on_presence_received(presence: Dictionary) -> void:
@@ -4233,19 +4390,24 @@ func _on_start_local_studio_pressed() -> void:
 		return
 	var target_ws: String = str(res.get("relay_url", DEFAULT_RELAY_URL))
 	_active_tls_cert_path = str(res.get("tls_cert", ""))
+	_active_host_token = str(res.get("host_token", ""))
 	_url_edit.text = target_ws
 	# Wait briefly for relay_server socket to bind before connecting cleanly.
 	var timer: SceneTreeTimer = get_tree().create_timer(1.1)
 	timer.timeout.connect(func() -> void:
 		if not network.is_connected_and_ready():
 			var allow_ss: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
-			var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", pw, _active_tls_cert_path, allow_ss)
+			var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", pw, _active_tls_cert_path, allow_ss, _is_host_role_selected(), _active_host_token)
 			if err == OK:
 				_connect_btn.text = "Disconnect"
 	)
 
 
 func _on_connect_button_pressed() -> void:
+	if _desktop_kicked_banner != null:
+		_desktop_kicked_banner.visible = false
+	if network_panel != null:
+		network_panel.clear_kicked_banner()
 	if network.is_connected_and_ready():
 		network.disconnect_from_relay()
 		_connect_btn.text = "Connect"
@@ -4263,7 +4425,7 @@ func _on_connect_button_pressed() -> void:
 		return
 	var pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
 	var allow_ss: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
-	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", pw, _active_tls_cert_path, allow_ss)
+	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", pw, _active_tls_cert_path, allow_ss, _is_host_role_selected(), _active_host_token)
 	if err == OK:
 		_connect_btn.text = "Disconnect"
 
@@ -4332,6 +4494,7 @@ func _on_connected_to_relay(welcome: Dictionary) -> void:
 func _on_disconnected_from_relay(reason: String) -> void:
 	peer_presence.clear_all()
 	_hidden_peer_ui.clear()
+	_desktop_kick_confirm_deadline.clear()
 	if voice_chat != null:
 		voice_chat.clear_all()
 	if window_mgr != null:
@@ -4342,6 +4505,41 @@ func _on_disconnected_from_relay(reason: String) -> void:
 		spatial_env.clear_hidden_peers()
 	_refresh_logged_in_users_ui(true)
 	_show_toast("Disconnected: %s" % reason, Color(1.0, 0.62, 0.28))
+
+
+func _on_kicked_from_session(reason: String) -> void:
+	var clean_reason: String = reason if not reason.strip_edges().is_empty() else "Removed by session host"
+	peer_presence.clear_all()
+	_hidden_peer_ui.clear()
+	_desktop_kick_confirm_deadline.clear()
+	if mesh_builder != null:
+		mesh_builder.clear_all_leases()
+	if voice_chat != null:
+		voice_chat.clear_all()
+	if window_mgr != null:
+		window_mgr.clear_hidden_peers()
+	if render_lookdev != null:
+		render_lookdev.clear_hidden_peers()
+	if spatial_env != null:
+		spatial_env.clear_hidden_peers()
+	if _connect_btn != null:
+		_connect_btn.text = "Connect"
+	if _desktop_kicked_banner != null and _desktop_kicked_lbl != null:
+		_desktop_kicked_lbl.text = "Removed by session host: %s" % clean_reason
+		_desktop_kicked_banner.visible = true
+	if _connect_card != null and not _is_vr_mode:
+		_connect_card.visible = true
+	if _network_config_btn != null and not _is_vr_mode:
+		_network_config_btn.set_pressed_no_signal(true)
+	if network_panel != null:
+		network_panel.show_kicked_banner(clean_reason)
+		if _is_vr_mode and not network_panel.is_panel_visible():
+			network_panel.toggle_visible(vr_rig.get_camera_world_transform())
+	if _kicked_dialog != null and not _is_vr_mode and DisplayServer.get_name() != "headless":
+		_kicked_dialog.dialog_text = "You were removed from room '%s':\n%s" % [network.room_name, clean_reason]
+		_kicked_dialog.popup_centered()
+	_refresh_logged_in_users_ui(true)
+	_show_toast("Removed by session host: %s" % clean_reason, Color(1.0, 0.36, 0.36))
 
 
 func _on_peer_joined(peer_info: Dictionary) -> void:
@@ -4442,16 +4640,24 @@ func _on_peer_frustum_clicked(target_peer_id: String) -> void:
 	_show_toast("Snapped view to %s" % pname, Color(0.45, 0.88, 1.0))
 
 
-func _publish_local_presence() -> void:
+func _publish_local_presence(force: bool = false) -> void:
 	if not network.is_connected_and_ready():
 		return
+	if _is_vr_mode and vr_rig != null:
+		var rig_scale: float = vr_rig.get_avatar_scale()
+		if absf(rig_scale - _local_avatar_scale) > 0.02:
+			_local_avatar_scale = rig_scale
+			if _desktop_avatar_scale_lbl != null:
+				_desktop_avatar_scale_lbl.text = "Avatar Scale: %.2fx" % rig_scale
+			if _desktop_avatar_scale_slider != null:
+				_desktop_avatar_scale_slider.set_value_no_signal(rig_scale)
 	var snap: Dictionary = (
 		vr_rig.get_presence_snapshot(world_root)
 		if _is_vr_mode
 		else desktop_ctrl.get_presence_snapshot(world_root)
 	)
 	network.send_presence(
-		"vr" if _is_vr_mode else "desktop",
+		"VR" if _is_vr_mode else "DESKTOP",
 		"%s:%s" % [_selection_mode.substr(0, 3), _active_tool],
 		snap["cam_pos"],
 		snap["cam_rot"],
@@ -4460,7 +4666,11 @@ func _publish_local_presence() -> void:
 		snap["cursor_pos"],
 		snap["ray_origin"],
 		snap["ray_dir"],
-		bool(snap["cursor_active"])
+		bool(snap["cursor_active"]),
+		force,
+		_local_avatar_scale,
+		snap.get("primary_pointer", {}),
+		snap.get("secondary_pointer", {})
 	)
 
 

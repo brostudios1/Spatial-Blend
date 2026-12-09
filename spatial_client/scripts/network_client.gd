@@ -7,6 +7,7 @@ extends Node
 
 signal connected_to_relay(welcome_data: Dictionary)
 signal disconnected_from_relay(reason: String)
+signal kicked_from_session(reason: String)
 signal auth_failed(message: String)
 signal connection_state_changed(state_label: String)
 signal peer_joined(peer_info: Dictionary)
@@ -52,6 +53,11 @@ var room_name: String = "studio-1"
 var display_name: String = "Guest"
 var peer_color: String = "#4CC9F0"
 var host_connected: bool = false
+var is_session_host: bool = false
+var claim_host: bool = false
+var host_token: String = ""
+var local_mode: String = "DESKTOP"
+var local_avatar_scale: float = 1.0
 var relay_url: String = "ws://127.0.0.1:8765"
 var auth_password: String = ""
 var tls_cert_path: String = ""
@@ -86,7 +92,9 @@ func connect_to_room(
 	preferred_color: String = "",
 	password: String = "",
 	cert_path: String = "",
-	allow_self_signed: bool = false
+	allow_self_signed: bool = false,
+	is_host_claim: bool = false,
+	session_host_token: String = ""
 ) -> Error:
 	disconnect_from_relay()
 
@@ -94,13 +102,16 @@ func connect_to_room(
 	room_name = room.strip_edges()
 	if room_name.is_empty():
 		room_name = "studio-1"
-	display_name = user_name.strip_edges()
+	display_name = user_name.strip_edges().substr(0, 24).strip_edges()
 	if display_name.is_empty():
 		display_name = "Artist"
 	peer_color = preferred_color
 	auth_password = password
 	tls_cert_path = cert_path.strip_edges()
 	allow_self_signed_tls = allow_self_signed
+	claim_host = is_host_claim
+	host_token = session_host_token.strip_edges()
+	is_session_host = false
 
 	_want_connected = true
 	_reconnect_delay = 1.5
@@ -113,6 +124,7 @@ func disconnect_from_relay() -> void:
 	_welcome_received = false
 	_reconnect_timer = 0.0
 	host_connected = false
+	is_session_host = false
 	peer_id = ""
 	if _ws.get_ready_state() != WebSocketPeer.STATE_CLOSED:
 		_ws.close(1000, "Client disconnect")
@@ -220,28 +232,46 @@ func _process(delta: float) -> void:
 		_welcome_received = false
 		_handshake_sent = false
 		host_connected = false
+		is_session_host = false
 		if close_code == 4001:
 			_want_connected = false
 			connection_state_changed.emit("Auth Failed")
 			auth_failed.emit(reason)
+		elif close_code == 4003:
+			_want_connected = false
+			connection_state_changed.emit("Kicked")
+			kicked_from_session.emit(reason)
 		disconnected_from_relay.emit(reason)
 		if _want_connected:
 			connection_state_changed.emit("Reconnecting...")
 			_schedule_reconnect()
+		elif close_code == 4001:
+			connection_state_changed.emit("Auth Failed")
+		elif close_code == 4003:
+			connection_state_changed.emit("Kicked")
 		else:
-			connection_state_changed.emit("Disconnected" if close_code != 4001 else "Auth Failed")
+			connection_state_changed.emit("Disconnected")
 
 	_last_state = state
 
 
 func _send_hello() -> void:
+	var clean_name: String = display_name.strip_edges().substr(0, 24).strip_edges()
+	if clean_name.is_empty():
+		clean_name = "Artist"
 	var msg: Dictionary = {
 		"type": "hello",
 		"protocol_version": PROTOCOL_VERSION,
 		"role": "client",
 		"room": room_name,
-		"name": display_name,
+		"name": clean_name,
+		"display_name": clean_name,
+		"is_host": claim_host,
+		"mode": local_mode,
+		"avatar_scale": clampf(local_avatar_scale, 0.1, 10.0),
 	}
+	if not host_token.is_empty():
+		msg["host_token"] = host_token
 	if not peer_color.is_empty():
 		msg["color"] = peer_color
 	_send_json(msg)
@@ -270,13 +300,28 @@ func _handle_text_packet(raw_text: String) -> void:
 		"welcome":
 			peer_id = str(msg.get("peer_id", ""))
 			room_name = str(msg.get("room", room_name))
-			display_name = str(msg.get("name", display_name))
+			display_name = str(msg.get("display_name", msg.get("name", display_name)))
 			peer_color = str(msg.get("color", "#4CC9F0"))
 			host_connected = bool(msg.get("host_connected", false))
+			is_session_host = bool(msg.get("is_host", false))
 			_welcome_received = true
 			_reconnect_delay = 1.5
 			connection_state_changed.emit("Connected (%s)" % room_name)
 			connected_to_relay.emit(msg)
+
+		"KICKED":
+			var k_reason: String = str(msg.get("reason", "Removed by session host"))
+			_want_connected = false
+			_welcome_received = false
+			_handshake_sent = false
+			is_session_host = false
+			host_connected = false
+			peer_id = ""
+			if _ws.get_ready_state() != WebSocketPeer.STATE_CLOSED:
+				_ws.close(4003, k_reason.substr(0, 96))
+			_last_state = WebSocketPeer.STATE_CLOSED
+			connection_state_changed.emit("Kicked")
+			kicked_from_session.emit(k_reason)
 
 		"peer_joined":
 			var pinfo: Variant = msg.get("peer", {})
@@ -392,7 +437,10 @@ func send_presence(
 	ray_origin: Vector3,
 	ray_dir: Vector3,
 	cursor_active: bool,
-	force: bool = false
+	force: bool = false,
+	avatar_scale: float = 1.0,
+	primary_pointer: Dictionary = {},
+	secondary_pointer: Dictionary = {}
 ) -> void:
 	if not is_connected_and_ready():
 		return
@@ -400,23 +448,62 @@ func send_presence(
 		return
 	_presence_accum = 0.0
 
+	var norm_mode: String = "VR" if mode.strip_edges().to_upper() == "VR" else "DESKTOP"
+	var clamped_scale: float = clampf(avatar_scale, 0.1, 10.0)
+	local_mode = norm_mode
+	local_avatar_scale = clamped_scale
+
 	var q: Quaternion = cam_rot.normalized()
+	var head_dict: Dictionary = {
+		"pos": [cam_pos.x, cam_pos.y, cam_pos.z],
+		"rot": [q.x, q.y, q.z, q.w],
+		"fov": fov,
+		"aspect": aspect,
+	}
+	var pri_dict: Dictionary = primary_pointer
+	if pri_dict.is_empty():
+		pri_dict = {
+			"active": cursor_active,
+			"origin": [ray_origin.x, ray_origin.y, ray_origin.z],
+			"end_point": [cursor_pos.x, cursor_pos.y, cursor_pos.z],
+			"is_interacting": false,
+		}
+	var sec_dict: Dictionary = secondary_pointer
+	if norm_mode != "VR" or sec_dict.is_empty():
+		sec_dict = {
+			"active": false,
+			"origin": [0.0, 0.0, 0.0],
+			"end_point": [0.0, 0.0, 0.0],
+			"is_interacting": false,
+		}
+
 	_send_json({
 		"type": "presence",
-		"mode": mode,
+		"display_name": display_name.substr(0, 24),
+		"is_host": is_session_host,
+		"mode": norm_mode,
+		"avatar_scale": clamped_scale,
 		"tool": tool,
-		"camera": {
-			"pos": [cam_pos.x, cam_pos.y, cam_pos.z],
-			"rot": [q.x, q.y, q.z, q.w],
-			"fov": fov,
-			"aspect": aspect,
-		},
+		"head_transform": head_dict,
+		"primary_pointer": pri_dict,
+		"secondary_pointer": sec_dict,
+		"camera": head_dict,
 		"cursor": {
 			"pos": [cursor_pos.x, cursor_pos.y, cursor_pos.z],
 			"ray_origin": [ray_origin.x, ray_origin.y, ray_origin.z],
 			"ray_dir": [ray_dir.x, ray_dir.y, ray_dir.z],
 			"active": cursor_active,
 		},
+	})
+
+
+func send_kick_peer(target_peer_id: String, reason: String = "Removed by session host") -> void:
+	if not is_connected_and_ready() or target_peer_id.is_empty() or not is_session_host:
+		return
+	_send_json({
+		"type": "kick_peer",
+		"target_peer_id": target_peer_id,
+		"reason": reason,
 	})
 
 

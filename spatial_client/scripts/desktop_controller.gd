@@ -367,15 +367,30 @@ func get_presence_snapshot(world_root: Node3D) -> Dictionary:
 	var cam_rot: Quaternion = cam_xform.basis.orthonormalized().get_rotation_quaternion()
 	var vp_size: Vector2 = get_viewport().get_visible_rect().size
 	var aspect: float = vp_size.x / maxf(vp_size.y, 1.0)
+	var orig_l: Vector3 = inv_world * _last_ray_origin_world
+	var cursor_l: Vector3 = inv_world * _last_cursor_world
+	var interacting: bool = _gizmo_dragging or (not _modal_mode.is_empty()) or Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
 	return {
 		"cam_pos": cam_xform.origin,
 		"cam_rot": cam_rot,
 		"fov": camera.fov,
 		"aspect": aspect,
-		"cursor_pos": inv_world * _last_cursor_world,
-		"ray_origin": inv_world * _last_ray_origin_world,
+		"cursor_pos": cursor_l,
+		"ray_origin": orig_l,
 		"ray_dir": (inv_world.basis * _last_ray_dir_world).normalized(),
 		"cursor_active": _last_cursor_active,
+		"primary_pointer": {
+			"active": _last_cursor_active,
+			"origin": [orig_l.x, orig_l.y, orig_l.z],
+			"end_point": [cursor_l.x, cursor_l.y, cursor_l.z],
+			"is_interacting": interacting and _last_cursor_active,
+		},
+		"secondary_pointer": {
+			"active": false,
+			"origin": [0.0, 0.0, 0.0],
+			"end_point": [0.0, 0.0, 0.0],
+			"is_interacting": false,
+		},
 	}
 
 

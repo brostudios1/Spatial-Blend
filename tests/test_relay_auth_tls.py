@@ -147,8 +147,151 @@ async def _run_auth_tests() -> None:
         await srv.stop()
 
 
+async def _recv_until_type(ws: AsyncWebSocketClient, expected_type: str, timeout: float = 3.0) -> dict:
+    deadline = asyncio.get_running_loop().time() + timeout
+    seen = []
+    while True:
+        remaining = max(0.05, deadline - asyncio.get_running_loop().time())
+        op, raw = await asyncio.wait_for(ws.recv_message(), timeout=remaining)
+        if op != relay.OP_TEXT:
+            continue
+        msg = json.loads(raw.decode("utf-8"))
+        seen.append(msg.get("type"))
+        if msg.get("type") == expected_type:
+            return msg
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError(f"Timed out waiting for {expected_type}; saw {seen}")
+
+
+async def _run_avatar_and_kick_tests() -> None:
+    port = _free_port()
+    host_token = "host-secret-tok"
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port, password="", host_token=host_token)
+    await srv.start()
+    url = f"ws://127.0.0.1:{port}"
+    try:
+        # 1. Connect Blender host (role='host')
+        blender_host = AsyncWebSocketClient(url)
+        await blender_host.connect()
+        await blender_host.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "collab", "name": "BlenderHost"})
+        w_bh = await _recv_until_type(blender_host, "welcome")
+        assert w_bh.get("is_host") is True
+
+        # 2. Connect session host client with valid host_token + long display_name (must clamp to 24 chars)
+        session_host = AsyncWebSocketClient(url)
+        await session_host.connect()
+        await session_host.send_json({
+            "type": "hello",
+            "protocol_version": 1,
+            "role": "client",
+            "room": "collab",
+            "name": "VeryLongSessionHostNameExceeding24Chars",
+            "host_token": host_token,
+            "mode": "VR",
+            "avatar_scale": 1.25,
+        })
+        w_sh = await _recv_until_type(session_host, "welcome")
+        assert w_sh.get("is_host") is True, f"Session host auth failed: {w_sh}"
+        assert len(w_sh.get("display_name", "")) == 24, f"Expected 24-char truncation, got {w_sh.get('display_name')!r}"
+        assert w_sh.get("mode") == "VR"
+        assert abs(float(w_sh.get("avatar_scale", 0)) - 1.25) < 1e-4
+
+        # 3. Connect spoofed guest trying to claim is_host=True WITHOUT valid host_token
+        guest_vr = AsyncWebSocketClient(url)
+        await guest_vr.connect()
+        await guest_vr.send_json({
+            "type": "hello",
+            "protocol_version": 1,
+            "role": "client",
+            "room": "collab",
+            "name": "VR_Alice",
+            "is_host": True,
+            "mode": "VR",
+            "avatar_scale": 0.01,  # Must clamp to 0.1
+        })
+        w_g1 = await _recv_until_type(guest_vr, "welcome")
+        assert w_g1.get("is_host") is False, f"Rogue client must NOT gain is_host without token: {w_g1}"
+        assert abs(float(w_g1.get("avatar_scale", 0)) - 0.1) < 1e-4, f"Expected min scale 0.1, got {w_g1}"
+
+        # 4. Connect observer client so we verify kick broadcasts to remaining peers
+        guest_obs = AsyncWebSocketClient(url)
+        await guest_obs.connect()
+        await guest_obs.send_json({
+            "type": "hello",
+            "protocol_version": 1,
+            "role": "client",
+            "room": "collab",
+            "name": "PC_Observer",
+            "mode": "DESKTOP",
+            "avatar_scale": 99.0,  # Must clamp to 10.0
+        })
+        w_obs = await _recv_until_type(guest_obs, "welcome")
+        assert w_obs.get("is_host") is False
+        assert abs(float(w_obs.get("avatar_scale", 0)) - 10.0) < 1e-4, f"Expected max scale 10.0, got {w_obs}"
+
+        # 5. Presence sync: VR sends 2 active pointers + scale clamping, then F9-style switch to DESKTOP
+        await guest_vr.send_json({
+            "type": "presence",
+            "mode": "VR",
+            "avatar_scale": 15.0,  # clamps to 10.0
+            "head_transform": {"pos": [1.0, 1.6, 2.0], "rot": [0.0, 0.0, 0.0, 1.0]},
+            "primary_pointer": {"active": True, "origin": [1.2, 1.2, 1.8], "end_point": [0.0, 1.0, 0.0], "is_interacting": True},
+            "secondary_pointer": {"active": True, "origin": [0.8, 1.2, 1.8], "end_point": [-0.5, 1.0, 0.0], "is_interacting": False},
+        })
+        p_vr = await _recv_until_type(session_host, "presence")
+        assert p_vr.get("peer_id") == w_g1["peer_id"]
+        assert p_vr.get("mode") == "VR"
+        assert abs(float(p_vr.get("avatar_scale", 0)) - 10.0) < 1e-4
+        assert p_vr["primary_pointer"]["active"] is True
+        assert p_vr["secondary_pointer"]["active"] is True
+
+        await guest_vr.send_json({
+            "type": "presence",
+            "mode": "DESKTOP",
+            "avatar_scale": 0.5,
+            "head_transform": {"pos": [1.0, 1.6, 2.0], "rot": [0.0, 0.0, 0.0, 1.0]},
+            "primary_pointer": {"active": True, "origin": [1.0, 1.6, 2.0], "end_point": [0.0, 0.0, 0.0], "is_interacting": False},
+            "secondary_pointer": {"active": True, "origin": [0.8, 1.2, 1.8], "end_point": [-0.5, 1.0, 0.0], "is_interacting": False},
+        })
+        p_pc = await _recv_until_type(session_host, "presence")
+        assert p_pc.get("mode") == "DESKTOP"
+        assert abs(float(p_pc.get("avatar_scale", 0)) - 0.5) < 1e-4
+        assert p_pc["secondary_pointer"]["active"] is False, "DESKTOP mode must force secondary_pointer inactive"
+
+        # 6. Lease acquired by guest_vr on 'Cube', then non-host kick attempt must be rejected
+        await guest_vr.send_json({"type": "lease_acquire", "object_id": "Cube"})
+        lu1 = await _recv_until_type(session_host, "lease_update")
+        assert lu1.get("owner_id") == w_g1["peer_id"]
+
+        await guest_obs.send_json({"type": "kick_peer", "target_peer_id": w_g1["peer_id"], "reason": "Unauthorized"})
+        err_kick = await _recv_until_type(guest_obs, "error")
+        assert err_kick.get("code") == "kick_denied", f"Expected kick_denied, got {err_kick}"
+
+        # 7. Authorized host kicks guest_vr -> target gets KICKED, lease released, host gets peer_kicked, obs gets peer_left
+        await session_host.send_json({"type": "kick_peer", "target_peer_id": w_g1["peer_id"], "reason": "Removed by session host"})
+        kicked_msg = await _recv_until_type(guest_vr, "KICKED")
+        assert kicked_msg.get("reason") == "Removed by session host"
+
+        lu_release = await _recv_until_type(session_host, "lease_update")
+        assert lu_release.get("object_id") == "Cube" and lu_release.get("owner_id") is None, f"Lease not released on kick: {lu_release}"
+
+        bh_kicked = await _recv_until_type(blender_host, "peer_kicked")
+        assert bh_kicked.get("peer_id") == w_g1["peer_id"]
+
+        obs_left = await _recv_until_type(guest_obs, "peer_left")
+        assert obs_left.get("peer_id") == w_g1["peer_id"] and obs_left.get("kicked") is True
+
+        await guest_obs.close()
+        await guest_vr.close()
+        await session_host.close()
+        await blender_host.close()
+    finally:
+        await srv.stop()
+
+
 def main() -> int:
     asyncio.run(_run_auth_tests())
+    asyncio.run(_run_avatar_and_kick_tests())
     print("RELAY AUTH TEST: ALL PASSED")
     return 0
 

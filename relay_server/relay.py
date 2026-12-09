@@ -23,6 +23,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import signal
@@ -63,6 +64,9 @@ OP_PONG = 0xA
 DEFAULT_LEASE_TTL = 15.0
 MAX_PAYLOAD_BYTES = 32 * 1024 * 1024  # 32 MiB max single mesh packet
 SEND_QUEUE_LIMIT = 256
+MIN_AVATAR_SCALE = 0.1
+MAX_AVATAR_SCALE = 10.0
+MAX_DISPLAY_NAME_LEN = 24
 
 # Operations that mutate a specific object or node tree and therefore respect soft leases.
 LEASE_GUARDED_OPS = frozenset({
@@ -241,6 +245,91 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("spatialblend.relay")
+
+
+def sanitize_display_name(raw_name: Any, fallback: str) -> str:
+    """Strip control characters, collapse whitespace, and cap display names at 24 chars."""
+    text = "".join(ch for ch in str(raw_name or "") if ch >= " " and ch != "\x7f").strip()
+    clean = " ".join(text.split())[:MAX_DISPLAY_NAME_LEN].strip()
+    return clean if clean else fallback[:MAX_DISPLAY_NAME_LEN]
+
+
+def normalize_mode(raw_mode: Any) -> str:
+    return "VR" if str(raw_mode or "").strip().upper() == "VR" else "DESKTOP"
+
+
+def clamp_avatar_scale(raw_scale: Any, fallback: float = 1.0) -> float:
+    try:
+        val = float(raw_scale)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(val):
+        return fallback
+    return max(MIN_AVATAR_SCALE, min(MAX_AVATAR_SCALE, val))
+
+
+def _vec3_list(raw: Any, default: list[float] | None = None) -> list[float]:
+    fallback = default if default is not None else [0.0, 0.0, 0.0]
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        return list(fallback)
+    out: list[float] = []
+    for item in raw:
+        try:
+            v = float(item)
+        except (TypeError, ValueError):
+            return list(fallback)
+        out.append(v if math.isfinite(v) else 0.0)
+    return out
+
+
+def normalize_head_transform(raw_head: Any, legacy_cam: Any = None) -> dict[str, Any]:
+    src = raw_head if isinstance(raw_head, dict) else (legacy_cam if isinstance(legacy_cam, dict) else {})
+    pos = _vec3_list(src.get("pos"), [0.0, 1.6, 2.5])
+    rot_raw = src.get("rot")
+    rot = [0.0, 0.0, 0.0, 1.0]
+    if isinstance(rot_raw, (list, tuple)) and len(rot_raw) == 4:
+        try:
+            cand = [float(x) for x in rot_raw]
+            if all(math.isfinite(x) for x in cand):
+                rot = cand
+        except (TypeError, ValueError):
+            pass
+    out: dict[str, Any] = {"pos": pos, "rot": rot}
+    if "fov" in src:
+        out["fov"] = src["fov"]
+    if "aspect" in src:
+        out["aspect"] = src["aspect"]
+    return out
+
+
+def normalize_pointer(raw_ptr: Any, legacy_cursor: Any = None, force_inactive: bool = False) -> dict[str, Any]:
+    if isinstance(raw_ptr, dict):
+        active = bool(raw_ptr.get("active", False)) and (not force_inactive)
+        origin = _vec3_list(raw_ptr.get("origin"), [0.0, 0.0, 0.0])
+        end_point = _vec3_list(raw_ptr.get("end_point"), origin)
+        is_interacting = bool(raw_ptr.get("is_interacting", False)) and active
+        return {
+            "active": active,
+            "origin": origin,
+            "end_point": end_point,
+            "is_interacting": is_interacting,
+        }
+    if isinstance(legacy_cursor, dict):
+        active = bool(legacy_cursor.get("active", False)) and (not force_inactive)
+        origin = _vec3_list(legacy_cursor.get("ray_origin"), [0.0, 0.0, 0.0])
+        end_point = _vec3_list(legacy_cursor.get("pos"), origin)
+        return {
+            "active": active,
+            "origin": origin,
+            "end_point": end_point,
+            "is_interacting": bool(legacy_cursor.get("is_interacting", False)) and active,
+        }
+    return {
+        "active": False,
+        "origin": [0.0, 0.0, 0.0],
+        "end_point": [0.0, 0.0, 0.0],
+        "is_interacting": False,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +574,10 @@ class Peer:
     color: str
     conn: WebSocketConnection
     tool: str = "select"
+    is_host: bool = False
+    mode: str = "DESKTOP"
+    avatar_scale: float = 1.0
+    kicked: bool = False
     joined_at: float = field(default_factory=time.time)
 
     def public_info(self) -> dict[str, Any]:
@@ -492,6 +585,10 @@ class Peer:
             "peer_id": self.peer_id,
             "role": self.role,
             "name": self.name,
+            "display_name": self.name,
+            "is_host": self.is_host,
+            "mode": self.mode,
+            "avatar_scale": self.avatar_scale,
             "color": self.color,
             "tool": self.tool,
         }
@@ -522,6 +619,7 @@ class Room:
         self.lease_ttl = lease_ttl
         self.peers: dict[str, Peer] = {}
         self.host: Peer | None = None
+        self.session_host_id: str | None = None
         self.leases: dict[str, ObjectLease] = {}
         self.last_scene_state: dict[str, Any] | None = None
         self.mesh_cache: dict[str, bytes] = {}
@@ -654,11 +752,13 @@ class SpatialBlendRelay:
         password: str = "",
         tls_cert: str = "",
         tls_key: str = "",
+        host_token: str = "",
     ) -> None:
         self.host = host
         self.port = port
         self.lease_ttl = lease_ttl
         self._password_bytes: bytes = password.encode("utf-8") if password else b""
+        self._host_token_bytes: bytes = host_token.strip().encode("utf-8") if host_token.strip() else b""
         self.tls_cert = tls_cert.strip()
         self.tls_key = tls_key.strip()
         self.rooms: dict[str, Room] = {}
@@ -885,9 +985,26 @@ class SpatialBlendRelay:
                     room.host = None
 
             peer_id = f"{'h' if role == 'host' else 'p'}_{secrets.token_hex(4)}"
-            display_name = str(hello.get("name") or ("BlenderHost" if role == "host" else f"Guest-{peer_id[-4:]}")).strip()[:40]
+            fallback_name = "BlenderHost" if role == "host" else f"Guest-{peer_id[-4:]}"
+            display_name = sanitize_display_name(hello.get("display_name") or hello.get("name"), fallback_name)
             req_color = str(hello.get("color") or "").strip()
             color = req_color if (req_color.startswith("#") and len(req_color) == 7) else room.next_color()
+            init_mode = normalize_mode(hello.get("mode", "DESKTOP"))
+            init_scale = clamp_avatar_scale(hello.get("avatar_scale", 1.0))
+
+            if role == "host":
+                is_host_auth = True
+            elif self._host_token_bytes:
+                provided_tok = str(hello.get("host_token") or "").strip().encode("utf-8")
+                is_host_auth = bool(provided_tok) and hmac.compare_digest(self._host_token_bytes, provided_tok)
+            else:
+                # Without an explicit --host-token, the first client claiming host controls kicks.
+                if room.session_host_id is not None and room.session_host_id not in room.peers:
+                    room.session_host_id = None
+                is_host_auth = (room.session_host_id is None) and (hello.get("is_host", True) is not False)
+
+            if role == "client" and is_host_auth:
+                room.session_host_id = peer_id
 
             peer = Peer(
                 peer_id=peer_id,
@@ -896,16 +1013,20 @@ class SpatialBlendRelay:
                 name=display_name,
                 color=color,
                 conn=conn,
+                is_host=is_host_auth,
+                mode=init_mode,
+                avatar_scale=init_scale,
             )
             room.peers[peer_id] = peer
             if role == "host":
                 room.host = peer
 
             logger.info(
-                "Peer joined room='%s' id=%s role=%s name='%s'",
+                "Peer joined room='%s' id=%s role=%s is_host=%s name='%s'",
                 room_name,
                 peer_id,
                 role,
+                is_host_auth,
                 display_name,
             )
 
@@ -917,6 +1038,10 @@ class SpatialBlendRelay:
                 "room": room_name,
                 "role": role,
                 "name": display_name,
+                "display_name": display_name,
+                "is_host": is_host_auth,
+                "mode": init_mode,
+                "avatar_scale": init_scale,
                 "color": color,
                 "host_connected": room.host is not None,
                 "peers": [
@@ -954,8 +1079,10 @@ class SpatialBlendRelay:
                     })
 
             # Main message pump.
-            while True:
+            while not peer.kicked:
                 opcode, payload = await conn.recv_message()
+                if peer.kicked:
+                    break
                 if opcode == OP_BINARY:
                     self._handle_binary_frame(room, peer, payload)
                 elif opcode == OP_TEXT:
@@ -977,27 +1104,37 @@ class SpatialBlendRelay:
             logger.exception("Unhandled error in peer session")
         finally:
             if peer is not None and room is not None:
-                room.peers.pop(peer.peer_id, None)
+                was_present = room.peers.pop(peer.peer_id, None) is not None
                 if room.host is peer:
                     room.host = None
-                room.release_all_leases_for(peer.peer_id)
-                room.broadcast_json({
-                    "type": "peer_left",
-                    "peer_id": peer.peer_id,
-                    "role": peer.role,
-                    "host_connected": room.host is not None,
-                })
-                logger.info(
-                    "Peer left room='%s' id=%s role=%s",
-                    room.name,
-                    peer.peer_id,
-                    peer.role,
-                )
+                if room.session_host_id == peer.peer_id:
+                    room.session_host_id = None
+                if was_present:
+                    room.release_all_leases_for(peer.peer_id)
+                    if room.host is not None and not room.host.conn.closed and peer.role == "client":
+                        room.host.conn.send_json({
+                            "type": "peer_left",
+                            "peer_id": peer.peer_id,
+                        })
+                    room.broadcast_json({
+                        "type": "peer_left",
+                        "peer_id": peer.peer_id,
+                        "role": peer.role,
+                        "host_connected": room.host is not None,
+                    })
+                    logger.info(
+                        "Peer left room='%s' id=%s role=%s",
+                        room.name,
+                        peer.peer_id,
+                        peer.role,
+                    )
                 self.cleanup_room_if_empty(room.name)
             await conn.close()
 
     def _handle_binary_frame(self, room: Room, sender: Peer, payload: bytes) -> None:
         """Route SBVA voice packets from clients to other clients, and host binary streams."""
+        if sender.kicked:
+            return
         if payload.startswith(SBVA_MAGIC):
             if sender.role != "client":
                 return
@@ -1041,6 +1178,8 @@ class SpatialBlendRelay:
         room.broadcast_binary(payload, exclude_id=sender.peer_id, only_role="client")
 
     def _handle_json_message(self, room: Room, sender: Peer, msg: dict[str, Any]) -> None:
+        if sender.kicked:
+            return
         mtype = msg.get("type")
 
         if mtype == "ping":
@@ -1050,18 +1189,50 @@ class SpatialBlendRelay:
         if mtype == "presence":
             tool = str(msg.get("tool") or sender.tool)[:32]
             sender.tool = tool
+            mode = normalize_mode(msg.get("mode", sender.mode))
+            sender.mode = mode
+            if "display_name" in msg or "name" in msg:
+                sender.name = sanitize_display_name(msg.get("display_name") or msg.get("name"), sender.name)
+            avatar_scale = clamp_avatar_scale(msg.get("avatar_scale", sender.avatar_scale), sender.avatar_scale)
+            sender.avatar_scale = avatar_scale
+            head_xform = normalize_head_transform(msg.get("head_transform"), msg.get("camera"))
+            primary_ptr = normalize_pointer(msg.get("primary_pointer"), msg.get("cursor"), force_inactive=False)
+            secondary_ptr = normalize_pointer(
+                msg.get("secondary_pointer"),
+                None,
+                force_inactive=(mode != "VR"),
+            )
             out = {
                 "type": "presence",
                 "peer_id": sender.peer_id,
                 "name": sender.name,
+                "display_name": sender.name,
+                "is_host": sender.is_host,
                 "color": sender.color,
-                "mode": msg.get("mode", "desktop"),
+                "mode": mode,
+                "avatar_scale": avatar_scale,
                 "tool": tool,
-                "camera": msg.get("camera"),
-                "cursor": msg.get("cursor"),
+                "head_transform": head_xform,
+                "primary_pointer": primary_ptr,
+                "secondary_pointer": secondary_ptr,
+                "camera": head_xform,
+                "cursor": msg.get("cursor") or {
+                    "pos": primary_ptr["end_point"],
+                    "ray_origin": primary_ptr["origin"],
+                    "active": primary_ptr["active"],
+                },
             }
             # Presence is high-frequency ephemeral telemetry: drop if a peer's queue backs up.
             room.broadcast_json(out, exclude_id=sender.peer_id, drop_if_full=True)
+            return
+
+        if mtype == "kick_peer":
+            self.kick_peer(
+                room,
+                sender,
+                str(msg.get("target_peer_id") or "").strip(),
+                str(msg.get("reason") or "Removed by session host"),
+            )
             return
 
         if mtype == "lease_acquire":
@@ -1136,6 +1307,90 @@ class SpatialBlendRelay:
             "message": f"Unsupported message type: {mtype!r}",
         })
 
+    def kick_peer(
+        self,
+        room: Room,
+        requester: Peer,
+        target_peer_id: str,
+        reason: str = "Removed by session host",
+    ) -> bool:
+        """Authoritatively kick a remote peer (validates requesting peer is session host)."""
+        if not (requester.is_host or requester.role == "host"):
+            logger.warning(
+                "Rejected unauthorized kick_peer from non-host peer=%s name='%s' targeting=%s",
+                requester.peer_id,
+                requester.name,
+                target_peer_id,
+            )
+            requester.conn.send_json({
+                "type": "error",
+                "code": "kick_denied",
+                "message": "Only the session host can kick peers",
+            })
+            return False
+
+        if not target_peer_id or target_peer_id == requester.peer_id:
+            requester.conn.send_json({
+                "type": "error",
+                "code": "invalid_kick_target",
+                "message": "Cannot kick yourself or an empty peer_id",
+            })
+            return False
+
+        target = room.peers.get(target_peer_id)
+        if target is None or target.role == "host":
+            requester.conn.send_json({
+                "type": "error",
+                "code": "invalid_kick_target",
+                "message": f"Peer '{target_peer_id}' is not kickable",
+            })
+            return False
+
+        clean_reason = (
+            "".join(ch for ch in str(reason or "") if ch >= " " and ch != "\x7f").strip()[:120]
+            or "Removed by session host"
+        )
+        target.kicked = True
+        room.peers.pop(target_peer_id, None)
+        if room.session_host_id == target_peer_id:
+            room.session_host_id = None
+
+        # Notify target first, release locks, notify Blender host & remaining peers, then close transport.
+        target.conn.send_json({
+            "type": "KICKED",
+            "reason": clean_reason,
+            "by": requester.name,
+        })
+        room.release_all_leases_for(target_peer_id)
+        if room.host is not None and not room.host.conn.closed:
+            room.host.conn.send_json({
+                "type": "peer_kicked",
+                "peer_id": target_peer_id,
+                "reason": clean_reason,
+            })
+        room.broadcast_json({
+            "type": "peer_left",
+            "peer_id": target_peer_id,
+            "role": target.role,
+            "host_connected": room.host is not None,
+            "kicked": True,
+        })
+        logger.info(
+            "Host %s kicked peer %s ('%s') from room '%s': %s",
+            requester.peer_id,
+            target_peer_id,
+            target.name,
+            room.name,
+            clean_reason,
+        )
+
+        async def _close_kicked() -> None:
+            await asyncio.sleep(0.08)
+            await target.conn.close(4003, clean_reason[:100])
+
+        asyncio.create_task(_close_kicked())
+        return True
+
     def _handle_modeling_command(self, room: Room, sender: Peer, msg: dict[str, Any]) -> None:
         req_id = str(msg.get("req_id") or secrets.token_hex(4))
         op = str(msg.get("op") or "").strip()
@@ -1191,6 +1446,7 @@ async def _run_server(
     password: str = "",
     tls_cert: str = "",
     tls_key: str = "",
+    host_token: str = "",
 ) -> None:
     relay = SpatialBlendRelay(
         host=host,
@@ -1199,6 +1455,7 @@ async def _run_server(
         password=password,
         tls_cert=tls_cert,
         tls_key=tls_key,
+        host_token=host_token,
     )
     await relay.start()
 
@@ -1249,6 +1506,11 @@ def main() -> None:
         help="Path to PEM TLS private key to enable wss:// encryption",
     )
     parser.add_argument(
+        "--host-token",
+        default=os.environ.get("SPATIALBLEND_HOST_TOKEN", ""),
+        help="Optional secret token authenticating the session host client for kick authority",
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
@@ -1269,6 +1531,7 @@ def main() -> None:
                 password=args.password,
                 tls_cert=args.tls_cert,
                 tls_key=args.tls_key,
+                host_token=args.host_token,
             )
         )
     except KeyboardInterrupt:

@@ -18,11 +18,12 @@ signal stack_status_changed(status_text: String, is_running: bool)
 const CONFIG_PATH: String = "user://spatialblend_launcher.cfg"
 const TLS_DIR_USER: String = "user://tls"
 const BLENDER_DOWNLOAD_URL: String = "https://www.blender.org/download/"
-const APP_VERSION: String = "0.1.0-alpha.5"
+const APP_VERSION: String = "0.1.0-alpha.7"
 const PASSWORD_ALPHABET: String = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%"
 
 var _relay_pid: int = -1
 var _blender_pid: int = -1
+var _session_host_token: String = ""
 var _preserve_on_exit: bool = false
 var _last_deps: Dictionary = {}
 var _custom_blender_path: String = ""
@@ -253,6 +254,7 @@ func start_local_stack(
 
 	# 1. Start relay_server/relay.py if port is free (skip if already running externally).
 	var bind_host: String = "127.0.0.1" if local_only else "0.0.0.0"
+	_session_host_token = generate_random_password(24)
 	var relay_msg: String = "Relay reused on :%d" % port
 	if not _is_pid_alive(_relay_pid):
 		if not is_local_port_in_use(port):
@@ -260,6 +262,7 @@ func start_local_stack(
 				str(deps["relay_script"]),
 				"--host", bind_host,
 				"--port", str(port),
+				"--host-token", _session_host_token,
 			])
 			if not clean_pw.is_empty():
 				py_args.append("--password")
@@ -318,6 +321,7 @@ func start_local_stack(
 		"relay_url": local_ws,
 		"port": port,
 		"tls_cert": tls_cert,
+		"host_token": _session_host_token,
 		"tls_enabled": tls_active,
 		"password": clean_pw,
 	}

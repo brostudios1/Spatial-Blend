@@ -4,6 +4,21 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.7] — 2026-12-08
+
+> **Platform Note:** Standalone packages are built for **Windows (x64)** and **Linux (x64)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
+
+### Added
+- **Lightweight Multiplayer Avatars & Modular `AvatarProvider` Interface:** Added `AvatarProvider` and procedural `RemotePeerAvatar` nodes featuring stylized capsule heads with forward visors/eye indicators, proportionally scaled billboard nameplates (`[HOST]` / `[VR|PC]` / scale badge), smooth `lerp`/`slerp` transform interpolation, dual-hand/dual-ray pointers in **VR** mode, and single pointer beams in **Desktop** mode (updating live on `F9` mode toggles).
+- **User-Adjustable Avatar Scale (`0.1x`–`10.0x`):** Added an Avatar Scale slider, quick presets (`0.25x`, `0.5x`, `1.0x`, `2.0x`, `5.0x`), and Reset button synced across the OpenXR VR rig, Desktop Setup card, VR Network panel, and live multiplayer presence packets.
+- **Authoritative Host Kick Moderation:** Added session-host token authentication (`--host-token` / `SPATIALBLEND_HOST_TOKEN`), host-only Kick controls (with 1-click confirmation guard), server-side `kick_peer` authorization rejecting non-hosts (`kick_denied`), client `KICKED` teardown/banner/dialog, immediate object-lease release, and Blender host `peer_kicked` drag-op reset.
+- **Alpha Discord Server Provisioning Helper:** Added an idempotent Official Discord Bot REST API (`v10`) provisioning script (`scripts/setup_discord.py`) and `.env` gitignore rule for alpha testing coordination.
+
+### Fixed
+- **Post-Kick Frame Teardown:** Halted incoming binary/JSON presence frame processing in `relay_server/relay.py` immediately once `peer.kicked` is set so kicked peers cannot trigger trailing broadcasts during socket close.
+- **Pre-Mesh Lease Caching:** Cached pre-existing object leases received in `welcome` until initial `SBMS` mesh packets populate `SpatialMeshBuilder._entries`, and added `clear_all_leases()` on disconnect/kick.
+- **Desktop Collaboration Panel Fit:** Wrapped the Desktop Setup card body in a scrollable container (`DesktopSetupScroll`) so Avatar Scale and Connected Peers fit cleanly inside 720p viewports.
+
 ## [0.1.0-alpha.6] — 2026-12-08
 
 > **Platform Note:** Standalone packages are built for **Windows (x64)** and **Linux (x64)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).

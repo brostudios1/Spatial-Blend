@@ -605,10 +605,62 @@ func align_rig_to_camera_transform(target_world_xform: Transform3D) -> void:
 	)
 
 
+func set_avatar_scale(new_scale: float) -> float:
+	var clamped: float = clampf(new_scale, 0.1, 10.0)
+	if _world_root != null:
+		# Smaller world_root makes the user feel proportionally larger in avatar space.
+		var target_world_scale: float = clampf(1.0 / clamped, WORLD_MIN_SCALE, WORLD_MAX_SCALE)
+		var pivot_world: Vector3 = xr_camera.global_position if xr_camera != null else _world_root.global_position
+		var cur_scale: float = maxf(_world_root.global_transform.basis.get_scale().x, 0.0001)
+		var ratio: float = target_world_scale / cur_scale
+		var delta_basis: Basis = Basis.from_scale(Vector3.ONE * ratio)
+		_world_root.global_transform = Transform3D(
+			delta_basis * _world_root.global_transform.basis,
+			pivot_world + delta_basis * (_world_root.global_transform.origin - pivot_world)
+		)
+	return clamped
+
+
+func get_avatar_scale() -> float:
+	if _world_root == null:
+		return 1.0
+	var ws: float = maxf(_world_root.global_transform.basis.get_scale().x, 0.01)
+	return clampf(1.0 / ws, 0.1, 10.0)
+
+
+func _pointer_dict_for_controller(ctrl: XRController3D, inv_world: Transform3D, is_dominant: bool) -> Dictionary:
+	if ctrl == null:
+		return {
+			"active": false,
+			"origin": [0.0, 0.0, 0.0],
+			"end_point": [0.0, 0.0, 0.0],
+			"is_interacting": false,
+		}
+	var xf: Transform3D = ctrl.global_transform
+	var orig_w: Vector3 = xf.origin
+	var dir_w: Vector3 = (-xf.basis.z).normalized()
+	var end_w: Vector3 = orig_w + dir_w * 2.5
+	if is_dominant and _last_cursor_active:
+		orig_w = _last_ray_origin_world
+		end_w = _last_cursor_world
+	var orig_l: Vector3 = inv_world * orig_w
+	var end_l: Vector3 = inv_world * end_w
+	var interacting: bool = _is_trigger_held(ctrl) or _is_grip_held(ctrl)
+	return {
+		"active": true,
+		"origin": [orig_l.x, orig_l.y, orig_l.z],
+		"end_point": [end_l.x, end_l.y, end_l.z],
+		"is_interacting": interacting,
+	}
+
+
 func get_presence_snapshot(world_root: Node3D) -> Dictionary:
 	var inv_world: Transform3D = world_root.global_transform.affine_inverse()
 	var cam_xform: Transform3D = inv_world * get_camera_world_transform()
 	var cam_rot: Quaternion = cam_xform.basis.orthonormalized().get_rotation_quaternion()
+	var dom_ctrl: XRController3D = get_dominant_controller()
+	var right_is_dom: bool = (right_controller == dom_ctrl)
+	var left_is_dom: bool = (left_controller == dom_ctrl)
 	return {
 		"cam_pos": cam_xform.origin,
 		"cam_rot": cam_rot,
@@ -618,6 +670,8 @@ func get_presence_snapshot(world_root: Node3D) -> Dictionary:
 		"ray_origin": inv_world * _last_ray_origin_world,
 		"ray_dir": (inv_world.basis * _last_ray_dir_world).normalized(),
 		"cursor_active": _last_cursor_active,
+		"primary_pointer": _pointer_dict_for_controller(right_controller, inv_world, right_is_dom),
+		"secondary_pointer": _pointer_dict_for_controller(left_controller, inv_world, left_is_dom),
 	}
 
 

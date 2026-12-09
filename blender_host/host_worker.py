@@ -528,6 +528,12 @@ class BlenderHostBridge:
         if mtype == "sync_request":
             self._publish_full_scene()
             return
+        if mtype in ("peer_kicked", "peer_left"):
+            pid = str(msg.get("peer_id") or "")
+            if pid and hasattr(self.engine, "_active_drag_op"):
+                self.engine._active_drag_op = ""
+            logger.info("Cleared transient state for departed peer '%s' (%s)", pid, mtype)
+            return
         if mtype != "cmd":
             return
 

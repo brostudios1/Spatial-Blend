@@ -51,6 +51,7 @@ class MeshEntry:
 	var shape_keys: Array = []
 
 var _entries: Dictionary = {} # object_id (String) -> MeshEntry
+var _pending_leases: Dictionary = {} # object_id (String) -> {owner_id, owner_name, owner_color, local_peer_id}
 var _scene_object_nodes: Dictionary = {} # non-mesh object_id (Camera/Light/Armature) -> Node3D
 var _camera_nodes: Dictionary = {} # cam_name -> Node3D
 var _hidden_camera_proxy_id: String = ""
@@ -2591,13 +2592,34 @@ func set_lease_visual(
 	local_peer_id: String
 ) -> void:
 	if not _entries.has(object_id):
+		if owner_id.is_empty():
+			_pending_leases.erase(object_id)
+		else:
+			_pending_leases[object_id] = {
+				"owner_id": owner_id,
+				"owner_name": owner_name,
+				"owner_color": owner_color,
+				"local_peer_id": local_peer_id,
+			}
 		return
+	_pending_leases.erase(object_id)
 	var entry: MeshEntry = _entries[object_id]
 	entry.lease_owner_id = owner_id
 	entry.lease_owner_name = owner_name
 	entry.lease_owner_color = Color.from_string(owner_color, Color(0.3, 0.8, 1.0))
 	entry.is_local_lease = (not owner_id.is_empty()) and (owner_id == local_peer_id)
 	_update_entry_visual_state(entry)
+
+
+func clear_all_leases() -> void:
+	_pending_leases.clear()
+	for oid in _entries.keys():
+		var entry: MeshEntry = _entries[oid]
+		if entry != null and not entry.lease_owner_id.is_empty():
+			entry.lease_owner_id = ""
+			entry.lease_owner_name = ""
+			entry.is_local_lease = false
+			_update_entry_visual_state(entry)
 
 
 func cycle_shading_mode() -> String:
@@ -2776,6 +2798,16 @@ func _get_or_create_entry(object_id: String) -> MeshEntry:
 	entry.root.add_child(entry.lease_label)
 
 	_entries[object_id] = entry
+	if _pending_leases.has(object_id):
+		var pl: Dictionary = _pending_leases[object_id]
+		_pending_leases.erase(object_id)
+		set_lease_visual(
+			object_id,
+			str(pl.get("owner_id", "")),
+			str(pl.get("owner_name", "")),
+			str(pl.get("owner_color", "#FFFFFF")),
+			str(pl.get("local_peer_id", ""))
+		)
 	return entry
 
 

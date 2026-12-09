@@ -26,6 +26,10 @@ signal keyboard_requested(purpose: String, prompt: String, initial_text: String)
 signal self_mute_toggled(muted: bool)
 signal peer_ui_hidden_toggled(peer_id: String, hidden: bool)
 signal peer_voice_mute_toggled(peer_id: String, muted: bool)
+signal avatar_scale_changed(scale: float)
+signal kick_peer_requested(peer_id: String)
+
+const AVATAR_SCALE_PRESETS: Array[float] = [0.25, 0.5, 1.0, 2.0, 5.0]
 
 var _window_mgr: SpatialWindowManager = null
 var _panel_id: String = "network_panel"
@@ -54,10 +58,16 @@ var _users_count_lbl: Label = null
 var _self_user_lbl: Label = null
 var _self_mute_btn: Button = null
 var _users_list_box: VBoxContainer = null
+var _avatar_scale_lbl: Label = null
+var _avatar_scale_slider: HSlider = null
+var _kicked_banner: PanelContainer = null
+var _kicked_lbl: Label = null
 var _last_users_sig: String = ""
+var _kick_confirm_deadline: Dictionary = {} # peer_id -> msec deadline
 
 var _syncing: bool = false
 var _is_host: bool = true
+var _local_session_host: bool = false
 var _is_vr_mode: bool = false
 
 
@@ -110,6 +120,7 @@ func set_panel_visible(vis: bool) -> void:
 func sync_state(state: Dictionary) -> void:
 	_syncing = true
 	_is_host = bool(state.get("is_host", true))
+	_local_session_host = bool(state.get("is_session_host", false))
 	_is_vr_mode = bool(state.get("is_vr_mode", false))
 	var local_only: bool = bool(state.get("local_only", true))
 	var connected: bool = bool(state.get("connected", false))
@@ -177,10 +188,26 @@ func sync_state(state: Dictionary) -> void:
 
 	var self_muted: bool = bool(state.get("self_muted", true))
 	var self_speaking: bool = bool(state.get("self_speaking", false))
+	var av_scale: float = clampf(float(state.get("avatar_scale", 1.0)), 0.1, 10.0)
+	if _avatar_scale_lbl != null:
+		_avatar_scale_lbl.text = "Avatar Scale: %.2fx" % av_scale
+	if _avatar_scale_slider != null:
+		_avatar_scale_slider.set_value_no_signal(av_scale)
 	var users_raw: Variant = state.get("users", [])
 	var users_arr: Array = users_raw if (users_raw is Array) else []
 	_sync_users_section(display_name, connected, self_muted, self_speaking, users_arr)
 	_syncing = false
+
+
+func show_kicked_banner(reason: String) -> void:
+	if _kicked_banner != null and _kicked_lbl != null:
+		_kicked_lbl.text = "Removed by session host: %s" % reason
+		_kicked_banner.visible = true
+
+
+func clear_kicked_banner() -> void:
+	if _kicked_banner != null:
+		_kicked_banner.visible = false
 
 
 func _build_ui(root: Control) -> void:
@@ -258,6 +285,29 @@ func _build_ui(root: Control) -> void:
 	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	vbox.add_theme_constant_override(&"separation", 6)
 	scroll.add_child(vbox)
+
+	# Kicked Banner (visible only after host removal)
+	_kicked_banner = PanelContainer.new()
+	_kicked_banner.name = "VRKickedBanner"
+	_kicked_banner.visible = false
+	var kb_st := StyleBoxFlat.new()
+	kb_st.bg_color = Color(0.36, 0.10, 0.12, 0.96)
+	kb_st.border_color = Color(1.0, 0.36, 0.36, 0.96)
+	kb_st.set_border_width_all(2)
+	kb_st.set_corner_radius_all(6)
+	kb_st.content_margin_left = 8
+	kb_st.content_margin_right = 8
+	kb_st.content_margin_top = 6
+	kb_st.content_margin_bottom = 6
+	_kicked_banner.add_theme_stylebox_override(&"panel", kb_st)
+	vbox.add_child(_kicked_banner)
+
+	_kicked_lbl = Label.new()
+	_kicked_lbl.text = ""
+	_kicked_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_kicked_lbl.add_theme_font_size_override(&"font_size", 12)
+	_kicked_lbl.add_theme_color_override(&"font_color", Color(1.0, 0.85, 0.85))
+	_kicked_banner.add_child(_kicked_lbl)
 
 	# Row 2: Role Selector (Host Server / Client) + Local-Only Checkbox
 	var role_row := HBoxContainer.new()
@@ -559,7 +609,58 @@ func _build_ui(root: Control) -> void:
 	close_btn.pressed.connect(func() -> void: set_panel_visible(false))
 	act_row.add_child(close_btn)
 
-	# Row 9: Logged-In Users, UI Visibility & Built-In Voice Chat Controls
+	# Row 9: Collaboration / Avatar Scale Controls
+	vbox.add_child(HSeparator.new())
+
+	var scale_hdr := HBoxContainer.new()
+	scale_hdr.add_theme_constant_override(&"separation", 8)
+	vbox.add_child(scale_hdr)
+
+	_avatar_scale_lbl = Label.new()
+	_avatar_scale_lbl.name = "VRAvatarScaleLabel"
+	_avatar_scale_lbl.text = "Avatar Scale: 1.00x"
+	_avatar_scale_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_avatar_scale_lbl.add_theme_font_size_override(&"font_size", 12)
+	_avatar_scale_lbl.add_theme_color_override(&"font_color", Color(0.45, 0.92, 1.0))
+	scale_hdr.add_child(_avatar_scale_lbl)
+
+	var scale_reset_btn := Button.new()
+	scale_reset_btn.name = "VRAvatarScaleResetBtn"
+	scale_reset_btn.text = "Reset"
+	scale_reset_btn.custom_minimum_size = Vector2(68, 28)
+	scale_reset_btn.add_theme_font_size_override(&"font_size", 11)
+	scale_reset_btn.pressed.connect(func() -> void: avatar_scale_changed.emit(1.0))
+	scale_hdr.add_child(scale_reset_btn)
+
+	_avatar_scale_slider = HSlider.new()
+	_avatar_scale_slider.name = "VRAvatarScaleSlider"
+	_avatar_scale_slider.min_value = 0.1
+	_avatar_scale_slider.max_value = 10.0
+	_avatar_scale_slider.step = 0.05
+	_avatar_scale_slider.value = 1.0
+	_avatar_scale_slider.custom_minimum_size = Vector2(0, 26)
+	_avatar_scale_slider.value_changed.connect(func(v: float) -> void:
+		if not _syncing:
+			avatar_scale_changed.emit(float(v))
+	)
+	vbox.add_child(_avatar_scale_slider)
+
+	var preset_row := HBoxContainer.new()
+	preset_row.add_theme_constant_override(&"separation", 5)
+	vbox.add_child(preset_row)
+	for preset_val in AVATAR_SCALE_PRESETS:
+		var p_btn := Button.new()
+		p_btn.name = "VRAvatarPreset_%s" % str(preset_val).replace(".", "_")
+		p_btn.text = "%.2fx" % preset_val if preset_val < 0.4 else "%.1fx" % preset_val
+		p_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		p_btn.custom_minimum_size = Vector2(0, 28)
+		p_btn.add_theme_font_size_override(&"font_size", 11)
+		p_btn.pressed.connect(func(pv: float = preset_val) -> void:
+			avatar_scale_changed.emit(pv)
+		)
+		preset_row.add_child(p_btn)
+
+	# Row 10: Logged-In Users, Host Kick, UI Visibility & Built-In Voice Chat Controls
 	vbox.add_child(HSeparator.new())
 
 	var users_hdr := HBoxContainer.new()
@@ -648,14 +749,17 @@ func _sync_users_section(display_name: String, _connected: bool, self_muted: boo
 		if not (u is Dictionary):
 			continue
 		var ud: Dictionary = u
-		sig_parts.append("%s|%s|%s|%s|%s|%s|%s" % [
+		sig_parts.append("%s|%s|%s|%s|%s|%s|%s|%s|%s|%.2f" % [
 			str(ud.get("peer_id", "")),
 			str(ud.get("name", "Peer")),
-			str(ud.get("mode", "desktop")),
+			str(ud.get("mode", "DESKTOP")),
 			str(ud.get("color", "#4CC9F0")),
+			"1" if bool(ud.get("is_host", false)) else "0",
+			"1" if _local_session_host else "0",
 			"1" if bool(ud.get("ui_hidden", false)) else "0",
 			"1" if bool(ud.get("voice_muted", false)) else "0",
 			"1" if bool(ud.get("speaking", false)) else "0",
+			float(ud.get("avatar_scale", 1.0)),
 		])
 	var sig: String = ";".join(sig_parts)
 	if sig == _last_users_sig:
@@ -684,7 +788,10 @@ func _sync_users_section(display_name: String, _connected: bool, self_muted: boo
 			continue
 		var safe_pid: String = pid.validate_node_name()
 		var uname: String = str(ud.get("name", "Peer"))
-		var mode_tag: String = "VR" if str(ud.get("mode", "desktop")) == "vr" else "PC"
+		var peer_is_host: bool = bool(ud.get("is_host", false))
+		var p_scale: float = float(ud.get("avatar_scale", 1.0))
+		var mode_tag: String = "VR" if str(ud.get("mode", "DESKTOP")).to_upper() == "VR" else "PC"
+		var host_tag: String = " [HOST]" if peer_is_host else ""
 		var ucol: Color = Color.from_string(str(ud.get("color", "#4CC9F0")), Color(0.3, 0.8, 1.0))
 		var ui_hidden: bool = bool(ud.get("ui_hidden", false))
 		var v_muted: bool = bool(ud.get("voice_muted", false))
@@ -701,7 +808,7 @@ func _sync_users_section(display_name: String, _connected: bool, self_muted: boo
 		row.add_child(swatch)
 
 		var info_lbl := Label.new()
-		info_lbl.text = "%s [%s]%s" % [uname, mode_tag, " • Speaking" if speaking else ""]
+		info_lbl.text = "%s%s [%s] • %.2fx%s" % [uname, host_tag, mode_tag, p_scale, " • Speaking" if speaking else ""]
 		info_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		info_lbl.clip_text = true
 		info_lbl.add_theme_font_size_override(&"font_size", 11)
@@ -730,6 +837,16 @@ func _sync_users_section(display_name: String, _connected: bool, self_muted: boo
 		mute_btn.toggled.connect(_on_vr_user_mute_toggled.bind(pid))
 		row.add_child(mute_btn)
 
+		if _local_session_host and not peer_is_host:
+			var kick_btn := Button.new()
+			kick_btn.name = "VRUserKickBtn_" + safe_pid
+			kick_btn.text = "Kick"
+			kick_btn.custom_minimum_size = Vector2(74, 28)
+			kick_btn.add_theme_font_size_override(&"font_size", 11)
+			_apply_voice_btn_style(kick_btn, false, true)
+			kick_btn.pressed.connect(_on_vr_user_kick_pressed.bind(pid, kick_btn))
+			row.add_child(kick_btn)
+
 
 func _on_vr_user_ui_toggled(on: bool, target_pid: String) -> void:
 	if not _syncing:
@@ -739,3 +856,17 @@ func _on_vr_user_ui_toggled(on: bool, target_pid: String) -> void:
 func _on_vr_user_mute_toggled(on: bool, target_pid: String) -> void:
 	if not _syncing:
 		peer_voice_mute_toggled.emit(target_pid, on)
+
+
+func _on_vr_user_kick_pressed(target_pid: String, btn: Button) -> void:
+	if _syncing:
+		return
+	var now_ms: int = Time.get_ticks_msec()
+	var deadline: int = int(_kick_confirm_deadline.get(target_pid, 0))
+	if now_ms <= deadline:
+		_kick_confirm_deadline.erase(target_pid)
+		kick_peer_requested.emit(target_pid)
+	else:
+		_kick_confirm_deadline[target_pid] = now_ms + 3500
+		if is_instance_valid(btn):
+			btn.text = "Confirm?"
