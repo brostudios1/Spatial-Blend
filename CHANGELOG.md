@@ -4,6 +4,25 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.8] — 2026-12-09
+
+> **Platform Note:** Standalone packages are built for **Windows (x64)** and **Linux (x64)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
+
+### Added
+- **Official Cloud Relay (`wss://spatialblend-relay.fly.dev`):** Built-in cloud relay mode hosted on Fly.io (with auto-stop/auto-start, room codes, `Share Invite` copy/paste, and `docs/CLOUD_RELAY_FLYIO.md`) so hosts and guests can collaborate over encrypted `wss://` without opening router ports or sharing home IP addresses.
+- **Alpha Discord Community & Onboarding:** Added the SpatialBlend Alpha Discord invite (`https://discord.gg/GaXM9ApbU`), community guidelines, and onboarding rules setup in `README.md`, release notes, and `scripts/setup_discord.py`.
+- **Expanded Automated Regression Coverage:** Added 58 new automated regression tests (+47 in `spatial_client/tests/test_godot_headless.gd` to 293 total; +11 in `tests/test_blender_workflows.py` to 38 total) plus relay multi-room, atomic lease, `SBVA`, and fuzz-sanitization coverage in `tests/test_relay_auth_tls.py`.
+
+### Changed
+- **Desktop 720p–1080p & VR UI Ergonomics:** Compacted `DesktopTopBar` to fit `1280x720` cleanly without clipping, wrapped `Outliner`, `Properties`, and `UV Editor` inside full-rect margin/flow layouts, clamped floating desktop panels to viewport bounds, widened the setup card, and reserved a dedicated left track-label gutter in `SpatialTimeline` so track names never overlap the playhead needle or loop brackets.
+- **Clean Desktop Startup:** Gated `OpenXRCompositionLayerQuad` creation on initialized OpenXR with lazy creation upon VR entry, eliminating desktop/headless `!is_inside_tree()` startup errors.
+
+### Fixed
+- **Disconnect, Invite Parsing & Cloud TLS Security:** Fixed the Disconnect button and connecting-state cancel race (`_local_stack_launch_seq`), prevented non-local (`wss://`) connections from bypassing TLS certificate verification when self-signed LAN mode was previously toggled, and hardened `Share Invite` text parsing against markdown backticks, line breaks, and `https://` links.
+- **Relay Protocol Fuzzing & Atomic Leases:** Hardened `relay_server/relay.py` against malformed `hello` frames (clean `1002` close), enforced `allow_nan=False` outbound JSON serialization, validated finite camera/ping/pointer fields, reconstructed `presence.cursor` strictly from validated pointer coordinates, and prevented partial object-lease leaks on rejected `transform_multi` commands using two-phase lease pre-checks.
+- **Blender Host Safety, Poly Caps & Zero Orphan Leaks:** Added `math.isfinite()`/type/index bounds checks before `_push_undo()` across Blender host ops, capped armatures at `MAX_ARMATURE_BONES = 256` and voxel remesh / subdivision / generative modifiers against runaway polygon counts, fixed singular-scale `inverted_safe()` crashes, hid Boolean cutters from EEVEE/Cycles renders (`hide_render = True`), added pure-Python NumPy fallback for paint soften brushes, replaced render-queue temp filenames/cancel flags with monotonic job IDs and per-job `threading.Event`s, hardened file-path traversal guards (`..` rejection + `use_scripts=False`), fixed ShapeKey rename/clear and empty-selection Edit Mode Undo/Redo pollution, and implemented `_purge_orphan_datablocks()` to eliminate `bpy.data` orphan leaks.
+- **Client Input, Avatar & Binary Decoder Guards:** Fixed RMB-fly modal hotkey bleed and clockwise `RadialPuppet` needle angle math, restored Diorama `world_root` scale cleanly when exiting VR to Desktop, and guarded avatar transforms/scaling, `pack_voice_packet`, and `SBMS`/`SBTP` decoders against `NaN`/`Inf` and out-of-bounds indices.
+
 ## [0.1.0-alpha.7] — 2026-12-08
 
 > **Platform Note:** Standalone packages are built for **Windows (x64)** and **Linux (x64)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
