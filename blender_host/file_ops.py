@@ -46,6 +46,12 @@ def _safe_filename(name: str, default_stem: str, ext: str) -> str:
     return cleaned
 
 
+def _is_relative_escape(raw_path: str) -> bool:
+    """Reject relative paths attempting parent directory traversal ('..')."""
+    if not raw_path or os.path.isabs(raw_path):
+        return False
+    parts = raw_path.replace("\\", "/").split("/")
+    return ".." in parts
 def _resolve_path(raw_path: str, default_dir: str, default_stem: str, default_ext: str) -> str:
     _ensure_dirs()
     raw = str(raw_path or "").strip()
@@ -148,6 +154,8 @@ class FileOpsHandler:
                 return OpResult(False, "open_blend", "", f"No .blend files found in {base_dir}", self.engine.revision, [], [])
             path = blends[0]
         else:
+            if _is_relative_escape(raw_path):
+                return OpResult(False, "open_blend", "", "Path traversal ('..') is not allowed", self.engine.revision, [], [])
             path = raw_path if os.path.isabs(raw_path) else os.path.join(base_dir, raw_path)
             if not path.lower().endswith(".blend"):
                 path += ".blend"
@@ -155,7 +163,10 @@ class FileOpsHandler:
         if not os.path.isfile(path):
             return OpResult(False, "open_blend", "", f"File not found: {path}", self.engine.revision, [], [])
 
-        bpy.ops.wm.open_mainfile(filepath=path)
+        try:
+            bpy.ops.wm.open_mainfile(filepath=path, use_scripts=False)
+        except Exception as exc:
+            return OpResult(False, "open_blend", "", f"Failed to open .blend '{os.path.basename(path)}': {exc}", self.engine.revision, [], [])
         self._reset_engine_caches()
         self.engine._undo_stack.clear()
         self.engine._redo_stack.clear()
@@ -231,6 +242,8 @@ class FileOpsHandler:
                 )
             path = candidates[0]
         else:
+            if _is_relative_escape(raw_path):
+                return OpResult(False, "import_asset", "", "Path traversal ('..') is not allowed", self.engine.revision, [], [])
             base_imp = req_dir if (req_dir and os.path.isdir(req_dir)) else EXPORTS_DIR
             path = raw_path if os.path.isabs(raw_path) else os.path.join(base_imp, raw_path)
 
@@ -238,6 +251,8 @@ class FileOpsHandler:
             return OpResult(False, "import_asset", "", f"Import file not found: {path}", self.engine.revision, [], [])
 
         ext = os.path.splitext(path)[1].lower()
+        if ext not in (".glb", ".gltf", ".obj", ".fbx", ".usd", ".usdc", ".usda", ".stl"):
+            return OpResult(False, "import_asset", "", f"Unsupported import format '{ext}'", self.engine.revision, [], [])
         self.engine._push_undo()
         before = set(bpy.data.objects.keys())
 
@@ -405,6 +420,8 @@ class FileOpsHandler:
                 )
             path = imgs[0]
         else:
+            if _is_relative_escape(raw_path):
+                return OpResult(False, "load_reference_image", "", "Path traversal ('..') is not allowed", self.engine.revision, [], [])
             path = raw_path if os.path.isabs(raw_path) else os.path.join(ref_dir, raw_path)
 
         if not os.path.isfile(path):

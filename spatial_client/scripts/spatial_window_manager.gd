@@ -266,19 +266,8 @@ func create_panel(
 	cursor_layer.add_child(cdot)
 	p.cursor_dot = cdot
 
-	# OpenXRCompositionLayerQuad for razor-sharp VR rendering
-	if ClassDB.class_exists(&"OpenXRCompositionLayerQuad"):
-		var q_obj: Object = ClassDB.instantiate(&"OpenXRCompositionLayerQuad")
-		if q_obj is Node3D:
-			var qn: Node3D = q_obj
-			qn.name = "XRQuad_" + panel_id
-			qn.set(&"layer_viewport", sv)
-			qn.set(&"quad_size", size_m)
-			qn.set(&"alpha_blend", true)
-			qn.set(&"enable_hole_punch", false)
-			qn.set(&"sort_order", 2)
-			p.add_child(qn)
-			p.xr_quad = qn
+	# OpenXRCompositionLayerQuad for razor-sharp VR rendering (created only when OpenXR is active)
+	_ensure_panel_xr_quad(p)
 
 	# Desktop & Spectator MeshInstance3D fallback (explicit render_priority so floating UI never z-fights!)
 	var mi := MeshInstance3D.new()
@@ -734,12 +723,33 @@ func _reparent_panel_content(p: SpatialPanel, target_parent: Node, is_desktop_fl
 		(inner_hdr as CanvasItem).visible = not is_desktop_flattened
 
 
+func _ensure_panel_xr_quad(p: SpatialPanel) -> void:
+	if p == null or p.xr_quad != null or p.sub_viewport == null or not p.is_inside_tree():
+		return
+	var xr_iface: XRInterface = XRServer.primary_interface
+	if xr_iface == null or not xr_iface.is_initialized() or not ClassDB.class_exists(&"OpenXRCompositionLayerQuad"):
+		return
+	var q_obj: Object = ClassDB.instantiate(&"OpenXRCompositionLayerQuad")
+	if q_obj is Node3D:
+		var qn: Node3D = q_obj
+		qn.name = "XRQuad_" + p.panel_id
+		p.add_child(qn)
+		p.xr_quad = qn
+		qn.set(&"layer_viewport", p.sub_viewport)
+		qn.set(&"quad_size", p.size_m)
+		qn.set(&"alpha_blend", true)
+		qn.set(&"enable_hole_punch", false)
+		qn.set(&"sort_order", 2)
+
+
 func _set_3d_panel_state(p: SpatialPanel, vis_3d: bool) -> void:
 	p.visible = vis_3d
+	if vis_3d and _is_vr_mode:
+		_ensure_panel_xr_quad(p)
 	if p.xr_quad != null:
 		p.xr_quad.visible = vis_3d and _is_vr_mode
 	if p.mesh_quad != null:
-		p.mesh_quad.visible = vis_3d and not _is_vr_mode
+		p.mesh_quad.visible = vis_3d and (not _is_vr_mode or p.xr_quad == null)
 	if p.hit_area != null:
 		p.hit_area.collision_layer = 16 if vis_3d else 0
 		p.hit_area.monitorable = vis_3d

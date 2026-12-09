@@ -103,6 +103,7 @@ var _sec_status_lbl: Label = null
 var _paste_invite_btn: Button = null
 var _active_tls_cert_path: String = ""
 var _active_host_token: String = ""
+var _local_stack_launch_seq: int = 0
 var _local_avatar_scale: float = 1.0
 var _connect_btn: Button
 var _connect_ack_btn: Button
@@ -489,12 +490,12 @@ func _refresh_vr_recovery_button() -> void:
 	st.content_margin_top = 3
 	st.content_margin_bottom = 3
 	if _is_vr_mode:
-		_mode_badge.text = "Exit VR -> Flat [F9]"
+		_mode_badge.text = "Flat [F9]"
 		st.bg_color = Color(0.16, 0.24, 0.36, 0.95)
 		st.border_color = Color(0.34, 0.78, 1.0, 0.90)
 		st.set_border_width_all(1)
 	else:
-		_mode_badge.text = "Enter VR Ready! [F9]" if _xr_runtime_detected else "Enter VR [F9]"
+		_mode_badge.text = "VR Ready [F9]" if _xr_runtime_detected else "VR [F9]"
 		st.bg_color = Color(0.08, 0.48, 0.36, 0.98) if _xr_runtime_detected else Color(0.10, 0.36, 0.44, 0.96)
 		st.border_color = Color(0.28, 1.0, 0.74, 1.0)
 		st.set_border_width_all(2)
@@ -752,6 +753,7 @@ func _apply_desktop_active_state() -> void:
 		render_lookdev.set_vr_mode(false)
 	if spatial_env != null:
 		spatial_env.set_vr_mode(false)
+		spatial_env.set_scale_mode(spatial_env.is_walk_mode)
 	_reset_desktop_viewport_scale()
 	call_deferred("_reset_desktop_viewport_scale")
 	desktop_ctrl.set_active(true)
@@ -1020,14 +1022,14 @@ func _build_hud_overlay() -> void:
 	top_bar.add_child(hbox)
 
 	var _style_top_btn := func(b: Button) -> void:
-		b.add_theme_font_size_override(&"font_size", 12)
+		b.add_theme_font_size_override(&"font_size", 11)
 		var bs_n := StyleBoxFlat.new()
 		bs_n.bg_color = Color(0.14, 0.17, 0.24, 0.92)
 		bs_n.border_color = Color(0.28, 0.36, 0.50, 0.75)
 		bs_n.set_border_width_all(1)
 		bs_n.set_corner_radius_all(5)
-		bs_n.content_margin_left = 6
-		bs_n.content_margin_right = 6
+		bs_n.content_margin_left = 4
+		bs_n.content_margin_right = 4
 		bs_n.content_margin_top = 3
 		bs_n.content_margin_bottom = 3
 		b.add_theme_stylebox_override(&"normal", bs_n)
@@ -1038,23 +1040,23 @@ func _build_hud_overlay() -> void:
 
 	var brand := Label.new()
 	brand.text = "SPATIALBLEND"
-	brand.add_theme_font_size_override(&"font_size", 13)
+	brand.add_theme_font_size_override(&"font_size", 12)
 	brand.add_theme_color_override(&"font_color", Color(0.45, 0.86, 1.0))
 	hbox.add_child(brand)
 
 	_network_config_btn = Button.new()
-	_network_config_btn.text = "Network Config ▾"
+	_network_config_btn.text = "Network ▾"
 	_network_config_btn.toggle_mode = true
 	_network_config_btn.button_pressed = true
 	_network_config_btn.tooltip_text = "Open or close Network Config (Host / Client / Local, Password & TLS)"
-	_network_config_btn.add_theme_font_size_override(&"font_size", 12)
+	_network_config_btn.add_theme_font_size_override(&"font_size", 11)
 	var nc_norm := StyleBoxFlat.new()
 	nc_norm.bg_color = Color(0.11, 0.22, 0.34, 0.96)
 	nc_norm.border_color = Color(0.32, 0.78, 1.0, 0.92)
 	nc_norm.set_border_width_all(1)
 	nc_norm.set_corner_radius_all(5)
-	nc_norm.content_margin_left = 6
-	nc_norm.content_margin_right = 6
+	nc_norm.content_margin_left = 5
+	nc_norm.content_margin_right = 5
 	nc_norm.content_margin_top = 3
 	nc_norm.content_margin_bottom = 3
 	_network_config_btn.add_theme_stylebox_override(&"normal", nc_norm)
@@ -1063,8 +1065,8 @@ func _build_hud_overlay() -> void:
 	nc_press.border_color = Color(0.36, 0.92, 1.0, 1.0)
 	nc_press.set_border_width_all(1)
 	nc_press.set_corner_radius_all(5)
-	nc_press.content_margin_left = 6
-	nc_press.content_margin_right = 6
+	nc_press.content_margin_left = 5
+	nc_press.content_margin_right = 5
 	nc_press.content_margin_top = 3
 	nc_press.content_margin_bottom = 3
 	_network_config_btn.add_theme_stylebox_override(&"pressed", nc_press)
@@ -1075,7 +1077,7 @@ func _build_hud_overlay() -> void:
 	hbox.add_child(_network_config_btn)
 
 	_mode_badge = Button.new()
-	_mode_badge.text = "Enter VR (OpenXR) [F9]"
+	_mode_badge.text = "VR [F9]"
 	_mode_badge.tooltip_text = "Initialize OpenXR & Enter VR Mode (F9 or Ctrl+Shift+V)"
 	_style_top_btn.call(_mode_badge)
 	_mode_badge.pressed.connect(_request_toggle_vr_mode)
@@ -1164,7 +1166,8 @@ func _build_hud_overlay() -> void:
 	hbox.add_child(add_menu)
 
 	var render_btn := Button.new()
-	render_btn.text = "Render [F12]"
+	render_btn.text = "Render"
+	render_btn.tooltip_text = "Quick Render Still (F12)"
 	_style_top_btn.call(render_btn)
 	render_btn.pressed.connect(func() -> void: _handle_quick_action("render_still"))
 	hbox.add_child(render_btn)
@@ -4160,22 +4163,34 @@ func _parse_and_apply_invite_text(raw_text: String) -> bool:
 	var txt: String = raw_text.strip_edges()
 	if txt.is_empty():
 		return false
+	txt = txt.replace("`", "").replace("\r", "\n").replace("\n", "|")
 	var parsed_url: String = ""
 	var parsed_room: String = ""
 	var parsed_pw: String = ""
 	for seg in txt.split("|"):
 		var s: String = seg.strip_edges()
+		if s.is_empty():
+			continue
 		var sl: String = s.to_lower()
 		if sl.begins_with("relay:"):
 			parsed_url = s.substr(6).strip_edges()
+		elif sl.begins_with("url:"):
+			parsed_url = s.substr(4).strip_edges()
 		elif sl.begins_with("room:"):
 			parsed_room = s.substr(5).strip_edges()
 		elif sl.begins_with("password:"):
 			parsed_pw = s.substr(9).strip_edges()
-		elif parsed_url.is_empty() and (sl.begins_with("wss://") or sl.begins_with("ws://")):
+		elif sl.begins_with("pass:"):
+			parsed_pw = s.substr(5).strip_edges()
+		elif parsed_url.is_empty() and (sl.begins_with("wss://") or sl.begins_with("ws://") or sl.begins_with("https://") or sl.begins_with("http://")):
 			parsed_url = s
 	if parsed_url.is_empty():
 		return false
+	if parsed_url.to_lower().begins_with("https://"):
+		parsed_url = "wss://" + parsed_url.substr(8)
+	elif parsed_url.to_lower().begins_with("http://"):
+		parsed_url = "ws://" + parsed_url.substr(7)
+	parsed_url = parsed_url.rstrip("/")
 	if _url_edit != null:
 		_url_edit.text = parsed_url
 	if not parsed_room.is_empty() and _room_edit != null:
@@ -4238,7 +4253,7 @@ func _refresh_connection_role_ui() -> void:
 		_tls_encrypt_check.visible = is_local_host
 	if _tls_self_signed_check != null:
 		_tls_self_signed_check.visible = is_local_url or _tls_self_signed_check.button_pressed
-		if not is_local_url and url_now.to_lower().begins_with("wss://") and is_cloud_host:
+		if not is_local_url and url_now.to_lower().begins_with("wss://"):
 			_tls_self_signed_check.set_pressed_no_signal(false)
 			_tls_self_signed_check.visible = false
 	if _sec_status_lbl != null:
@@ -4519,9 +4534,11 @@ func _on_start_local_studio_pressed() -> void:
 	if local_stack == null:
 		return
 	if local_stack.is_stack_running():
-		if network.is_connected_and_ready():
+		_local_stack_launch_seq += 1
+		if network.is_active_or_connecting():
 			network.disconnect_from_relay()
-			_connect_btn.text = "Connect"
+			if _connect_btn != null:
+				_connect_btn.text = "Connect"
 		local_stack.stop_local_stack()
 		return
 	var show_gui: bool = _local_gui_check != null and _local_gui_check.button_pressed
@@ -4554,8 +4571,12 @@ func _on_start_local_studio_pressed() -> void:
 	_url_edit.text = target_ws
 	_refresh_connection_role_ui()
 	# Wait briefly for relay/host registration before connecting Godot client cleanly.
+	_local_stack_launch_seq += 1
+	var launch_seq_id: int = _local_stack_launch_seq
 	var timer: SceneTreeTimer = get_tree().create_timer(1.5 if is_cloud else 1.1)
 	timer.timeout.connect(func() -> void:
+		if launch_seq_id != _local_stack_launch_seq or local_stack == null or not local_stack.is_stack_running():
+			return
 		if not network.is_active_or_connecting():
 			var allow_ss: bool = (_tls_self_signed_check != null and _tls_self_signed_check.button_pressed) and LocalStackManager.is_local_relay_url(_url_edit.text)
 			var cert_arg: String = _active_tls_cert_path if LocalStackManager.is_local_relay_url(_url_edit.text) else ""

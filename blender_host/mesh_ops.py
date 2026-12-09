@@ -1525,7 +1525,15 @@ class BlenderMeshEngine:
 
             if snap.shape_keys:
                 v_cnt = len(obj.data.vertices)
-                if rebuilt_topology or getattr(obj.data, "shape_keys", None) is None:
+                cur_sk_obj = getattr(obj.data, "shape_keys", None)
+                cur_sk_names = [kb.name for kb in cur_sk_obj.key_blocks] if cur_sk_obj is not None else []
+                snap_sk_names = [sk_name for sk_name, _, _ in snap.shape_keys]
+                if rebuilt_topology or cur_sk_obj is None or cur_sk_names != snap_sk_names:
+                    if cur_sk_obj is not None:
+                        try:
+                            obj.shape_key_clear()
+                        except Exception:
+                            pass
                     for sk_name, sk_val, sk_coords in snap.shape_keys:
                         if len(sk_coords) == v_cnt:
                             kb = obj.shape_key_add(name=sk_name, from_mix=False)
@@ -1533,13 +1541,18 @@ class BlenderMeshEngine:
                             flat_sk = [c for pt in sk_coords for c in pt]
                             kb.data.foreach_set("co", flat_sk)
                 else:
-                    kblocks = obj.data.shape_keys.key_blocks
+                    kblocks = cur_sk_obj.key_blocks
                     for sk_name, sk_val, sk_coords in snap.shape_keys:
                         kb = kblocks.get(sk_name)
                         if kb is not None and len(sk_coords) == v_cnt:
                             kb.value = sk_val
                             flat_sk = [c for pt in sk_coords for c in pt]
                             kb.data.foreach_set("co", flat_sk)
+            elif getattr(obj.data, "shape_keys", None) is not None:
+                try:
+                    obj.shape_key_clear()
+                except Exception:
+                    pass
 
             obj.rotation_mode = "QUATERNION"
             obj.location = Vector(snap.location)
@@ -3550,19 +3563,19 @@ class BlenderMeshEngine:
         if obj is None:
             return OpResult(False, "dissolve_elements", object_id, f"Object '{object_id}' not found", self.revision, [], [])
         mode = str(params.get("selection_mode", "edge")).lower()
-        self._push_undo()
         bm = bmesh.new()
         try:
             bm.from_mesh(obj.data)
             verts, edges, faces = self._resolve_bmesh_targets(obj, bm, mode, params)
+            if not ((mode == "vertex" and verts) or (mode == "edge" and edges) or (mode == "face" and faces)):
+                return OpResult(False, "dissolve_elements", object_id, f"No {mode} selection to dissolve", self.revision, [], [])
+            self._push_undo()
             if mode == "vertex" and verts:
                 bmesh.ops.dissolve_verts(bm, verts=verts)
             elif mode == "edge" and edges:
                 bmesh.ops.dissolve_edges(bm, edges=edges, use_verts=True)
-            elif mode == "face" and faces:
-                bmesh.ops.dissolve_faces(bm, faces=faces, use_verts=True)
             else:
-                return OpResult(False, "dissolve_elements", object_id, f"No {mode} selection to dissolve", self.revision, [], [])
+                bmesh.ops.dissolve_faces(bm, faces=faces, use_verts=True)
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
             bm.to_mesh(obj.data)
             obj.data.update()
@@ -3704,13 +3717,13 @@ class BlenderMeshEngine:
         thickness = max(0.005, min(1.5, float(params.get("thickness", 0.08))))
         depth = max(-1.0, min(1.0, float(params.get("depth", 0.0))))
         mode = str(params.get("selection_mode", "face")).lower()
-        self._push_undo()
         bm = bmesh.new()
         try:
             bm.from_mesh(obj.data)
             _, _, faces = self._resolve_bmesh_targets(obj, bm, mode if mode in ("vertex", "face") else "face", params)
             if not faces:
                 return OpResult(False, "inset", object_id, "No faces to inset", self.revision, [], [])
+            self._push_undo()
             ret_ir = bmesh.ops.inset_region(bm, faces=faces, thickness=thickness, depth=depth, use_boundary=True, use_even_offset=True)
             # Closed shell with all faces selected has no region boundary -> fall back to per-face inset_individual!
             if not ret_ir.get("faces"):
@@ -3734,7 +3747,6 @@ class BlenderMeshEngine:
         offset = max(0.002, min(2.0, float(params.get("offset", 0.06))))
         segments = max(1, min(6, int(params.get("segments", 2))))
         mode = str(params.get("selection_mode", "object")).lower()
-        self._push_undo()
         bm = bmesh.new()
         try:
             bm.from_mesh(obj.data)
@@ -3745,6 +3757,9 @@ class BlenderMeshEngine:
                 geom, affect = edges, "EDGES"
             else:
                 geom, affect = list(bm.edges), "EDGES"
+            if not geom:
+                return OpResult(False, "bevel", object_id, f"No {affect.lower()} to bevel", self.revision, [], [])
+            self._push_undo()
             ret_bv = bmesh.ops.bevel(bm, geom=geom, offset=offset, offset_type="OFFSET", segments=segments, profile=0.5, affect=affect, clamp_overlap=True)
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
             self._apply_bmesh_selection_store(
@@ -3839,13 +3854,13 @@ class BlenderMeshEngine:
         mode = str(params.get("selection_mode", "vertex")).lower()
         method = str(params.get("method", "CENTER")).upper()
         thresh = max(1e-5, float(params.get("distance", params.get("threshold", 0.01))))
-        self._push_undo()
         bm = bmesh.new()
         try:
             bm.from_mesh(obj.data)
             verts, _, _ = self._resolve_bmesh_targets(obj, bm, mode if mode != "object" else "vertex", params)
             if len(verts) < 2:
                 return OpResult(False, "merge_verts", object_id, "Select at least 2 vertices to merge", self.revision, [], [])
+            self._push_undo()
             n_before = len(verts)
             if method == "BY_DISTANCE":
                 bmesh.ops.remove_doubles(bm, verts=verts, dist=thresh)
@@ -4895,11 +4910,27 @@ class BlenderMeshEngine:
 
     def _op_voxel_remesh(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id)
-        if obj is None:
+        if obj is None or obj.type != "MESH":
             return OpResult(False, "voxel_remesh", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
 
-        voxel_size = max(0.02, min(0.5, float(params.get("voxel_size", 0.06))))
-        self._push_undo()
+        try:
+            raw_vs = float(params.get("voxel_size", 0.06))
+        except (TypeError, ValueError):
+            return OpResult(False, "voxel_remesh", object_id, "Invalid voxel_size parameter", self.revision, [], [])
+        if not math.isfinite(raw_vs) or raw_vs <= 0.0:
+            return OpResult(False, "voxel_remesh", object_id, f"voxel_size must be > 0 (got {raw_vs})", self.revision, [], [])
+
+        voxel_size = max(0.02, min(0.5, raw_vs))
+        bbox = list(getattr(obj, "bound_box", []))
+        if bbox:
+            xs = [float(v[0]) for v in bbox]
+            ys = [float(v[1]) for v in bbox]
+            zs = [float(v[2]) for v in bbox]
+            lx = max(0.01, max(xs) - min(xs))
+            ly = max(0.01, max(ys) - min(ys))
+            lz = max(0.01, max(zs) - min(zs))
+            approx_area = 2.0 * (lx * ly + ly * lz + lx * lz)
+            voxel_size = max(voxel_size, min(0.5, math.sqrt(approx_area / 35000.0)))
 
         # Apply via temporary REMESH modifier baked through evaluated depsgraph
         # (100% immune to Blender UI/mode context restrictions in timers & --background!)
@@ -4911,9 +4942,22 @@ class BlenderMeshEngine:
         depsgraph = bpy.context.evaluated_depsgraph_get()
         eval_obj = obj.evaluated_get(depsgraph)
         remeshed = bpy.data.meshes.new_from_object(eval_obj)
+        obj.modifiers.remove(mod)
+        if len(remeshed.polygons) > 65000:
+            bpy.data.meshes.remove(remeshed)
+            return OpResult(
+                False,
+                "voxel_remesh",
+                obj.name,
+                f"Voxel remesh exceeded VR polygon safety limit ({len(remeshed.polygons)} quads)",
+                self.revision,
+                [],
+                [],
+            )
+
+        self._push_undo()
         old_me = obj.data
         obj.data = remeshed
-        obj.modifiers.remove(mod)
         if old_me.users == 0:
             bpy.data.meshes.remove(old_me)
 

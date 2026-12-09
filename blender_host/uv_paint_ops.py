@@ -461,13 +461,13 @@ class UVPaintOpsHandler:
             return OpResult(False, "uv_mark_seam", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
         clear = bool(params.get("clear", False))
 
-        self.engine._push_undo()
         bm = bmesh.new()
         try:
             bm.from_mesh(obj.data)
             _, edges, _ = self.engine._resolve_bmesh_targets(obj, bm, "edge", params)
             if not edges:
                 return OpResult(False, "uv_mark_seam", object_id, "Select at least 1 edge to mark/clear seam", self.engine.revision, [], [])
+            self.engine._push_undo()
             for e in edges:
                 e.seam = not clear
             bm.to_mesh(obj.data)
@@ -790,10 +790,29 @@ class UVPaintOpsHandler:
         obj = self.engine._find_object(object_id)
         if obj is None or obj.type != "MESH":
             return OpResult(False, "paint_new_texture", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
-        w = max(256, min(2048, int(params.get("width", 1024))))
-        h = max(256, min(2048, int(params.get("height", w))))
-        c = params.get("color") or [0.78, 0.80, 0.84, 1.0]
-        fill = (float(c[0]), float(c[1]), float(c[2]), float(c[3] if len(c) > 3 else 1.0))
+        try:
+            w = max(256, min(2048, int(params.get("width", 1024))))
+            h = max(256, min(2048, int(params.get("height", w))))
+        except (TypeError, ValueError):
+            return OpResult(False, "paint_new_texture", object_id, "Invalid width/height parameter", self.engine.revision, [], [])
+        raw_c = params.get("color")
+        if raw_c is None:
+            fill = (0.78, 0.80, 0.84, 1.0)
+        elif not isinstance(raw_c, (list, tuple)) or len(raw_c) < 3:
+            return OpResult(False, "paint_new_texture", object_id, "Invalid color RGBA array", self.engine.revision, [], [])
+        else:
+            try:
+                rgba = [float(raw_c[0]), float(raw_c[1]), float(raw_c[2]), float(raw_c[3] if len(raw_c) > 3 else 1.0)]
+            except (TypeError, ValueError):
+                return OpResult(False, "paint_new_texture", object_id, "Non-numeric color channel", self.engine.revision, [], [])
+            if not all(math.isfinite(ch) for ch in rgba):
+                return OpResult(False, "paint_new_texture", object_id, "Color channels must be finite", self.engine.revision, [], [])
+            fill = (
+                max(0.0, min(1.0, rgba[0])),
+                max(0.0, min(1.0, rgba[1])),
+                max(0.0, min(1.0, rgba[2])),
+                max(0.0, min(1.0, rgba[3])),
+            )
 
         mat = self.engine._ensure_material(obj)
         tex_node = self._ensure_image_texture_node(mat)

@@ -119,6 +119,8 @@ func _ready() -> void:
 
 func set_vr_mode(vr_enabled: bool) -> void:
 	is_vr_active = vr_enabled
+	if vr_enabled and _xr_quad_layer == null:
+		_ensure_xr_quad_layer()
 	var use_xr_layer: bool = vr_enabled and _xr_quad_layer != null
 	if _xr_quad_layer != null:
 		_xr_quad_layer.visible = use_xr_layer and is_menu_open
@@ -1384,19 +1386,28 @@ func _build_tab_render() -> void:
 # 3D Quad, Slider, Radial Ring, & Pointer Dot
 # ---------------------------------------------------------------------------
 
-func _build_quad_surfaces() -> void:
+func _ensure_xr_quad_layer() -> void:
+	if _xr_quad_layer != null:
+		return
+	var xr_iface: XRInterface = XRServer.primary_interface
+	if xr_iface == null or not xr_iface.is_initialized():
+		return
 	if ClassDB.class_exists(&"OpenXRCompositionLayerQuad"):
 		var layer_obj: Object = ClassDB.instantiate(&"OpenXRCompositionLayerQuad")
 		if layer_obj is Node3D:
 			_xr_quad_layer = layer_obj as Node3D
 			_xr_quad_layer.name = "OpenXRPaletteQuad"
+			_xr_quad_layer.visible = false
+			add_child(_xr_quad_layer)
 			_xr_quad_layer.set(&"layer_viewport", _sub_viewport)
 			_xr_quad_layer.set(&"quad_size", QUAD_SIZE)
 			_xr_quad_layer.set(&"alpha_blend", true)
 			_xr_quad_layer.set(&"sort_order", 1)
 			_xr_quad_layer.set(&"enable_hole_punch", false)
-			_xr_quad_layer.visible = false
-			add_child(_xr_quad_layer)
+
+
+func _build_quad_surfaces() -> void:
+	_ensure_xr_quad_layer()
 
 	_fallback_quad = MeshInstance3D.new()
 	_fallback_quad.name = "FallbackPaletteQuad"

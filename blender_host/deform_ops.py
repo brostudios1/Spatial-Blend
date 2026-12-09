@@ -101,9 +101,10 @@ class DeformOpsHandler:
         kb = obj.data.shape_keys.key_blocks.get(old_name)
         if kb is None or not new_name:
             return OpResult(False, "shapekey_rename", object_id, "Invalid shape key rename parameters", self.engine.revision, [], [])
+        self.engine._push_undo()
         kb.name = new_name
         self.engine.revision += 1
-        return OpResult(True, "shapekey_rename", obj.name, f"Renamed shape key '{old_name}' -> '{kb.name}'", self.engine.revision, [], [])
+        return OpResult(True, "shapekey_rename", obj.name, f"Renamed shape key '{old_name}' -> '{kb.name}'", self.engine.revision, [obj.name], [])
 
     def op_shapekey_set_active(self, object_id: str, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult

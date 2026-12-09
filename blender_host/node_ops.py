@@ -358,6 +358,8 @@ class NodeOpsHandler:
         try:
             node = nt.nodes.new(idname)
         except Exception as exc:
+            if self.engine._undo_stack:
+                self.engine._undo_stack.pop()
             return OpResult(False, "add_node", object_id, f"Unknown node '{idname}': {exc}", self.engine.revision, [], [])
 
         pos3d = params.get("pos3d")

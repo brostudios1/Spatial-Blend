@@ -412,8 +412,32 @@ async def _run_cloud_multi_room_tests() -> None:
             await c_lim2.close()
             await c_lim1.close()
             await h_lim.close()
+            await asyncio.sleep(0.15)
+            assert "cap-room" not in srv.rooms, f"Empty room not cleaned up: {list(srv.rooms.keys())}"
         finally:
             relay.MAX_PEERS_PER_ROOM = orig_max_peers
+
+        # Verify MAX_ROOMS (server_full) enforcement cleanly
+        orig_max_rooms = relay.MAX_ROOMS
+        relay.MAX_ROOMS = 1
+        try:
+            r1 = AsyncWebSocketClient(url)
+            await r1.connect()
+            await r1.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "only-room", "name": "H1"})
+            await _recv_until_type(r1, "welcome")
+            r2 = AsyncWebSocketClient(url)
+            await r2.connect()
+            await r2.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "overflow-room", "name": "H2"})
+            err_srv = await _recv_until_type(r2, "error")
+            assert err_srv.get("code") == "server_full", f"Expected server_full, got {err_srv}"
+            await r2.close()
+            # P4-S33: Malformed text/binary fuzz packets must never crash active room
+            await r1.send_frame(0x1, b"{broken_json")
+            await r1.send_binary(b"BADM\x01\x02\x03")
+            await r1.send_json({"type": "presence", "avatar_scale": -999, "display_name": "Host"})
+            await r1.close()
+        finally:
+            relay.MAX_ROOMS = orig_max_rooms
     finally:
         await srv.stop()
 

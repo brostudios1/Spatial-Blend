@@ -340,7 +340,7 @@ func _apply_scale_layout() -> void:
 		head_scale_root.scale = Vector3.ONE * avatar_scale
 	if badge != null:
 		badge.position = Vector3(0.0, 0.24 * avatar_scale, 0.0)
-		badge.pixel_size = clampf(0.0022 * avatar_scale, 0.0005, 0.016)
+		badge.pixel_size = clampf(0.0022 * sqrt(avatar_scale), 0.0014, 0.0075)
 
 
 func apply_peer_info(peer_info: Dictionary) -> void:
@@ -360,6 +360,17 @@ func apply_peer_info(peer_info: Dictionary) -> void:
 	_refresh_appearance()
 
 
+static func _vec3_from_array(arr: Variant, fallback: Vector3) -> Vector3:
+	if not (arr is Array) or arr.size() != 3:
+		return fallback
+	var vx: float = float(arr[0])
+	var vy: float = float(arr[1])
+	var vz: float = float(arr[2])
+	if not (is_finite(vx) and is_finite(vy) and is_finite(vz)):
+		return fallback
+	return Vector3(vx, vy, vz)
+
+
 func apply_presence(presence: Dictionary) -> void:
 	if presence.has("display_name") or presence.has("name"):
 		display_name = sanitize_name(str(presence.get("display_name", presence.get("name", display_name))), display_name)
@@ -377,14 +388,17 @@ func apply_presence(presence: Dictionary) -> void:
 	var head_var: Variant = presence.get("head_transform", presence.get("camera", null))
 	if head_var is Dictionary:
 		var hd: Dictionary = head_var
-		var p_arr: Variant = hd.get("pos", null)
-		if p_arr is Array and p_arr.size() == 3:
-			target_head_pos = Vector3(float(p_arr[0]), float(p_arr[1]), float(p_arr[2]))
+		target_head_pos = _vec3_from_array(hd.get("pos", null), target_head_pos)
 		var r_arr: Variant = hd.get("rot", null)
 		if r_arr is Array and r_arr.size() == 4:
-			target_head_rot = Quaternion(
-				float(r_arr[0]), float(r_arr[1]), float(r_arr[2]), float(r_arr[3])
-			).normalized()
+			var qx: float = float(r_arr[0])
+			var qy: float = float(r_arr[1])
+			var qz: float = float(r_arr[2])
+			var qw: float = float(r_arr[3])
+			if is_finite(qx) and is_finite(qy) and is_finite(qz) and is_finite(qw):
+				var q_cand := Quaternion(qx, qy, qz, qw)
+				if q_cand.length_squared() > 0.0001:
+					target_head_rot = q_cand.normalized()
 		if not has_pose:
 			head_pivot.position = target_head_pos
 			head_pivot.quaternion = target_head_rot
@@ -398,36 +412,24 @@ func apply_presence(presence: Dictionary) -> void:
 		var pd: Dictionary = pri_var
 		_pri_active = bool(pd.get("active", false))
 		_pri_interacting = bool(pd.get("is_interacting", false))
-		var orig: Variant = pd.get("origin", null)
-		if orig is Array and orig.size() == 3:
-			_pri_target_origin = Vector3(float(orig[0]), float(orig[1]), float(orig[2]))
-		var end_v: Variant = pd.get("end_point", null)
-		if end_v is Array and end_v.size() == 3:
-			_pri_target_end = Vector3(float(end_v[0]), float(end_v[1]), float(end_v[2]))
+		_pri_target_origin = _vec3_from_array(pd.get("origin", null), _pri_target_origin)
+		_pri_target_end = _vec3_from_array(pd.get("end_point", null), _pri_target_end)
 	else:
 		var cur_var: Variant = presence.get("cursor", null)
 		if cur_var is Dictionary:
 			var cd: Dictionary = cur_var
 			_pri_active = bool(cd.get("active", false))
 			_pri_interacting = bool(cd.get("is_interacting", false))
-			var ro: Variant = cd.get("ray_origin", null)
-			if ro is Array and ro.size() == 3:
-				_pri_target_origin = Vector3(float(ro[0]), float(ro[1]), float(ro[2]))
-			var cp: Variant = cd.get("pos", null)
-			if cp is Array and cp.size() == 3:
-				_pri_target_end = Vector3(float(cp[0]), float(cp[1]), float(cp[2]))
+			_pri_target_origin = _vec3_from_array(cd.get("ray_origin", null), _pri_target_origin)
+			_pri_target_end = _vec3_from_array(cd.get("pos", null), _pri_target_end)
 
 	var sec_var: Variant = presence.get("secondary_pointer", null)
 	if mode == "VR" and sec_var is Dictionary:
 		var sd: Dictionary = sec_var
 		_sec_active = bool(sd.get("active", false))
 		_sec_interacting = bool(sd.get("is_interacting", false))
-		var s_orig: Variant = sd.get("origin", null)
-		if s_orig is Array and s_orig.size() == 3:
-			_sec_target_origin = Vector3(float(s_orig[0]), float(s_orig[1]), float(s_orig[2]))
-		var s_end: Variant = sd.get("end_point", null)
-		if s_end is Array and s_end.size() == 3:
-			_sec_target_end = Vector3(float(s_end[0]), float(s_end[1]), float(s_end[2]))
+		_sec_target_origin = _vec3_from_array(sd.get("origin", null), _sec_target_origin)
+		_sec_target_end = _vec3_from_array(sd.get("end_point", null), _sec_target_end)
 	else:
 		_sec_active = false
 		_sec_interacting = false

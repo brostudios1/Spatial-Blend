@@ -176,7 +176,7 @@ func _begin_connect() -> Error:
 			if cert.load(tls_cert_path) == OK:
 				tls_opts = TLSOptions.client(cert, "SpatialBlend")
 		if tls_opts == null:
-			tls_opts = TLSOptions.client_unsafe() if (allow_self_signed_tls and is_local_url) or allow_self_signed_tls else TLSOptions.client()
+			tls_opts = TLSOptions.client_unsafe() if (allow_self_signed_tls and is_local_url) else TLSOptions.client()
 		err = _ws.connect_to_url(relay_url, tls_opts)
 	else:
 		err = _ws.connect_to_url(relay_url)

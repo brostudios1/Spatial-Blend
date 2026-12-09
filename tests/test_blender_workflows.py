@@ -1503,6 +1503,75 @@ def test_p3_s31_undo_redo_with_curve_and_armature() -> None:
         _assert(rr.ok, f"redo step {i} with Curve+Armature failed: {rr.message}")
 
 
+def test_p4_s09_edit_empty_noop_undo_guard() -> None:
+    """Failed empty-selection Edit ops (dissolve/merge/uv_mark_seam/bevel) must NOT pollute the Undo stack."""
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "GuardBox"}).ok, "add GuardBox")
+    undo_len_before = len(eng._undo_stack)
+    _assert(not eng.execute_command("dissolve_elements", "GuardBox", {"selection_mode": "edge", "selected_edge_indices": [9999]}).ok, "invalid edge dissolve should fail")
+    _assert(not eng.execute_command("dissolve_elements", "GuardBox", {"selection_mode": "vertex", "selected_vert_indices": [9999]}).ok, "invalid vertex dissolve should fail")
+    _assert(not eng.execute_command("merge_verts", "GuardBox", {"selection_mode": "vertex", "selected_vert_indices": [0]}).ok, "1-vert merge should fail")
+    _assert(not eng.execute_command("uv_mark_seam", "GuardBox", {"selected_edge_indices": [9999]}).ok, "invalid seam should fail")
+    _assert(len(eng._undo_stack) == undo_len_before, f"No-op failed Edit ops polluted undo stack: {undo_len_before} -> {len(eng._undo_stack)}")
+
+
+def test_p4_s12_shapekey_rename_clear_undo_redo() -> None:
+    """shapekey_rename & initial shapekey_add must undo/redo cleanly via _restore_snapshot."""
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "SkCube"}).ok, "add SkCube")
+    _assert(eng.execute_command("shapekey_add", "SkCube", {"name": "Flare", "value": 0.75}).ok, "shapekey_add")
+    _assert(eng.execute_command("shapekey_rename", "SkCube", {"name": "Flare", "new_name": "WideFlare"}).ok, "shapekey_rename")
+    sk_obj = bpy.data.objects["SkCube"]
+    _assert("WideFlare" in sk_obj.data.shape_keys.key_blocks, "WideFlare missing after rename")
+    _assert(eng.execute_command("undo", "", {}).ok, "undo shapekey_rename failed")
+    _assert("Flare" in sk_obj.data.shape_keys.key_blocks and "WideFlare" not in sk_obj.data.shape_keys.key_blocks, "undo rename failed")
+    _assert(eng.execute_command("undo", "", {}).ok, "undo initial shapekey_add failed")
+    _assert(sk_obj.data.shape_keys is None, "undo initial shapekey_add left stale shape_keys")
+    _assert(eng.execute_command("redo", "", {}).ok, "redo shapekey_add failed")
+    _assert(sk_obj.data.shape_keys is not None and "Flare" in sk_obj.data.shape_keys.key_blocks, "redo shapekey_add failed")
+
+
+def test_p4_s25_file_security_and_corrupt_blend() -> None:
+    """Path traversal ('..'), invalid node idnames, and corrupt .blend opens must fail cleanly without crashing."""
+    eng = _fresh_engine()
+    r_trav = eng.execute_command("open_blend", "", {"path": "../../../etc/passwd"})
+    _assert(not r_trav.ok and "traversal" in r_trav.message.lower(), f"Expected traversal rejection, got: {r_trav}")
+    r_imp_trav = eng.execute_command("import_asset", "", {"path": "../../secret.glb"})
+    _assert(not r_imp_trav.ok and "traversal" in r_imp_trav.message.lower(), f"Expected import traversal reject, got: {r_imp_trav}")
+    r_ref_trav = eng.execute_command("load_reference_image", "", {"path": "../secret.png"})
+    _assert(not r_ref_trav.ok and "traversal" in r_ref_trav.message.lower(), f"Expected ref traversal reject, got: {r_ref_trav}")
+
+    import tempfile
+    bad_dir = tempfile.mkdtemp(prefix="sb_bad_blend_")
+    bad_blend = os.path.join(bad_dir, "corrupt.blend")
+    with open(bad_blend, "wb") as bf:
+        bf.write(b"NOT_A_VALID_BLENDER_FILE_123456")
+    r_bad = eng.execute_command("open_blend", "", {"path": bad_blend})
+    _assert(not r_bad.ok, f"Corrupt .blend must fail gracefully, got: {r_bad}")
+
+    undo_before = len(eng._undo_stack)
+    _assert(eng.execute_command("add_modifier", "Cube", {"mod_type": "NODES"}).ok, "add NODES")
+    r_bad_node = eng.execute_command("add_node", "Cube", {"tree_kind": "GEOMETRY", "idname": "NonExistentFakeNode_XYZ"})
+    _assert(not r_bad_node.ok and len(eng._undo_stack) == undo_before + 1, "Invalid node idname leaked empty undo step")
+
+
+def test_p4_s33_voxel_remesh_safety_bounds() -> None:
+    """P4-S33: Invalid/non-positive/NaN voxel_size must fail pre-undo and giant meshes must stay bounded."""
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "RemeshBox", "size": 1.0}).ok, "add RemeshBox")
+    undo_before = len(eng._undo_stack)
+    for bad_vs in (0.0, -0.5, "nan", float("nan"), float("inf")):
+        r_bad = eng.execute_command("voxel_remesh", "RemeshBox", {"voxel_size": bad_vs})
+        _assert(not r_bad.ok, f"Expected voxel_remesh rejection for {bad_vs!r}, got: {r_bad}")
+    _assert(len(eng._undo_stack) == undo_before, f"Invalid voxel_remesh polluted undo stack: {undo_before} -> {len(eng._undo_stack)}")
+
+    _assert(eng.execute_command("transform", "RemeshBox", {"scale": [25.0, 25.0, 25.0]}).ok, "scale up RemeshBox")
+    r_huge = eng.execute_command("voxel_remesh", "RemeshBox", {"voxel_size": 0.02})
+    _assert(r_huge.ok, f"Expected bounded voxel_remesh on scaled box, got: {r_huge}")
+    poly_cnt = len(bpy.data.objects["RemeshBox"].data.polygons)
+    _assert(poly_cnt <= 65000, f"Voxel remesh blew past poly safety cap: {poly_cnt}")
+
+
 def main() -> None:
     runner = TestRunner()
     runner.run("W1: Object & Scene Management", test_w1_object_and_scene_management)
@@ -1528,6 +1597,10 @@ def main() -> None:
     runner.run("P3-S05: Edit Transform Trio Symmetry & Flatten", test_p3_s05_edit_transform_symmetry_flatten)
     runner.run("P3-S07: 3D Curves, Control Points & Undo/Redo", test_p3_s07_curves_ribbons_undo)
     runner.run("P3-S31: Cross-Mode Undo/Redo with Curve & Armature", test_p3_s31_undo_redo_with_curve_and_armature)
+    runner.run("P4-S09: Empty-Selection No-Op Edit Undo Stack Guard", test_p4_s09_edit_empty_noop_undo_guard)
+    runner.run("P4-S12: ShapeKey Rename & Initial Clear Undo/Redo", test_p4_s12_shapekey_rename_clear_undo_redo)
+    runner.run("P4-S25: File Path Traversal Guard, Corrupt .blend & Invalid Node Undo Guard", test_p4_s25_file_security_and_corrupt_blend)
+    runner.run("P4-S33: Voxel Remesh Non-Positive/NaN & Poly Cap Guard", test_p4_s33_voxel_remesh_safety_bounds)
     sys.exit(runner.summary())
 
 

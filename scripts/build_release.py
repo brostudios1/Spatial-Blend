@@ -92,7 +92,7 @@ QUICKSTART_TXT = """SpatialBlend v{version} — Quick Start
 
 4. Press F9 at any time to toggle between OpenXR VR and Desktop Flatscreen mode.
    To configure Host/Client multiplayer or Local Studio settings, click
-   "Network Config" in the top-left bar (or "Session" on the VR hand palette).
+   "Network" in the top-left bar (or "Session" on the VR hand palette).
 
 Repository & Bug Reports: https://github.com/brostudios1/Spatial-Blend
 """

@@ -1141,6 +1141,13 @@ func _run_assertions(main_node: Node) -> void:
 	})
 	main_node.peer_presence.step_all(0.5)
 	_check(av_vr != null and (not av_vr.primary_hand.visible) and av_vr.primary_ray.visible and (not av_vr.secondary_hand.visible) and (not av_vr.secondary_ray.visible), "PartB: Switching VR -> DESKTOP renders single beam only and hides both hand gizmos")
+	main_node.peer_presence.update_presence({
+		"peer_id": "p_vr_test",
+		"avatar_scale": NAN,
+		"head_transform": {"pos": [NAN, INF, 0.0], "rot": [0.0, 0.0, 0.0, 0.0]},
+	})
+	main_node.peer_presence.step_all(0.1)
+	_check(av_vr != null and is_finite(av_vr.head_pivot.position.x) and av_vr.head_pivot.quaternion.is_normalized(), "PartB: RemotePeerAvatar ignores NaN positions & zero quaternions cleanly")
 
 	# Collaboration UI: Avatar Scale controls, Host-Only Kick Button & Card Bounds
 	main_node.network.is_session_host = true
@@ -1158,6 +1165,10 @@ func _run_assertions(main_node: Node) -> void:
 
 	main_node.set_local_avatar_scale(2.5)
 	_check(is_equal_approx(main_node._local_avatar_scale, 2.5) and "2.50x" in main_node._desktop_avatar_scale_lbl.text, "PartB: set_local_avatar_scale(2.5) updates local scale & Desktop label")
+	main_node.vr_rig.set_avatar_scale(main_node._local_avatar_scale)
+	_check(is_equal_approx(main_node.vr_rig.get_avatar_scale(), 2.5), "PartB: VRRigController.set_avatar_scale/get_avatar_scale preserves 2.5x without clamping")
+	main_node._apply_desktop_active_state()
+	_check(is_equal_approx(main_node._local_avatar_scale, 2.5) and is_equal_approx(main_node.world_root.scale.x, 0.45), "PartB: Exiting VR -> Desktop restores Diorama world_root scale while preserving avatar_scale")
 	main_node.set_local_avatar_scale(1.0)
 	_check(is_equal_approx(main_node._local_avatar_scale, 1.0) and "1.00x" in main_node._desktop_avatar_scale_lbl.text, "PartB: set_local_avatar_scale(1.0) resets local scale & label")
 
@@ -1219,6 +1230,13 @@ func _run_assertions(main_node: Node) -> void:
 		main_node._refresh_connection_role_ui()
 		var ok_inv: bool = main_node._parse_and_apply_invite_text("Relay: wss://spatialblend-relay.fly.dev | Room: alpha-9 | Password: secret123")
 		_check(ok_inv and main_node._url_edit.text == "wss://spatialblend-relay.fly.dev" and main_node._room_edit.text == "alpha-9" and main_node._password_edit.text == "secret123", "CloudRelay: Paste Invite parser populates URL, Room & Password cleanly")
+		var ok_inv_md: bool = main_node._parse_and_apply_invite_text("`Relay: https://spatialblend-relay.fly.dev/\nRoom: beta-2\nPass: pw999`")
+		_check(ok_inv_md and main_node._url_edit.text == "wss://spatialblend-relay.fly.dev" and main_node._room_edit.text == "beta-2" and main_node._password_edit.text == "pw999", "CloudRelay: Paste Invite normalizes Markdown backticks, newlines, and https:// -> wss://")
+		main_node._url_edit.text = "wss://192.168.1.50:8765"
+		main_node._tls_self_signed_check.set_pressed_no_signal(true)
+		main_node._url_edit.text = "wss://spatialblend-relay.fly.dev"
+		main_node._refresh_connection_role_ui()
+		_check((not main_node._tls_self_signed_check.button_pressed) and (not main_node._tls_self_signed_check.visible), "P4-S08: Switching Client URL to public wss:// clears and hides Self-Signed Cert")
 
 		# Disconnect button MUST abort even while connecting/reconnecting before welcome arrives
 		main_node.network._want_connected = true
@@ -1230,6 +1248,11 @@ func _run_assertions(main_node: Node) -> void:
 
 		main_node._role_option.select(0)
 		main_node._refresh_connection_role_ui()
+
+	# P4-S28: DesktopTopBar compact min width <= 1260px so 1280x720 viewports never overflow
+	var top_bar_node: Control = main_node._hud_layer.find_child("DesktopTopBar", true, false) as Control
+	var top_bar_min_w: float = top_bar_node.get_combined_minimum_size().x if top_bar_node != null else 9999.0
+	_check(top_bar_node != null and top_bar_min_w <= 1260.0, "P4-S28: DesktopTopBar fits within 1280x720 (min_w=%.1f <= 1260.0)" % top_bar_min_w)
 
 	_assertions_completed = true
 
