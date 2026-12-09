@@ -289,9 +289,139 @@ async def _run_avatar_and_kick_tests() -> None:
         await srv.stop()
 
 
+async def _http_get_json(port: int, path: str) -> dict:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        req = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        writer.write(req)
+        await writer.drain()
+        raw = await reader.read()
+    finally:
+        writer.close()
+    head, _, body = raw.partition(b"\r\n\r\n")
+    assert b"200 OK" in head, f"Expected 200 OK for {path}, got {head!r}"
+    return json.loads(body.decode("utf-8"))
+
+
+async def _run_cloud_multi_room_tests() -> None:
+    """Verify multi-tenant per-room password & host_token isolation for shared Fly.io relays."""
+    port = _free_port()
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port, password="", host_token="")
+    await srv.start()
+    url = f"ws://127.0.0.1:{port}"
+    try:
+        h_root = await _http_get_json(port, "/")
+        h_health = await _http_get_json(port, "/health")
+        assert h_root.get("status") == "ok" and h_health.get("status") == "ok"
+
+        # 1. Blender Host Alpha creates room-alpha with its own room_password + host_token
+        host_a = AsyncWebSocketClient(url)
+        await host_a.connect()
+        await host_a.send_json({
+            "type": "hello", "protocol_version": 1, "role": "host", "room": "room-alpha",
+            "name": "HostAlpha", "room_password": "alpha-secret-pw", "host_token": "alpha-host-tok",
+        })
+        w_ha = await _recv_until_type(host_a, "welcome")
+        assert w_ha.get("room") == "room-alpha"
+
+        # 2. Wrong password in room-alpha must be rejected
+        bad_a = AsyncWebSocketClient(url)
+        await bad_a.connect()
+        await bad_a.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "room-alpha", "name": "BadA"})
+        ar = await _recv_until_type(bad_a, "auth_required")
+        bad_proof = hmac.new(b"wrong-alpha", f"{ar['nonce']}:room-alpha:client".encode("utf-8"), hashlib.sha256).hexdigest()
+        await bad_a.send_json({"type": "auth", "proof": bad_proof})
+        err_a = await _recv_until_type(bad_a, "error")
+        assert err_a.get("code") == "auth_failed"
+        await bad_a.close()
+
+        # 3. Legit session host for room-alpha authenticates & holds host_token
+        client_ha = AsyncWebSocketClient(url)
+        await client_ha.connect()
+        await client_ha.send_json({
+            "type": "hello", "protocol_version": 1, "role": "client", "room": "room-alpha",
+            "name": "AliceHost", "host_token": "alpha-host-tok",
+        })
+        ar_c = await _recv_until_type(client_ha, "auth_required")
+        good_proof = hmac.new(b"alpha-secret-pw", f"{ar_c['nonce']}:room-alpha:client".encode("utf-8"), hashlib.sha256).hexdigest()
+        await client_ha.send_json({"type": "auth", "proof": good_proof})
+        w_ca = await _recv_until_type(client_ha, "welcome")
+        assert w_ca.get("is_host") is True
+
+        # 4. Separate room-beta has its own independent password and cannot kick peers in room-alpha
+        host_b = AsyncWebSocketClient(url)
+        await host_b.connect()
+        await host_b.send_json({
+            "type": "hello", "protocol_version": 1, "role": "host", "room": "room-beta",
+            "name": "HostBeta", "room_password": "beta-secret-pw", "host_token": "beta-host-tok",
+        })
+        await _recv_until_type(host_b, "welcome")
+
+        client_gb = AsyncWebSocketClient(url)
+        await client_gb.connect()
+        await client_gb.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "room-beta", "name": "BetaGuest", "host_token": "beta-host-tok"})
+        ar_b = await _recv_until_type(client_gb, "auth_required")
+        proof_b = hmac.new(b"beta-secret-pw", f"{ar_b['nonce']}:room-beta:client".encode("utf-8"), hashlib.sha256).hexdigest()
+        await client_gb.send_json({"type": "auth", "proof": proof_b})
+        w_gb = await _recv_until_type(client_gb, "welcome")
+        assert w_gb.get("is_host") is True
+
+        # Cross-room kick attempt from room-beta targeting room-alpha's client must fail with invalid_kick_target
+        await client_gb.send_json({"type": "kick_peer", "target_peer_id": w_ca["peer_id"], "reason": "Cross room"})
+        err_x = await _recv_until_type(client_gb, "error")
+        assert err_x.get("code") == "invalid_kick_target", f"Expected invalid_kick_target, got {err_x}"
+
+        # Rogue host with wrong password MUST NOT displace HostAlpha!
+        rogue_ha = AsyncWebSocketClient(url)
+        await rogue_ha.connect()
+        await rogue_ha.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "room-alpha", "name": "RogueHost"})
+        ar_rh = await _recv_until_type(rogue_ha, "auth_required")
+        bad_rh = hmac.new(b"wrong-alpha", f"{ar_rh['nonce']}:room-alpha:host".encode("utf-8"), hashlib.sha256).hexdigest()
+        await rogue_ha.send_json({"type": "auth", "proof": bad_rh})
+        err_rh = await _recv_until_type(rogue_ha, "error")
+        assert err_rh.get("code") == "auth_failed"
+        await rogue_ha.close()
+        assert srv.rooms["room-alpha"].host is not None and srv.rooms["room-alpha"].host.name == "HostAlpha"
+
+        h_after = await _http_get_json(port, "/health")
+        assert h_after["rooms"]["room-alpha"]["password_protected"] is True
+        assert h_after["rooms"]["room-beta"]["password_protected"] is True
+
+        await client_gb.close()
+        await host_b.close()
+        await client_ha.close()
+        await host_a.close()
+
+        # Verify MAX_PEERS_PER_ROOM enforcement cleanly
+        orig_max_peers = relay.MAX_PEERS_PER_ROOM
+        relay.MAX_PEERS_PER_ROOM = 2
+        try:
+            h_lim = AsyncWebSocketClient(url)
+            await h_lim.connect()
+            await h_lim.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "cap-room", "name": "H1"})
+            await _recv_until_type(h_lim, "welcome")
+            c_lim1 = AsyncWebSocketClient(url)
+            await c_lim1.connect()
+            await c_lim1.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "cap-room", "name": "C1"})
+            await _recv_until_type(c_lim1, "welcome")
+            c_lim2 = AsyncWebSocketClient(url)
+            await c_lim2.connect()
+            await c_lim2.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "cap-room", "name": "C2"})
+            err_cap = await _recv_until_type(c_lim2, "error")
+            assert err_cap.get("code") == "room_full", f"Expected room_full, got {err_cap}"
+            await c_lim2.close()
+            await c_lim1.close()
+            await h_lim.close()
+        finally:
+            relay.MAX_PEERS_PER_ROOM = orig_max_peers
+    finally:
+        await srv.stop()
+
+
 def main() -> int:
     asyncio.run(_run_auth_tests())
     asyncio.run(_run_avatar_and_kick_tests())
+    asyncio.run(_run_cloud_multi_room_tests())
     print("RELAY AUTH TEST: ALL PASSED")
     return 0
 

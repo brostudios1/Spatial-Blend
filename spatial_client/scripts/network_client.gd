@@ -96,8 +96,10 @@ func connect_to_room(
 	is_host_claim: bool = false,
 	session_host_token: String = ""
 ) -> Error:
-	disconnect_from_relay()
+	host_token = session_host_token.strip_edges()
+	is_session_host = false
 
+	disconnect_from_relay(false)
 	relay_url = url.strip_edges()
 	room_name = room.strip_edges()
 	if room_name.is_empty():
@@ -118,7 +120,8 @@ func connect_to_room(
 	return _begin_connect()
 
 
-func disconnect_from_relay() -> void:
+func disconnect_from_relay(emit_signal: bool = true) -> void:
+	var was_active: bool = is_active_or_connecting()
 	_want_connected = false
 	_handshake_sent = false
 	_welcome_received = false
@@ -126,10 +129,22 @@ func disconnect_from_relay() -> void:
 	host_connected = false
 	is_session_host = false
 	peer_id = ""
-	if _ws.get_ready_state() != WebSocketPeer.STATE_CLOSED:
+	if _ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
 		_ws.close(1000, "Client disconnect")
+		_ws.poll()
+	_ws = WebSocketPeer.new()
+	_configure_ws_buffers()
 	_last_state = WebSocketPeer.STATE_CLOSED
 	connection_state_changed.emit("Disconnected")
+	if emit_signal and was_active:
+		disconnected_from_relay.emit("Disconnected by user")
+
+
+func is_active_or_connecting() -> bool:
+	if _want_connected or _welcome_received:
+		return true
+	var st: int = _ws.get_ready_state()
+	return st == WebSocketPeer.STATE_CONNECTING or st == WebSocketPeer.STATE_OPEN or st == WebSocketPeer.STATE_CLOSING
 
 
 func is_connected_and_ready() -> bool:
@@ -155,12 +170,13 @@ func _begin_connect() -> Error:
 	var err: Error = OK
 	if relay_url.to_lower().begins_with("wss://"):
 		var tls_opts: TLSOptions = null
-		if not tls_cert_path.is_empty() and FileAccess.file_exists(tls_cert_path):
+		var is_local_url: bool = LocalStackManager.is_local_relay_url(relay_url)
+		if is_local_url and not tls_cert_path.is_empty() and FileAccess.file_exists(tls_cert_path):
 			var cert := X509Certificate.new()
 			if cert.load(tls_cert_path) == OK:
 				tls_opts = TLSOptions.client(cert, "SpatialBlend")
 		if tls_opts == null:
-			tls_opts = TLSOptions.client_unsafe() if allow_self_signed_tls else TLSOptions.client()
+			tls_opts = TLSOptions.client_unsafe() if (allow_self_signed_tls and is_local_url) or allow_self_signed_tls else TLSOptions.client()
 		err = _ws.connect_to_url(relay_url, tls_opts)
 	else:
 		err = _ws.connect_to_url(relay_url)

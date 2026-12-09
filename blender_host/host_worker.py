@@ -254,6 +254,7 @@ class BlenderHostBridge:
         password: str = "",
         tls_cert: str = "",
         tls_insecure: bool = False,
+        host_token: str = "",
     ) -> None:
         self.relay_url = relay_url
         self.room = room
@@ -261,6 +262,7 @@ class BlenderHostBridge:
         self.password = password
         self.tls_cert = tls_cert.strip()
         self.tls_insecure = tls_insecure
+        self.host_token = host_token.strip()
         self.engine = BlenderMeshEngine(keep_default_scene=keep_scene)
 
         self._inbound_queue: queue.Queue[dict[str, Any]] = queue.Queue()
@@ -341,13 +343,18 @@ class BlenderHostBridge:
                 await client.connect()
                 backoff = 1.0
 
-                await client.send_json({
+                hello_payload: dict[str, Any] = {
                     "type": "hello",
                     "protocol_version": PROTOCOL_VERSION,
                     "role": "host",
                     "room": self.room,
                     "name": self.name,
-                })
+                }
+                if self.password:
+                    hello_payload["room_password"] = self.password
+                if self.host_token:
+                    hello_payload["host_token"] = self.host_token
+                await client.send_json(hello_payload)
 
                 sender_task = asyncio.create_task(self._sender_loop(client))
                 heartbeat_task = asyncio.create_task(self._heartbeat_loop(client))
@@ -763,6 +770,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--room", default=os.environ.get("SPATIALBLEND_ROOM", "studio-1"))
     parser.add_argument("--name", default=os.environ.get("SPATIALBLEND_HOST_NAME", "BlenderHost"))
     parser.add_argument("--password", default=os.environ.get("SPATIALBLEND_PASSWORD", ""))
+    parser.add_argument("--host-token", default=os.environ.get("SPATIALBLEND_HOST_TOKEN", ""))
     parser.add_argument("--tls-cert", default=os.environ.get("SPATIALBLEND_TLS_CERT", ""))
     parser.add_argument(
         "--tls-insecure",
@@ -794,6 +802,7 @@ def main() -> None:
         password=args.password,
         tls_cert=args.tls_cert,
         tls_insecure=args.tls_insecure,
+        host_token=args.host_token,
     )
     _ACTIVE_BRIDGE = bridge
     bridge.start_network_thread()

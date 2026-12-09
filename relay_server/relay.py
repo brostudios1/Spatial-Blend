@@ -64,6 +64,8 @@ OP_PONG = 0xA
 DEFAULT_LEASE_TTL = 15.0
 MAX_PAYLOAD_BYTES = 32 * 1024 * 1024  # 32 MiB max single mesh packet
 SEND_QUEUE_LIMIT = 256
+MAX_ROOMS = max(1, int(os.environ.get("SPATIALBLEND_MAX_ROOMS", "64")))
+MAX_PEERS_PER_ROOM = max(2, int(os.environ.get("SPATIALBLEND_MAX_PEERS", "16")))
 MIN_AVATAR_SCALE = 0.1
 MAX_AVATAR_SCALE = 10.0
 MAX_DISPLAY_NAME_LEN = 24
@@ -425,11 +427,13 @@ class WebSocketConnection:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         max_payload_bytes: int = MAX_PAYLOAD_BYTES,
+        remote_ip: str = "",
     ) -> None:
         self.reader = reader
         self.writer = writer
         self.max_payload_bytes = max_payload_bytes
-        self.remote_addr = writer.get_extra_info("peername")
+        peername = writer.get_extra_info("peername")
+        self.remote_addr = remote_ip or peername
         self.closed = False
         self._send_queue: asyncio.Queue[bytes | None] = asyncio.Queue(
             maxsize=SEND_QUEUE_LIMIT
@@ -617,6 +621,8 @@ class Room:
     def __init__(self, name: str, lease_ttl: float = DEFAULT_LEASE_TTL) -> None:
         self.name = name
         self.lease_ttl = lease_ttl
+        self.password_bytes: bytes = b""
+        self.host_token_bytes: bytes = b""
         self.peers: dict[str, Peer] = {}
         self.host: Peer | None = None
         self.session_host_id: str | None = None
@@ -855,8 +861,8 @@ class SpatialBlendRelay:
                 k, v = line.split(":", 1)
                 headers[k.strip().lower()] = v.strip()
 
-        # Lightweight HTTP health endpoint for Docker/VPS liveness probes.
-        if method == "GET" and parsed_url.path == "/health" and "sec-websocket-key" not in headers:
+        # Lightweight HTTP health endpoint for Docker/Fly.io/VPS liveness probes.
+        if method == "GET" and parsed_url.path in ("/health", "/") and "sec-websocket-key" not in headers:
             body = json.dumps({
                 "status": "ok",
                 "protocol_version": PROTOCOL_VERSION,
@@ -867,6 +873,7 @@ class SpatialBlendRelay:
                     rname: {
                         "peers": len(r.peers),
                         "host_connected": r.host is not None,
+                        "password_protected": bool(self._password_bytes or r.password_bytes),
                         "cached_meshes": len(r.mesh_cache),
                     }
                     for rname, r in self.rooms.items()
@@ -907,7 +914,11 @@ class SpatialBlendRelay:
         query = parse_qs(parsed_url.query)
         default_room = (query.get("room") or ["default"])[0].strip() or "default"
 
-        conn = WebSocketConnection(reader, writer)
+        forwarded_ip = (
+            headers.get("fly-client-ip")
+            or headers.get("x-forwarded-for", "").split(",")[0].strip()
+        )
+        conn = WebSocketConnection(reader, writer, remote_ip=forwarded_ip)
         await self._run_peer_session(conn, default_room)
 
     async def _run_peer_session(self, conn: WebSocketConnection, default_room: str) -> None:
@@ -931,9 +942,21 @@ class SpatialBlendRelay:
                 return
 
             room_name = str(hello.get("room") or default_room).strip()[:64] or "default"
+            existing_room = self.rooms.get(room_name)
+            if existing_room is None and len(self.rooms) >= MAX_ROOMS:
+                conn.send_json({"type": "error", "code": "server_full", "message": "Relay room capacity reached"})
+                await conn.close(4008, "Relay room capacity reached")
+                return
+            if existing_room is not None and len(existing_room.peers) >= MAX_PEERS_PER_ROOM:
+                conn.send_json({"type": "error", "code": "room_full", "message": "Room is full"})
+                await conn.close(4008, "Room is full")
+                return
+            required_pw_bytes = self._password_bytes or (
+                existing_room.password_bytes if existing_room is not None else b""
+            )
 
             # Optional HMAC-SHA256 challenge-response authentication (never sends password in plaintext).
-            if self._password_bytes:
+            if required_pw_bytes:
                 nonce = secrets.token_hex(32)
                 conn.send_json({"type": "auth_required", "nonce": nonce})
                 try:
@@ -949,7 +972,7 @@ class SpatialBlendRelay:
                     return
                 proof = str(auth_msg.get("proof", "")).strip().lower()
                 expected = hmac.new(
-                    self._password_bytes,
+                    required_pw_bytes,
                     f"{nonce}:{room_name}:{role}".encode("utf-8"),
                     hashlib.sha256,
                 ).hexdigest()
@@ -961,6 +984,14 @@ class SpatialBlendRelay:
                     return
 
             room = self.get_or_create_room(room_name)
+            if role == "host" and not self._password_bytes and not room.password_bytes:
+                req_room_pw = str(hello.get("room_password") or "").strip()
+                if req_room_pw:
+                    room.password_bytes = req_room_pw.encode("utf-8")
+            if role == "host" and not self._host_token_bytes:
+                req_host_tok = str(hello.get("host_token") or "").strip()
+                if req_host_tok and not room.host_token_bytes:
+                    room.host_token_bytes = req_host_tok.encode("utf-8")
 
             # Enforce single active host per room (allow takeover if previous host closed).
             if role == "host" and room.host is not None:
@@ -992,11 +1023,12 @@ class SpatialBlendRelay:
             init_mode = normalize_mode(hello.get("mode", "DESKTOP"))
             init_scale = clamp_avatar_scale(hello.get("avatar_scale", 1.0))
 
+            effective_host_tok = self._host_token_bytes or room.host_token_bytes
             if role == "host":
                 is_host_auth = True
-            elif self._host_token_bytes:
+            elif effective_host_tok:
                 provided_tok = str(hello.get("host_token") or "").strip().encode("utf-8")
-                is_host_auth = bool(provided_tok) and hmac.compare_digest(self._host_token_bytes, provided_tok)
+                is_host_auth = bool(provided_tok) and hmac.compare_digest(effective_host_tok, provided_tok)
             else:
                 # Without an explicit --host-token, the first client claiming host controls kicks.
                 if room.session_host_id is not None and room.session_host_id not in room.peers:
@@ -1483,7 +1515,7 @@ def main() -> None:
         description="SpatialBlend Zero-Dependency Asyncio WebSocket Relay Server"
     )
     parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")), help="Bind port (default: $PORT or 8765)")
     parser.add_argument(
         "--lease-ttl",
         type=float,

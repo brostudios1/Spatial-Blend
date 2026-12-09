@@ -9,6 +9,7 @@ extends Node3D
 ## and an always-accessible VR <-> Desktop [F9] toggle directly inside VR.
 
 signal role_changed(is_host: bool)
+signal host_mode_changed(mode_idx: int)
 signal local_only_toggled(local_only: bool)
 signal url_changed(url: String)
 signal room_changed(room: String)
@@ -19,6 +20,7 @@ signal copy_password_requested()
 signal copy_share_url_requested()
 signal tls_encrypt_toggled(enabled: bool)
 signal tls_self_signed_toggled(enabled: bool)
+signal paste_invite_requested()
 signal start_stop_host_requested()
 signal connect_toggle_requested()
 signal vr_mode_toggle_requested()
@@ -37,6 +39,7 @@ var _panel_id: String = "network_panel"
 var _status_lbl: Label = null
 var _vr_toggle_btn: Button = null
 var _host_role_btn: Button = null
+var _cloud_host_role_btn: Button = null
 var _client_role_btn: Button = null
 var _local_only_check: CheckBox = null
 var _share_box: PanelContainer = null
@@ -51,6 +54,8 @@ var _password_edit: LineEdit = null
 var _pw_show_btn: Button = null
 var _tls_encrypt_check: CheckBox = null
 var _tls_self_signed_check: CheckBox = null
+var _sec_status_lbl: Label = null
+var _paste_invite_btn: Button = null
 var _host_stack_btn: Button = null
 var _connect_btn: Button = null
 
@@ -66,6 +71,7 @@ var _last_users_sig: String = ""
 var _kick_confirm_deadline: Dictionary = {} # peer_id -> msec deadline
 
 var _syncing: bool = false
+var _role_mode: int = 0 # 0=Host Local, 1=Host via Cloud Relay, 2=Client
 var _is_host: bool = true
 var _local_session_host: bool = false
 var _is_vr_mode: bool = false
@@ -119,11 +125,14 @@ func set_panel_visible(vis: bool) -> void:
 
 func sync_state(state: Dictionary) -> void:
 	_syncing = true
-	_is_host = bool(state.get("is_host", true))
+	_role_mode = int(state.get("role_mode", 0 if bool(state.get("is_host", true)) else 2))
+	_is_host = (_role_mode != 2)
+	var is_cloud_host: bool = (_role_mode == 1)
 	_local_session_host = bool(state.get("is_session_host", false))
 	_is_vr_mode = bool(state.get("is_vr_mode", false))
 	var local_only: bool = bool(state.get("local_only", true))
 	var connected: bool = bool(state.get("connected", false))
+	var connecting: bool = bool(state.get("connecting", false))
 	var stack_running: bool = bool(state.get("stack_running", false))
 	var stack_available: bool = bool(state.get("stack_available", true))
 	var stack_ready: bool = bool(state.get("stack_ready", false))
@@ -146,26 +155,33 @@ func sync_state(state: Dictionary) -> void:
 	if _vr_toggle_btn != null:
 		_vr_toggle_btn.text = "Exit VR -> Desktop [F9]" if _is_vr_mode else "Enter VR (OpenXR) [F9]"
 	if _host_role_btn != null:
-		_host_role_btn.set_pressed_no_signal(_is_host)
+		_host_role_btn.set_pressed_no_signal(_role_mode == 0)
+	if _cloud_host_role_btn != null:
+		_cloud_host_role_btn.set_pressed_no_signal(_role_mode == 1)
 	if _client_role_btn != null:
-		_client_role_btn.set_pressed_no_signal(not _is_host)
+		_client_role_btn.set_pressed_no_signal(_role_mode == 2)
 	if _local_only_check != null:
-		_local_only_check.visible = _is_host
+		_local_only_check.visible = (_role_mode == 0)
 		_local_only_check.set_pressed_no_signal(local_only)
 	if _share_box != null:
 		_share_box.visible = _is_host
 	if _share_url_lbl != null:
-		if local_only:
-			_share_url_lbl.text = "Local Session URL: %s (Uncheck 'Use Locally Only' to share on LAN)" % share_url
+		if is_cloud_host:
+			_share_url_lbl.text = "Cloud Invite: %s • Room: %s" % [share_url, room_name]
+		elif local_only:
+			_share_url_lbl.text = "Local Only: %s (Use 'Cloud Host' for internet)" % share_url
 		else:
-			_share_url_lbl.text = "Share URL (LAN/Remote): %s" % share_url
+			_share_url_lbl.text = "LAN URL (Same Wi-Fi Only): %s" % share_url
+	if _copy_url_btn != null:
+		_copy_url_btn.text = "Copy Invite" if is_cloud_host else "Copy URL"
 	if _dep_lbl != null:
 		_dep_lbl.visible = _is_host and not dep_text.is_empty()
 		_dep_lbl.text = dep_text
 	if _url_edit != null:
 		if _url_edit.text != relay_url:
 			_url_edit.text = relay_url
-		_url_edit.editable = (not _is_host) or (not local_only)
+		_url_edit.editable = (_role_mode != 0) or (not local_only)
+		_url_edit.placeholder_text = "wss://spatialblend-relay.fly.dev" if _role_mode != 0 else "wss://127.0.0.1:8765"
 	if _room_edit != null and _room_edit.text != room_name:
 		_room_edit.text = room_name
 	if _name_edit != null and _name_edit.text != display_name:
@@ -173,18 +189,27 @@ func sync_state(state: Dictionary) -> void:
 	if _password_edit != null:
 		if _password_edit.text != password:
 			_password_edit.text = password
-		_password_edit.placeholder_text = "Host Password (protect your session)" if _is_host else "Enter Host's Password"
+		_password_edit.placeholder_text = "Room Password (recommended for Cloud)" if _is_host else "Enter Host's Room Password"
 	if _tls_encrypt_check != null:
-		_tls_encrypt_check.visible = _is_host
+		_tls_encrypt_check.visible = (_role_mode == 0)
 		_tls_encrypt_check.set_pressed_no_signal(tls_encrypt)
+	var is_local_url: bool = LocalStackManager.is_local_relay_url(relay_url)
 	if _tls_self_signed_check != null:
+		_tls_self_signed_check.visible = is_local_url or tls_self_signed
 		_tls_self_signed_check.set_pressed_no_signal(tls_self_signed)
+	if _paste_invite_btn != null:
+		_paste_invite_btn.visible = (_role_mode == 2)
+	if _sec_status_lbl != null:
+		_sec_status_lbl.text = str(state.get("security_status", ""))
 	if _host_stack_btn != null:
 		_host_stack_btn.visible = _is_host and stack_available
 		_host_stack_btn.disabled = (not stack_ready) and (not stack_running)
-		_host_stack_btn.text = "Stop Host Studio" if stack_running else "Start Host Studio (Relay + Blender)"
+		if stack_running:
+			_host_stack_btn.text = "Stop Cloud Host" if is_cloud_host else "Stop Host Studio"
+		else:
+			_host_stack_btn.text = "Start Cloud Host (Blender -> Relay)" if is_cloud_host else "Start Host Studio (Relay + Blender)"
 	if _connect_btn != null:
-		_connect_btn.text = "Disconnect" if connected else "Connect"
+		_connect_btn.text = "Disconnect" if connected else ("Cancel Connect" if connecting else "Connect")
 
 	var self_muted: bool = bool(state.get("self_muted", true))
 	var self_speaking: bool = bool(state.get("self_speaking", false))
@@ -322,25 +347,40 @@ func _build_ui(root: Control) -> void:
 
 	_host_role_btn = Button.new()
 	_host_role_btn.name = "RoleHostBtn"
-	_host_role_btn.text = "Host Server"
+	_host_role_btn.text = "Host Local"
 	_host_role_btn.toggle_mode = true
 	_host_role_btn.button_pressed = true
-	_host_role_btn.custom_minimum_size = Vector2(104, 30)
+	_host_role_btn.custom_minimum_size = Vector2(90, 30)
 	_host_role_btn.add_theme_font_size_override(&"font_size", 12)
 	_host_role_btn.pressed.connect(func() -> void:
 		if not _syncing:
+			host_mode_changed.emit(0)
 			role_changed.emit(true)
 	)
 	role_row.add_child(_host_role_btn)
+
+	_cloud_host_role_btn = Button.new()
+	_cloud_host_role_btn.name = "RoleCloudHostBtn"
+	_cloud_host_role_btn.text = "Cloud Host"
+	_cloud_host_role_btn.toggle_mode = true
+	_cloud_host_role_btn.custom_minimum_size = Vector2(96, 30)
+	_cloud_host_role_btn.add_theme_font_size_override(&"font_size", 12)
+	_cloud_host_role_btn.pressed.connect(func() -> void:
+		if not _syncing:
+			host_mode_changed.emit(1)
+			role_changed.emit(true)
+	)
+	role_row.add_child(_cloud_host_role_btn)
 
 	_client_role_btn = Button.new()
 	_client_role_btn.name = "RoleClientBtn"
 	_client_role_btn.text = "Client"
 	_client_role_btn.toggle_mode = true
-	_client_role_btn.custom_minimum_size = Vector2(82, 30)
+	_client_role_btn.custom_minimum_size = Vector2(72, 30)
 	_client_role_btn.add_theme_font_size_override(&"font_size", 12)
 	_client_role_btn.pressed.connect(func() -> void:
 		if not _syncing:
+			host_mode_changed.emit(2)
 			role_changed.emit(false)
 	)
 	role_row.add_child(_client_role_btn)
@@ -565,7 +605,7 @@ func _build_ui(root: Control) -> void:
 	tls_row.add_child(_tls_encrypt_check)
 
 	_tls_self_signed_check = CheckBox.new()
-	_tls_self_signed_check.text = "Self-Signed Cert"
+	_tls_self_signed_check.text = "Self-Signed Cert (LAN)"
 	_tls_self_signed_check.button_pressed = true
 	_tls_self_signed_check.add_theme_font_size_override(&"font_size", 12)
 	_tls_self_signed_check.toggled.connect(func(on: bool) -> void:
@@ -573,6 +613,23 @@ func _build_ui(root: Control) -> void:
 			tls_self_signed_toggled.emit(on)
 	)
 	tls_row.add_child(_tls_self_signed_check)
+
+	_paste_invite_btn = Button.new()
+	_paste_invite_btn.name = "VRPasteInviteBtn"
+	_paste_invite_btn.text = "Paste Invite"
+	_paste_invite_btn.custom_minimum_size = Vector2(96, 28)
+	_paste_invite_btn.add_theme_font_size_override(&"font_size", 11)
+	_paste_invite_btn.visible = false
+	_paste_invite_btn.pressed.connect(func() -> void: paste_invite_requested.emit())
+	tls_row.add_child(_paste_invite_btn)
+
+	_sec_status_lbl = Label.new()
+	_sec_status_lbl.name = "VRSecurityStatusLabel"
+	_sec_status_lbl.text = ""
+	_sec_status_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_sec_status_lbl.add_theme_font_size_override(&"font_size", 11)
+	_sec_status_lbl.add_theme_color_override(&"font_color", Color(0.54, 0.88, 0.78))
+	vbox.add_child(_sec_status_lbl)
 
 	# Row 8: Primary Action Buttons (Start/Stop Host, Connect/Disconnect, Close)
 	var act_row := HBoxContainer.new()

@@ -54,9 +54,9 @@ No Godot or separate Python installation is required—only **Blender 5.3+** (Sp
    - **Linux (x64):** Extract `SpatialBlend-v0.1.0-alpha.7-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
    - **macOS:** A macOS release will be provided on request since this project is still small and early (macOS users can also run from source below).
 3. **Network Config & Server/Client Setup:** On launch, the **Server & Client Setup** panel stays open in the upper-left corner until you click **OK**. Reopen it anytime by clicking **Network Config ▾** next to **SPATIALBLEND** at the top-left:
-   - **Use Locally Only (Single-User):** Checked by default — automatically starts a `127.0.0.1`-only encrypted (`wss://`) Relay + Blender Host with a random session password.
-   - **Host Server (Multiplayer):** Uncheck **Use Locally Only**, set or **Generate** a host password, and share your **Share URL** (`wss://<lan-ip>:8765`) + password with collaborators.
-   - **Client (Join Remote Host):** Switch **Role** to **Client**, enter the Host's URL, Room, your Name, and the Host Password, then click **Connect**.
+   - **Host Local (Single-User / LAN):** Default single-user mode (`127.0.0.1` loopback with local self-signed TLS). Uncheck **Use Locally Only** to allow collaborators on your **same Wi-Fi / LAN** (`LAN URL (Same Wi-Fi Only)`).
+   - **Host via Cloud Relay (Fly.io / Internet):** Connects your local Blender outbound over port-`443` **Cloud TLS (`wss://`)** (e.g. `wss://spatialblend-relay.fly.dev`) with a per-room password—no router port forwarding or IP sharing required. Click **Start Cloud Host** and then **Copy Invite** to share in Discord `#session-lobby`.
+   - **Client (Join Remote Session):** Switch **Role** to **Client**, click **Paste Invite** (or enter the relay URL, Room, and Room Password), and click **Connect**. See [`docs/CLOUD_RELAY_FLYIO.md`](docs/CLOUD_RELAY_FLYIO.md) to host your own Fly.io relay.
 
 ---
 

@@ -91,12 +91,16 @@ var _role_option: OptionButton
 var _local_only_check: CheckBox
 var _share_url_row: HBoxContainer
 var _share_url_lbl: Label
+var _copy_url_btn: Button = null
+var _prev_role_mode: int = 0
 var _url_edit: LineEdit
 var _room_edit: LineEdit
 var _name_edit: LineEdit
 var _password_edit: LineEdit
 var _tls_encrypt_check: CheckBox
 var _tls_self_signed_check: CheckBox
+var _sec_status_lbl: Label = null
+var _paste_invite_btn: Button = null
 var _active_tls_cert_path: String = ""
 var _active_host_token: String = ""
 var _local_avatar_scale: float = 1.0
@@ -1306,8 +1310,9 @@ func _build_hud_overlay() -> void:
 	role_row.add_child(role_lbl)
 
 	_role_option = OptionButton.new()
-	_role_option.add_item("Host Server (This PC runs Blender)", 0)
-	_role_option.add_item("Client (Join Remote Host)", 1)
+	_role_option.add_item("Host Local (Single-User / LAN)", 0)
+	_role_option.add_item("Host via Cloud Relay (Fly.io / Internet)", 1)
+	_role_option.add_item("Client (Join Remote Session)", 2)
 	_role_option.selected = 0
 	_role_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_role_option.item_selected.connect(func(_idx: int) -> void: _refresh_connection_role_ui())
@@ -1316,7 +1321,7 @@ func _build_hud_overlay() -> void:
 	_local_only_check = CheckBox.new()
 	_local_only_check.text = "Use Locally Only (127.0.0.1, Single-User)"
 	_local_only_check.button_pressed = true
-	_local_only_check.tooltip_text = "Bind relay strictly to 127.0.0.1 so only this computer can connect. Uncheck to allow LAN/remote clients."
+	_local_only_check.tooltip_text = "Bind relay strictly to 127.0.0.1 so only this computer can connect. Uncheck to allow same-Wi-Fi LAN clients."
 	_local_only_check.toggled.connect(func(_on: bool) -> void: _refresh_connection_role_ui())
 	cvbox.add_child(_local_only_check)
 
@@ -1326,20 +1331,22 @@ func _build_hud_overlay() -> void:
 	cvbox.add_child(_share_url_row)
 
 	_share_url_lbl = Label.new()
-	_share_url_lbl.text = "Share URL: wss://127.0.0.1:8765"
+	_share_url_lbl.text = "LAN URL (Same Wi-Fi Only): wss://127.0.0.1:8765"
 	_share_url_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_share_url_lbl.clip_text = true
 	_share_url_lbl.add_theme_font_size_override(&"font_size", 11)
 	_share_url_lbl.add_theme_color_override(&"font_color", Color(0.45, 0.92, 0.80))
 	_share_url_row.add_child(_share_url_lbl)
 
-	var copy_url_btn := Button.new()
-	copy_url_btn.text = "Copy URL"
-	copy_url_btn.pressed.connect(func() -> void:
-		var share_u: String = _get_share_relay_url()
-		DisplayServer.clipboard_set(share_u)
-		_show_toast("Copied Share URL: %s" % share_u, Color(0.36, 0.88, 1.0))
+	_copy_url_btn = Button.new()
+	_copy_url_btn.name = "DesktopCopyShareBtn"
+	_copy_url_btn.text = "Copy URL"
+	_copy_url_btn.pressed.connect(func() -> void:
+		var copied_txt: String = _get_share_invite_text() if _is_cloud_host_role() else _get_share_relay_url()
+		DisplayServer.clipboard_set(copied_txt)
+		_show_toast("Copied to clipboard: %s" % copied_txt, Color(0.36, 0.88, 1.0))
 	)
-	_share_url_row.add_child(copy_url_btn)
+	_share_url_row.add_child(_copy_url_btn)
 
 	# One-Click Local Studio section (auto-starts Relay + Blender with zero terminal setup)
 	_dep_status_lbl = Label.new()
@@ -1434,8 +1441,8 @@ func _build_hud_overlay() -> void:
 
 	_url_edit = LineEdit.new()
 	_url_edit.text = DEFAULT_RELAY_URL
-	_url_edit.placeholder_text = "wss://127.0.0.1:8765 or ws://..."
-	_url_edit.text_changed.connect(func(_t: String) -> void: _sync_network_panel_ui())
+	_url_edit.placeholder_text = "wss://127.0.0.1:8765 or wss://spatialblend-relay.fly.dev"
+	_url_edit.text_changed.connect(func(_t: String) -> void: _refresh_connection_role_ui())
 	cvbox.add_child(_url_edit)
 
 	var row_rm := HBoxContainer.new()
@@ -1516,11 +1523,33 @@ func _build_hud_overlay() -> void:
 	tls_row.add_child(_tls_encrypt_check)
 
 	_tls_self_signed_check = CheckBox.new()
-	_tls_self_signed_check.text = "Self-Signed Cert"
+	_tls_self_signed_check.text = "Self-Signed Cert (LAN)"
 	_tls_self_signed_check.button_pressed = true
-	_tls_self_signed_check.tooltip_text = "Allow connecting to remote LAN hosts using self-signed wss:// certificates."
-	_tls_self_signed_check.toggled.connect(func(_on: bool) -> void: _sync_network_panel_ui())
+	_tls_self_signed_check.tooltip_text = "Allow connecting to local/LAN hosts using self-signed wss:// certificates."
+	_tls_self_signed_check.toggled.connect(func(_on: bool) -> void: _refresh_connection_role_ui())
 	tls_row.add_child(_tls_self_signed_check)
+
+	_paste_invite_btn = Button.new()
+	_paste_invite_btn.name = "DesktopPasteInviteBtn"
+	_paste_invite_btn.text = "Paste Invite"
+	_paste_invite_btn.tooltip_text = "Paste a Cloud Relay invite (Relay | Room | Password) from clipboard"
+	_paste_invite_btn.visible = false
+	_paste_invite_btn.pressed.connect(func() -> void:
+		var raw_clip: String = DisplayServer.clipboard_get()
+		if _parse_and_apply_invite_text(raw_clip):
+			_show_toast("Invite loaded from clipboard — click Connect!", Color(0.28, 0.94, 0.68))
+		else:
+			_show_toast("Clipboard has no Relay URL or invite text", Color(1.0, 0.72, 0.25))
+	)
+	tls_row.add_child(_paste_invite_btn)
+
+	_sec_status_lbl = Label.new()
+	_sec_status_lbl.name = "DesktopSecurityStatusLabel"
+	_sec_status_lbl.text = ""
+	_sec_status_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_sec_status_lbl.add_theme_font_size_override(&"font_size", 11)
+	_sec_status_lbl.add_theme_color_override(&"font_color", Color(0.54, 0.88, 0.78))
+	cvbox.add_child(_sec_status_lbl)
 
 	var btn_row := HBoxContainer.new()
 	btn_row.add_theme_constant_override(&"separation", 8)
@@ -1710,8 +1739,7 @@ func _wire_signals() -> void:
 	if local_stack != null:
 		local_stack.dependencies_updated.connect(_refresh_local_stack_ui)
 		local_stack.stack_status_changed.connect(func(st_txt: String, running: bool) -> void:
-			if _local_start_btn != null:
-				_local_start_btn.text = "Stop Local Studio" if running else "Start Local Studio (Relay + Blender)"
+			_refresh_connection_role_ui()
 			_show_toast(st_txt, Color(0.28, 0.94, 0.68) if running else Color(0.85, 0.72, 0.35))
 		)
 	network.presence_received.connect(_on_presence_received)
@@ -2153,10 +2181,15 @@ func _wire_v2_signals() -> void:
 		virtual_keyboard.open_for(purpose, prompt, init_t, cam_xf)
 	)
 
-	network_panel.role_changed.connect(func(is_host: bool) -> void:
+	network_panel.host_mode_changed.connect(func(mode_idx: int) -> void:
 		if _role_option != null:
-			_role_option.select(0 if is_host else 1)
+			_role_option.select(clampi(mode_idx, 0, 2))
 		_refresh_connection_role_ui()
+	)
+	network_panel.role_changed.connect(func(is_host: bool) -> void:
+		if network_panel.host_mode_changed.get_connections().is_empty() and _role_option != null:
+			_role_option.select(0 if is_host else 2)
+			_refresh_connection_role_ui()
 	)
 	network_panel.local_only_toggled.connect(func(on: bool) -> void:
 		if _local_only_check != null:
@@ -2198,9 +2231,9 @@ func _wire_v2_signals() -> void:
 			_show_toast("Copied host password to clipboard", Color(0.36, 0.88, 1.0))
 	)
 	network_panel.copy_share_url_requested.connect(func() -> void:
-		var share_u: String = _get_share_relay_url()
-		DisplayServer.clipboard_set(share_u)
-		_show_toast("Copied Share URL: %s" % share_u, Color(0.28, 0.94, 0.68))
+		var copied_txt: String = _get_share_invite_text() if _is_cloud_host_role() else _get_share_relay_url()
+		DisplayServer.clipboard_set(copied_txt)
+		_show_toast("Copied to clipboard: %s" % copied_txt, Color(0.28, 0.94, 0.68))
 	)
 	network_panel.tls_encrypt_toggled.connect(func(on: bool) -> void:
 		if _tls_encrypt_check != null:
@@ -2210,7 +2243,14 @@ func _wire_v2_signals() -> void:
 	network_panel.tls_self_signed_toggled.connect(func(on: bool) -> void:
 		if _tls_self_signed_check != null:
 			_tls_self_signed_check.button_pressed = on
-		_sync_network_panel_ui()
+		_refresh_connection_role_ui()
+	)
+	network_panel.paste_invite_requested.connect(func() -> void:
+		var raw_clip: String = DisplayServer.clipboard_get()
+		if _parse_and_apply_invite_text(raw_clip):
+			_show_toast("Invite loaded from clipboard — click Connect!", Color(0.28, 0.94, 0.68))
+		else:
+			_show_toast("Clipboard has no Relay URL or invite text", Color(1.0, 0.72, 0.25))
 	)
 	network_panel.start_stop_host_requested.connect(_on_start_local_studio_pressed)
 	network_panel.connect_toggle_requested.connect(_on_connect_button_pressed)
@@ -4068,42 +4108,143 @@ func _refresh_local_stack_ui(deps: Dictionary) -> void:
 	if _local_start_btn != null:
 		_local_start_btn.visible = s_ok
 		_local_start_btn.disabled = not (b_ok and p_ok and s_ok)
-		if local_stack != null and local_stack.is_stack_running():
-			_local_start_btn.text = "Stop Host Studio"
-		else:
-			_local_start_btn.text = "Start Host Studio (Relay + Blender)"
 	_refresh_connection_role_ui()
 
 
+func _get_role_mode() -> int:
+	return _role_option.selected if _role_option != null else 0
+
+
+func _is_cloud_host_role() -> bool:
+	return _get_role_mode() == 1
+
+
 func _is_host_role_selected() -> bool:
-	return _role_option == null or _role_option.selected == 0
+	return _get_role_mode() != 2
 
 
 func _get_share_relay_url() -> String:
+	if _is_cloud_host_role():
+		var cloud_u: String = _url_edit.text.strip_edges() if _url_edit != null else ""
+		return cloud_u if not cloud_u.is_empty() else "wss://spatialblend-relay.fly.dev"
 	var port: int = local_stack.parse_port_from_url(_url_edit.text) if (local_stack != null and _url_edit != null) else 8765
 	var scheme: String = "wss" if (_tls_encrypt_check == null or _tls_encrypt_check.button_pressed) else "ws"
 	var ip: String = "127.0.0.1" if (_local_only_check != null and _local_only_check.button_pressed) else LocalStackManager.get_primary_lan_ip()
 	return "%s://%s:%d" % [scheme, ip, port]
 
 
+func _get_share_invite_text() -> String:
+	var u: String = _get_share_relay_url()
+	var rm: String = _room_edit.text.strip_edges() if _room_edit != null else DEFAULT_ROOM
+	var pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
+	if pw.is_empty():
+		return "Relay: %s | Room: %s" % [u, rm]
+	return "Relay: %s | Room: %s | Password: %s" % [u, rm, pw]
+
+
+func _get_security_status_text() -> String:
+	var u: String = _url_edit.text.strip_edges().to_lower() if _url_edit != null else DEFAULT_RELAY_URL
+	var is_local: bool = LocalStackManager.is_local_relay_url(u)
+	var pw_on: bool = (_password_edit != null and not _password_edit.text.strip_edges().is_empty())
+	var auth_tag: String = " + HMAC Room Password" if pw_on else " (add a Room Password)"
+	if u.begins_with("wss://"):
+		if is_local:
+			return "Encryption: Local Self-Signed TLS (wss://)%s" % auth_tag
+		return "Encryption: Cloud TLS (port 443)%s" % auth_tag
+	if is_local:
+		return "Encryption: Off (127.0.0.1 loopback only)%s" % auth_tag
+	return "Warning: Unencrypted ws:// — use wss:// over the internet"
+
+
+func _parse_and_apply_invite_text(raw_text: String) -> bool:
+	var txt: String = raw_text.strip_edges()
+	if txt.is_empty():
+		return false
+	var parsed_url: String = ""
+	var parsed_room: String = ""
+	var parsed_pw: String = ""
+	for seg in txt.split("|"):
+		var s: String = seg.strip_edges()
+		var sl: String = s.to_lower()
+		if sl.begins_with("relay:"):
+			parsed_url = s.substr(6).strip_edges()
+		elif sl.begins_with("room:"):
+			parsed_room = s.substr(5).strip_edges()
+		elif sl.begins_with("password:"):
+			parsed_pw = s.substr(9).strip_edges()
+		elif parsed_url.is_empty() and (sl.begins_with("wss://") or sl.begins_with("ws://")):
+			parsed_url = s
+	if parsed_url.is_empty():
+		return false
+	if _url_edit != null:
+		_url_edit.text = parsed_url
+	if not parsed_room.is_empty() and _room_edit != null:
+		_room_edit.text = parsed_room
+	if not parsed_pw.is_empty() and _password_edit != null:
+		_password_edit.text = parsed_pw
+	if _tls_self_signed_check != null and not LocalStackManager.is_local_relay_url(parsed_url):
+		_tls_self_signed_check.set_pressed_no_signal(false)
+	_refresh_connection_role_ui()
+	return true
+
+
 func _refresh_connection_role_ui() -> void:
-	var is_host: bool = _is_host_role_selected()
+	var mode_idx: int = _get_role_mode()
+	var is_host: bool = (mode_idx != 2)
+	var is_local_host: bool = (mode_idx == 0)
+	var is_cloud_host: bool = (mode_idx == 1)
 	var local_only: bool = _local_only_check != null and _local_only_check.button_pressed
+	var running: bool = local_stack != null and local_stack.is_stack_running()
+
+	if mode_idx != _prev_role_mode:
+		_prev_role_mode = mode_idx
+		if _url_edit != null:
+			if (is_cloud_host or not is_host) and LocalStackManager.is_local_relay_url(_url_edit.text):
+				_url_edit.text = "wss://spatialblend-relay.fly.dev"
+			elif is_local_host and not LocalStackManager.is_local_relay_url(_url_edit.text):
+				_url_edit.text = DEFAULT_RELAY_URL
+		if _tls_self_signed_check != null:
+			_tls_self_signed_check.set_pressed_no_signal(is_local_host)
+
+	var url_now: String = _url_edit.text.strip_edges() if _url_edit != null else DEFAULT_RELAY_URL
+	var is_local_url: bool = LocalStackManager.is_local_relay_url(url_now)
 	if _local_only_check != null:
-		_local_only_check.visible = is_host
+		_local_only_check.visible = is_local_host
 	if _local_row != null:
 		_local_row.visible = is_host
+	if _local_start_btn != null:
+		if running:
+			_local_start_btn.text = "Stop Cloud Host" if is_cloud_host else "Stop Host Studio"
+		else:
+			_local_start_btn.text = "Start Cloud Host (Blender -> Relay)" if is_cloud_host else "Start Host Studio (Relay + Blender)"
 	if _share_url_row != null:
-		_share_url_row.visible = is_host and not local_only
+		_share_url_row.visible = (is_local_host and not local_only) or is_cloud_host
 	if _share_url_lbl != null:
-		_share_url_lbl.text = "Share URL: %s" % _get_share_relay_url()
+		if is_cloud_host:
+			var rm_txt: String = _room_edit.text.strip_edges() if _room_edit != null else DEFAULT_ROOM
+			_share_url_lbl.text = "Cloud Invite: %s • %s" % [_get_share_relay_url(), rm_txt]
+		else:
+			_share_url_lbl.text = "LAN URL (Same Wi-Fi Only): %s" % _get_share_relay_url()
+	if _copy_url_btn != null:
+		_copy_url_btn.text = "Copy Invite" if is_cloud_host else "Copy LAN URL"
+	if _paste_invite_btn != null:
+		_paste_invite_btn.visible = (mode_idx == 2)
 	if _url_edit != null:
-		_url_edit.editable = (not is_host) or (not local_only)
-		_url_edit.placeholder_text = "ws://127.0.0.1:8765 or wss://..." if is_host else "Host IP / URL (e.g. wss://192.168.1.50:8765)"
+		_url_edit.editable = (not is_local_host) or (not local_only)
+		_url_edit.placeholder_text = "wss://spatialblend-relay.fly.dev" if not is_local_host else "wss://127.0.0.1:8765"
 	if _password_edit != null:
-		_password_edit.placeholder_text = "Host Password (protect your session)" if is_host else "Enter Host's Password"
+		_password_edit.placeholder_text = "Room Password (auto-generated if empty)" if is_cloud_host else ("Host Password (protect your session)" if is_local_host else "Enter Host's Room Password")
 	if _tls_encrypt_check != null:
-		_tls_encrypt_check.visible = is_host
+		_tls_encrypt_check.visible = is_local_host
+	if _tls_self_signed_check != null:
+		_tls_self_signed_check.visible = is_local_url or _tls_self_signed_check.button_pressed
+		if not is_local_url and url_now.to_lower().begins_with("wss://") and is_cloud_host:
+			_tls_self_signed_check.set_pressed_no_signal(false)
+			_tls_self_signed_check.visible = false
+	if _sec_status_lbl != null:
+		_sec_status_lbl.text = _get_security_status_text()
+		var warn_ws: bool = (not is_local_url) and (not url_now.to_lower().begins_with("wss://"))
+		_sec_status_lbl.add_theme_color_override(&"font_color", Color(1.0, 0.70, 0.28) if warn_ws else Color(0.54, 0.88, 0.78))
 	_sync_network_panel_ui()
 
 
@@ -4114,11 +4255,14 @@ func _sync_network_panel_ui() -> void:
 	var status_txt: String = _status_pill.text if _status_pill != null else "Offline"
 	var dep_txt: String = _dep_status_lbl.text if _dep_status_lbl != null else ""
 	network_panel.sync_state({
+		"role_mode": _get_role_mode(),
 		"is_host": _is_host_role_selected(),
 		"is_session_host": network != null and network.is_session_host,
 		"is_vr_mode": _is_vr_mode,
 		"local_only": _local_only_check != null and _local_only_check.button_pressed,
 		"connected": network != null and network.is_connected_and_ready(),
+		"connecting": network != null and network.is_active_or_connecting() and not network.is_connected_and_ready(),
+		"security_status": _get_security_status_text(),
 		"stack_running": local_stack != null and local_stack.is_stack_running(),
 		"stack_available": bool(deps.get("scripts_found", false)),
 		"stack_ready": bool(deps.get("ready", false)),
@@ -4381,10 +4525,26 @@ func _on_start_local_studio_pressed() -> void:
 		local_stack.stop_local_stack()
 		return
 	var show_gui: bool = _local_gui_check != null and _local_gui_check.button_pressed
-	var use_tls: bool = _tls_encrypt_check == null or _tls_encrypt_check.button_pressed
-	var local_only: bool = _local_only_check != null and _local_only_check.button_pressed
 	var pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
-	var res: Dictionary = local_stack.start_local_stack(_url_edit.text, _room_edit.text, show_gui, pw, use_tls, local_only)
+
+	var res: Dictionary
+	var is_cloud: bool = _is_cloud_host_role()
+	if is_cloud:
+		var cloud_url: String = _url_edit.text.strip_edges() if _url_edit != null else ""
+		if cloud_url.is_empty() or LocalStackManager.is_local_relay_url(cloud_url):
+			_show_toast("Enter your Fly.io wss:// relay URL first (e.g. wss://spatialblend-relay.fly.dev)", Color(1.0, 0.72, 0.25))
+			return
+		if pw.is_empty():
+			pw = LocalStackManager.generate_random_password(12)
+			if _password_edit != null:
+				_password_edit.text = pw
+		var allow_ss_c: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
+		res = local_stack.start_remote_host_blender(cloud_url, _room_edit.text, show_gui, pw, allow_ss_c)
+	else:
+		var use_tls: bool = _tls_encrypt_check == null or _tls_encrypt_check.button_pressed
+		var local_only: bool = _local_only_check != null and _local_only_check.button_pressed
+		res = local_stack.start_local_stack(_url_edit.text, _room_edit.text, show_gui, pw, use_tls, local_only)
+
 	if not bool(res.get("ok", false)):
 		_refresh_local_stack_ui(local_stack.get_last_dependencies())
 		return
@@ -4392,14 +4552,16 @@ func _on_start_local_studio_pressed() -> void:
 	_active_tls_cert_path = str(res.get("tls_cert", ""))
 	_active_host_token = str(res.get("host_token", ""))
 	_url_edit.text = target_ws
-	# Wait briefly for relay_server socket to bind before connecting cleanly.
-	var timer: SceneTreeTimer = get_tree().create_timer(1.1)
+	_refresh_connection_role_ui()
+	# Wait briefly for relay/host registration before connecting Godot client cleanly.
+	var timer: SceneTreeTimer = get_tree().create_timer(1.5 if is_cloud else 1.1)
 	timer.timeout.connect(func() -> void:
-		if not network.is_connected_and_ready():
-			var allow_ss: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
-			var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", pw, _active_tls_cert_path, allow_ss, _is_host_role_selected(), _active_host_token)
-			if err == OK:
-				_connect_btn.text = "Disconnect"
+		if not network.is_active_or_connecting():
+			var allow_ss: bool = (_tls_self_signed_check != null and _tls_self_signed_check.button_pressed) and LocalStackManager.is_local_relay_url(_url_edit.text)
+			var cert_arg: String = _active_tls_cert_path if LocalStackManager.is_local_relay_url(_url_edit.text) else ""
+			var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", pw, cert_arg, allow_ss, _is_host_role_selected(), _active_host_token)
+			if err == OK and _connect_btn != null:
+				_connect_btn.text = "Cancel Connect"
 	)
 
 
@@ -4408,11 +4570,14 @@ func _on_connect_button_pressed() -> void:
 		_desktop_kicked_banner.visible = false
 	if network_panel != null:
 		network_panel.clear_kicked_banner()
-	if network.is_connected_and_ready():
+	if network.is_active_or_connecting():
 		network.disconnect_from_relay()
-		_connect_btn.text = "Connect"
+		if _connect_btn != null:
+			_connect_btn.text = "Connect"
 		peer_presence.clear_all()
 		_hidden_peer_ui.clear()
+		if mesh_builder != null:
+			mesh_builder.clear_all_leases()
 		if voice_chat != null:
 			voice_chat.clear_all()
 		if window_mgr != null:
@@ -4422,15 +4587,28 @@ func _on_connect_button_pressed() -> void:
 		if spatial_env != null:
 			spatial_env.clear_hidden_peers()
 		_refresh_logged_in_users_ui(true)
+		_sync_network_panel_ui()
 		return
+	var target_u: String = _url_edit.text.strip_edges() if _url_edit != null else DEFAULT_RELAY_URL
+	var is_local_u: bool = LocalStackManager.is_local_relay_url(target_u)
+	if not is_local_u:
+		_active_tls_cert_path = ""
 	var pw: String = _password_edit.text.strip_edges() if _password_edit != null else ""
-	var allow_ss: bool = _tls_self_signed_check != null and _tls_self_signed_check.button_pressed
-	var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", pw, _active_tls_cert_path, allow_ss, _is_host_role_selected(), _active_host_token)
-	if err == OK:
-		_connect_btn.text = "Disconnect"
+	var allow_ss: bool = (_tls_self_signed_check != null and _tls_self_signed_check.button_pressed) and is_local_u
+	var err: Error = network.connect_to_room(target_u, _room_edit.text, _name_edit.text, "", pw, _active_tls_cert_path, allow_ss, _is_host_role_selected(), _active_host_token)
+	if err == OK and _connect_btn != null:
+		_connect_btn.text = "Cancel Connect"
+	_sync_network_panel_ui()
 
 
 func _on_connection_state_changed(label: String) -> void:
+	if _connect_btn != null:
+		if network.is_connected_and_ready():
+			_connect_btn.text = "Disconnect"
+		elif network.is_active_or_connecting():
+			_connect_btn.text = "Cancel Connect"
+		else:
+			_connect_btn.text = "Connect"
 	if _status_pill == null:
 		return
 	var host_tag: String = " • Host Online" if network.host_connected else " • No Host"

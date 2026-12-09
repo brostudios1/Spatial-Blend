@@ -65,6 +65,9 @@ WELCOME_MESSAGE = (
     "# SpatialBlend Alpha Quick-Start\n\n"
     "Welcome to the **SpatialBlend** alpha testing server! SpatialBlend is a lightweight VR & Desktop "
     "spatial studio built over **Blender 5.3+** using **Godot 4.7+ (OpenXR)** and a Python WebSocket relay.\n\n"
+    "### Download & Source\n"
+    "- **GitHub Repository:** https://github.com/brostudios1/Spatial-Blend\n"
+    "- **Latest Alpha Builds (Windows / Linux):** https://github.com/brostudios1/Spatial-Blend/releases\n\n"
     "### Alpha Expectations\n"
     "- SpatialBlend is early **alpha** software — expect rough edges, UI layout tweaks, and occasional sync quirks.\n"
     "- Please stress-test real Blender workflows (Edit Mode, modifiers, Sculpt, Rigging, Geometry/Shader Nodes, Animation, Texture/Weight Paint).\n\n"
@@ -105,7 +108,7 @@ RULES_LIST = [
     "Alpha expectations & backups: expect crashes, rough edges, and breaking changes — always back up important .blend files before live testing.",
     "Respect shared multiplayer scenes: never grief, delete, or intentionally overwrite another collaborator's work. Session hosts may kick disruptive peers.",
     "Voice & recording etiquette: Alpha Session Voice may be recorded for debugging and development recaps; stay muted if you prefer not to be recorded.",
-    "Keep session credentials private: do not share host IPs, room passwords, or auth tokens outside #session-lobby.",
+    "Keep room credentials private: do not share room passwords or private session invites outside #session-lobby.",
     "Actionable bug reports: file issues in #bug-reports with Environment [VR/Desktop], Steps to Reproduce, and Expected vs. Actual.",
 ]
 RULES_MESSAGE = (
@@ -292,6 +295,14 @@ def _ensure_welcome_post(token: str, channel_id: str) -> bool:
     msgs = _api_request(token, "GET", f"/channels/{channel_id}/messages?limit=25") or []
     for m in msgs:
         if WELCOME_MARKER in str(m.get("content", "")):
+            if str(m.get("content", "")) != WELCOME_MESSAGE and m.get("id"):
+                _api_request(
+                    token,
+                    "PATCH",
+                    f"/channels/{channel_id}/messages/{m['id']}",
+                    {"content": WELCOME_MESSAGE},
+                )
+                return True
             return False
     posted = _api_request(token, "POST", f"/channels/{channel_id}/messages", {"content": WELCOME_MESSAGE})
     if posted and posted.get("id"):
@@ -303,6 +314,14 @@ def _ensure_rules_post(token: str, channel_id: str) -> bool:
     msgs = _api_request(token, "GET", f"/channels/{channel_id}/messages?limit=25") or []
     for m in msgs:
         if RULES_MARKER in str(m.get("content", "")):
+            if str(m.get("content", "")) != RULES_MESSAGE and m.get("id"):
+                _api_request(
+                    token,
+                    "PATCH",
+                    f"/channels/{channel_id}/messages/{m['id']}",
+                    {"content": RULES_MESSAGE},
+                )
+                return True
             return False
     posted = _api_request(token, "POST", f"/channels/{channel_id}/messages", {"content": RULES_MESSAGE})
     if posted and posted.get("id"):

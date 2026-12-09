@@ -196,6 +196,26 @@ func is_local_port_in_use(port: int) -> bool:
 	return true
 
 
+static func is_local_relay_url(relay_url: String) -> bool:
+	var cleaned: String = relay_url.strip_edges().to_lower()
+	if cleaned.is_empty():
+		return true
+	var scheme_idx: int = cleaned.find("://")
+	if scheme_idx >= 0:
+		cleaned = cleaned.substr(scheme_idx + 3)
+	var slash_idx: int = cleaned.find("/")
+	if slash_idx >= 0:
+		cleaned = cleaned.substr(0, slash_idx)
+	var host_only: String = cleaned
+	if host_only.begins_with("["):
+		var end_b: int = host_only.find("]")
+		if end_b > 0:
+			host_only = host_only.substr(1, end_b - 1)
+	elif host_only.contains(":"):
+		host_only = host_only.substr(0, host_only.rfind(":"))
+	return host_only in ["", "127.0.0.1", "localhost", "::1", "0.0.0.0"]
+
+
 func parse_port_from_url(relay_url: String) -> int:
 	var cleaned: String = relay_url.strip_edges()
 	var scheme_idx: int = cleaned.find("://")
@@ -324,6 +344,80 @@ func start_local_stack(
 		"host_token": _session_host_token,
 		"tls_enabled": tls_active,
 		"password": clean_pw,
+	}
+
+
+func start_remote_host_blender(
+	relay_url: String,
+	room: String,
+	show_blender_gui: bool = true,
+	password: String = "",
+	tls_insecure: bool = false
+) -> Dictionary:
+	var deps: Dictionary = detect_dependencies()
+	if not bool(deps.get("scripts_found", false)):
+		var msg_s: String = "Backend scripts (blender_host/) not found beside SpatialBlend."
+		stack_status_changed.emit(msg_s, false)
+		return {"ok": false, "message": msg_s}
+	if not bool(deps.get("blender_found", false)):
+		var msg_b: String = "Blender 5.3+ not found — click 'Install Blender' or 'Locate Blender...'."
+		stack_status_changed.emit(msg_b, false)
+		return {"ok": false, "message": msg_b}
+
+	var target_url: String = relay_url.strip_edges()
+	if target_url.is_empty():
+		var msg_u: String = "Enter your Cloud Relay URL (e.g. wss://spatialblend-relay.fly.dev)."
+		stack_status_changed.emit(msg_u, false)
+		return {"ok": false, "message": msg_u}
+
+	var clean_room: String = room.strip_edges()
+	if clean_room.is_empty():
+		clean_room = "studio-1"
+	var clean_pw: String = password.strip_edges()
+	_session_host_token = generate_random_password(24)
+
+	if not _is_pid_alive(_blender_pid):
+		var b_exec: String = str(deps["blender_path"])
+		var b_args := PackedStringArray()
+		if bool(deps.get("blender_is_flatpak", false)):
+			b_exec = "flatpak"
+			b_args.append("run")
+			b_args.append("org.blender.Blender")
+		if not show_blender_gui:
+			b_args.append("--background")
+		b_args.append("--python")
+		b_args.append(str(deps["host_script"]))
+		b_args.append("--")
+		b_args.append("--relay")
+		b_args.append(target_url)
+		b_args.append("--room")
+		b_args.append(clean_room)
+		b_args.append("--host-token")
+		b_args.append(_session_host_token)
+		if not clean_pw.is_empty():
+			b_args.append("--password")
+			b_args.append(clean_pw)
+		if tls_insecure:
+			b_args.append("--tls-insecure")
+
+		_blender_pid = OS.create_process(b_exec, b_args, false)
+		if _blender_pid <= 0:
+			var err_b: String = "Failed to launch Blender Host (%s)" % b_exec
+			stack_status_changed.emit(err_b, is_stack_running())
+			return {"ok": false, "message": err_b}
+
+	var mode_tag: String = "GUI" if show_blender_gui else "Headless"
+	var ok_msg: String = "Cloud Host Active (Blender %s -> %s)" % [mode_tag, target_url]
+	stack_status_changed.emit(ok_msg, true)
+	return {
+		"ok": true,
+		"message": ok_msg,
+		"relay_url": target_url,
+		"tls_cert": "",
+		"host_token": _session_host_token,
+		"tls_enabled": target_url.begins_with("wss://"),
+		"password": clean_pw,
+		"remote_relay": true,
 	}
 
 

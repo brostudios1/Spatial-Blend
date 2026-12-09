@@ -1202,6 +1202,35 @@ func _run_assertions(main_node: Node) -> void:
 		main_node._connect_card.visible = false
 	main_node.peer_presence.clear_all()
 
+	# Cloud Relay (Fly.io) vs Local Host Role & URL Hygiene Checks
+	_check(LocalStackManager.is_local_relay_url("ws://127.0.0.1:8765") and LocalStackManager.is_local_relay_url("wss://localhost:8765"), "CloudRelay: is_local_relay_url detects localhost/127.0.0.1")
+	_check(not LocalStackManager.is_local_relay_url("wss://spatialblend-relay.fly.dev"), "CloudRelay: is_local_relay_url treats *.fly.dev as non-local")
+	if main_node._role_option != null:
+		_check(main_node._role_option.item_count == 3, "CloudRelay: Desktop Role OptionButton exposes Local Host, Cloud Host, and Client")
+		main_node._role_option.select(1)
+		main_node._refresh_connection_role_ui()
+		_check(main_node._is_cloud_host_role() and main_node._is_host_role_selected(), "CloudRelay: Cloud Host role preserves host authority")
+		_check(not LocalStackManager.is_local_relay_url(main_node._get_share_relay_url()), "CloudRelay: Share URL never leaks private LAN IP in Cloud Host mode")
+		_check("Cloud Invite:" in main_node._share_url_lbl.text and "fly.dev" in main_node._url_edit.text, "CloudRelay: Cloud Host switches URL placeholder/value and invite label cleanly")
+		_check("Cloud TLS" in main_node._sec_status_lbl.text, "CloudRelay: Security status label clearly shows Cloud TLS")
+		_check(not main_node._tls_self_signed_check.button_pressed, "CloudRelay: Unchecks Self-Signed Cert automatically for Fly.io wss://")
+
+		main_node._role_option.select(2)
+		main_node._refresh_connection_role_ui()
+		var ok_inv: bool = main_node._parse_and_apply_invite_text("Relay: wss://spatialblend-relay.fly.dev | Room: alpha-9 | Password: secret123")
+		_check(ok_inv and main_node._url_edit.text == "wss://spatialblend-relay.fly.dev" and main_node._room_edit.text == "alpha-9" and main_node._password_edit.text == "secret123", "CloudRelay: Paste Invite parser populates URL, Room & Password cleanly")
+
+		# Disconnect button MUST abort even while connecting/reconnecting before welcome arrives
+		main_node.network._want_connected = true
+		main_node.network._reconnect_timer = 2.0
+		main_node._on_connection_state_changed("Connecting...")
+		_check(main_node._connect_btn.text == "Cancel Connect", "DisconnectFix: Connect button reads 'Cancel Connect' while connecting")
+		main_node._on_connect_button_pressed()
+		_check((not main_node.network.is_active_or_connecting()) and (not main_node.network._want_connected) and main_node._connect_btn.text == "Connect", "DisconnectFix: Clicking Disconnect/Cancel aborts active/pending connection & stops auto-reconnect")
+
+		main_node._role_option.select(0)
+		main_node._refresh_connection_role_ui()
+
 	_assertions_completed = true
 
 
