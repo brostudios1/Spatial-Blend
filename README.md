@@ -1,6 +1,8 @@
 # SpatialBlend — Blender 5.3 in VR & Desktop Spatial Suite
 
-**SpatialBlend** is a cross-platform, multiplayer VR & Desktop spatial studio for **Blender 5.3+**, built on **Godot 4.7+ (OpenXR)** and a zero-dependency Python WebSocket relay.
+**SpatialBlend** is a cross-platform, multiplayer VR & Desktop spatial studio for **Blender 5.3+** built on **Godot 4.7+ (OpenXR)** and a zero-dependency Python WebSocket relay.
+
+[![Join the SpatialBlend Alpha Discord](https://img.shields.io/badge/Discord-Join%20SpatialBlend%20Alpha-5865F2?logo=discord&logoColor=white)](https://discord.gg/GaXM9ApbU)
 
 ![SpatialBlend in VR — floating Workspace Palette, Context Radial Menu, and live Blender scene](docs/images/vr_preview.jpg)
 *Live OpenXR VR session showing the floating 3-band Workspace Palette, Hold-Flick Context Radial Menu, diegetic hand HUD, and real-time Blender mesh sync.*
@@ -18,6 +20,17 @@ I built this to share something I have always dreamed of having. Dedicated VR 3D
 
 **Why a decoupled overlay instead of a Blender fork?**
 Maintaining a deep VR interface inside Blender's low-level C/C++ internals, undo chain, and four-month release cycle would constantly break—trying to fork or replace Blender itself is a fool's errand. Running SpatialBlend as an external Godot/OpenXR overlay over stock Blender keeps the VR viewport locked at 90–120 Hz, insulates the spatial UI from upstream churn, and lets you flip straight back into Desktop Blender whenever a traditional workflow is faster or better suited to the task.
+
+---
+
+## Community & Alpha Testing (Discord)
+
+Join the **SpatialBlend** alpha Discord to coordinate live multiplayer tests, share Blender workflows, and file bug reports:
+
+- **Discord Invite:** **https://discord.gg/GaXM9ApbU**
+- **INFO:** `#rules` *(accept rules during onboarding to unlock `@Alpha Tester` access)*, `#welcome-and-setup` *(controls & alpha quick-start)*, `#announcements` *(release drops & scheduled test windows)*
+- **LIVE TESTING:** `#session-lobby` *(host URLs/rooms & troubleshooting)* & `Alpha Session Voice` *(live testing voice/screen-share & session recaps)*
+- **FEEDBACK & WORKFLOWS:** `#bug-reports` *(Forum with `VR`, `Desktop`, `Blender Sync`, `Avatars/Networking`, `UI`, and `Crash` tags)* & `#blender-workflows` *(modifiers, modeling, and node setups to stress-test)*
 
 ---
 

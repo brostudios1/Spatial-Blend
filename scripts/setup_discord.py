@@ -80,7 +80,7 @@ WELCOME_MESSAGE = (
 BUG_TEMPLATE_TITLE = "Bug Report Template (Read First)"
 BUG_TEMPLATE_BODY = (
     "Use this format when filing a new bug thread:\n\n"
-    "**Environment:** `[VR / Desktop]` • OS & Blender version • Release tag (e.g. `v0.1.0-alpha.6`)\n"
+    "**Environment:** `[VR / Desktop]` • OS & Blender version • Release tag (e.g. `v0.1.0-alpha.7`)\n"
     "**Tags Applied:** Pick matching forum tags (`VR`, `Desktop`, `Blender Sync`, `Avatars/Networking`, `UI`, `Crash`)\n"
     "**Steps to Reproduce:**\n"
     "1. ...\n"
@@ -98,6 +98,22 @@ FORUM_TAGS = [
     {"name": "UI"},
     {"name": "Crash"},
 ]
+
+RULES_MARKER = "SpatialBlend Alpha Server Rules"
+RULES_LIST = [
+    "Be respectful & constructive: keep feedback helpful and focused on improving SpatialBlend.",
+    "Alpha expectations & backups: expect crashes, rough edges, and breaking changes — always back up important .blend files before live testing.",
+    "Respect shared multiplayer scenes: never grief, delete, or intentionally overwrite another collaborator's work. Session hosts may kick disruptive peers.",
+    "Voice & recording etiquette: Alpha Session Voice may be recorded for debugging and development recaps; stay muted if you prefer not to be recorded.",
+    "Keep session credentials private: do not share host IPs, room passwords, or auth tokens outside #session-lobby.",
+    "Actionable bug reports: file issues in #bug-reports with Environment [VR/Desktop], Steps to Reproduce, and Expected vs. Actual.",
+]
+RULES_MESSAGE = (
+    "# SpatialBlend Alpha Server Rules\n\n"
+    "Please review these rules before joining live multiplayer testing sessions:\n\n"
+    + "\n".join(f"{idx}. **{rule.split(':', 1)[0]}:**{rule.split(':', 1)[1]}" for idx, rule in enumerate(RULES_LIST, start=1))
+    + "\n\n*By participating in SpatialBlend alpha channels and sessions, you agree to follow these guidelines.*"
+)
 
 
 def load_env_file(env_path: Path) -> dict[str, str]:
@@ -234,6 +250,44 @@ def _ensure_channel(
     return created
 
 
+def _ensure_rules_channel(
+    token: str,
+    guild_id: str,
+    guild: dict[str, Any],
+    existing_channels: list[dict[str, Any]],
+    parent_id: str,
+    permission_overwrites: list[dict[str, Any]],
+) -> dict[str, Any]:
+    rules_id = str(guild.get("rules_channel_id") or "").strip()
+    topic = "SpatialBlend Alpha testing rules and acknowledgement guidelines."
+    if rules_id:
+        for ch in existing_channels:
+            if str(ch.get("id", "")) == rules_id:
+                patch_body: dict[str, Any] = {}
+                if ch.get("parent_id") != parent_id:
+                    patch_body["parent_id"] = parent_id
+                if ch.get("topic") != topic:
+                    patch_body["topic"] = topic
+                if patch_body or permission_overwrites is not None:
+                    patch_body["permission_overwrites"] = permission_overwrites
+                    patched = _api_request(token, "PATCH", f"/channels/{rules_id}", patch_body)
+                    if patched:
+                        ch.update(patched)
+                return ch
+
+    ch_rules = _ensure_channel(
+        token, guild_id, existing_channels,
+        name="rules", ch_type=0, parent_id=parent_id,
+        topic=topic, permission_overwrites=permission_overwrites,
+    )
+    if str(guild.get("rules_channel_id") or "") != str(ch_rules.get("id", "")):
+        try:
+            _api_request(token, "PATCH", f"/guilds/{guild_id}", {"rules_channel_id": ch_rules["id"]})
+        except RuntimeError:
+            pass
+    return ch_rules
+
+
 def _ensure_welcome_post(token: str, channel_id: str) -> bool:
     msgs = _api_request(token, "GET", f"/channels/{channel_id}/messages?limit=25") or []
     for m in msgs:
@@ -245,13 +299,146 @@ def _ensure_welcome_post(token: str, channel_id: str) -> bool:
     return True
 
 
-def _ensure_forum_template_thread(token: str, forum_id: str) -> bool:
-    active = _api_request(token, "GET", f"/channels/{forum_id}/threads/active") or {}
-    threads = active.get("threads") or []
+def _ensure_rules_post(token: str, channel_id: str) -> bool:
+    msgs = _api_request(token, "GET", f"/channels/{channel_id}/messages?limit=25") or []
+    for m in msgs:
+        if RULES_MARKER in str(m.get("content", "")):
+            return False
+    posted = _api_request(token, "POST", f"/channels/{channel_id}/messages", {"content": RULES_MESSAGE})
+    if posted and posted.get("id"):
+        _api_request(token, "PUT", f"/channels/{channel_id}/pins/{posted['id']}")
+    return True
+
+
+def _ensure_member_verification(token: str, guild_id: str) -> tuple[bool, str]:
+    payload = {
+        "enabled": True,
+        "description": "Agree to the SpatialBlend Alpha testing rules to participate in text, forum, and voice channels.",
+        "form_fields": [
+            {
+                "field_type": "TERMS",
+                "label": "Read and agree to the SpatialBlend Alpha Rules",
+                "values": RULES_LIST,
+                "required": True,
+            }
+        ],
+    }
+    try:
+        res = _api_request(token, "PATCH", f"/guilds/{guild_id}/member-verification", payload)
+        return (bool(isinstance(res, dict) and res.get("enabled", True)), "")
+    except RuntimeError as exc:
+        return (False, str(exc))
+
+
+def _ensure_onboarding(
+    token: str,
+    guild_id: str,
+    tester_role_id: str,
+    default_channel_ids: list[str],
+    lobby_channel_id: str,
+    workflows_channel_id: str,
+) -> tuple[bool, str]:
+    try:
+        existing = _api_request(token, "GET", f"/guilds/{guild_id}/onboarding") or {}
+    except RuntimeError as exc:
+        return (False, str(exc))
+
+    existing_prompts = {
+        str(p.get("title", "")): p
+        for p in (existing.get("prompts") or [])
+        if isinstance(p, dict)
+    }
+
+    def _build_prompt(
+        title: str,
+        options_spec: list[dict[str, Any]],
+        *,
+        single_select: bool,
+        required: bool,
+        in_onboarding: bool,
+    ) -> dict[str, Any]:
+        prev_p = existing_prompts.get(title) or {}
+        prev_opts = {
+            str(o.get("title", "")): o
+            for o in (prev_p.get("options") or [])
+            if isinstance(o, dict)
+        }
+        opts_out: list[dict[str, Any]] = []
+        for spec in options_spec:
+            opt_obj: dict[str, Any] = {
+                "title": spec["title"],
+                "description": spec["description"],
+                "channel_ids": spec.get("channel_ids", []),
+                "role_ids": spec.get("role_ids", []),
+                "emoji": {"id": None, "name": spec["emoji"]},
+            }
+            if prev_opts.get(spec["title"], {}).get("id"):
+                opt_obj["id"] = str(prev_opts[spec["title"]]["id"])
+            opts_out.append(opt_obj)
+
+        p_obj: dict[str, Any] = {
+            "id": str(prev_p.get("id") or "1"),
+            "type": 0,
+            "title": title,
+            "options": opts_out,
+            "single_select": single_select,
+            "required": required,
+            "in_onboarding": in_onboarding,
+        }
+        return p_obj
+
+    prompts = [
+        _build_prompt(
+            "Do you read and agree to the SpatialBlend Alpha Rules?",
+            [
+                {
+                    "title": "I Agree — Grant @Alpha Tester Access",
+                    "description": "Acknowledge #rules, backup advice, multiplayer etiquette, and voice recording notice.",
+                    "channel_ids": [lobby_channel_id, workflows_channel_id],
+                    "role_ids": [tester_role_id],
+                    "emoji": "✅",
+                }
+            ],
+            single_select=True,
+            required=True,
+            in_onboarding=True,
+        ),
+    ]
+
+    merged_defaults: list[str] = []
+    for cid in list(existing.get("default_channel_ids") or []) + default_channel_ids:
+        scid = str(cid)
+        if scid and scid not in merged_defaults:
+            merged_defaults.append(scid)
+
+    payload = {
+        "enabled": True,
+        "mode": int(existing.get("mode", 0)),
+        "default_channel_ids": merged_defaults,
+        "prompts": prompts,
+    }
+    try:
+        res = _api_request(token, "PUT", f"/guilds/{guild_id}/onboarding", payload)
+        return (bool(isinstance(res, dict) and res.get("enabled", True)), "")
+    except RuntimeError as exc:
+        return (False, str(exc))
+
+
+def _ensure_forum_template_thread(token: str, guild_id: str, forum_id: str) -> bool:
+    active = _api_request(token, "GET", f"/guilds/{guild_id}/threads/active") or {}
+    threads = [
+        th for th in (active.get("threads") or [])
+        if isinstance(th, dict) and str(th.get("parent_id", "")) == str(forum_id)
+    ]
+    try:
+        archived = _api_request(token, "GET", f"/channels/{forum_id}/threads/archived/public") or {}
+        threads.extend(archived.get("threads") or [])
+    except RuntimeError:
+        pass
     for th in threads:
         if str(th.get("name", "")) == BUG_TEMPLATE_TITLE:
             return False
-    _api_request(
+    created = _api_request(
         token,
         "POST",
         f"/channels/{forum_id}/threads",
@@ -260,6 +447,12 @@ def _ensure_forum_template_thread(token: str, forum_id: str) -> bool:
             "message": {"content": BUG_TEMPLATE_BODY},
         },
     )
+    if isinstance(created, dict) and created.get("id"):
+        try:
+            # Pin thread at top of the #bug-reports Forum (PINNED channel flag = 1 << 1).
+            _api_request(token, "PATCH", f"/channels/{created['id']}", {"flags": 1 << 1})
+        except RuntimeError:
+            pass
     return True
 
 
@@ -295,6 +488,11 @@ def provision_discord_server(token: str, guild_id: str) -> dict[str, Any]:
     channels = _api_request(token, "GET", f"/guilds/{guild_id}/channels") or []
 
     cat_info = _ensure_channel(token, guild_id, channels, name="INFO", ch_type=4)
+    ch_rules = _ensure_rules_channel(
+        token, guild_id, guild, channels,
+        parent_id=cat_info["id"],
+        permission_overwrites=readonly_overwrites,
+    )
     ch_welcome = _ensure_channel(
         token, guild_id, channels,
         name="welcome-and-setup", ch_type=0, parent_id=cat_info["id"],
@@ -330,7 +528,7 @@ def provision_discord_server(token: str, guild_id: str) -> dict[str, Any]:
             topic="File bugs with Environment [VR/Desktop], Steps to Reproduce, and Expected vs. Actual.",
             available_tags=FORUM_TAGS,
         )
-        template_posted = _ensure_forum_template_thread(token, ch_bugs["id"])
+        template_posted = _ensure_forum_template_thread(token, guild_id, ch_bugs["id"])
     except RuntimeError as exc:
         if "HTTP 400" in str(exc) or "COMMUNITY" in str(exc).upper():
             forum_warning = (
@@ -346,13 +544,35 @@ def provision_discord_server(token: str, guild_id: str) -> dict[str, Any]:
         topic="Share favorite Blender modeling, modifier, sculpt, rig, and node workflows to stress-test.",
     )
 
+    rules_posted = _ensure_rules_post(token, ch_rules["id"])
     welcome_posted = _ensure_welcome_post(token, ch_welcome["id"])
     invite_url = _ensure_permanent_invite(token, ch_welcome["id"])
+
+    screening_enabled, screening_warning = _ensure_member_verification(token, guild_id)
+    default_ch_ids = [
+        ch_rules["id"],
+        ch_welcome["id"],
+        ch_announcements["id"],
+        ch_lobby["id"],
+        ch_voice["id"],
+        ch_workflows["id"],
+    ]
+    if ch_bugs is not None:
+        default_ch_ids.append(ch_bugs["id"])
+    onboarding_enabled, onboarding_warning = _ensure_onboarding(
+        token,
+        guild_id,
+        tester_role["id"],
+        default_ch_ids,
+        ch_lobby["id"],
+        ch_workflows["id"],
+    )
 
     return {
         "guild_name": guild.get("name", guild_id) if isinstance(guild, dict) else guild_id,
         "roles": [admin_role["name"], tester_role["name"]],
         "channels": {
+            "rules": ch_rules["id"],
             "welcome": ch_welcome["id"],
             "announcements": ch_announcements["id"],
             "lobby": ch_lobby["id"],
@@ -360,8 +580,13 @@ def provision_discord_server(token: str, guild_id: str) -> dict[str, Any]:
             "bug_reports": ch_bugs["id"] if ch_bugs else None,
             "blender_workflows": ch_workflows["id"],
         },
+        "rules_posted": rules_posted,
         "welcome_posted": welcome_posted,
         "bug_template_posted": template_posted,
+        "screening_enabled": screening_enabled,
+        "screening_warning": screening_warning,
+        "onboarding_enabled": onboarding_enabled,
+        "onboarding_warning": onboarding_warning,
         "forum_warning": forum_warning,
         "invite_url": invite_url,
     }

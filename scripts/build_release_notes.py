@@ -33,6 +33,7 @@ def build_release_body(tag: str, changelog_path: Path) -> str:
         f"*(macOS users can also run from source — see [`README.md`](https://github.com/brostudios1/Spatial-Blend/blob/main/README.md))*.\n"
         f"3. SpatialBlend automatically starts the local WebSocket Relay and Blender Host in the background and connects. "
         f"If Blender isn't detected automatically, click **Install Blender** or **Locate...** inside the startup panel.\n\n"
+        f"**Community & Alpha Testing Discord:** https://discord.gg/GaXM9ApbU\n\n"
         f"### Changelog ({version})\n"
         f"{notes}\n"
     )
