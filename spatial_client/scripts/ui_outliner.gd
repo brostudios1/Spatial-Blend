@@ -29,8 +29,10 @@ func refresh(outliner_entries: Array, collections: Array, selected_id: String) -
 		ch.queue_free()
 
 	if not collections.is_empty():
-		var col_row := HBoxContainer.new()
-		col_row.add_theme_constant_override(&"separation", 4)
+		var col_row := HFlowContainer.new()
+		col_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		col_row.add_theme_constant_override(&"h_separation", 4)
+		col_row.add_theme_constant_override(&"v_separation", 4)
 		_list_box.add_child(col_row)
 		var col_hdr := Label.new()
 		col_hdr.text = "Collections (%d):" % collections.size()
@@ -104,9 +106,17 @@ func refresh(outliner_entries: Array, collections: Array, selected_id: String) -
 
 
 func _build_ui(root: Control) -> void:
+	var margin := MarginContainer.new()
+	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"]:
+		margin.add_theme_constant_override(side, 8)
+	root.add_child(margin)
+
 	var vbox := VBoxContainer.new()
+	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vbox.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	vbox.add_theme_constant_override(&"separation", 5)
-	root.add_child(vbox)
+	margin.add_child(vbox)
 
 	var hdr := HBoxContainer.new()
 	hdr.name = "InnerHeader"

@@ -640,11 +640,17 @@ func _refresh_cloth_pin_dropdown(obj_meta: Dictionary) -> void:
 
 
 func _build_ui(root: Control) -> void:
+	var margin := MarginContainer.new()
+	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"]:
+		margin.add_theme_constant_override(side, 8)
+	root.add_child(margin)
+
 	var vbox := VBoxContainer.new()
 	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	vbox.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	vbox.add_theme_constant_override(&"separation", 4)
-	root.add_child(vbox)
+	margin.add_child(vbox)
 
 	var top_hdr := HBoxContainer.new()
 	top_hdr.name = "InnerHeader"
@@ -685,6 +691,7 @@ func _build_ui(root: Control) -> void:
 	vbox.add_child(_slot_highlight_banner)
 
 	_tabs = TabContainer.new()
+	_tabs.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_tabs.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	vbox.add_child(_tabs)
 
@@ -921,8 +928,10 @@ func _build_ui(root: Control) -> void:
 			command_requested.emit("weight_set_active_group", _selected_id, {"group_name": "PinGroup"})
 	)
 
-	var wmode_bar := HBoxContainer.new()
-	wmode_bar.add_theme_constant_override(&"separation", 3)
+	var wmode_bar := HFlowContainer.new()
+	wmode_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	wmode_bar.add_theme_constant_override(&"h_separation", 4)
+	wmode_bar.add_theme_constant_override(&"v_separation", 4)
 	tab_sk.add_child(wmode_bar)
 	for wm in [["MIX", "Set Weight"], ["ADD", "Add Weight"], ["SUB", "Sub Weight"], ["BLUR", "Blur"]]:
 		var wm_str: String = str(wm[0])

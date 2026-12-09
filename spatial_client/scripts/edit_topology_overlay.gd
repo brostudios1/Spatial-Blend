@@ -186,7 +186,8 @@ func apply_sbtp_packet(packet: PackedByteArray, target_node: Node3D = null) -> S
 	tc.verts.resize(v_count)
 	for i in range(v_count):
 		var o: int = cursor + i * 12
-		tc.verts[i] = Vector3(packet.decode_float(o), packet.decode_float(o + 4), packet.decode_float(o + 8))
+		var v := Vector3(packet.decode_float(o), packet.decode_float(o + 4), packet.decode_float(o + 8))
+		tc.verts[i] = v if v.is_finite() else Vector3.ZERO
 	cursor += vp_bytes
 
 	tc.edges.resize(e_count * 2)
@@ -199,13 +200,15 @@ func apply_sbtp_packet(packet: PackedByteArray, target_node: Node3D = null) -> S
 	tc.face_centers.resize(f_count)
 	for i in range(f_count):
 		var o: int = cursor + i * 12
-		tc.face_centers[i] = Vector3(packet.decode_float(o), packet.decode_float(o + 4), packet.decode_float(o + 8))
+		var fc := Vector3(packet.decode_float(o), packet.decode_float(o + 4), packet.decode_float(o + 8))
+		tc.face_centers[i] = fc if fc.is_finite() else Vector3.ZERO
 	cursor += fc_bytes
 
 	tc.face_normals.resize(f_count)
 	for i in range(f_count):
 		var o: int = cursor + i * 12
-		tc.face_normals[i] = Vector3(packet.decode_float(o), packet.decode_float(o + 4), packet.decode_float(o + 8))
+		var fn := Vector3(packet.decode_float(o), packet.decode_float(o + 4), packet.decode_float(o + 8))
+		tc.face_normals[i] = fn if (fn.is_finite() and fn.length_squared() > 1e-10) else Vector3.UP
 	cursor += fn_bytes
 
 	tc.sel_verts = packet.slice(cursor, cursor + sv_bytes)
@@ -218,7 +221,7 @@ func apply_sbtp_packet(packet: PackedByteArray, target_node: Node3D = null) -> S
 		tc.seam_edges = packet.slice(cursor, cursor + seam_bytes)
 		cursor += seam_bytes
 	if weight_bytes > 0:
-		tc.vert_weights_u8 = packet.slice(cursor, cursor + v_count)
+		tc.vert_weights_u8 = packet.slice(cursor, cursor + mini(v_count, weight_bytes))
 
 	_cache[obj_id] = tc
 	if target_node != null:
@@ -273,7 +276,7 @@ func pick_nearest_index(object_id: String, mode_name: String, world_hit: Vector3
 			for i in range(e_cnt):
 				var v0: int = tc.edges[i * 2]
 				var v1: int = tc.edges[i * 2 + 1]
-				if v0 < tc.verts.size() and v1 < tc.verts.size():
+				if v0 >= 0 and v1 >= 0 and v0 < tc.verts.size() and v1 < tc.verts.size():
 					var mid: Vector3 = (tc.verts[v0] + tc.verts[v1]) * 0.5
 					var d2: float = mid.distance_squared_to(local_p)
 					if d2 < best_d2:
@@ -493,7 +496,7 @@ func _refresh_active_visuals() -> void:
 	for i in range(e_cnt):
 		var a: int = tc.edges[i * 2]
 		var b: int = tc.edges[i * 2 + 1]
-		if a >= tc.verts.size() or b >= tc.verts.size():
+		if a < 0 or b < 0 or a >= tc.verts.size() or b >= tc.verts.size():
 			continue
 		if tc.has_seams and _bit_set(tc.seam_edges, i):
 			seam_edge_verts.append(tc.verts[a])

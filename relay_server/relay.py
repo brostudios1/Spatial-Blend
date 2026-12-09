@@ -205,6 +205,28 @@ LEASE_GUARDED_OPS = frozenset({
     "physics_bake_start",
     "physics_bake_cancel",
     "physics_free_bake",
+    # Track A audit: previously unguarded object/element/slot mutators
+    "add_boolean_cutter",
+    "add_material_slot",
+    "remove_material_slot",
+    "assign_material_slot",
+    "set_active_material_slot",
+    "apply_transforms",
+    "clone_pull",
+    "duplicate",
+    "duplicate_elements",
+    "hide_elements",
+    "unhide_elements",
+    "join_objects",
+    "linked_duplicate",
+    "origin_to_geometry",
+    "separate_selection",
+    "set_camera_props",
+    "set_light_props",
+    "shade_toggle",
+    "snap_to_grid",
+    "set_visibility",
+    "transform_multi",
 })
 
 HOST_BROADCAST_EVENTS = frozenset({
@@ -214,6 +236,7 @@ HOST_BROADCAST_EVENTS = frozenset({
     "node_catalog_result",
     "timeline_state",
     "onion_skin_state",
+    "motion_path_state",
     "camera_preview_result",
     "file_list_result",
     "file_saved",
@@ -298,9 +321,19 @@ def normalize_head_transform(raw_head: Any, legacy_cam: Any = None) -> dict[str,
             pass
     out: dict[str, Any] = {"pos": pos, "rot": rot}
     if "fov" in src:
-        out["fov"] = src["fov"]
+        try:
+            fv = float(src["fov"])
+            if math.isfinite(fv):
+                out["fov"] = max(10.0, min(179.0, fv))
+        except (TypeError, ValueError):
+            pass
     if "aspect" in src:
-        out["aspect"] = src["aspect"]
+        try:
+            av = float(src["aspect"])
+            if math.isfinite(av):
+                out["aspect"] = max(0.2, min(5.0, av))
+        except (TypeError, ValueError):
+            pass
     return out
 
 
@@ -346,6 +379,23 @@ def unmask_payload(payload: bytes, mask_key: bytes) -> bytes:
     full_mask = (mask_key * ((n // 4) + 1))[:n]
     unmasked_int = int.from_bytes(payload, "big") ^ int.from_bytes(full_mask, "big")
     return unmasked_int.to_bytes(n, "big")
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    if isinstance(val, float):
+        return val if math.isfinite(val) else 0.0
+    if isinstance(val, dict):
+        return {k: _sanitize_json_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_sanitize_json_value(v) for v in val]
+    return val
+
+
+def _safe_json_bytes(obj: dict[str, Any]) -> bytes:
+    try:
+        return json.dumps(obj, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return json.dumps(_sanitize_json_value(obj), separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
 def encode_ws_frame(opcode: int, payload: bytes, fin: bool = True) -> bytes:
@@ -476,7 +526,7 @@ class WebSocketConnection:
                 pass
 
     def send_json(self, obj: dict[str, Any], drop_if_full: bool = False) -> None:
-        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        raw = _safe_json_bytes(obj)
         self.enqueue_frame(OP_TEXT, raw, drop_if_full=drop_if_full)
 
     def send_binary(self, data: bytes) -> None:
@@ -650,7 +700,7 @@ class Room:
         only_role: str | None = None,
         drop_if_full: bool = False,
     ) -> None:
-        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        raw = _safe_json_bytes(payload)
         for peer_id, peer in list(self.peers.items()):
             if peer_id == exclude_id:
                 continue
@@ -931,8 +981,12 @@ class SpatialBlendRelay:
             if opcode != OP_TEXT:
                 await conn.close(1002, "Expected JSON hello message")
                 return
-            hello = json.loads(raw.decode("utf-8"))
-            if hello.get("type") != "hello":
+            try:
+                hello = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                await conn.close(1002, "Malformed JSON hello message")
+                return
+            if not isinstance(hello, dict) or hello.get("type") != "hello":
                 await conn.close(1002, "First message must be type=hello")
                 return
 
@@ -1215,11 +1269,19 @@ class SpatialBlendRelay:
         mtype = msg.get("type")
 
         if mtype == "ping":
-            sender.conn.send_json({"type": "pong", "t": msg.get("t", time.time())})
+            raw_t = msg.get("t")
+            try:
+                t_val = float(raw_t) if raw_t is not None else time.time()
+                if not math.isfinite(t_val):
+                    t_val = time.time()
+            except (TypeError, ValueError):
+                t_val = time.time()
+            sender.conn.send_json({"type": "pong", "t": t_val})
             return
 
         if mtype == "presence":
-            tool = str(msg.get("tool") or sender.tool)[:32]
+            raw_tool = "".join(ch for ch in str(msg.get("tool") or "") if ch >= " " and ch != "\x7f").strip()[:32]
+            tool = raw_tool or sender.tool
             sender.tool = tool
             mode = normalize_mode(msg.get("mode", sender.mode))
             sender.mode = mode
@@ -1248,7 +1310,7 @@ class SpatialBlendRelay:
                 "primary_pointer": primary_ptr,
                 "secondary_pointer": secondary_ptr,
                 "camera": head_xform,
-                "cursor": msg.get("cursor") or {
+                "cursor": {
                     "pos": primary_ptr["end_point"],
                     "ray_origin": primary_ptr["origin"],
                     "active": primary_ptr["active"],
@@ -1440,20 +1502,57 @@ class SpatialBlendRelay:
             })
             return
 
-        # Soft-lock check on object-mutating operations.
-        if op in LEASE_GUARDED_OPS and object_id:
-            ok, lease = room.acquire_lease(sender, object_id)
-            if not ok:
-                sender.conn.send_json({
-                    "type": "cmd_ack",
-                    "req_id": req_id,
-                    "sender_id": sender.peer_id,
-                    "ok": False,
-                    "op": op,
-                    "object_id": object_id,
-                    "message": f"Object '{object_id}' is currently leased by {lease.owner_name}",
-                })
-                return
+        # Soft-lock check on object-mutating operations (single object or transform_multi batch).
+        if op in LEASE_GUARDED_OPS:
+            lease_targets: list[str] = []
+            if object_id:
+                lease_targets.append(object_id)
+            if op == "transform_multi":
+                params_d = msg.get("params")
+                if isinstance(params_d, dict):
+                    t_items = params_d.get("transforms")
+                    if isinstance(t_items, list):
+                        for rec in t_items:
+                            if isinstance(rec, dict):
+                                tid = str(rec.get("object_id") or "").strip()
+                                if tid and tid not in lease_targets:
+                                    lease_targets.append(tid)
+                    oid_list = params_d.get("object_ids")
+                    if isinstance(oid_list, list):
+                        for tid_raw in oid_list:
+                            tid = str(tid_raw or "").strip()
+                            if tid and tid not in lease_targets:
+                                lease_targets.append(tid)
+            now_l = time.time()
+            for l_oid in lease_targets:
+                cur_lease = room.leases.get(l_oid)
+                if cur_lease is not None:
+                    if cur_lease.expires_at <= now_l:
+                        room.release_lease("", l_oid, force=True)
+                    elif cur_lease.owner_id != sender.peer_id:
+                        sender.conn.send_json({
+                            "type": "cmd_ack",
+                            "req_id": req_id,
+                            "sender_id": sender.peer_id,
+                            "ok": False,
+                            "op": op,
+                            "object_id": l_oid,
+                            "message": f"Object '{l_oid}' is currently leased by {cur_lease.owner_name}",
+                        })
+                        return
+            for l_oid in lease_targets:
+                ok, lease = room.acquire_lease(sender, l_oid)
+                if not ok:
+                    sender.conn.send_json({
+                        "type": "cmd_ack",
+                        "req_id": req_id,
+                        "sender_id": sender.peer_id,
+                        "ok": False,
+                        "op": op,
+                        "object_id": l_oid,
+                        "message": f"Object '{l_oid}' is currently leased by {lease.owner_name}",
+                    })
+                    return
 
         forwarded = {
             "type": "cmd",

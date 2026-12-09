@@ -304,12 +304,12 @@ func _build_board() -> void:
 	add_child(_playhead)
 
 	# In / Out Loop Brackets
-	for side in [-1.0, 1.0]:
+	for brk_x in [-BOARD_WIDTH * 0.28, BOARD_WIDTH * 0.44]:
 		var brk := MeshInstance3D.new()
 		var brk_m := BoxMesh.new()
 		brk_m.size = Vector3(0.010, BOARD_HEIGHT * 0.82, 0.020)
 		brk.mesh = brk_m
-		brk.position = Vector3(side * BOARD_WIDTH * 0.44, -0.01, 0.010)
+		brk.position = Vector3(brk_x, -0.01, 0.010)
 		var bmat := StandardMaterial3D.new()
 		bmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		bmat.albedo_color = Color(0.24, 0.92, 0.62)
@@ -338,7 +338,7 @@ func _refresh_header() -> void:
 
 func _frame_to_x(fr: int) -> float:
 	var t: float = clampf(float(fr - frame_start) / float(maxi(1, frame_end - frame_start)), 0.0, 1.0)
-	return lerpf(-BOARD_WIDTH * 0.44, BOARD_WIDTH * 0.44, t)
+	return lerpf(-BOARD_WIDTH * 0.28, BOARD_WIDTH * 0.44, t)
 
 
 func _update_playhead_x() -> void:
@@ -478,7 +478,11 @@ func apply_motion_path_state(state: Dictionary, world_root: Node3D = null) -> vo
 		var karea := Area3D.new()
 		karea.collision_layer = TIMELINE_LAYER
 		karea.collision_mask = 0
-		karea.global_position = wp
+		_motion_path_root.add_child(karea)
+		if karea.is_inside_tree():
+			karea.global_position = wp
+		else:
+			karea.position = wp
 		karea.rotation_degrees = Vector3(45.0, 45.0, 0.0)
 		karea.set_meta(&"sb_kf_obj", oid)
 		karea.set_meta(&"sb_kf_frame", fr)
@@ -510,7 +514,6 @@ func apply_motion_path_state(state: Dictionary, world_root: Node3D = null) -> vo
 		flbl.no_depth_test = true
 		flbl.render_priority = 72
 		karea.add_child(flbl)
-		_motion_path_root.add_child(karea)
 
 
 func clear_motion_path() -> void:

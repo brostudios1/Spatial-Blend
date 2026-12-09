@@ -130,12 +130,24 @@ func apply_binary_mesh(packet: PackedByteArray) -> String:
 	var e_count: int = packet.decode_u32(20)
 
 	var pos := Vector3(packet.decode_float(24), packet.decode_float(28), packet.decode_float(32))
-	var rot := Quaternion(
+	if not pos.is_finite():
+		pos = Vector3.ZERO
+	var raw_rot := Quaternion(
 		packet.decode_float(36), packet.decode_float(40), packet.decode_float(44), packet.decode_float(48)
-	).normalized()
+	)
+	var rot: Quaternion = raw_rot.normalized() if (raw_rot.is_finite() and raw_rot.length_squared() > 1e-8) else Quaternion.IDENTITY
 	var scl := Vector3(packet.decode_float(52), packet.decode_float(56), packet.decode_float(60))
+	if not scl.is_finite():
+		scl = Vector3.ONE
+	var c_r: float = packet.decode_float(64)
+	var c_g: float = packet.decode_float(68)
+	var c_b: float = packet.decode_float(72)
+	var c_a: float = packet.decode_float(76)
 	var base_color := Color(
-		packet.decode_float(64), packet.decode_float(68), packet.decode_float(72), packet.decode_float(76)
+		c_r if is_finite(c_r) else 0.78,
+		c_g if is_finite(c_g) else 0.82,
+		c_b if is_finite(c_b) else 0.88,
+		clampf(c_a if is_finite(c_a) else 1.0, 0.0, 1.0)
 	)
 
 	var name_end: int = SBMS_HEADER_SIZE + name_len
@@ -200,6 +212,25 @@ func apply_binary_mesh(packet: PackedByteArray) -> String:
 	var edge_indices := PackedInt32Array()
 	if edge_bytes > 0:
 		edge_indices = packet.slice(offset, offset + edge_bytes).to_int32_array()
+
+	for vi_chk in range(vertices.size()):
+		if not vertices[vi_chk].is_finite():
+			vertices[vi_chk] = Vector3.ZERO
+	if normals.size() == v_count:
+		for ni_chk in range(normals.size()):
+			if not normals[ni_chk].is_finite() or normals[ni_chk].length_squared() < 1e-8:
+				normals[ni_chk] = Vector3.UP
+	var valid_idx_len: int = (indices.size() / 3) * 3
+	if valid_idx_len != indices.size():
+		indices.resize(valid_idx_len)
+	for ii_chk in range(indices.size()):
+		if indices[ii_chk] < 0 or indices[ii_chk] >= v_count:
+			indices[ii_chk] = 0
+	if indices.is_empty() or v_count <= 0:
+		entry.mesh_instance.mesh = null
+		entry.wire_instance.mesh = null
+		entry.collider.shape = null
+		return object_id
 
 	# Cache topology & UVs for sub-object picking & Phase 5 3D Texture Painting
 	entry.raw_vertices = vertices
@@ -1116,6 +1147,23 @@ func get_bound_armature_id(oid: String) -> String:
 func get_first_armature_id() -> String:
 	for k in _armature_nodes.keys():
 		return str(k)
+	return ""
+
+
+func get_skinned_mesh_for_armature(arm_oid: String) -> String:
+	if arm_oid.is_empty():
+		return ""
+	var meta: Dictionary = get_object_meta(arm_oid)
+	if str(meta.get("obj_type", "")).to_upper() == "MESH":
+		return arm_oid
+	for k in _entries.keys():
+		var oid: String = str(k)
+		if get_bound_armature_id(oid) == arm_oid:
+			return oid
+	for k in _last_objects_meta.keys():
+		var oid2: String = str(k)
+		if get_bound_armature_id(oid2) == arm_oid and str(get_object_meta(oid2).get("obj_type", "")).to_upper() == "MESH":
+			return oid2
 	return ""
 
 

@@ -363,12 +363,73 @@ class PaintCanvasBuffer:
                         o = row_o + px * 4
                         if mode == "erase":
                             p[o + 3] = max(0.0, p[o + 3] * (1.0 - a))
+                        elif mode == "soften":
+                            # Compute mean on first pass before mutating pixels in pure-Python fallback
+                            break
+                        elif mode == "smear":
+                            break
                         else:
                             inv = 1.0 - a
                             p[o] = p[o] * inv + r_c * a
                             p[o + 1] = p[o + 1] * inv + g_c * a
                             p[o + 2] = p[o + 2] * inv + b_c * a
                             p[o + 3] = min(1.0, p[o + 3] + a * a_c * (1.0 - p[o + 3]))
+                    else:
+                        continue
+                    break
+                if mode == "soften":
+                    total_r = total_g = total_b = 0.0
+                    cnt = max(1, (y1 - y0) * (x1 - x0))
+                    for py in range(y0, y1):
+                        row_o = py * self.width * 4
+                        for px in range(x0, x1):
+                            o = row_o + px * 4
+                            total_r += p[o]
+                            total_g += p[o + 1]
+                            total_b += p[o + 2]
+                    avg_r, avg_g, avg_b = total_r / cnt, total_g / cnt, total_b / cnt
+                    for py in range(y0, y1):
+                        dy = (py + 0.5) - cy
+                        row_o = py * self.width * 4
+                        for px in range(x0, x1):
+                            dx = (px + 0.5) - cx
+                            dist = math.sqrt(dx * dx + dy * dy) / rad_px
+                            if dist > 1.0:
+                                continue
+                            t = max(0.0, min(1.0, (1.0 - dist) / denom))
+                            a = (t * t * (3.0 - 2.0 * t)) * strength
+                            inv = 1.0 - a
+                            o = row_o + px * 4
+                            p[o] = p[o] * inv + avg_r * a
+                            p[o + 1] = p[o + 1] * inv + avg_g * a
+                            p[o + 2] = p[o + 2] * inv + avg_b * a
+                elif mode == "smear":
+                    sc_x = max(0, min(self.width - 1, int(cx)))
+                    sc_y = max(0, min(self.height - 1, int(cy)))
+                    so = (sc_y * self.width + sc_x) * 4
+                    picked = (p[so], p[so + 1], p[so + 2], p[so + 3])
+                    sr, sg, sb = self._smear_color[:3]
+                    for py in range(y0, y1):
+                        dy = (py + 0.5) - cy
+                        row_o = py * self.width * 4
+                        for px in range(x0, x1):
+                            dx = (px + 0.5) - cx
+                            dist = math.sqrt(dx * dx + dy * dy) / rad_px
+                            if dist > 1.0:
+                                continue
+                            t = max(0.0, min(1.0, (1.0 - dist) / denom))
+                            a = (t * t * (3.0 - 2.0 * t)) * strength
+                            inv = 1.0 - a
+                            o = row_o + px * 4
+                            p[o] = p[o] * inv + sr * a
+                            p[o + 1] = p[o + 1] * inv + sg * a
+                            p[o + 2] = p[o + 2] * inv + sb * a
+                    self._smear_color = (
+                        self._smear_color[0] * 0.65 + picked[0] * 0.35,
+                        self._smear_color[1] * 0.65 + picked[1] * 0.35,
+                        self._smear_color[2] * 0.65 + picked[2] * 0.35,
+                        1.0,
+                    )
 
         if touched:
             self._expand_stroke_bbox(bx0, by0, bx1, by1)
@@ -605,11 +666,13 @@ class UVPaintOpsHandler:
         res = max(256, min(2048, int(params.get("resolution", 512))))
         mat = self.engine._ensure_material(obj)
         tex_node = self._ensure_image_texture_node(mat)
+        old_name = tex_node.image.name if tex_node.image is not None else ""
 
         if not enabled:
             prev_img = self._checker_backup.pop(obj.name, None)
             if prev_img is not None:
                 tex_node.image = prev_img
+                self._purge_if_orphan_image(old_name, keep_name=prev_img.name)
                 return self._emit_full_texture_result("uv_checker_toggle", obj, prev_img, "Disabled UV Checker")
             # No prior image: detach the generated UV checker so Base Color returns cleanly
             if tex_node.image is not None and tex_node.image.name.startswith("SB_UVChecker_"):
@@ -619,11 +682,15 @@ class UVPaintOpsHandler:
                     for link in list(nt.links):
                         if link.from_node == tex_node:
                             nt.links.remove(link)
+                self._purge_if_orphan_image(old_name)
             self.engine.revision += 1
             return OpResult(True, "uv_checker_toggle", obj.name, "Disabled UV Checker", self.engine.revision, [obj.name], [])
 
         if tex_node.image is not None and not tex_node.image.name.startswith("SB_UVChecker_"):
+            prev_backed = self._checker_backup.get(obj.name)
             self._checker_backup[obj.name] = tex_node.image
+            if prev_backed is not None and prev_backed != tex_node.image:
+                self._purge_if_orphan_image(prev_backed.name, keep_name=tex_node.image.name)
 
         chk_name = f"SB_UVChecker_{res}"
         chk_img = bpy.data.images.get(chk_name)
@@ -631,7 +698,23 @@ class UVPaintOpsHandler:
             chk_img = bpy.data.images.new(name=chk_name, width=res, height=res, alpha=True)
             chk_img.generated_type = "COLOR_GRID"
         tex_node.image = chk_img
+        self._purge_if_orphan_image(old_name, keep_name=chk_img.name)
         return self._emit_full_texture_result("uv_checker_toggle", obj, chk_img, f"Enabled {res}px Color-Grid UV Checker")
+
+    def _purge_if_orphan_image(self, img_name: str, keep_name: str = "") -> None:
+        """Remove displaced paint/checker images once their Blender user count reaches 0."""
+        if not img_name or img_name == keep_name:
+            return
+        im = bpy.data.images.get(img_name)
+        if im is None or getattr(im, "users", 1) > 0:
+            return
+        if any(v == im for v in self._checker_backup.values()):
+            return
+        self._canvases.pop(img_name, None)
+        try:
+            bpy.data.images.remove(im)
+        except Exception:
+            pass
 
     def op_uv_get_layout(self, object_id: str, _params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
@@ -677,6 +760,9 @@ class UVPaintOpsHandler:
         tex_node = self._ensure_image_texture_node(mat)
         img = tex_node.image
         if img is None or img.name.startswith("SB_UVChecker_"):
+            old_name = img.name if img is not None else ""
+            backed = self._checker_backup.pop(obj.name, None)
+            backed_name = backed.name if backed is not None else ""
             iname = f"Paint_{obj.name}"
             img = bpy.data.images.get(iname)
             if img is None:
@@ -685,6 +771,8 @@ class UVPaintOpsHandler:
                 canvas.write_to_blender_image(img)
                 self._canvases[img.name] = canvas
             tex_node.image = img
+            self._purge_if_orphan_image(old_name, keep_name=img.name)
+            self._purge_if_orphan_image(backed_name, keep_name=img.name)
 
         canvas = self._canvases.get(img.name)
         if canvas is None:
@@ -816,15 +904,24 @@ class UVPaintOpsHandler:
 
         mat = self.engine._ensure_material(obj)
         tex_node = self._ensure_image_texture_node(mat)
+        prev_name = tex_node.image.name if tex_node.image is not None else ""
+        backed = self._checker_backup.pop(obj.name, None)
+        backed_name = backed.name if backed is not None else ""
         iname = f"Paint_{obj.name}_{w}"
         img = bpy.data.images.get(iname)
         if img is not None:
-            bpy.data.images.remove(img)
+            if tex_node.image == img:
+                tex_node.image = None
+            if getattr(img, "users", 1) == 0:
+                self._canvases.pop(iname, None)
+                bpy.data.images.remove(img)
         img = bpy.data.images.new(name=iname, width=w, height=h, alpha=True)
         canvas = PaintCanvasBuffer(w, h, fill_rgba=fill)
         canvas.write_to_blender_image(img)
         self._canvases[img.name] = canvas
         tex_node.image = img
+        self._purge_if_orphan_image(prev_name, keep_name=img.name)
+        self._purge_if_orphan_image(backed_name, keep_name=img.name)
         return self._emit_full_texture_result("paint_new_texture", obj, img, f"Created {w}x{h} paint texture on '{obj.name}'")
 
     def op_paint_dabs(self, object_id: str, params: dict[str, Any]) -> Any:
@@ -926,11 +1023,27 @@ class UVPaintOpsHandler:
     # Section 5.2B: Direct 3D Vertex Weight Painting (obj.vertex_groups)
     # ------------------------------------------------------------------
 
+    def _resolve_weight_mesh(self, object_id: str) -> Any:
+        """Resolve either a Mesh object_id or its bound/child skinned Mesh from an Armature."""
+        obj = self.engine._find_object(object_id, allow_any=True)
+        if obj is None:
+            return None
+        if obj.type == "MESH" and obj.data is not None:
+            return obj
+        if obj.type == "ARMATURE":
+            for o in self.engine._scene().objects:
+                if o.type == "MESH" and o.data is not None:
+                    if o.parent == obj or any(
+                        m.type == "ARMATURE" and getattr(m, "object", None) == obj for m in o.modifiers
+                    ):
+                        return o
+        return None
+
     def op_weight_set_active_group(self, object_id: str, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
 
-        obj = self.engine._find_object(object_id)
-        if obj is None or obj.type != "MESH":
+        obj = self._resolve_weight_mesh(object_id)
+        if obj is None:
             return OpResult(False, "weight_set_active_group", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
         gname = str(params.get("group_name", "")).strip()
         if bool(params.get("cycle", False)):
@@ -972,12 +1085,36 @@ class UVPaintOpsHandler:
     def op_weight_paint_stroke(self, object_id: str, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult, godot_vec_to_blender
 
-        obj = self.engine._find_object(object_id)
-        if obj is None or obj.type != "MESH":
+        obj = self._resolve_weight_mesh(object_id)
+        if obj is None:
             return OpResult(False, "weight_paint_stroke", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
         hits_g = params.get("hits") or params.get("points") or []
         if not hits_g:
             return OpResult(False, "weight_paint_stroke", object_id, "No weight hits provided", self.engine.revision, [], [])
+
+        try:
+            rad_raw = float(params.get("radius", 0.25))
+            w_raw = float(params.get("weight", 1.0))
+            str_raw = float(params.get("strength", 0.5))
+        except (TypeError, ValueError):
+            return OpResult(False, "weight_paint_stroke", object_id, "Non-numeric weight brush parameter", self.engine.revision, [], [])
+        if not (math.isfinite(rad_raw) and math.isfinite(w_raw) and math.isfinite(str_raw)):
+            return OpResult(False, "weight_paint_stroke", object_id, "Weight brush parameters must be finite", self.engine.revision, [], [])
+
+        inv_mw = obj.matrix_world.inverted_safe()
+        local_hits: list[Vector] = []
+        for h in hits_g:
+            if not isinstance(h, (list, tuple)) or len(h) != 3:
+                continue
+            try:
+                hx, hy, hz = float(h[0]), float(h[1]), float(h[2])
+            except (TypeError, ValueError):
+                return OpResult(False, "weight_paint_stroke", object_id, "Non-numeric weight hit coordinate", self.engine.revision, [], [])
+            if not (math.isfinite(hx) and math.isfinite(hy) and math.isfinite(hz)):
+                return OpResult(False, "weight_paint_stroke", object_id, "Weight hit coordinates must be finite", self.engine.revision, [], [])
+            local_hits.append(inv_mw @ Vector(godot_vec_to_blender([hx, hy, hz])))
+        if not local_hits:
+            return OpResult(False, "weight_paint_stroke", object_id, "No valid 3D weight hits provided", self.engine.revision, [], [])
 
         gname = str(params.get("group_name") or self._active_weight_group.get(obj.name) or "Group")
         self.engine._record_drag_undo("weight_paint", f"{obj.name}:{gname}", bool(params.get("record_undo", True)))
@@ -985,9 +1122,9 @@ class UVPaintOpsHandler:
         obj.vertex_groups.active_index = vg.index
         self._active_weight_group[obj.name] = vg.name
 
-        radius = max(0.02, min(4.0, float(params.get("radius", 0.25))))
-        target_w = max(0.0, min(1.0, float(params.get("weight", 1.0))))
-        strength = max(0.01, min(1.0, float(params.get("strength", 0.5))))
+        radius = max(0.02, min(4.0, rad_raw))
+        target_w = max(0.0, min(1.0, w_raw))
+        strength = max(0.01, min(1.0, str_raw))
         raw_mode = str(params.get("mode", "MIX")).strip().upper().replace(" ", "_").replace("-", "_")
         mode_aliases = {
             "SET_WEIGHT": "MIX",
@@ -1017,12 +1154,9 @@ class UVPaintOpsHandler:
         if sym_z:
             mirror_combos = [(sx, sy * m, sz) for sx, sy, sz in mirror_combos for m in (1.0, -1.0)]
 
-        inv_mw = obj.matrix_world.inverted()
-        avg_s = max(0.01, (obj.scale.x + obj.scale.y + obj.scale.z) / 3.0)
+        avg_s = max(0.01, (abs(obj.scale.x) + abs(obj.scale.y) + abs(obj.scale.z)) / 3.0)
         rad_local = radius / avg_s
         rad_sq = rad_local * rad_local
-
-        local_hits = [inv_mw @ Vector(godot_vec_to_blender(h)) for h in hits_g if isinstance(h, list) and len(h) == 3]
         vg_idx = vg.index
         cur_weights: dict[int, float] = {}
         for v in obj.data.vertices:
@@ -1265,8 +1399,8 @@ class UVPaintOpsHandler:
         """Normalize vertex weights across all vertex groups per vertex."""
         from mesh_ops import OpResult
 
-        obj = self.engine._find_object(object_id)
-        if obj is None or obj.type != "MESH" or obj.data is None:
+        obj = self._resolve_weight_mesh(object_id)
+        if obj is None:
             return OpResult(False, "weight_normalize_all", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
         if len(obj.vertex_groups) == 0:
             obj.vertex_groups.new(name="Group")
@@ -1287,8 +1421,8 @@ class UVPaintOpsHandler:
         """Mirror active vertex group weights symmetrically across the local X=0 plane."""
         from mesh_ops import OpResult
 
-        obj = self.engine._find_object(object_id)
-        if obj is None or obj.type != "MESH" or obj.data is None:
+        obj = self._resolve_weight_mesh(object_id)
+        if obj is None:
             return OpResult(False, "weight_mirror", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
         vg = self._resolve_weight_group(obj, params)
         verts = obj.data.vertices
@@ -1333,8 +1467,8 @@ class UVPaintOpsHandler:
         """Compute clean proximity-based automatic bone weights from linked/scene Armature."""
         from mesh_ops import OpResult
 
-        obj = self.engine._find_object(object_id)
-        if obj is None or obj.type != "MESH" or obj.data is None:
+        obj = self._resolve_weight_mesh(object_id)
+        if obj is None:
             return OpResult(False, "weight_auto_weights", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
         arm = next((m.object for m in obj.modifiers if m.type == "ARMATURE" and getattr(m, "object", None) is not None and m.object.type == "ARMATURE"), None)
         if arm is None:
@@ -1373,11 +1507,17 @@ class UVPaintOpsHandler:
         """Smooth/blur active vertex group weights across mesh neighbors."""
         from mesh_ops import OpResult
 
-        obj = self.engine._find_object(object_id)
-        if obj is None or obj.type != "MESH" or obj.data is None:
+        obj = self._resolve_weight_mesh(object_id)
+        if obj is None:
             return OpResult(False, "weight_blur_all", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        try:
+            fac_raw = float(params.get("factor", 0.5))
+        except (TypeError, ValueError):
+            return OpResult(False, "weight_blur_all", object_id, "Invalid blur factor", self.engine.revision, [], [])
+        if not math.isfinite(fac_raw):
+            return OpResult(False, "weight_blur_all", object_id, "Blur factor must be finite", self.engine.revision, [], [])
         vg = self._resolve_weight_group(obj, params)
-        factor = max(0.05, min(1.0, float(params.get("factor", 0.5))))
+        factor = max(0.05, min(1.0, fac_raw))
         self.engine._push_undo()
         bm = bmesh.new()
         try:
@@ -1409,8 +1549,8 @@ class UVPaintOpsHandler:
         """Apply a linear 0..1 weight gradient along an axis (default Z = vertical)."""
         from mesh_ops import OpResult
 
-        obj = self.engine._find_object(object_id)
-        if obj is None or obj.type != "MESH" or obj.data is None or len(obj.data.vertices) == 0:
+        obj = self._resolve_weight_mesh(object_id)
+        if obj is None or len(obj.data.vertices) == 0:
             return OpResult(False, "weight_gradient", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
         vg = self._resolve_weight_group(obj, params)
         axis = str(params.get("axis", "Z")).upper()
@@ -1430,13 +1570,19 @@ class UVPaintOpsHandler:
         """Blender 5.3 `vertex_group_clean` parity: prune near-zero weights safely."""
         from mesh_ops import OpResult
 
-        obj = self.engine._find_object(object_id)
-        if obj is None or obj.type != "MESH" or obj.data is None:
+        obj = self._resolve_weight_mesh(object_id)
+        if obj is None:
             return OpResult(False, "weight_clean", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
         if len(obj.vertex_groups) == 0:
             return OpResult(False, "weight_clean", obj.name, f"No vertex groups on '{obj.name}'", self.engine.revision, [], [])
 
-        limit = max(0.0, min(1.0, float(params.get("limit", 0.01))))
+        try:
+            lim_raw = float(params.get("limit", 0.01))
+        except (TypeError, ValueError):
+            return OpResult(False, "weight_clean", object_id, "Invalid clean threshold", self.engine.revision, [], [])
+        if not math.isfinite(lim_raw):
+            return OpResult(False, "weight_clean", object_id, "Clean threshold must be finite", self.engine.revision, [], [])
+        limit = max(0.0, min(1.0, lim_raw))
         keep_single = bool(params.get("keep_single", False))
         select_mode = str(params.get("group_select_mode", "ALL")).upper()
         if select_mode == "ACTIVE":
@@ -1483,13 +1629,19 @@ class UVPaintOpsHandler:
         """Blender 5.3 `vertex_group_limit_total` parity: cap max influences per vertex."""
         from mesh_ops import OpResult
 
-        obj = self.engine._find_object(object_id)
-        if obj is None or obj.type != "MESH" or obj.data is None:
+        obj = self._resolve_weight_mesh(object_id)
+        if obj is None:
             return OpResult(False, "weight_limit_total", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
         if len(obj.vertex_groups) == 0:
             return OpResult(False, "weight_limit_total", obj.name, f"No vertex groups on '{obj.name}'", self.engine.revision, [], [])
 
-        limit = max(1, min(16, int(params.get("limit", 4))))
+        try:
+            lim_f = float(params.get("limit", 4))
+        except (TypeError, ValueError):
+            return OpResult(False, "weight_limit_total", object_id, "Invalid limit value", self.engine.revision, [], [])
+        if not math.isfinite(lim_f):
+            return OpResult(False, "weight_limit_total", object_id, "Weight limit must be finite", self.engine.revision, [], [])
+        limit = max(1, min(16, int(lim_f)))
         normalize = bool(params.get("normalize", True))
         self.engine._push_undo()
         pruned_verts = 0

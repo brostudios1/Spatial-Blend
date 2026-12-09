@@ -206,7 +206,8 @@ func receive_voice_packet(packet: PackedByteArray) -> bool:
 			frames.resize(n)
 			for i in range(n):
 				var v: float = samples[i]
-				frames[i] = Vector2(v, v)
+				var sv: float = clampf(v, -1.0, 1.0) if is_finite(v) else 0.0
+				frames[i] = Vector2(sv, sv)
 			playback.push_buffer(frames)
 	return true
 
@@ -234,7 +235,9 @@ static func pack_voice_packet(
 		out[SBVA_HEADER_SIZE + i] = pid_bytes[i]
 	var pcm_off: int = SBVA_HEADER_SIZE + pid_bytes.size()
 	for i in range(n_samples):
-		var q: int = clampi(int(round(samples[i] * 32767.0)), -32768, 32767)
+		var s_in: float = samples[i]
+		var s_fin: float = s_in if is_finite(s_in) else 0.0
+		var q: int = clampi(int(round(clampf(s_fin, -1.0, 1.0) * 32767.0)), -32768, 32767)
 		out.encode_s16(pcm_off + i * 2, q)
 	return out
 

@@ -766,13 +766,25 @@ func _handle_hotkey(kev: InputEventKey) -> void:
 		get_viewport().set_input_as_handled()
 		return
 
+	if _rmb_flying and (kev.keycode in [KEY_W, KEY_A, KEY_S, KEY_D, KEY_E, KEY_Q]):
+		get_viewport().set_input_as_handled()
+		return
+
+	if kev.ctrl_pressed or kev.alt_pressed:
+		if kev.keycode == KEY_KP_DIVIDE:
+			quick_action_requested.emit("toggle_scope")
+		return
+
 	match kev.keycode:
 		KEY_G:
-			_begin_modal_transform("grab")
+			if not kev.shift_pressed:
+				_begin_modal_transform("grab")
 		KEY_R:
-			_begin_modal_transform("rotate")
+			if not kev.shift_pressed:
+				_begin_modal_transform("rotate")
 		KEY_S:
-			_begin_modal_transform("scale")
+			if not kev.shift_pressed:
+				_begin_modal_transform("scale")
 		KEY_1:
 			quick_action_requested.emit("sel_vert")
 			get_viewport().set_input_as_handled()
@@ -853,9 +865,12 @@ func _handle_hotkey(kev: InputEventKey) -> void:
 
 
 func _apply_modal_numeric_value() -> void:
-	if _modal_node == null or not _modal_numeric.is_valid_float():
+	if _modal_node == null:
 		return
-	var v: float = _modal_numeric.to_float()
+	var cleared_num: bool = _modal_numeric.is_empty() or _modal_numeric == "-"
+	if (not cleared_num) and not _modal_numeric.is_valid_float():
+		return
+	var v: float = (1.0 if _modal_mode == "scale" else 0.0) if cleared_num else _modal_numeric.to_float()
 	match _modal_mode:
 		"grab":
 			var constraint_basis: Basis = Basis(_modal_start_rot) if _modal_axis_local else Basis.IDENTITY

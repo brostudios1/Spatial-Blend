@@ -103,7 +103,7 @@ func _run_stage_object() -> void:
 	var oid: String = ids[0]
 	_main._on_local_object_selected(oid)
 	var info: Dictionary = _main.open_flatscreen_vr_audit_view("object", "vertex", 0)
-	_verify_radial_state("Object Mode", info, 6, ["duplicate", "delete", "join_or_parent", "origin_to_geometry", "shade_toggle", "snap_to_grid"])
+	_verify_radial_state("Object Mode", info, 8, ["duplicate", "delete", "join_or_parent", "origin_to_geometry", "shade_toggle", "snap_to_grid"])
 	_verify_radial_colliders_no_overlap("Object Mode")
 	# Exercise Object radial operators round-trip!
 	_main._handle_v2_action("origin_to_geometry")
@@ -116,7 +116,7 @@ func _run_stage_edit() -> void:
 	_main.network.send_command("set_edit_mode", oid, {"enabled": true})
 	_main.network.send_command("select_all", oid, {"select": true})
 	var info: Dictionary = _main.open_flatscreen_vr_audit_view("edit", "face", 2)
-	_verify_radial_state("Edit Mode (Face)", info, 7, ["extrude", "inset", "bevel", "loop_cut", "merge_verts", "subdivide", "knife_bisect"])
+	_verify_radial_state("Edit Mode (Face)", info, 8, ["extrude", "inset", "fill_face", "flatten_elements", "delete", "dissolve_elements", "subdivide", "duplicate_elements"])
 	_verify_radial_colliders_no_overlap("Edit Mode (Face)")
 	_main.transform_gizmo.set_live_metric_badge("Extrude: +0.20 m", Vector3(0.18, 1.35, 0.0), true)
 
@@ -128,7 +128,7 @@ func _run_stage_weight_paint() -> void:
 	_main.network.send_command("weight_gradient", oid, {"axis": "Z"})
 	_main.network.send_command("weight_normalize_all", oid, {})
 	var info: Dictionary = _main.open_flatscreen_vr_audit_view("weight_paint", "vertex", 2)
-	_verify_radial_state("Weight Paint Mode", info, 6, ["weight_normalize_all", "weight_mirror", "weight_auto_weights", "weight_blur_all", "weight_gradient", "mode:pose"])
+	_verify_radial_state("Weight Paint Mode", info, 8, ["weight_auto_weights", "weight_normalize_all", "weight_mirror", "weight_gradient", "weight_mode:SUB", "weight_blur_all", "weight_mode:MIX", "weight_cycle_group"])
 	_verify_radial_colliders_no_overlap("Weight Paint Mode")
 
 
@@ -138,7 +138,7 @@ func _run_stage_animation() -> void:
 	_main.network.send_command("get_motion_path", oid, {})
 	_main.network.send_command("copy_pose", oid, {})
 	var info: Dictionary = _main.open_flatscreen_vr_audit_view("animation", "vertex", 0)
-	_verify_radial_state("Animation Mode", info, 6, ["insert_keyframe", "delete_keyframe", "cycle_interp", "copy_pose", "paste_pose", "play_pause"])
+	_verify_radial_state("Animation Mode", info, 8, ["insert_keyframe", "delete_keyframe", "cycle_interp", "copy_pose", "paste_pose", "play_pause"])
 	_verify_radial_colliders_no_overlap("Animation Mode")
 
 
@@ -150,7 +150,7 @@ func _run_stage_nodes() -> void:
 	_main.network.send_command("node_reroute", oid, {"tree_kind": "GEOMETRY"})
 	_main.network.send_command("node_frame", oid, {"tree_kind": "GEOMETRY"})
 	var info: Dictionary = _main.open_flatscreen_vr_audit_view("nodes", "vertex", 0)
-	_verify_radial_state("Shader / GeoNodes Mode", info, 6, ["add_node_browser", "open_search", "node_mute", "node_group", "node_reroute", "node_frame"])
+	_verify_radial_state("Shader / GeoNodes Mode", info, 8, ["add_node_browser", "open_search", "node_mute", "node_group", "node_reroute", "node_frame"])
 	_verify_radial_colliders_no_overlap("Shader / GeoNodes Mode")
 
 
@@ -173,8 +173,9 @@ func _verify_radial_state(label: String, info: Dictionary, expected_count: int, 
 			return
 	# Verify hover scale == 1.08x on hovered slice!
 	var h_idx: int = int(info.get("hovered_slice", -1))
-	if h_idx >= 0 and h_idx < _main.workspace_palette._context_slice_nodes.size():
-		var sc: Vector3 = _main.workspace_palette._context_slice_nodes[h_idx].scale
+	var cr: ContextRadialMenu = _main.workspace_palette.context_radial
+	if h_idx >= 0 and h_idx < cr._context_slice_nodes.size():
+		var sc: Vector3 = cr._context_slice_nodes[h_idx].scale
 		if absf(sc.x - 1.08) > 0.01:
 			_fail("%s: hovered slice scale %.3f != 1.08" % [label, sc.x])
 			return
@@ -183,10 +184,10 @@ func _verify_radial_state(label: String, info: Dictionary, expected_count: int, 
 
 
 func _verify_radial_colliders_no_overlap(label: String) -> void:
-	var areas: Array = _main.workspace_palette._context_slice_areas
+	var areas: Array = _main.workspace_palette.context_radial._context_slice_areas
 	var active_boxes: Array[Dictionary] = []
 	for a in areas:
-		if a is Area3D and (a as Area3D).collision_layer == UIWorkspacePalette.RADIAL_COLLISION_LAYER:
+		if a is Area3D and (a as Area3D).collision_layer == ContextRadialMenu.RADIAL_COLLISION_LAYER:
 			var p: Vector3 = (a as Area3D).get_parent().position
 			active_boxes.append({"name": (a as Area3D).name, "pos": Vector2(p.x, p.y)})
 	# Check pairwise center distance in radial XY plane (ensure adjacent slices do not collide horizontally/vertically!)

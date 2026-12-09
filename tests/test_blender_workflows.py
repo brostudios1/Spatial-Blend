@@ -1572,6 +1572,364 @@ def test_p4_s33_voxel_remesh_safety_bounds() -> None:
     _assert(poly_cnt <= 65000, f"Voxel remesh blew past poly safety cap: {poly_cnt}")
 
 
+def test_p5_stage0_weight_armature_and_soften() -> None:
+    """P5-T0: Weight paint invoked on an Armature resolves its bound child Mesh, and PaintCanvasBuffer flatten/soften blurs sharp strokes."""
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cylinder", "name": "LimbMesh", "pos": [0.0, 0.5, 0.0]}).ok, "add LimbMesh")
+    _assert(eng.execute_command("add_armature", "", {"name": "LimbRig", "pos": [0.0, 0.0, 0.0]}).ok, "add LimbRig")
+    _assert(eng.execute_command("parent_to_armature", "LimbMesh", {"armature_name": "LimbRig"}).ok, "bind LimbMesh->LimbRig")
+
+    r_wg = eng.execute_command("weight_set_active_group", "LimbRig", {"group_name": "Bone"})
+    _assert(r_wg.ok and r_wg.object_id == "LimbMesh", f"Expected Armature->LimbMesh weight group resolution, got: {r_wg}")
+
+    r_ws = eng.execute_command("weight_paint_stroke", "LimbRig", {
+        "group_name": "Bone",
+        "hits": [[0.0, 0.5, 0.0]],
+        "radius": 2.0,
+        "weight": 0.9,
+        "strength": 1.0,
+    })
+    _assert(r_ws.ok and r_ws.object_id == "LimbMesh", f"weight_paint_stroke on Armature failed: {r_ws}")
+    limb_obj = bpy.data.objects["LimbMesh"]
+    vg_idx = limb_obj.vertex_groups["Bone"].index
+    max_w = max((g.weight for v in limb_obj.data.vertices for g in v.groups if g.group == vg_idx), default=0.0)
+    _assert(max_w > 0.4, f"Expected non-zero weight painted via Armature lookup, got max_w={max_w}")
+
+    # Soften brush verification via PaintCanvasBuffer -> Blender Image pixels
+    _assert(eng.execute_command("paint_new_texture", "LimbMesh", {"width": 256, "height": 256, "color": [0.9, 0.9, 0.9, 1.0]}).ok, "new paint texture")
+    _assert(eng.execute_command("paint_dabs", "LimbMesh", {
+        "stroke_id": "s_red",
+        "is_end": True,
+        "dabs": [{"u": 0.5, "v": 0.5, "radius_uv": 0.03, "strength": 1.0, "hardness": 0.95, "blend_mode": "draw", "rgba": [1.0, 0.0, 0.0, 1.0]}],
+    }).ok, "paint crisp red dab")
+    img = next(im for im in bpy.data.images if im.name.startswith("Paint_LimbMesh"))
+    px_before = list(img.pixels[:])
+    mid_off = (128 * 256 + 128) * 4
+    red_before = float(px_before[mid_off]) - float(px_before[mid_off + 1])
+
+    _assert(eng.execute_command("paint_dabs", "LimbMesh", {
+        "stroke_id": "s_soft",
+        "is_end": True,
+        "dabs": [{"u": 0.5, "v": 0.5, "radius_uv": 0.08, "strength": 1.0, "hardness": 0.25, "blend_mode": "soften", "rgba": [1.0, 0.0, 0.0, 1.0]}],
+    }).ok, "paint soften dab")
+    px_after = list(img.pixels[:])
+    red_after = float(px_after[mid_off]) - float(px_after[mid_off + 1])
+    _assert(red_after < red_before - 0.05, f"Expected blur/soften reduction on pure red channel delta: {red_before} -> {red_after}")
+
+
+def test_p5_ta_op_matrix_hardening() -> None:
+    """P5-TA: Verify armature bone safety cap, NaN/Inf vector/param guards, and pre-undo validation."""
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_armature", "", {"preset": "single_bone", "name": "CapRig"}).ok, "add CapRig")
+
+    # Wrong/missing armature ID must NOT silently mutate CapRig
+    r_bad_arm = eng.execute_command("subdivide_bone", "NoSuchRig", {"cuts": 2})
+    _assert(not r_bad_arm.ok, f"Expected NoSuchRig rejection, got {r_bad_arm}")
+    _assert(len(bpy.data.objects["CapRig"].data.bones) == 1, "NoSuchRig silently mutated CapRig bones!")
+
+    # Subdivide CapRig up to MAX_ARMATURE_BONES=256 and confirm clean rejection before overflow
+    for _ in range(10):
+        r_sd = eng.execute_command("subdivide_bone", "CapRig", {"cuts": 8})
+        if not r_sd.ok:
+            break
+    _assert(len(bpy.data.objects["CapRig"].data.bones) <= 256, f"Exceeded 256 bone cap: {len(bpy.data.objects['CapRig'].data.bones)}")
+    u_pre = len(eng._undo_stack)
+    _assert(not eng.execute_command("subdivide_bone", "CapRig", {"cuts": "nan"}).ok, "NaN cuts should fail")
+    _assert(len(eng._undo_stack) == u_pre, "Invalid subdivide_bone leaked undo entry")
+
+    # NaN / Inf pos/height/offset/scale must fail pre-undo and never corrupt Blender transforms
+    u0 = len(eng._undo_stack)
+    _assert(not eng.execute_command("add_armature", "", {"height": float("nan")}).ok, "NaN height add_armature")
+    _assert(not eng.execute_command("add_primitive", "", {"primitive": "cube", "pos": [float("nan"), 0.0, 0.0]}).ok, "NaN pos add_primitive")
+    _assert(not eng.execute_command("add_light", "", {"pos": [0.0, float("inf"), 0.0]}).ok, "Inf pos add_light")
+    _assert(not eng.execute_command("clone_pull", "Cube", {"delta_pos": [float("nan"), 0.0, 0.0]}).ok, "NaN delta clone_pull")
+    _assert(not eng.execute_command("bevel", "Cube", {"offset": float("nan")}).ok, "NaN offset bevel")
+    _assert(len(eng._undo_stack) == u0, f"Invalid params leaked undo steps: {u0} -> {len(eng._undo_stack)}")
+
+    _assert(eng.execute_command("transform", "Cube", {"pos": [float("nan"), 1.0, 2.0], "scale": [float("inf"), 1.0, 1.0]}).ok, "sanitized transform")
+    c = bpy.data.objects["Cube"]
+    _assert(all(math.isfinite(x) for x in c.location) and all(math.isfinite(x) for x in c.scale), f"Non-finite Cube transform: {c.location} {c.scale}")
+
+
+def test_p5_td_degenerate_and_2k_sbtx() -> None:
+    """Phase 5 Track D: degenerate meshes serialize cleanly to finite SBMS/SBTP & 2048x2048 SBTX round-trips."""
+    from uv_paint_ops import parse_sbtx_packet
+
+    eng = _fresh_engine()
+    shapes = [
+        ("P5Deg0", [], [], []),
+        ("P5DegLooseEdge", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [(0, 1), (2, 3)], []),
+        ("P5DegCollinear", [(0, 0, 0), (1, 0, 0), (2, 0, 0)], [], [(0, 1, 2)]),
+        ("P5Deg12Gon", [(math.cos(2 * math.pi * i / 12), math.sin(2 * math.pi * i / 12), 0.0) for i in range(12)], [], [tuple(range(12))]),
+    ]
+    for name, vs, es, fs in shapes:
+        me = bpy.data.meshes.new(name + "_Mesh")
+        me.from_pydata(vs, es, fs)
+        me.update(calc_edges=True)
+        obj = bpy.data.objects.new(name, me)
+        bpy.context.scene.collection.objects.link(obj)
+        sbms = eng.serialize_object_mesh(obj)
+        _assert(len(sbms) >= 64 and sbms[:4] == SBMS_MAGIC, f"Invalid SBMS on {name}")
+        sbtp = eng.serialize_object_topology(obj)
+        _assert(len(sbtp) >= 48 and sbtp[:4] == SBTP_MAGIC, f"Invalid SBTP on {name}")
+        eng.execute_command("enter_edit_mode", name, {})
+        eng.execute_command("subdivide", name, {"cuts": 1})
+        _assert(len(eng.serialize_object_topology(obj)) >= 48, f"Post-subdivide SBTP failed on {name}")
+        eng.execute_command("exit_edit_mode", name, {})
+
+    rc = eng.execute_command("add_primitive", "", {"primitive": "cube"})
+    _assert(rc.ok, "2K paint cube failed")
+    oid = rc.object_id
+    r_tex = eng.execute_command("paint_new_texture", oid, {"width": 2048, "height": 2048})
+    _assert(r_tex.ok and len(r_tex.extra_binary_packets) == 1, "2048x2048 paint_new_texture failed")
+    parsed = parse_sbtx_packet(r_tex.extra_binary_packets[0])
+    _assert(parsed is not None and parsed[0]["rect_w"] == 2048 and parsed[0]["rect_h"] == 2048, "Bad 2048x2048 SBTX packet")
+    r_dab = eng.execute_command("paint_dabs", oid, {"dabs": [{"u": 0.5, "v": 0.5, "radius_uv": 0.02, "strength": 0.8, "blend_mode": "soften"}], "stroke_id": "td_s1", "is_end": True})
+    _assert(r_dab.ok and len(r_dab.extra_binary_packets) == 1, "2K soften dab failed")
+    _assert(eng.execute_command("paint_undo", oid, {}).ok, "2K paint_undo failed")
+
+
+def test_p5_tf_no_orphan_datablock_leaks() -> None:
+    """Phase 5 Track F: deleting objects/armatures purges orphaned materials, images, actions, node_groups & armatures."""
+    eng = _fresh_engine()
+    for i in range(6):
+        r = eng.execute_command("add_primitive", "", {"primitive": "cube"})
+        _assert(r.ok, f"cycle {i} add_primitive failed")
+        oid = r.object_id
+        _assert(eng.execute_command("apply_swatch", oid, {"swatch": "plastic_cyan"}).ok, "apply_swatch failed")
+        _assert(eng.execute_command("paint_new_texture", oid, {"width": 256, "height": 256}).ok, "paint_new_texture failed")
+        _assert(eng.execute_command("unpack_node_tree", oid, {"tree_kind": "GEOMETRY"}).ok, "unpack_node_tree failed")
+        _assert(eng.execute_command("insert_keyframe", oid, {"frame": 1}).ok, "insert_keyframe failed")
+        ra = eng.execute_command("add_armature", "", {"location": [2.0, 0.0, 0.0]})
+        _assert(ra.ok, "add_armature failed")
+        _assert(eng.execute_command("delete", ra.object_id, {}).ok, "delete armature failed")
+        _assert(eng.execute_command("delete", oid, {}).ok, "delete mesh failed")
+
+    for attr in ("objects", "meshes", "images", "materials", "actions", "node_groups", "armatures"):
+        col = getattr(bpy.data, attr)
+        orphans = [it.name for it in col if int(getattr(it, "users", 0)) == 0]
+        _assert(len(orphans) == 0, f"Orphaned {attr} leaked after delete: {orphans}")
+
+
+def test_p5_tg_boolean_cutter_hide_render() -> None:
+    """Phase 5 Track G: Boolean cutters stay WIRE in viewport and hidden from final EEVEE/Cycles renders."""
+    eng = _fresh_engine()
+    rb = eng.execute_command("add_primitive", "", {"primitive": "cube"})
+    _assert(rb.ok, "add Cube failed")
+    rcut = eng.execute_command("add_boolean_cutter", rb.object_id, {"cutter_shape": "cylinder", "operation": "DIFFERENCE"})
+    _assert(rcut.ok, f"add_boolean_cutter failed: {rcut.message}")
+    cutter = bpy.data.objects.get(rcut.object_id)
+    _assert(cutter is not None and cutter.display_type == "WIRE" and cutter.hide_render is True, f"Cutter must be hide_render=True WIRE: {cutter}")
+
+
+def test_p5_th1_poly_caps_mesh_blob_and_image_orphans() -> None:
+    """Phase 5 Track H1: Modeling/modifier poly caps, NaN rejection, _MeshBlob undo/redo & 0 orphan images/mats."""
+    eng = _fresh_engine()
+    rc = eng.execute_command("add_primitive", "", {"primitive": "uv_sphere"})
+    _assert(rc.ok, "add_primitive uv_sphere failed")
+    oid = rc.object_id
+
+    # 1. Adversarial non-finite rejection on modeling ops
+    for op_bad, p_bad in (
+        ("extrude", {"amount": float("nan")}),
+        ("inset", {"thickness": float("inf")}),
+        ("bevel", {"offset": float("nan"), "segments": 2}),
+        ("subdivide", {"cuts": 1, "smoothness": float("nan")}),
+    ):
+        rb = eng.execute_command(op_bad, oid, p_bad)
+        _assert(not rb.ok, f"{op_bad} must reject non-finite params")
+
+    # 2. High-poly cap & generative modifier stack safety cap
+    r_sub1 = eng.execute_command("subdivide", oid, {"cuts": 3})
+    _assert(r_sub1.ok, "first subdivide failed")
+    obj = bpy.data.objects[oid]
+    while len(obj.data.polygons) <= 15000:
+        r_more = eng.execute_command("subdivide", oid, {"cuts": 2})
+        _assert(r_more.ok, "progressive subdivide failed before cap")
+    r_cap = eng.execute_command("inset", oid, {"thickness": 0.01})
+    _assert(not r_cap.ok, f"inset should reject >15K poly mesh (had {len(obj.data.polygons)})")
+    r_mcap = eng.execute_command("add_modifier", oid, {"type": "SUBSURF", "levels": 2})
+    _assert(not r_mcap.ok, "add_modifier SUBSURF should reject >20K/cap mesh")
+
+    # 3. _MeshBlob undo/redo fidelity with UV + shape keys
+    ru = eng.execute_command("undo", "", {})
+    _assert(ru.ok, "undo after subdivide failed")
+    eng.execute_command("shapekey_add", oid, {"name": "Morph", "value": 0.6})
+    eng.execute_command("uv_unwrap", oid, {"method": "SMART"})
+    ru2 = eng.execute_command("undo", "", {})
+    _assert(ru2.ok, "undo before uv_unwrap failed")
+    rr2 = eng.execute_command("redo", "", {})
+    _assert(rr2.ok, "redo uv_unwrap failed")
+    _assert(len(bpy.data.objects[oid].data.uv_layers) >= 1, "_MeshBlob redo did not preserve UV layer")
+
+    # 4. Replaced paint textures + UV checker toggle + delete leave 0 zero-user images/materials
+    eng.execute_command("paint_new_texture", oid, {"width": 256, "height": 256})
+    eng.execute_command("paint_dabs", oid, {"dabs": [{"u": 0.5, "v": 0.5, "radius_uv": 0.05, "strength": 0.8}], "stroke_id": "s1", "is_end": True})
+    eng.execute_command("uv_checker_toggle", oid, {"enabled": True, "resolution": 512})
+    eng.execute_command("uv_checker_toggle", oid, {"enabled": False})
+    eng.execute_command("paint_new_texture", oid, {"width": 512, "height": 512})
+    eng.execute_command("delete", oid, {})
+    zero_imgs = [im.name for im in bpy.data.images if getattr(im, "users", 1) == 0]
+    zero_mats = [m.name for m in bpy.data.materials if getattr(m, "users", 1) == 0]
+    _assert(len(zero_imgs) == 0, f"Orphan zero-user images left: {zero_imgs}")
+    _assert(len(zero_mats) == 0, f"Orphan zero-user materials left: {zero_mats}")
+
+
+def test_p5_th2_subsystems_validation_and_torture() -> None:
+    """Phase 5 Track H2: Pre-undo finite/type validation in deform/physics/node/anim ops + zero key-action orphans."""
+    eng = _fresh_engine()
+    ru = eng.execute_command("add_primitive", "", {"primitive": "uv_sphere"})
+    _assert(ru.ok, "add_primitive uv_sphere failed")
+    oid = ru.object_id
+
+    # 1. deform_ops pre-undo validation + shapekey keyframe action cleanup on delete
+    eng.execute_command("shapekey_add", oid, {"name": "Smile", "value": 0.3})
+    u_len = len(eng._undo_stack)
+    _assert(not eng.execute_command("shapekey_set_value", oid, {"name": "Smile", "value": float("nan")}).ok, "NaN shapekey rejected")
+    _assert(not eng.execute_command("shapekey_keyframe", oid, {"name": "Smile", "value": float("inf"), "frame": 5}).ok, "Inf shapekey_keyframe rejected")
+    _assert(len(eng._undo_stack) == u_len, "Rejected shapekey ops must not push undo")
+    _assert(eng.execute_command("shapekey_keyframe", oid, {"name": "Smile", "value": 0.9, "frame": 5}).ok, "Valid shapekey_keyframe failed")
+    _assert(eng.execute_command("constraint_add", oid, {"type": "COPY_LOCATION", "name": "C1"}).ok, "constraint_add failed")
+    _assert(not eng.execute_command("constraint_update", oid, {"name": "C1", "influence": "bad"}).ok, "Invalid constraint influence must fail")
+    _assert(not eng.execute_command("constraint_update", oid, {"name": "C1", "influence": float("nan")}).ok, "NaN constraint influence must fail")
+
+    # 2. physics_ops & node_ops & anim_ops validation
+    _assert(not eng.execute_command("physics_set_rigidbody", oid, {"type": "ACTIVE", "mass": float("nan")}).ok, "NaN mass rejected")
+    _assert(not eng.execute_command("physics_set_cloth", oid, {"enabled": True, "quality": "bad"}).ok, "bad quality rejected")
+    _assert(not eng.execute_command("physics_bake_start", "", {"start_frame": "bad"}).ok, "bad bake start rejected")
+    _assert(eng.execute_command("unpack_node_tree", oid, {"tree_kind": "GEOMETRY"}).ok, "unpack GeoNodes failed")
+    _assert(not eng.execute_command("add_node", oid, {"tree_kind": "GEOMETRY", "idname": "GeometryNodeTransform", "pos3d": [float("nan"), 0.0, 0.0]}).ok, "NaN pos3d rejected")
+    _assert(not eng.execute_command("node_reroute", oid, {"tree_kind": "GEOMETRY", "x": float("inf"), "y": 0.0}).ok, "Inf reroute rejected")
+    _assert(not eng.execute_command("slide_clip", oid, {"delta_frames": "bad"}).ok, "bad slide_clip rejected")
+    _assert(not eng.execute_command("get_motion_path", oid, {"step": 0}).ok, "step=0 motion_path rejected")
+    _assert(not eng.execute_command("get_onion_skin", oid, {"offsets": ["bad"]}).ok, "bad onion offsets rejected")
+
+    eng.execute_command("delete", oid, {})
+    zero_acts = [a.name for a in bpy.data.actions if getattr(a, "users", 1) == 0]
+    _assert(len(zero_acts) == 0, f"Orphan zero-user actions left after deleting shapekey-animated mesh: {zero_acts}")
+
+
+def test_p5_th5_file_traversal_compositor_and_render_bounds() -> None:
+    """Phase 5 Track H5: Path traversal rejection on save/export, leading-dot strip, compositor NaN & render job seq."""
+    eng = _fresh_engine()
+    for op_bad, prm in (
+        ("save_blend", {"filename": "../../escape.blend"}),
+        ("save_as", {"path": "../escape_as.blend"}),
+        ("export_asset", {"format": "glb", "filename": "../../escape.glb"}),
+        ("compositor_update", {"exposure": float("nan")}),
+        ("compositor_update", {"glare_threshold": float("inf")}),
+        ("compositor_update", {"glare_mix": float("nan")}),
+        ("render_queue_start", {"samples": "bad"}),
+        ("render_queue_start", {"width": "bad"}),
+    ):
+        rb = eng.execute_command(op_bad, "", prm)
+        _assert(not rb.ok, f"P5-TH5 adversarial {op_bad} ({prm}) must be rejected")
+    from file_ops import _safe_filename
+    cleaned = _safe_filename("..hidden_name", "scene", ".blend")
+    _assert(not cleaned.startswith("."), f"Leading dots must be stripped from sanitized filename (got {cleaned})")
+
+
+def test_p5_th6_sculpt_gp3_curves_validation_and_undo() -> None:
+    """Phase 5 Track H6: Sculpt/Ribbon/Curve/GP3 finite/index validation, pre-undo guards & add_curve_stroke undo."""
+    eng = _fresh_engine()
+    rs = eng.execute_command("add_primitive", "", {"primitive": "uv_sphere"})
+    _assert(rs.ok, "add uv_sphere failed")
+    oid = rs.object_id
+    u0 = len(eng._undo_stack)
+
+    for bad_op, bad_oid, bad_p in (
+        ("sculpt_stroke", oid, {"brush": "draw", "points": [[float("nan"), 0.5, 0.0]]}),
+        ("sculpt_stroke", oid, {"brush": "grab", "points": [[0.0, 0.5, 0.0]], "delta": [0.0, float("inf"), 0.0]}),
+        ("add_ribbon_stroke", "", {"points": [[0.0, 0.0, 0.0], [float("nan"), 1.0, 0.0]]}),
+        ("add_curve_stroke", "", {"points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], "radius": float("nan")}),
+        ("add_gp3_stroke", "", {"points": [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]], "frame": "bad"}),
+        ("erase_gp3_stroke", "", {"points": [[float("nan"), 0.0, 0.0]]}),
+    ):
+        rb = eng.execute_command(bad_op, bad_oid, bad_p)
+        _assert(not rb.ok, f"P5-TH6 adversarial {bad_op} should fail")
+    _assert(len(eng._undo_stack) == u0, "Rejected sculpt/curve/GP3 ops must not push undo")
+
+    r_tube = eng.execute_command("add_curve_stroke", "", {"points": [[0, 0, 0], [0.5, 0.5, 0.2], [1.0, 0.3, 0.0]], "radius": 0.04})
+    _assert(r_tube.ok, "add_curve_stroke valid failed")
+    tid = r_tube.object_id
+    _assert(eng.execute_command("undo", "", {}).ok and bpy.data.objects.get(tid) is None, "undo must remove add_curve_stroke tube")
+
+    r_rib = eng.execute_command("add_ribbon_stroke", "", {"points": [[0, 0.2, 0], [0.5, 0.6, 0]], "flat_ribbon": True})
+    _assert(r_rib.ok, "add_ribbon_stroke valid failed")
+    u_rib = len(eng._undo_stack)
+    _assert(not eng.execute_command("move_curve_point", r_rib.object_id, {"spline_index": 0, "point_index": 99, "pos": [0, 0, 0]}).ok, "OOB curve pt index must fail")
+    _assert(len(eng._undo_stack) == u_rib, "OOB move_curve_point must not push undo")
+
+
+def test_p5_th7_checker_backup_geonodes_and_slot_orphan_purge() -> None:
+    eng = _fresh_engine()
+    c1 = eng.execute_command("add_primitive", "", {"primitive": "cube", "pos": [0.0, 0.0, 0.0]})
+    _assert(c1.ok, "add_primitive cube failed")
+    oid = c1.object_id
+
+    _assert(eng.execute_command("paint_new_texture", oid, {"width": 256, "height": 256}).ok, "paint_new_texture failed")
+    _assert(eng.execute_command("uv_checker_toggle", oid, {"enabled": True, "resolution": 512}).ok, "uv_checker_toggle on failed")
+    _assert(eng.execute_command("delete", oid, {}).ok, "delete after checker failed")
+    _assert(sum(1 for im in bpy.data.images if im.users == 0) == 0, "checker backup + deleted object must leave zero image orphans")
+
+    c2 = eng.execute_command("add_primitive", "", {"primitive": "cube", "pos": [1.5, 0.0, 0.0]})
+    _assert(c2.ok, "add_primitive cube 2 failed")
+    oid2 = c2.object_id
+    r_gn = eng.execute_command("add_node", oid2, {"tree_kind": "GEOMETRY", "idname": "GeometryNodeTransform", "pos3d": [0.2, 0.2, 0.0]})
+    _assert(r_gn.ok, "add_node failed")
+    _assert(len([ng for ng in bpy.data.node_groups if ng.type == "GEOMETRY" and ng.users > 0]) == 1, "active GeoNodes tree expected")
+    _assert(eng.execute_command("undo", "", {}).ok, "undo GeoNodes add_node failed")
+    _assert(eng.execute_command("redo", "", {}).ok, "redo GeoNodes add_node failed")
+    obj2 = bpy.data.objects.get(oid2)
+    _assert(obj2 is not None and any(m.type == "NODES" and m.node_group is not None for m in obj2.modifiers), "redo must restore GeometryNodes tree")
+
+    _assert(eng.execute_command("undo", "", {}).ok, "second undo failed")
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "plane", "pos": [-1.5, 0.0, 0.0]}).ok, "branch after undo failed")
+    _assert(sum(1 for ng in bpy.data.node_groups if ng.type == "GEOMETRY" and ng.users == 0) == 0, "abandoned redo branch must purge zero-user GeoNodes tree")
+
+    for oname in [o.name for o in list(bpy.context.scene.objects)]:
+        _assert(eng.execute_command("delete", oname, {}).ok, f"delete {oname} failed")
+    for col_name in ("objects", "meshes", "images", "materials", "actions", "node_groups"):
+        col = getattr(bpy.data, col_name)
+        _assert(sum(1 for x in col if x.users == 0) == 0, f"zero-user orphan leaked in bpy.data.{col_name}")
+
+
+def test_p5_th9_weight_and_rig_validation_and_singular_scale() -> None:
+    """Phase 5 Track H9: Weight/Rig finite validation pre-undo & zero-scale singular matrix safety."""
+    eng = _fresh_engine()
+    rm = eng.execute_command("add_primitive", "", {"primitive": "cube", "pos": [0.0, 0.0, 0.0]})
+    _assert(rm.ok, "add cube failed")
+    mid = rm.object_id
+    ra = eng.execute_command("add_armature", "", {"preset": "single", "location": [0.0, 0.0, 0.0]})
+    _assert(ra.ok, "add armature failed")
+    aid = ra.object_id
+
+    u0 = len(eng._undo_stack)
+    for bad_op, bad_id, bad_p in (
+        ("weight_paint_stroke", mid, {"hits": [[float("nan"), 0.0, 0.0]], "radius": 0.4, "weight": 0.8}),
+        ("weight_paint_stroke", mid, {"hits": [[0.0, 0.0, 0.0]], "radius": float("inf"), "weight": 0.8}),
+        ("weight_blur_all", mid, {"factor": float("nan")}),
+        ("weight_clean", mid, {"limit": float("inf")}),
+        ("weight_limit_total", mid, {"limit": float("nan")}),
+        ("add_bone", aid, {"head": [float("nan"), 0.0, 0.0], "length": 0.5}),
+        ("extrude_bone", aid, {"delta_pos": [0.0, float("inf"), 0.0], "length": 0.4}),
+        ("set_pose_bone_transform", aid, {"bone_name": "Bone", "delta_pos": [0.0, float("nan"), 0.0]}),
+    ):
+        rb = eng.execute_command(bad_op, bad_id, bad_p)
+        _assert(not rb.ok, f"P5-TH9 adversarial {bad_op} should fail")
+    _assert(len(eng._undo_stack) == u0, "Rejected weight/rig ops must not push undo")
+
+    # Zero-scale singular matrix_world must not crash weight_paint_stroke, add_bone, or extrude_bone
+    m_obj = bpy.data.objects[mid]
+    a_obj = bpy.data.objects[aid]
+    m_obj.scale = (0.0, 0.0, 0.0)
+    a_obj.scale = (0.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    _assert(eng.execute_command("weight_paint_stroke", mid, {"hits": [[0.0, 0.0, 0.0]], "radius": 0.5, "weight": 1.0}).ok, "singular mesh weight paint failed")
+    _assert(eng.execute_command("add_bone", aid, {"head": [0.0, 0.2, 0.0], "length": 0.4}).ok, "singular armature add_bone failed")
+    _assert(eng.execute_command("extrude_bone", aid, {"delta_pos": [0.0, 0.4, 0.0], "length": 0.4}).ok, "singular armature extrude_bone failed")
+
+
 def main() -> None:
     runner = TestRunner()
     runner.run("W1: Object & Scene Management", test_w1_object_and_scene_management)
@@ -1601,6 +1959,17 @@ def main() -> None:
     runner.run("P4-S12: ShapeKey Rename & Initial Clear Undo/Redo", test_p4_s12_shapekey_rename_clear_undo_redo)
     runner.run("P4-S25: File Path Traversal Guard, Corrupt .blend & Invalid Node Undo Guard", test_p4_s25_file_security_and_corrupt_blend)
     runner.run("P4-S33: Voxel Remesh Non-Positive/NaN & Poly Cap Guard", test_p4_s33_voxel_remesh_safety_bounds)
+    runner.run("P5-T0: Armature Weight Resolve & Soften Brush Regression", test_p5_stage0_weight_armature_and_soften)
+    runner.run("P5-TA: Op Matrix Safety Caps, NaN/Inf & Pre-Undo Guards", test_p5_ta_op_matrix_hardening)
+    runner.run("P5-TD: Degenerate Geometry SBMS/SBTP & 2048x2048 SBTX Round-Trip", test_p5_td_degenerate_and_2k_sbtx)
+    runner.run("P5-TF: Zero bpy.data Orphan Leaks Across Create/Mutate/Delete Cycles", test_p5_tf_no_orphan_datablock_leaks)
+    runner.run("P5-TG: Boolean Cutter Hidden in Render Regression", test_p5_tg_boolean_cutter_hide_render)
+    runner.run("P5-TH1: Poly Caps, _MeshBlob Undo/Redo & Zero Image/Mat Orphans", test_p5_th1_poly_caps_mesh_blob_and_image_orphans)
+    runner.run("P5-TH2: Deform/Physics/Node/Anim Validation & Action Orphan Cleanup", test_p5_th2_subsystems_validation_and_torture)
+    runner.run("P5-TH5: File Traversal, Leading-Dot & Render/Compositor Bounds", test_p5_th5_file_traversal_compositor_and_render_bounds)
+    runner.run("P5-TH6: Sculpt, GP3 & Curve Validation + Undo Regression", test_p5_th6_sculpt_gp3_curves_validation_and_undo)
+    runner.run("P5-TH7: Checker Backup, GeoNodes & Slot Orphan Purge", test_p5_th7_checker_backup_geonodes_and_slot_orphan_purge)
+    runner.run("P5-TH9: Weight/Rig Validation & Singular Scale Safety", test_p5_th9_weight_and_rig_validation_and_singular_scale)
     sys.exit(runner.summary())
 
 

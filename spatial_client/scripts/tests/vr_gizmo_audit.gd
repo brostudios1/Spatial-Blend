@@ -199,6 +199,8 @@ func _test_rotate_gizmo() -> void:
 		return
 
 	target.quaternion = Quaternion.IDENTITY
+	_main.network.send_command("transform", oid, {"rot": [0.0, 0.0, 0.0, 1.0], "record_undo": false})
+	giz.update_transform()
 	giz._process(0.016)
 	giz.set_hover_and_active_axis("y", "y")
 	_pass("Rotate Gizmo: Single hollow rings + Free Circle + smooth L/R/spin/stick Y-axis + Free 3D follow verified")
@@ -234,7 +236,9 @@ func _test_scale_gizmo() -> void:
 
 	# 2. Simulate X-axis Scale drag -> MUST ONLY scale X (Y and Z stay strictly 1.0!)
 	var dom: XRController3D = rig.get_dominant_controller()
+	target.quaternion = Quaternion.IDENTITY
 	target.scale = Vector3.ONE
+	giz.update_transform()
 	dom.global_transform = Transform3D(Basis.IDENTITY, Vector3(0.0, 1.0, 1.0))
 	rig._begin_gizmo_drag("scale", "x", Vector3.RIGHT, dom, target, "object")
 	dom.global_position = Vector3(0.22, 1.0, 1.0)

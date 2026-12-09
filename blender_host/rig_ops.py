@@ -15,6 +15,7 @@ Features:
 from __future__ import annotations
 
 from contextlib import contextmanager
+import math
 from typing import Any, Iterator
 
 try:
@@ -28,6 +29,21 @@ except ImportError:
     HAS_BPY = False
 
 
+def _finite_vec(raw: Any, n: int) -> list[float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != n:
+        return None
+    out: list[float] = []
+    for item in raw:
+        try:
+            v = float(item)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(v):
+            return None
+        out.append(v)
+    return out
+
+
 def _mirror_bone_name(name: str) -> str:
     """Return Blender symmetric counterpart name (.L <-> .R, _L <-> _R), or '' if non-sided."""
     for a, b in ((".L", ".R"), (".R", ".L"), (".l", ".r"), (".r", ".l"), ("_L", "_R"), ("_R", "_L")):
@@ -38,6 +54,8 @@ def _mirror_bone_name(name: str) -> str:
 
 class RigOpsHandler:
     """Handles Armature creation, Edit-Armature bone modeling, Pose Mode, and Skinning."""
+
+    MAX_ARMATURE_BONES = 256
 
     def __init__(self, engine: Any) -> None:
         self.engine = engine
@@ -172,14 +190,24 @@ class RigOpsHandler:
         return dirty
 
     def _resolve_armature(self, armature_id: str) -> Any | None:
+        scene_objs = self.engine._scene().objects
         if armature_id:
-            arm = bpy.data.objects.get(armature_id)
-            if arm is not None and arm.type == "ARMATURE":
-                return arm
+            obj = bpy.data.objects.get(armature_id)
+            if obj is None or obj.name not in scene_objs:
+                return None
+            if obj.type == "ARMATURE":
+                return obj
+            if obj.type == "MESH":
+                if obj.parent is not None and obj.parent.type == "ARMATURE":
+                    return obj.parent
+                for m in obj.modifiers:
+                    if m.type == "ARMATURE" and getattr(m, "object", None) is not None and m.object.type == "ARMATURE":
+                        return m.object
+            return None
         vl = self.engine._view_layer()
         if vl.objects.active is not None and vl.objects.active.type == "ARMATURE":
             return vl.objects.active
-        for o in self.engine._scene().objects:
+        for o in scene_objs:
             if o.type == "ARMATURE":
                 return o
         return None
@@ -329,9 +357,18 @@ class RigOpsHandler:
         sc = params.get("sphere_center")
         if not (isinstance(sc, list) and len(sc) == 3):
             return self.op_select_bone(arm.name, params)
+        sc_clean = _finite_vec(sc, 3)
+        if sc_clean is None:
+            return OpResult(False, "select_elements", armature_id, "Sphere center must be finite", self.engine.revision, [], [])
+        try:
+            rad_raw = float(params.get("sphere_radius", 0.15))
+        except (TypeError, ValueError):
+            return OpResult(False, "select_elements", armature_id, "Invalid sphere radius", self.engine.revision, [], [])
+        if not math.isfinite(rad_raw):
+            return OpResult(False, "select_elements", armature_id, "Sphere radius must be finite", self.engine.revision, [], [])
 
-        sc_world = Vector(godot_vec_to_blender(sc))
-        rad = max(0.02, float(params.get("sphere_radius", 0.15)))
+        sc_world = Vector(godot_vec_to_blender(sc_clean))
+        rad = max(0.02, min(10.0, rad_raw))
         action = str(params.get("action", "add")).lower()
         mw = arm.matrix_world
         st = self._get_sel_state(arm)
@@ -385,21 +422,41 @@ class RigOpsHandler:
         arm = self._resolve_armature(armature_id)
         if arm is None:
             return OpResult(False, "add_bone", armature_id, f"Armature '{armature_id}' not found", self.engine.revision, [], [])
+        if len(arm.data.bones) >= self.MAX_ARMATURE_BONES:
+            return OpResult(False, "add_bone", arm.name, f"Armature bone limit ({self.MAX_ARMATURE_BONES}) reached", self.engine.revision, [], [])
+        try:
+            length_raw = float(params.get("length", 0.45))
+        except (TypeError, ValueError):
+            return OpResult(False, "add_bone", arm.name, "Invalid bone length", self.engine.revision, [], [])
+        if not math.isfinite(length_raw):
+            return OpResult(False, "add_bone", arm.name, "Bone length must be finite", self.engine.revision, [], [])
+        length = max(0.05, min(3.0, length_raw))
+
+        head_clean = None
+        tail_clean = None
+        if "head" in params:
+            head_clean = _finite_vec(params["head"], 3)
+            if head_clean is None:
+                return OpResult(False, "add_bone", arm.name, "Bone head coordinates must be finite", self.engine.revision, [], [])
+            if "tail" in params:
+                tail_clean = _finite_vec(params["tail"], 3)
+                if tail_clean is None:
+                    return OpResult(False, "add_bone", arm.name, "Bone tail coordinates must be finite", self.engine.revision, [], [])
 
         st = self._get_sel_state(arm)
         self.engine._push_undo()
         req_name = str(params.get("name", "Bone"))
-        length = max(0.05, min(3.0, float(params.get("length", 0.45))))
 
         with self._edit_armature(arm) as edit_bones:
             head_b = Vector((0.0, 0.0, 0.0))
             tail_b = Vector((0.0, 0.0, length))
-            if "head" in params and isinstance(params["head"], list) and len(params["head"]) == 3:
-                hw = Vector(godot_vec_to_blender(params["head"]))
-                head_b = arm.matrix_world.inverted() @ hw
-                if "tail" in params and isinstance(params["tail"], list) and len(params["tail"]) == 3:
-                    tw = Vector(godot_vec_to_blender(params["tail"]))
-                    tail_b = arm.matrix_world.inverted() @ tw
+            if head_clean is not None:
+                inv_arm = arm.matrix_world.inverted_safe()
+                hw = Vector(godot_vec_to_blender(head_clean))
+                head_b = inv_arm @ hw
+                if tail_clean is not None:
+                    tw = Vector(godot_vec_to_blender(tail_clean))
+                    tail_b = inv_arm @ tw
                 else:
                     tail_b = head_b + Vector((0.0, 0.0, length))
             elif st["active"] and st["active"] in edit_bones:
@@ -434,13 +491,29 @@ class RigOpsHandler:
         arm = self._resolve_armature(armature_id)
         if arm is None:
             return OpResult(False, "extrude_bone", armature_id, f"Armature '{armature_id}' not found", self.engine.revision, [], [])
+        if len(arm.data.bones) >= self.MAX_ARMATURE_BONES:
+            return OpResult(False, "extrude_bone", arm.name, f"Armature bone limit ({self.MAX_ARMATURE_BONES}) reached", self.engine.revision, [], [])
+        if len(arm.data.bones) == 0:
+            return OpResult(False, "extrude_bone", arm.name, "Armature has no bones to extrude", self.engine.revision, [], [])
+        try:
+            length_raw = float(params.get("length", 0.35))
+        except (TypeError, ValueError):
+            return OpResult(False, "extrude_bone", arm.name, "Invalid bone length", self.engine.revision, [], [])
+        if not math.isfinite(length_raw):
+            return OpResult(False, "extrude_bone", arm.name, "Bone length must be finite", self.engine.revision, [], [])
+        length = max(0.05, min(3.0, length_raw))
+
+        delta_g = params.get("delta_pos", None)
+        delta_clean = None
+        if delta_g is not None:
+            delta_clean = _finite_vec(delta_g, 3)
+            if delta_clean is None:
+                return OpResult(False, "extrude_bone", arm.name, "Bone extrude delta must be finite", self.engine.revision, [], [])
 
         st = self._get_sel_state(arm)
         self.engine._push_undo()
         src_name = str(params.get("bone_name", "") or st["active"])
         part = str(params.get("part", "") or st["part"]).lower()
-        length = max(0.05, min(3.0, float(params.get("length", 0.35))))
-        delta_g = params.get("delta_pos", None)
 
         new_name = ""
         with self._edit_armature(arm) as edit_bones:
@@ -451,9 +524,9 @@ class RigOpsHandler:
             src = edit_bones[src_name]
             start_pt = src.head.copy() if part == "head" else src.tail.copy()
 
-            if isinstance(delta_g, list) and len(delta_g) == 3:
-                d_world = Vector(godot_vec_to_blender(delta_g))
-                d_local = arm.matrix_world.inverted().to_3x3() @ d_world
+            if delta_clean is not None:
+                d_world = Vector(godot_vec_to_blender(delta_clean))
+                d_local = arm.matrix_world.inverted_safe().to_3x3() @ d_world
                 if d_local.length < 0.02:
                     d_local = Vector((0.0, 0.0, length))
             else:
@@ -504,11 +577,16 @@ class RigOpsHandler:
             return OpResult(False, "subdivide_bone", armature_id, f"Armature '{armature_id}' not found", self.engine.revision, [], [])
 
         st = self._get_sel_state(arm)
-        cuts = max(1, min(8, int(params.get("cuts", 1))))
+        try:
+            cuts = max(1, min(8, int(params.get("cuts", 1))))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "subdivide_bone", arm.name, "Invalid bone cuts parameter", self.engine.revision, [], [])
         req_bone = str(params.get("bone_name", ""))
         targets = [req_bone] if req_bone else (list(st["selected"]) if st["selected"] else ([st["active"]] if st["active"] else []))
         if not targets:
             return OpResult(False, "subdivide_bone", arm.name, "Select a bone to subdivide", self.engine.revision, [], [])
+        if len(arm.data.bones) + len(targets) * cuts > self.MAX_ARMATURE_BONES:
+            return OpResult(False, "subdivide_bone", arm.name, f"Armature bone limit ({self.MAX_ARMATURE_BONES}) reached", self.engine.revision, [], [])
         self.engine._push_undo()
 
         created_names: list[str] = []
@@ -925,6 +1003,10 @@ class RigOpsHandler:
         if pbone is None:
             return OpResult(False, "set_pose_bone_transform", armature_id, f"Bone '{bone_name}' not found on '{arm.name}'", self.engine.revision, [], [])
 
+        for vec_key, expected_n in (("delta_rot", 4), ("rot", 4), ("rotation_euler", 3), ("delta_pos", 3), ("pos", 3), ("location", 3), ("delta_scale", 3), ("scale", 3)):
+            if vec_key in params and _finite_vec(params[vec_key], expected_n) is None:
+                return OpResult(False, "set_pose_bone_transform", arm.name, f"Parameter '{vec_key}' must be {expected_n} finite floats", self.engine.revision, [], [])
+
         rec_undo = bool(params.get("record_undo", False))
         self.engine._record_drag_undo("pose_bone", f"{arm.name}:{bone_name}", rec_undo)
 
@@ -1091,7 +1173,7 @@ class RigOpsHandler:
         self.engine._view_layer().update()
         bone_tail_mat = (arm.matrix_world @ pbone.matrix).copy()
         bone_tail_mat.translation = arm.matrix_world @ pbone.tail
-        prop.matrix_parent_inverse = bone_tail_mat.inverted()
+        prop.matrix_parent_inverse = bone_tail_mat.inverted_safe()
         prop.matrix_world = mw_before
         self.engine._view_layer().update()
 

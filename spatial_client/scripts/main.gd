@@ -1220,8 +1220,8 @@ func _build_hud_overlay() -> void:
 	_connect_card = PanelContainer.new()
 	_connect_card.set_anchors_preset(Control.PRESET_TOP_LEFT)
 	_connect_card.offset_left = 14
-	_connect_card.offset_top = 66
-	_connect_card.custom_minimum_size = Vector2(420, 0)
+	_connect_card.offset_top = 62
+	_connect_card.custom_minimum_size = Vector2(500, 0)
 	var card_style := StyleBoxFlat.new()
 	card_style.bg_color = Color(0.07, 0.09, 0.14, 0.94)
 	card_style.border_color = Color(0.28, 0.72, 0.96, 0.75)
@@ -1269,7 +1269,7 @@ func _build_hud_overlay() -> void:
 
 	var card_scroll := ScrollContainer.new()
 	card_scroll.name = "DesktopSetupScroll"
-	card_scroll.custom_minimum_size = Vector2(392, 540)
+	card_scroll.custom_minimum_size = Vector2(472, 510)
 	card_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	card_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	card_outer.add_child(card_scroll)
@@ -1473,7 +1473,7 @@ func _build_hud_overlay() -> void:
 
 	_password_edit = LineEdit.new()
 	_password_edit.secret = true
-	_password_edit.placeholder_text = "Host Password (optional locally, recommended for LAN)"
+	_password_edit.placeholder_text = "Host Password (optional)"
 	_password_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_password_edit.text_changed.connect(func(_t: String) -> void: _sync_network_panel_ui())
 	pw_row.add_child(_password_edit)
@@ -1519,14 +1519,14 @@ func _build_hud_overlay() -> void:
 	cvbox.add_child(tls_row)
 
 	_tls_encrypt_check = CheckBox.new()
-	_tls_encrypt_check.text = "Encrypt Traffic (TLS wss://)"
+	_tls_encrypt_check.text = "Encrypt (TLS wss://)"
 	_tls_encrypt_check.button_pressed = true
 	_tls_encrypt_check.tooltip_text = "Generates a local TLS certificate and encrypts all WebSocket & binary mesh traffic."
 	_tls_encrypt_check.toggled.connect(func(_on: bool) -> void: _refresh_connection_role_ui())
 	tls_row.add_child(_tls_encrypt_check)
 
 	_tls_self_signed_check = CheckBox.new()
-	_tls_self_signed_check.text = "Self-Signed Cert (LAN)"
+	_tls_self_signed_check.text = "Self-Signed (LAN)"
 	_tls_self_signed_check.button_pressed = true
 	_tls_self_signed_check.tooltip_text = "Allow connecting to local/LAN hosts using self-signed wss:// certificates."
 	_tls_self_signed_check.toggled.connect(func(_on: bool) -> void: _refresh_connection_role_ui())
@@ -2028,6 +2028,10 @@ func _wire_v2_signals() -> void:
 		)
 		ir.deep_options_scrubbed.connect(workspace_palette.scrub_radial_puppet)
 		ir.deep_options_closed.connect(workspace_palette.close_radial_puppet)
+		ir.radial_puppet_changed.connect(func(pname: String, norm_val: float, _mode_name: String) -> void:
+			if pname == "shapekey" and not _pinned_shape_key_obj.is_empty() and not _pinned_shape_key_name.is_empty():
+				network.send_command("shapekey_set_value", _pinned_shape_key_obj, {"name": _pinned_shape_key_name, "value": clampf(norm_val, 0.0, 1.0)})
+		)
 		ir.scope_toggle_requested.connect(_toggle_isolate_scope)
 		ir.undo_requested.connect(func() -> void:
 			if uv_paint != null and uv_paint.active_mode == "texture_paint":
@@ -3488,8 +3492,13 @@ func open_flatscreen_vr_audit_view(mode_name: String, edit_comp: String = "face"
 # ---------------------------------------------------------------------------
 
 func _set_weight_paint_mode(on_wp: bool, oid: String, sync_blender: bool = true) -> void:
+	var wp_oid: String = oid
+	if on_wp and mesh_builder != null and not oid.is_empty():
+		var resolved_mesh: String = mesh_builder.get_skinned_mesh_for_armature(oid)
+		if not resolved_mesh.is_empty():
+			wp_oid = resolved_mesh
 	if uv_paint != null:
-		uv_paint.set_paint_mode("weight_paint" if on_wp else "", oid if on_wp else "")
+		uv_paint.set_paint_mode("weight_paint" if on_wp else "", wp_oid if on_wp else "")
 	if topo_overlay != null:
 		topo_overlay.set_weight_overlay_enabled(on_wp)
 	if mesh_builder != null:
@@ -3502,10 +3511,10 @@ func _set_weight_paint_mode(on_wp: bool, oid: String, sync_blender: bool = true)
 	_set_active_tool("weight_paint" if on_wp else "select")
 	if workspace_palette != null:
 		workspace_palette.set_blender_context_mode(_active_blender_ui_mode, "ARMATURE" if on_wp else "MESH", "object")
-	if not oid.is_empty():
-		network.send_command("set_blender_mode", oid, {"mode": "WEIGHT_PAINT" if on_wp else "OBJECT"})
+	if not wp_oid.is_empty():
+		network.send_command("set_blender_mode", wp_oid, {"mode": "WEIGHT_PAINT" if on_wp else "OBJECT"})
 		if on_wp:
-			network.send_command("weight_set_active_group", oid, {})
+			network.send_command("weight_set_active_group", wp_oid, {})
 	_show_toast("3D Weight Paint: %s" % ("ON (Blue->Red Heat Map)" if on_wp else "OFF"), Color(1.0, 0.72, 0.24))
 
 
@@ -4248,7 +4257,7 @@ func _refresh_connection_role_ui() -> void:
 		_url_edit.editable = (not is_local_host) or (not local_only)
 		_url_edit.placeholder_text = "wss://spatialblend-relay.fly.dev" if not is_local_host else "wss://127.0.0.1:8765"
 	if _password_edit != null:
-		_password_edit.placeholder_text = "Room Password (auto-generated if empty)" if is_cloud_host else ("Host Password (protect your session)" if is_local_host else "Enter Host's Room Password")
+		_password_edit.placeholder_text = "Room Password (auto)" if is_cloud_host else ("Host Password (opt)" if is_local_host else "Enter Room Password")
 	if _tls_encrypt_check != null:
 		_tls_encrypt_check.visible = is_local_host
 	if _tls_self_signed_check != null:
@@ -4513,7 +4522,8 @@ func _on_kick_peer_requested(target_pid: String) -> void:
 
 
 func set_local_avatar_scale(new_scale: float) -> void:
-	var clamped: float = clampf(new_scale, 0.1, 10.0)
+	var safe_scale: float = new_scale if is_finite(new_scale) else 1.0
+	var clamped: float = clampf(safe_scale, 0.1, 10.0)
 	_local_avatar_scale = clamped
 	if _is_vr_mode and vr_rig != null:
 		vr_rig.set_avatar_scale(clamped)

@@ -195,21 +195,32 @@ func apply_world_state(wdata: Dictionary) -> void:
 		return
 	var mode: String = str(wdata.get("mode", "SOLID")).to_upper()
 	var env: Environment = _world_env.environment
-	env.ambient_light_energy = clampf(float(wdata.get("strength", 1.0)) * 0.65, 0.1, 4.0)
+	var w_str: float = float(wdata.get("strength", 1.0))
+	env.ambient_light_energy = clampf((w_str if is_finite(w_str) else 1.0) * 0.65, 0.1, 4.0)
 
 	if mode == "NISHITA":
 		var sky := Sky.new()
 		var psky := PhysicalSkyMaterial.new()
-		psky.rayleigh_coefficient = clampf(float(wdata.get("air_density", 1.0)) * 2.0, 0.2, 8.0)
-		psky.mie_coefficient = clampf(float(wdata.get("dust_density", 1.0)) * 0.005, 0.001, 0.05)
+		var air_d: float = float(wdata.get("air_density", 1.0))
+		var dust_d: float = float(wdata.get("dust_density", 1.0))
+		psky.rayleigh_coefficient = clampf((air_d if is_finite(air_d) else 1.0) * 2.0, 0.2, 8.0)
+		psky.mie_coefficient = clampf((dust_d if is_finite(dust_d) else 1.0) * 0.005, 0.001, 0.05)
 		sky.sky_material = psky
 		env.background_mode = Environment.BG_SKY
 		env.sky = sky
 	elif mode == "SOLID":
 		var c_arr: Array = wdata.get("solid_color", [0.14, 0.17, 0.24]) if wdata.get("solid_color") is Array else [0.14, 0.17, 0.24]
 		if c_arr.size() >= 3:
+			var cr: float = float(c_arr[0])
+			var cg: float = float(c_arr[1])
+			var cb: float = float(c_arr[2])
 			env.background_mode = Environment.BG_COLOR
-			env.background_color = Color(float(c_arr[0]), float(c_arr[1]), float(c_arr[2]), 1.0)
+			env.background_color = Color(
+				clampf(cr if is_finite(cr) else 0.14, 0.0, 1.0),
+				clampf(cg if is_finite(cg) else 0.17, 0.0, 1.0),
+				clampf(cb if is_finite(cb) else 0.24, 0.0, 1.0),
+				1.0
+			)
 
 
 func apply_compositor_state(cdata: Dictionary) -> void:
@@ -217,8 +228,10 @@ func apply_compositor_state(cdata: Dictionary) -> void:
 		return
 	var env: Environment = _world_env.environment
 	env.glow_enabled = bool(cdata.get("glare_enabled", false))
-	env.glow_hdr_threshold = clampf(float(cdata.get("glare_threshold", 1.0)), 0.1, 4.0)
-	env.tonemap_exposure = clampf(pow(2.0, float(cdata.get("exposure", 0.0))), 0.1, 8.0)
+	var gt: float = float(cdata.get("glare_threshold", 1.0))
+	var ex: float = float(cdata.get("exposure", 0.0))
+	env.glow_hdr_threshold = clampf(gt if is_finite(gt) else 1.0, 0.1, 4.0)
+	env.tonemap_exposure = clampf(pow(2.0, clampf(ex if is_finite(ex) else 0.0, -6.0, 6.0)), 0.1, 8.0)
 
 
 func _position_result_quad_in_front(anchor_xform: Transform3D) -> void:

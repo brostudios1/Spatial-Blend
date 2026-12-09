@@ -175,12 +175,32 @@ RNA_SKIP_PROPS = frozenset({
 })
 
 
+def _finite_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _all_finite(seq: Any, expected_len: int) -> bool:
+    if not isinstance(seq, (list, tuple)) or len(seq) < expected_len:
+        return False
+    for i in range(expected_len):
+        try:
+            if not math.isfinite(float(seq[i])):
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return False
+    return True
+
+
 def blender_vec_to_godot(v: tuple[float, float, float]) -> list[float]:
     return [float(v[0]), float(v[2]), float(-v[1])]
 
 
 def godot_vec_to_blender(v: list[float] | tuple[float, float, float]) -> tuple[float, float, float]:
-    return (float(v[0]), float(-v[2]), float(v[1]))
+    return (_finite_float(v[0], 0.0), -_finite_float(v[2], 0.0), _finite_float(v[1], 0.0))
 
 
 def blender_scale_to_godot(s: tuple[float, float, float]) -> list[float]:
@@ -188,7 +208,7 @@ def blender_scale_to_godot(s: tuple[float, float, float]) -> list[float]:
 
 
 def godot_scale_to_blender(s: list[float] | tuple[float, float, float]) -> tuple[float, float, float]:
-    return (float(s[0]), float(s[2]), float(s[1]))
+    return (_finite_float(s[0], 1.0), _finite_float(s[2], 1.0), _finite_float(s[1], 1.0))
 
 
 def blender_quat_to_godot(q_wxyz: tuple[float, float, float, float]) -> list[float]:
@@ -197,8 +217,13 @@ def blender_quat_to_godot(q_wxyz: tuple[float, float, float, float]) -> list[flo
 
 
 def godot_quat_to_blender(q_xyzw: list[float] | tuple[float, float, float, float]) -> tuple[float, float, float, float]:
-    qx, qy, qz, qw = q_xyzw
-    return (float(qw), float(qx), float(-qz), float(qy))
+    qx = _finite_float(q_xyzw[0], 0.0)
+    qy = _finite_float(q_xyzw[1], 0.0)
+    qz = _finite_float(q_xyzw[2], 0.0)
+    qw = _finite_float(q_xyzw[3], 1.0)
+    if (qx * qx + qy * qy + qz * qz + qw * qw) < 1e-12:
+        return (1.0, 0.0, 0.0, 0.0)
+    return (qw, qx, -qz, qy)
 
 
 def blender_array_to_godot(arr: Any) -> Any:
@@ -363,6 +388,27 @@ class _ModifierSnapshot:
 
 
 @dataclass
+class _MeshBlob:
+    n_v: int
+    n_e: int
+    n_p: int
+    n_l: int
+    co_a: Any
+    hv_a: Any
+    ev_a: Any
+    se_a: Any
+    he_a: Any
+    ls_a: Any
+    lt_a: Any
+    lv_a: Any
+    sm_a: Any
+    mi_a: Any
+    hf_a: Any
+    uv_arrays: list[tuple[str, Any]]
+    sk_arrays: list[tuple[str, float, Any]]
+
+
+@dataclass
 class _ObjectSnapshot:
     name: str
     location: tuple[float, float, float]
@@ -391,6 +437,7 @@ class _ObjectSnapshot:
     hidden_verts: list[bool] = field(default_factory=list)
     hidden_edges: list[bool] = field(default_factory=list)
     hidden_faces: list[bool] = field(default_factory=list)
+    _blob: Any = None
 
 
 @dataclass
@@ -1100,26 +1147,45 @@ class BlenderMeshEngine:
         gp_snaps: list[_GreasePencilSnapshot] = []
         curve_snaps: list[_CurveSnapshot] = []
         extra_xfms: list[tuple[str, tuple[float, float, float], tuple[float, float, float, float], tuple[float, float, float]]] = []
+        mesh_data_cache: dict[int, tuple[Any, ...]] = {}
         for obj in self._scene().objects:
             if obj.type == "MESH":
                 self._ensure_quaternion_rotation(obj)
                 me = obj.data
-                verts = [(float(v.co.x), float(v.co.y), float(v.co.z)) for v in me.vertices]
-                edges = [(int(e.vertices[0]), int(e.vertices[1])) for e in me.edges]
-                faces = [tuple(int(vi) for vi in p.vertices) for p in me.polygons]
-                smooth_flags = [bool(p.use_smooth) for p in me.polygons]
-                mat_indices = [int(p.material_index) for p in me.polygons]
-                seam_edges = [bool(e.use_seam) for e in me.edges]
-                hidden_verts = [bool(v.hide) for v in me.vertices]
-                hidden_edges = [bool(e.hide) for e in me.edges]
-                hidden_faces = [bool(p.hide) for p in me.polygons]
-                uv_layers_snap: list[tuple[str, list[tuple[float, float]]]] = []
-                for uv_l in me.uv_layers:
-                    uv_layers_snap.append((uv_l.name, [(float(d.uv.x), float(d.uv.y)) for d in uv_l.data]))
-                sk_snap: list[tuple[str, float, list[tuple[float, float, float]]]] = []
-                if getattr(me, "shape_keys", None) is not None:
-                    for kb in me.shape_keys.key_blocks:
-                        sk_snap.append((kb.name, float(kb.value), [(float(pt.co.x), float(pt.co.y), float(pt.co.z)) for pt in kb.data]))
+                mptr = me.as_pointer()
+                cached_me = mesh_data_cache.get(mptr)
+                if cached_me is None:
+                    blob = self._capture_mesh_blob(me) if HAS_NUMPY else None
+                    if blob is not None:
+                        cached_me = ([], [], [], [], [], [], [], [], [], [], [], blob)
+                    else:
+                        verts = [(float(v.co.x), float(v.co.y), float(v.co.z)) for v in me.vertices]
+                        edges = [(int(e.vertices[0]), int(e.vertices[1])) for e in me.edges]
+                        faces = [tuple(int(vi) for vi in p.vertices) for p in me.polygons]
+                        smooth_flags = [bool(p.use_smooth) for p in me.polygons]
+                        mat_indices = [int(p.material_index) for p in me.polygons]
+                        seam_edges = [bool(e.use_seam) for e in me.edges]
+                        hidden_verts = [bool(v.hide) for v in me.vertices]
+                        hidden_edges = [bool(e.hide) for e in me.edges]
+                        hidden_faces = [bool(p.hide) for p in me.polygons]
+                        uv_layers_snap: list[tuple[str, list[tuple[float, float]]]] = []
+                        for uv_l in me.uv_layers:
+                            uv_layers_snap.append((uv_l.name, [(float(d.uv.x), float(d.uv.y)) for d in uv_l.data]))
+                        sk_snap: list[tuple[str, float, list[tuple[float, float, float]]]] = []
+                        if getattr(me, "shape_keys", None) is not None:
+                            for kb in me.shape_keys.key_blocks:
+                                sk_snap.append((kb.name, float(kb.value), [(float(pt.co.x), float(pt.co.y), float(pt.co.z)) for pt in kb.data]))
+                        cached_me = (
+                            verts, edges, faces, smooth_flags, mat_indices,
+                            seam_edges, hidden_verts, hidden_edges, hidden_faces,
+                            uv_layers_snap, sk_snap, None,
+                        )
+                    mesh_data_cache[mptr] = cached_me
+                (
+                    verts, edges, faces, smooth_flags, mat_indices,
+                    seam_edges, hidden_verts, hidden_edges, hidden_faces,
+                    uv_layers_snap, sk_snap, blob,
+                ) = cached_me
                 vg_snap: list[tuple[str, list[tuple[int, float]]]] = []
                 if obj.vertex_groups:
                     by_idx: dict[int, list[tuple[int, float]]] = {vg.index: [] for vg in obj.vertex_groups}
@@ -1168,6 +1234,7 @@ class BlenderMeshEngine:
                         hidden_verts=hidden_verts,
                         hidden_edges=hidden_edges,
                         hidden_faces=hidden_faces,
+                        _blob=blob,
                     )
                 )
             elif obj.type == "ARMATURE":
@@ -1327,7 +1394,10 @@ class BlenderMeshEngine:
         self._undo_stack.append(self._capture_snapshot())
         if len(self._undo_stack) > self.MAX_UNDO_STEPS:
             self._undo_stack.pop(0)
+        had_redo = bool(self._redo_stack)
         self._redo_stack.clear()
+        if had_redo:
+            self._purge_orphan_datablocks(preserve_redo_ngs=False)
 
     def _record_drag_undo(self, op_family: str, target_key: str, record_undo: bool) -> None:
         """Capture pre-drag snapshot on the FIRST streaming packet (record_undo=False) and close on commit (record_undo=True)."""
@@ -1363,6 +1433,239 @@ class BlenderMeshEngine:
                 return False
         return True
 
+    def _remove_object_and_orphans(self, obj: Any) -> None:
+        """Remove obj from scene/blendfile and purge zero-user data, materials, images, actions & node_groups."""
+        obj_name = str(getattr(obj, "name", ""))
+        data = getattr(obj, "data", None)
+        obj_type = str(getattr(obj, "type", ""))
+        mats = [getattr(s, "material", None) for s in getattr(obj, "material_slots", []) if getattr(s, "material", None) is not None]
+        cand_acts: list[Any] = []
+        for ad_owner in (obj, data, getattr(data, "shape_keys", None) if data is not None else None):
+            ad = getattr(ad_owner, "animation_data", None) if ad_owner is not None else None
+            if ad is not None and getattr(ad, "action", None) is not None:
+                cand_acts.append(ad.action)
+        ngs = [getattr(m, "node_group", None) for m in getattr(obj, "modifiers", []) if getattr(m, "node_group", None) is not None]
+        for ng_item in ngs:
+            ad_ng = getattr(ng_item, "animation_data", None)
+            if ad_ng is not None and getattr(ad_ng, "action", None) is not None:
+                cand_acts.append(ad_ng.action)
+
+        bpy.data.objects.remove(obj, do_unlink=True)
+
+        if data is not None and getattr(data, "users", 1) == 0:
+            col_map = {
+                "MESH": ("meshes",),
+                "ARMATURE": ("armatures",),
+                "CURVE": ("curves",),
+                "LIGHT": ("lights",),
+                "CAMERA": ("cameras",),
+                "GREASEPENCIL": ("grease_pencils_v3", "grease_pencils"),
+            }
+            for attr in col_map.get(obj_type, ()):
+                col = getattr(bpy.data, attr, None)
+                if col is not None:
+                    try:
+                        col.remove(data)
+                        break
+                    except Exception:
+                        pass
+
+        cand_imgs: list[Any] = []
+        if hasattr(self, "uv_paint") and self.uv_paint is not None and obj_name:
+            backed_im = self.uv_paint._checker_backup.pop(obj_name, None)
+            if backed_im is not None:
+                cand_imgs.append(backed_im)
+        for mat in mats:
+            if getattr(mat, "users", 1) == 0:
+                nt_m = getattr(mat, "node_tree", None)
+                if nt_m is not None:
+                    for n in getattr(nt_m, "nodes", []):
+                        im = getattr(n, "image", None)
+                        if im is not None:
+                            cand_imgs.append(im)
+                try:
+                    bpy.data.materials.remove(mat)
+                except Exception:
+                    pass
+
+        for im in cand_imgs:
+            if getattr(im, "users", 1) == 0:
+                if hasattr(self, "uv_paint") and self.uv_paint is not None:
+                    self.uv_paint._canvases.pop(im.name, None)
+                try:
+                    bpy.data.images.remove(im)
+                except Exception:
+                    pass
+
+        for ng in ngs:
+            if getattr(ng, "users", 1) == 0:
+                try:
+                    bpy.data.node_groups.remove(ng)
+                except Exception:
+                    pass
+
+        for a_item in cand_acts:
+            if a_item is not None and getattr(a_item, "users", 1) == 0:
+                try:
+                    bpy.data.actions.remove(a_item)
+                except Exception:
+                    pass
+
+        self._purge_orphan_datablocks(preserve_redo_ngs=bool(self._redo_stack))
+
+    def _purge_orphan_datablocks(self, preserve_redo_ngs: bool = False) -> None:
+        """Sweep zero-user materials, images, node_groups, and actions while keeping active backups/redo trees."""
+        backed_imgs: set[Any] = set()
+        if hasattr(self, "uv_paint") and self.uv_paint is not None:
+            live_names = {o.name for o in self._scene().objects}
+            for k in list(self.uv_paint._checker_backup.keys()):
+                if k not in live_names:
+                    self.uv_paint._checker_backup.pop(k, None)
+            backed_imgs = set(self.uv_paint._checker_backup.values())
+
+        for mat_item in list(bpy.data.materials):
+            if getattr(mat_item, "users", 1) == 0:
+                try:
+                    bpy.data.materials.remove(mat_item)
+                except Exception:
+                    pass
+
+        for im_item in list(bpy.data.images):
+            if getattr(im_item, "users", 1) == 0 and im_item not in backed_imgs:
+                if hasattr(self, "uv_paint") and self.uv_paint is not None:
+                    self.uv_paint._canvases.pop(im_item.name, None)
+                try:
+                    bpy.data.images.remove(im_item)
+                except Exception:
+                    pass
+
+        keep_ng_names: set[str] = set()
+        comp_ng = getattr(self._scene(), "compositing_node_group", None)
+        if comp_ng is not None:
+            keep_ng_names.add(comp_ng.name)
+        if preserve_redo_ngs:
+            for snap_rec in self._redo_stack:
+                for osnap in snap_rec.meshes:
+                    for ms in osnap.modifiers:
+                        if ms.gn_group_name:
+                            keep_ng_names.add(ms.gn_group_name)
+
+        for ng_item in list(bpy.data.node_groups):
+            if getattr(ng_item, "users", 1) == 0 and ng_item.name not in keep_ng_names:
+                try:
+                    bpy.data.node_groups.remove(ng_item)
+                except Exception:
+                    pass
+
+        for act_item in list(bpy.data.actions):
+            if getattr(act_item, "users", 1) == 0:
+                try:
+                    bpy.data.actions.remove(act_item)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _capture_mesh_blob(me: Any) -> _MeshBlob | None:
+        if not HAS_NUMPY or me is None:
+            return None
+        n_v = len(me.vertices)
+        n_e = len(me.edges)
+        n_p = len(me.polygons)
+        n_l = len(me.loops)
+        co_a = np.empty(n_v * 3, dtype=np.float32) if n_v > 0 else np.empty(0, dtype=np.float32)
+        hv_a = np.empty(n_v, dtype=bool) if n_v > 0 else np.empty(0, dtype=bool)
+        if n_v > 0:
+            me.vertices.foreach_get("co", co_a)
+            me.vertices.foreach_get("hide", hv_a)
+        ev_a = np.empty(n_e * 2, dtype=np.int32) if n_e > 0 else np.empty(0, dtype=np.int32)
+        se_a = np.empty(n_e, dtype=bool) if n_e > 0 else np.empty(0, dtype=bool)
+        he_a = np.empty(n_e, dtype=bool) if n_e > 0 else np.empty(0, dtype=bool)
+        if n_e > 0:
+            me.edges.foreach_get("vertices", ev_a)
+            me.edges.foreach_get("use_seam", se_a)
+            me.edges.foreach_get("hide", he_a)
+        ls_a = np.empty(n_p, dtype=np.int32) if n_p > 0 else np.empty(0, dtype=np.int32)
+        lt_a = np.empty(n_p, dtype=np.int32) if n_p > 0 else np.empty(0, dtype=np.int32)
+        lv_a = np.empty(n_l, dtype=np.int32) if n_l > 0 else np.empty(0, dtype=np.int32)
+        sm_a = np.empty(n_p, dtype=bool) if n_p > 0 else np.empty(0, dtype=bool)
+        mi_a = np.empty(n_p, dtype=np.int32) if n_p > 0 else np.empty(0, dtype=np.int32)
+        hf_a = np.empty(n_p, dtype=bool) if n_p > 0 else np.empty(0, dtype=bool)
+        if n_p > 0:
+            me.polygons.foreach_get("loop_start", ls_a)
+            me.polygons.foreach_get("loop_total", lt_a)
+            me.polygons.foreach_get("use_smooth", sm_a)
+            me.polygons.foreach_get("material_index", mi_a)
+            me.polygons.foreach_get("hide", hf_a)
+        if n_l > 0:
+            me.loops.foreach_get("vertex_index", lv_a)
+        uv_arrays: list[tuple[str, Any]] = []
+        for uv_l in me.uv_layers:
+            nuv = len(uv_l.data)
+            uv_a = np.empty(nuv * 2, dtype=np.float32) if nuv > 0 else np.empty(0, dtype=np.float32)
+            if nuv > 0:
+                uv_l.data.foreach_get("uv", uv_a)
+            uv_arrays.append((uv_l.name, uv_a))
+        sk_arrays: list[tuple[str, float, Any]] = []
+        if getattr(me, "shape_keys", None) is not None:
+            for kb in me.shape_keys.key_blocks:
+                nkb = len(kb.data)
+                kb_a = np.empty(nkb * 3, dtype=np.float32) if nkb > 0 else np.empty(0, dtype=np.float32)
+                if nkb > 0:
+                    kb.data.foreach_get("co", kb_a)
+                sk_arrays.append((kb.name, float(kb.value), kb_a))
+        return _MeshBlob(
+            n_v=n_v, n_e=n_e, n_p=n_p, n_l=n_l,
+            co_a=co_a, hv_a=hv_a, ev_a=ev_a, se_a=se_a, he_a=he_a,
+            ls_a=ls_a, lt_a=lt_a, lv_a=lv_a, sm_a=sm_a, mi_a=mi_a, hf_a=hf_a,
+            uv_arrays=uv_arrays, sk_arrays=sk_arrays,
+        )
+
+    @staticmethod
+    def _unpack_blob_geometry(blob: _MeshBlob) -> tuple[list[tuple[float, ...]], list[tuple[int, ...]], list[tuple[int, ...]], list[bool], list[int], list[bool], list[bool], list[bool], list[bool]]:
+        verts = [tuple(row) for row in blob.co_a.reshape(blob.n_v, 3).tolist()] if blob.n_v > 0 else []
+        edges = [tuple(row) for row in blob.ev_a.reshape(blob.n_e, 2).tolist()] if blob.n_e > 0 else []
+        if blob.n_p > 0:
+            lv_list = blob.lv_a.tolist()
+            faces = [tuple(lv_list[s : s + t]) for s, t in zip(blob.ls_a.tolist(), blob.lt_a.tolist())]
+            smooth_flags = blob.sm_a.tolist()
+            mat_indices = blob.mi_a.tolist()
+            hidden_faces = blob.hf_a.tolist()
+        else:
+            faces, smooth_flags, mat_indices, hidden_faces = [], [], [], []
+        seam_edges = blob.se_a.tolist() if blob.n_e > 0 else []
+        hidden_verts = blob.hv_a.tolist() if blob.n_v > 0 else []
+        hidden_edges = blob.he_a.tolist() if blob.n_e > 0 else []
+        return verts, edges, faces, smooth_flags, mat_indices, seam_edges, hidden_verts, hidden_edges, hidden_faces
+
+    @staticmethod
+    def _materialize_snap(snap: _ObjectSnapshot) -> None:
+        blob: _MeshBlob | None = snap._blob
+        if blob is None:
+            return
+        (
+            snap.verts, snap.edges, snap.faces, snap.smooth_flags, snap.mat_indices,
+            snap.seam_edges, snap.hidden_verts, snap.hidden_edges, snap.hidden_faces,
+        ) = BlenderMeshEngine._unpack_blob_geometry(blob)
+
+    @staticmethod
+    def _mesh_matches_blob(me: Any, blob: _MeshBlob) -> bool:
+        if len(me.vertices) != blob.n_v or len(me.edges) != blob.n_e or len(me.polygons) != blob.n_p or len(me.loops) != blob.n_l:
+            return False
+        if blob.n_p == 0:
+            return True
+        cur_ls = np.empty(blob.n_p, dtype=np.int32)
+        cur_lt = np.empty(blob.n_p, dtype=np.int32)
+        me.polygons.foreach_get("loop_start", cur_ls)
+        me.polygons.foreach_get("loop_total", cur_lt)
+        if not (np.array_equal(cur_ls, blob.ls_a) and np.array_equal(cur_lt, blob.lt_a)):
+            return False
+        if blob.n_l > 0:
+            cur_lv = np.empty(blob.n_l, dtype=np.int32)
+            me.loops.foreach_get("vertex_index", cur_lv)
+            if not np.array_equal(cur_lv, blob.lv_a):
+                return False
+        return True
+
     def _restore_snapshot(self, scene_snap: _SceneSnapshot) -> list[str]:
         self._open_drag_undo.clear()
         vl = self._view_layer()
@@ -1381,63 +1684,63 @@ class BlenderMeshEngine:
         # Remove only objects that did not exist in the snapshot; update surviving objects IN-PLACE
         # so modifiers, constraints, parenting, material slots, UVs, and armature links survive Undo/Redo!
         for obj in [o for o in list(self._scene().objects) if o.type == "MESH" and o.name not in snap_mesh_names]:
-            me = obj.data
-            bpy.data.objects.remove(obj, do_unlink=True)
-            if me.users == 0:
-                bpy.data.meshes.remove(me)
+            self._remove_object_and_orphans(obj)
         for obj in [o for o in list(self._scene().objects) if o.type == "ARMATURE" and o.name not in snap_arm_names]:
-            ad = obj.data
-            bpy.data.objects.remove(obj, do_unlink=True)
-            if ad.users == 0:
-                bpy.data.armatures.remove(ad)
+            self._remove_object_and_orphans(obj)
         for obj in [o for o in list(self._scene().objects) if o.type == "LIGHT" and o.name not in snap_light_names]:
-            ld = obj.data
-            bpy.data.objects.remove(obj, do_unlink=True)
-            if ld is not None and ld.users == 0:
-                bpy.data.lights.remove(ld)
+            self._remove_object_and_orphans(obj)
         for obj in [o for o in list(self._scene().objects) if o.type == "GREASEPENCIL" and o.name not in snap_gp_names]:
-            gd = obj.data
-            bpy.data.objects.remove(obj, do_unlink=True)
-            if gd is not None and gd.users == 0:
-                bpy.data.grease_pencils.remove(gd)
+            self._remove_object_and_orphans(obj)
         for obj in [o for o in list(self._scene().objects) if o.type == "CURVE" and o.name not in snap_curve_names]:
-            cd = obj.data
-            bpy.data.objects.remove(obj, do_unlink=True)
-            if cd is not None and cd.users == 0:
-                bpy.data.curves.remove(cd)
+            self._remove_object_and_orphans(obj)
 
         new_names: set[str] = set()
         for snap in scene_snap.meshes:
             existing = bpy.data.objects.get(snap.name)
             rebuilt_topology = False
+            blob: _MeshBlob | None = snap._blob
             if existing is not None and existing.type == "MESH" and existing.name in self._scene().objects:
                 obj = existing
                 me = obj.data
-                topo_same = (
-                    len(me.vertices) == len(snap.verts)
-                    and len(me.polygons) == len(snap.faces)
-                    and all(tuple(int(vi) for vi in p.vertices) == snap.faces[fi] for fi, p in enumerate(me.polygons))
-                )
+                if blob is not None:
+                    topo_same = self._mesh_matches_blob(me, blob)
+                else:
+                    topo_same = (
+                        len(me.vertices) == len(snap.verts)
+                        and len(me.polygons) == len(snap.faces)
+                        and all(tuple(int(vi) for vi in p.vertices) == snap.faces[fi] for fi, p in enumerate(me.polygons))
+                    )
                 if topo_same:
-                    # Fast lossless path: rewrite only vertex coordinates & flags in-place so UVs,
-                    # seams, sharp edges, creases, material indices, and shape keys remain 100% intact!
-                    if snap.verts:
-                        flat_co = [c for vco in snap.verts for c in vco]
-                        me.vertices.foreach_set("co", flat_co)
-                    if len(me.polygons) == len(snap.smooth_flags):
-                        me.polygons.foreach_set("use_smooth", snap.smooth_flags)
-                    if len(me.polygons) == len(snap.mat_indices):
-                        me.polygons.foreach_set("material_index", snap.mat_indices)
-                    if len(me.edges) == len(snap.seam_edges):
-                        me.edges.foreach_set("use_seam", snap.seam_edges)
-                    if len(me.vertices) == len(snap.hidden_verts):
-                        me.vertices.foreach_set("hide", snap.hidden_verts)
-                    if len(me.edges) == len(snap.hidden_edges):
-                        me.edges.foreach_set("hide", snap.hidden_edges)
-                    if len(me.polygons) == len(snap.hidden_faces):
-                        me.polygons.foreach_set("hide", snap.hidden_faces)
+                    if blob is not None:
+                        if blob.n_v > 0:
+                            me.vertices.foreach_set("co", blob.co_a)
+                            me.vertices.foreach_set("hide", blob.hv_a)
+                        if blob.n_p > 0:
+                            me.polygons.foreach_set("use_smooth", blob.sm_a)
+                            me.polygons.foreach_set("material_index", blob.mi_a)
+                            me.polygons.foreach_set("hide", blob.hf_a)
+                        if blob.n_e > 0:
+                            me.edges.foreach_set("use_seam", blob.se_a)
+                            me.edges.foreach_set("hide", blob.he_a)
+                    else:
+                        if snap.verts:
+                            flat_co = [c for vco in snap.verts for c in vco]
+                            me.vertices.foreach_set("co", flat_co)
+                        if len(me.polygons) == len(snap.smooth_flags):
+                            me.polygons.foreach_set("use_smooth", snap.smooth_flags)
+                        if len(me.polygons) == len(snap.mat_indices):
+                            me.polygons.foreach_set("material_index", snap.mat_indices)
+                        if len(me.edges) == len(snap.seam_edges):
+                            me.edges.foreach_set("use_seam", snap.seam_edges)
+                        if len(me.vertices) == len(snap.hidden_verts):
+                            me.vertices.foreach_set("hide", snap.hidden_verts)
+                        if len(me.edges) == len(snap.hidden_edges):
+                            me.edges.foreach_set("hide", snap.hidden_edges)
+                        if len(me.polygons) == len(snap.hidden_faces):
+                            me.polygons.foreach_set("hide", snap.hidden_faces)
                     me.update()
                 else:
+                    self._materialize_snap(snap)
                     rebuilt_topology = True
                     if getattr(me, "shape_keys", None) is not None:
                         try:
@@ -1480,6 +1783,7 @@ class BlenderMeshEngine:
                     finally:
                         bm.free()
             else:
+                self._materialize_snap(snap)
                 rebuilt_topology = True
                 shared_me = None
                 if snap.data_name:
@@ -1514,7 +1818,14 @@ class BlenderMeshEngine:
                         emission_strength=snap.emission, texture_type=snap.texture_type, texture_scale=snap.texture_scale,
                     )
 
-            if snap.uv_layers:
+            if blob is not None and blob.uv_arrays:
+                n_loops = len(obj.data.loops)
+                for uv_name, uv_a in blob.uv_arrays:
+                    if len(uv_a) == n_loops * 2 and n_loops > 0:
+                        uv_l = obj.data.uv_layers.get(uv_name) or obj.data.uv_layers.new(name=uv_name)
+                        uv_l.data.foreach_set("uv", uv_a)
+                obj.data.update()
+            elif snap.uv_layers:
                 n_loops = len(obj.data.loops)
                 for uv_name, uv_coords in snap.uv_layers:
                     if len(uv_coords) == n_loops and n_loops > 0:
@@ -1523,7 +1834,32 @@ class BlenderMeshEngine:
                         uv_l.data.foreach_set("uv", flat_uv)
                 obj.data.update()
 
-            if snap.shape_keys:
+            if blob is not None and blob.sk_arrays:
+                v_cnt = len(obj.data.vertices)
+                cur_sk_obj = getattr(obj.data, "shape_keys", None)
+                cur_sk_names = [kb.name for kb in cur_sk_obj.key_blocks] if cur_sk_obj is not None else []
+                snap_sk_names = [sk_name for sk_name, _, _ in blob.sk_arrays]
+                if rebuilt_topology or cur_sk_obj is None or cur_sk_names != snap_sk_names:
+                    if cur_sk_obj is not None:
+                        try:
+                            obj.shape_key_clear()
+                        except Exception:
+                            pass
+                    for sk_name, sk_val, sk_a in blob.sk_arrays:
+                        if len(sk_a) == v_cnt * 3:
+                            kb = obj.shape_key_add(name=sk_name, from_mix=False)
+                            kb.value = sk_val
+                            if v_cnt > 0:
+                                kb.data.foreach_set("co", sk_a)
+                else:
+                    kblocks = cur_sk_obj.key_blocks
+                    for sk_name, sk_val, sk_a in blob.sk_arrays:
+                        kb = kblocks.get(sk_name)
+                        if kb is not None and len(sk_a) == v_cnt * 3:
+                            kb.value = sk_val
+                            if v_cnt > 0:
+                                kb.data.foreach_set("co", sk_a)
+            elif snap.shape_keys:
                 v_cnt = len(obj.data.vertices)
                 cur_sk_obj = getattr(obj.data, "shape_keys", None)
                 cur_sk_names = [kb.name for kb in cur_sk_obj.key_blocks] if cur_sk_obj is not None else []
@@ -1817,6 +2153,9 @@ class BlenderMeshEngine:
             self._view_layer().update()
         except Exception:
             pass
+
+        # Sweep zero-user datablocks orphaned by undo/redo snapshot restoration
+        self._purge_orphan_datablocks(preserve_redo_ngs=True)
 
         return sorted(old_names - new_names)
 
@@ -2540,16 +2879,21 @@ class BlenderMeshEngine:
             "relax_edge_loops", "curve_edge_loops", "space_edge_loops", "flatten_elements",
             "add_primitive", "voxel_remesh",
         }
-        pre_snap = None
         pre_mesh_geo = None
-        if op_lower in adjustable_ops and not self._in_adjust_last_op:
-            if op_lower == "add_primitive":
-                pre_snap = self._capture_snapshot()
-            else:
-                tgt_obj = self._find_object(object_id)
-                if tgt_obj is not None and tgt_obj.type == "MESH":
-                    me = tgt_obj.data
-                    st_map = self._selection_store.get(tgt_obj.name, {})
+        prev_undo_snap = self._undo_stack[-1] if self._undo_stack else None
+        if op_lower in adjustable_ops and not self._in_adjust_last_op and op_lower != "add_primitive":
+            tgt_obj = self._find_object(object_id)
+            if tgt_obj is not None and tgt_obj.type == "MESH" and len(tgt_obj.data.polygons) <= 30000:
+                me = tgt_obj.data
+                st_map = self._selection_store.get(tgt_obj.name, {})
+                blob = self._capture_mesh_blob(me)
+                if blob is not None:
+                    pre_mesh_geo = {
+                        "blob": blob,
+                        "selection": {k: set(v) for k, v in st_map.items()},
+                        "edit_select_mode": self._edit_select_mode,
+                    }
+                else:
                     uv_snap: list[tuple[str, list[tuple[float, float]]]] = []
                     for uvl in getattr(me, "uv_layers", []):
                         uv_snap.append((
@@ -2604,12 +2948,17 @@ class BlenderMeshEngine:
                     except Exception:
                         pass
 
-        if res.ok and (pre_snap is not None or pre_mesh_geo is not None) and not self._in_adjust_last_op:
+        post_undo_snap = (
+            self._undo_stack[-1]
+            if (op_lower == "add_primitive" and res.ok and self._undo_stack and self._undo_stack[-1] is not prev_undo_snap)
+            else None
+        )
+        if res.ok and (post_undo_snap is not None or pre_mesh_geo is not None) and not self._in_adjust_last_op:
             self._last_op_record = {
                 "op": op_lower,
                 "object_id": res.object_id or object_id,
                 "params": dict(params),
-                "pre_snapshot": pre_snap,
+                "pre_snapshot": post_undo_snap,
                 "pre_mesh_geo": pre_mesh_geo,
             }
 
@@ -2944,10 +3293,17 @@ class BlenderMeshEngine:
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
 
     def _op_add_primitive(self, _object_id: str, params: dict[str, Any]) -> OpResult:
-        self._push_undo()
         prim = str(params.get("primitive", "cube")).lower()
         pos_g = params.get("pos", [0.0, 1.0, 0.0])
-        size = float(params.get("size", 0.6))
+        if not _all_finite(pos_g, 3):
+            return OpResult(False, "add_primitive", "", "Invalid non-finite 'pos' parameter", self.revision, [], [])
+        try:
+            size = float(params.get("size", 0.6))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "add_primitive", "", "Invalid 'size' parameter", self.revision, [], [])
+        if not math.isfinite(size):
+            return OpResult(False, "add_primitive", "", "Non-finite 'size' parameter", self.revision, [], [])
+        self._push_undo()
         if prim in ("quad_sphere", "quadsphere", "quad-sphere"):
             obj = self.scene_tree.create_quad_sphere(
                 str(params.get("name") or "QuadSphere"),
@@ -3014,7 +3370,7 @@ class BlenderMeshEngine:
             ))
             changed = True
         elif not skip_relative_delta and "scale_factor" in rec:
-            sf = max(0.05, min(20.0, float(rec["scale_factor"])))
+            sf = max(0.05, min(20.0, _finite_float(rec["scale_factor"], 1.0)))
             w_scl = Vector((max(0.01, w_scl.x * sf), max(0.01, w_scl.y * sf), max(0.01, w_scl.z * sf)))
             changed = True
 
@@ -3504,9 +3860,11 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id)
         if obj is None:
             return OpResult(False, "loop_cut", object_id, f"Object '{object_id}' not found", self.revision, [], [])
-        cuts = max(1, min(6, int(params.get("cuts", 1))))
+        try:
+            cuts = max(1, min(6, int(params.get("cuts", 1))))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "loop_cut", object_id, "Invalid loop_cut 'cuts' parameter", self.revision, [], [])
 
-        self._push_undo()
         bm = bmesh.new()
         try:
             bm.from_mesh(obj.data)
@@ -3514,6 +3872,7 @@ class BlenderMeshEngine:
             seed = edges[0] if edges else (bm.edges[0] if bm.edges else None)
             if seed is None:
                 return OpResult(False, "loop_cut", object_id, "No edge found for loop cut", self.revision, [], [])
+            self._push_undo()
             ring = self._walk_edge_ring(seed)
             ret_lc = bmesh.ops.subdivide_edges(bm, edges=ring, cuts=cuts, use_grid_fill=True)
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
@@ -3599,6 +3958,8 @@ class BlenderMeshEngine:
         target = self._find_object(object_id)
         if target is None:
             return OpResult(False, "add_boolean_cutter", object_id, f"Select a target mesh first", self.revision, [], [])
+        if "pos" in params and not _all_finite(params.get("pos"), 3):
+            return OpResult(False, "add_boolean_cutter", object_id, "Invalid non-finite cutter 'pos'", self.revision, [], [])
 
         prim = str(params.get("primitive", "cylinder"))
         operation = str(params.get("operation", "DIFFERENCE")).upper()
@@ -3611,6 +3972,7 @@ class BlenderMeshEngine:
         cutter = self._create_primitive_internal(prim, name=f"Cutter_{prim.capitalize()}", pos_godot=spawn_pos, size=0.45, color=[1.0, 0.28, 0.28, 0.35])
         cutter["sb_is_cutter"] = True
         cutter.display_type = "WIRE"
+        cutter.hide_render = True
 
         mod = target.modifiers.new(name=f"Bool_{cutter.name}", type="BOOLEAN")
         mod.operation = operation
@@ -3633,7 +3995,15 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id)
         if obj is None:
             return OpResult(False, "extrude", object_id, f"Object '{object_id}' not found", self.revision, [], [])
-        amount = max(-5.0, min(5.0, float(params.get("amount", 0.25))))
+        if len(obj.data.polygons) > 20000:
+            return OpResult(False, "extrude", object_id, "VR polygon safety cap reached", self.revision, [], [])
+        try:
+            raw_amt = float(params.get("amount", 0.25))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "extrude", object_id, "Invalid extrude amount", self.revision, [], [])
+        if not math.isfinite(raw_amt):
+            return OpResult(False, "extrude", object_id, "Non-finite extrude amount", self.revision, [], [])
+        amount = max(-5.0, min(5.0, raw_amt))
         mode = str(params.get("selection_mode", "face")).lower()
         self._push_undo()
         bm = bmesh.new()
@@ -3714,8 +4084,17 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id)
         if obj is None:
             return OpResult(False, "inset", object_id, f"Object '{object_id}' not found", self.revision, [], [])
-        thickness = max(0.005, min(1.5, float(params.get("thickness", 0.08))))
-        depth = max(-1.0, min(1.0, float(params.get("depth", 0.0))))
+        if len(obj.data.polygons) > 15000:
+            return OpResult(False, "inset", object_id, "VR polygon safety cap reached", self.revision, [], [])
+        try:
+            raw_th = float(params.get("thickness", 0.08))
+            raw_dep = float(params.get("depth", 0.0))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "inset", object_id, "Invalid inset parameters", self.revision, [], [])
+        if not (math.isfinite(raw_th) and math.isfinite(raw_dep)):
+            return OpResult(False, "inset", object_id, "Non-finite inset parameters", self.revision, [], [])
+        thickness = max(0.005, min(1.5, raw_th))
+        depth = max(-1.0, min(1.0, raw_dep))
         mode = str(params.get("selection_mode", "face")).lower()
         bm = bmesh.new()
         try:
@@ -3744,8 +4123,22 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id)
         if obj is None:
             return OpResult(False, "bevel", object_id, f"Object '{object_id}' not found", self.revision, [], [])
-        offset = max(0.002, min(2.0, float(params.get("offset", 0.06))))
-        segments = max(1, min(6, int(params.get("segments", 2))))
+        n_poly_b = len(obj.data.polygons)
+        if n_poly_b > 15000:
+            return OpResult(False, "bevel", object_id, "VR polygon safety cap reached", self.revision, [], [])
+        try:
+            raw_off = float(params.get("offset", 0.06))
+            raw_seg = int(params.get("segments", 2))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "bevel", object_id, "Invalid bevel parameters", self.revision, [], [])
+        if not math.isfinite(raw_off):
+            return OpResult(False, "bevel", object_id, "Non-finite bevel offset", self.revision, [], [])
+        offset = max(0.002, min(2.0, raw_off))
+        segments = max(1, min(6, raw_seg))
+        if n_poly_b > 6000:
+            segments = 1
+        elif len(obj.data.edges) * segments > 24000:
+            segments = max(1, min(segments, 2))
         mode = str(params.get("selection_mode", "object")).lower()
         bm = bmesh.new()
         try:
@@ -3776,10 +4169,20 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id)
         if obj is None:
             return OpResult(False, "subdivide", object_id, f"Object '{object_id}' not found", self.revision, [], [])
-        if len(obj.data.polygons) > 30000:
+        n_poly = len(obj.data.polygons)
+        if n_poly > 15000:
             return OpResult(False, "subdivide", object_id, "VR polygon safety cap reached", self.revision, [], [])
-        cuts = max(1, min(3, int(params.get("cuts", 1))))
-        smoothness = max(0.0, min(1.0, float(params.get("smoothness", 0.0))))
+        try:
+            raw_cuts = int(params.get("cuts", 1))
+            raw_sm = float(params.get("smoothness", 0.0))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "subdivide", object_id, "Invalid subdivide parameters", self.revision, [], [])
+        if not math.isfinite(raw_sm):
+            return OpResult(False, "subdivide", object_id, "Non-finite subdivide smoothness", self.revision, [], [])
+        cuts = max(1, min(3, raw_cuts))
+        while cuts > 1 and n_poly * ((cuts + 1) ** 2) > 35000:
+            cuts -= 1
+        smoothness = max(0.0, min(1.0, raw_sm))
         mode = str(params.get("selection_mode", "object")).lower()
         self._push_undo()
         bm = bmesh.new()
@@ -3909,27 +4312,29 @@ class BlenderMeshEngine:
                     for m in list(dep.modifiers):
                         if m.type == "BOOLEAN" and getattr(m, "object", None) == obj:
                             dep.modifiers.remove(m)
-            data = obj.data
-            bpy.data.objects.remove(obj, do_unlink=True)
-            if data and data.users == 0 and hasattr(bpy.data, "meshes") and isinstance(data, bpy.types.Mesh):
-                bpy.data.meshes.remove(data)
+            self._remove_object_and_orphans(obj)
             self.revision += 1
             return OpResult(True, "delete", name, f"Deleted '{name}'", self.revision, deps, [name])
 
         mode = self._resolve_edit_selection_mode(params)
-        self._push_undo()
         bm = bmesh.new()
         try:
             bm.from_mesh(obj.data)
             verts, edges, faces = self._resolve_bmesh_targets(obj, bm, mode, params)
+            has_targets = (
+                (mode == "vertex" and bool(verts))
+                or (mode == "edge" and bool(edges))
+                or (mode == "face" and bool(faces))
+            )
+            if not has_targets:
+                return OpResult(False, "delete_elements", object_id, f"No {mode} selection to delete", self.revision, [], [])
+            self._push_undo()
             if mode == "vertex" and verts:
                 bmesh.ops.delete(bm, geom=verts, context="VERTS")
             elif mode == "edge" and edges:
                 bmesh.ops.delete(bm, geom=edges, context="EDGES")
             elif mode == "face" and faces:
                 bmesh.ops.delete(bm, geom=faces, context="FACES")
-            else:
-                return OpResult(False, "delete_elements", object_id, f"No {mode} selection to delete", self.revision, [], [])
             bm.to_mesh(obj.data)
             obj.data.update()
         finally:
@@ -4597,8 +5002,27 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id, allow_curve=True)
         if obj is None:
             return OpResult(False, "add_modifier", object_id, f"Object '{object_id}' not found", self.revision, [], [])
-        self._push_undo()
         mtype = str(params.get("mod_type") or params.get("modifier_type") or "SOLIDIFY").upper()
+        if obj.type == "MESH" and obj.data is not None:
+            base_p = len(obj.data.polygons)
+            if mtype in ("SUBSURF", "BEVEL", "SOLIDIFY", "MIRROR", "ARRAY"):
+                gen_count = sum(1 for m in obj.modifiers if m.type in ("SUBSURF", "BEVEL", "SOLIDIFY", "MIRROR", "ARRAY"))
+                if gen_count >= 4:
+                    return OpResult(False, "add_modifier", object_id, "VR generative modifier stack cap reached", self.revision, [], [])
+                if base_p > 20000:
+                    return OpResult(False, "add_modifier", object_id, "VR polygon safety cap reached for generative modifier", self.revision, [], [])
+                if mtype == "SUBSURF":
+                    sub_mult = 1
+                    for m in obj.modifiers:
+                        if m.type == "SUBSURF":
+                            sub_mult *= (4 ** max(1, int(getattr(m, "levels", 1))))
+                        elif m.type == "SOLIDIFY":
+                            sub_mult *= 2
+                        elif m.type == "MIRROR":
+                            sub_mult *= 2
+                    if base_p * sub_mult > 20000:
+                        return OpResult(False, "add_modifier", object_id, "VR Subsurf polygon cap reached", self.revision, [], [])
+        self._push_undo()
         mname = str(params.get("name") or mtype.title())
         mod = obj.modifiers.new(name=mname, type=mtype)
         # Sensible visual defaults so user sees immediate effect in VR
@@ -4606,12 +5030,16 @@ class BlenderMeshEngine:
             mod.thickness = 0.06
         elif mtype == "BEVEL":
             mod.width = 0.04
-            mod.segments = 2
+            mod.segments = 1 if (obj.type == "MESH" and len(obj.data.polygons) > 4000) else 2
         elif mtype == "ARRAY":
             mod.count = 3
         elif mtype == "SUBSURF":
-            mod.levels = max(1, min(4, int(params.get("levels", 1))))
-            mod.render_levels = max(mod.levels, int(params.get("render_levels", 2)))
+            lv = max(1, min(4, int(params.get("levels", 1))))
+            base_p = len(obj.data.polygons) if (obj.type == "MESH" and obj.data) else 0
+            while lv > 1 and base_p * (4 ** lv) > 45000:
+                lv -= 1
+            mod.levels = lv
+            mod.render_levels = max(mod.levels, min(3, int(params.get("render_levels", 2))))
         elif mtype == "MIRROR":
             mod.use_axis = (True, False, False)
             mod.use_clip = True
@@ -4660,6 +5088,7 @@ class BlenderMeshEngine:
         self._push_undo()
         mname = mod.name
         obj.modifiers.remove(mod)
+        self._purge_orphan_datablocks(preserve_redo_ngs=False)
         self.revision += 1
         return OpResult(True, "remove_modifier", obj.name, f"Removed modifier '{mname}'", self.revision, [obj.name], [])
 
@@ -4720,6 +5149,7 @@ class BlenderMeshEngine:
         obj.modifiers.remove(mod)
         if old_me.users == 0:
             bpy.data.meshes.remove(old_me)
+        self._purge_orphan_datablocks(preserve_redo_ngs=False)
 
         self.revision += 1
         return OpResult(True, "apply_modifier", obj.name, f"Applied modifier '{mname}' into '{obj.name}'", self.revision, [obj.name], [])
@@ -4866,13 +5296,29 @@ class BlenderMeshEngine:
         raw_pts = params.get("points")
         if not isinstance(raw_pts, list) or len(raw_pts) < 2:
             return OpResult(False, "add_curve_stroke", "", "Need at least 2 3D points for a curve stroke", self.revision, [], [])
-
-        radius = max(0.005, min(0.5, float(params.get("radius", 0.035))))
+        try:
+            raw_r = float(params.get("radius", 0.035))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "add_curve_stroke", "", "Invalid curve radius", self.revision, [], [])
+        if not math.isfinite(raw_r):
+            return OpResult(False, "add_curve_stroke", "", "Non-finite curve radius", self.revision, [], [])
+        radius = max(0.005, min(0.5, raw_r))
         mirror_x = bool(params.get("mirror_x", False))
 
-        pts_b = [Vector(godot_vec_to_blender(p)) for p in raw_pts if isinstance(p, list) and len(p) == 3]
+        pts_b: list[Vector] = []
+        for p in raw_pts:
+            if not isinstance(p, (list, tuple)) or len(p) != 3:
+                return OpResult(False, "add_curve_stroke", "", "Invalid curve point coordinates", self.revision, [], [])
+            try:
+                coords = (float(p[0]), float(p[1]), float(p[2]))
+            except (TypeError, ValueError, OverflowError):
+                return OpResult(False, "add_curve_stroke", "", "Invalid curve point float", self.revision, [], [])
+            if not all(math.isfinite(c) for c in coords):
+                return OpResult(False, "add_curve_stroke", "", "Non-finite curve point coordinates", self.revision, [], [])
+            pts_b.append(Vector(godot_vec_to_blender(coords)))
         if len(pts_b) < 2:
             return OpResult(False, "add_curve_stroke", "", "Invalid curve points", self.revision, [], [])
+        self._push_undo()
 
         # Center curve around its midpoint (or X=0 if mirrored) so transforms feel clean
         centroid = sum(pts_b, Vector((0.0, 0.0, 0.0))) / float(len(pts_b))
@@ -5100,6 +5546,7 @@ class BlenderMeshEngine:
         idx = max(0, min(len(obj.data.materials) - 1, idx))
         obj.data.materials.pop(index=idx)
         obj.active_material_index = max(0, min(len(obj.data.materials) - 1, idx - 1))
+        self._purge_orphan_datablocks(preserve_redo_ngs=False)
         self.revision += 1
         return OpResult(True, "remove_material_slot", obj.name, f"Removed material slot #{idx + 1}", self.revision, [obj.name], [])
 
@@ -5157,6 +5604,9 @@ class BlenderMeshEngine:
         return OpResult(True, "place_camera", cam_obj.name, f"Placed active camera '{cam_obj.name}'", self.revision, [], [])
 
     def _op_add_light(self, _object_id: str, params: dict[str, Any]) -> OpResult:
+        pos_g = params.get("pos", [1.5, 2.4, 1.5])
+        if not _all_finite(pos_g, 3):
+            return OpResult(False, "add_light", "", "Invalid non-finite light 'pos'", self.revision, [], [])
         self._push_undo()
         scene = self._scene()
         ltype = str(params.get("light_type", "POINT")).upper()
@@ -5164,16 +5614,16 @@ class BlenderMeshEngine:
             ltype = "POINT"
         lname = str(params.get("name", f"Light_{ltype.capitalize()}"))
         ldata = bpy.data.lights.new(name=lname, type=ltype)
-        ldata.energy = float(params.get("energy", 120.0 if ltype != "SUN" else 3.0))
+        ldata.energy = max(0.0, min(100000.0, _finite_float(params.get("energy", 120.0 if ltype != "SUN" else 3.0), 120.0)))
         col = params.get("color", [1.0, 0.96, 0.90])
         if isinstance(col, list) and len(col) >= 3:
-            ldata.color = (float(col[0]), float(col[1]), float(col[2]))
+            ldata.color = (max(0.0, min(1.0, _finite_float(col[0], 1.0))), max(0.0, min(1.0, _finite_float(col[1], 0.96))), max(0.0, min(1.0, _finite_float(col[2], 0.9))))
         if ltype == "AREA" and hasattr(ldata, "size"):
-            ldata.size = float(params.get("size", 1.2))
+            ldata.size = max(0.01, min(50.0, _finite_float(params.get("size", 1.2), 1.2)))
         lobj = bpy.data.objects.new(name=lname, object_data=ldata)
         scene.collection.objects.link(lobj)
         lobj.rotation_mode = "QUATERNION"
-        lobj.location = Vector(godot_vec_to_blender(params.get("pos", [1.5, 2.4, 1.5])))
+        lobj.location = Vector(godot_vec_to_blender(pos_g))
         if "rot" in params and len(params["rot"]) == 4:
             q_b = Quaternion(godot_quat_to_blender(params["rot"])).normalized()
             lobj.rotation_quaternion = (q_b @ Quaternion((math.cos(math.pi * 0.25), math.sin(math.pi * 0.25), 0.0, 0.0))).normalized()
@@ -5181,13 +5631,21 @@ class BlenderMeshEngine:
         return OpResult(True, "add_light", lobj.name, f"Added {ltype} light '{lobj.name}'", self.revision, [], [])
 
     def _op_add_armature(self, _object_id: str, params: dict[str, Any]) -> OpResult:
+        pos_g = params.get("pos", [0.0, 0.0, 0.0])
+        if not _all_finite(pos_g, 3):
+            return OpResult(False, "add_armature", "", "Invalid non-finite 'pos' parameter", self.revision, [], [])
+        try:
+            raw_h = float(params.get("height", 1.72))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "add_armature", "", "Invalid armature 'height' parameter", self.revision, [], [])
+        if not math.isfinite(raw_h):
+            return OpResult(False, "add_armature", "", "Non-finite armature 'height' parameter", self.revision, [], [])
         self._push_undo()
         scene = self._scene()
         preset = str(params.get("preset", "humanoid")).lower().strip()
         default_name = "Armature" if preset == "single_bone" else "AvatarRig"
         arm_name = str(params.get("name", default_name))
-        pos_g = params.get("pos", [0.0, 0.0, 0.0])
-        s = max(0.4, min(4.0, float(params.get("height", 1.72)))) / 1.72
+        s = max(0.4, min(4.0, raw_h)) / 1.72
 
         arm_data = bpy.data.armatures.new(arm_name)
         arm_obj = bpy.data.objects.new(arm_name, arm_data)
@@ -6108,8 +6566,10 @@ class BlenderMeshEngine:
         obj = self._find_object(object_id)
         if obj is None or obj.type != "MESH":
             return OpResult(False, "bridge_edge_loops", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
-        cuts = max(0, min(16, int(params.get("cuts", 0))))
-        self._push_undo()
+        try:
+            cuts = max(0, min(16, int(params.get("cuts", 0))))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "bridge_edge_loops", object_id, "Invalid bridge 'cuts' parameter", self.revision, [], [])
         bm = bmesh.new()
         try:
             bm.from_mesh(obj.data)
@@ -6119,6 +6579,7 @@ class BlenderMeshEngine:
                 edges = [e for e in bm.edges if e.is_boundary]
             if len(edges) < 2:
                 return OpResult(False, "bridge_edge_loops", object_id, "Select two edge loops (or boundary rings) to bridge", self.revision, [], [])
+            self._push_undo()
             ret = bmesh.ops.bridge_loops(bm, edges=edges, use_pairs=False, use_cyclic=False, use_merge=False)
             if cuts > 0:
                 new_edges = [g for g in ret.get("edges", []) if isinstance(g, bmesh.types.BMEdge)]
@@ -6456,6 +6917,10 @@ class BlenderMeshEngine:
                 merged["nudge_normal"] = True
             return self._op_duplicate_elements(obj.name, merged)
 
+        if "pos" in params and not _all_finite(params.get("pos"), 3):
+            return OpResult(False, "clone_pull", object_id, "Invalid non-finite 'pos' parameter", self.revision, [], [])
+        if "delta_pos" in params and not _all_finite(params.get("delta_pos"), 3):
+            return OpResult(False, "clone_pull", object_id, "Invalid non-finite 'delta_pos' parameter", self.revision, [], [])
         linked = bool(params.get("linked", False))
         self._push_undo()
         dup = obj.copy()
@@ -6495,13 +6960,31 @@ class BlenderMeshEngine:
             tgt = self._find_object(rec["object_id"])
             if tgt is not None and tgt.type == "MESH":
                 me_tgt = tgt.data
+                blob = pre_geo.get("blob")
+                if blob is not None:
+                    verts, edges, faces, smooth_flags, _, _, _, _, _ = self._unpack_blob_geometry(blob)
+                    uv_layers_data = [
+                        (uname, [(float(ua[i * 2]), float(ua[i * 2 + 1])) for i in range(len(ua) // 2)])
+                        for uname, ua in blob.uv_arrays
+                    ]
+                else:
+                    verts = pre_geo["verts"]
+                    edges = pre_geo["edges"]
+                    faces = pre_geo["faces"]
+                    smooth_flags = pre_geo["smooth_flags"]
+                    uv_layers_data = pre_geo.get("uv_layers", [])
                 me_tgt.clear_geometry()
-                me_tgt.from_pydata(pre_geo["verts"], pre_geo["edges"] if not pre_geo["faces"] else [], pre_geo["faces"])
-                if len(me_tgt.polygons) == len(pre_geo["smooth_flags"]):
-                    me_tgt.polygons.foreach_set("use_smooth", pre_geo["smooth_flags"])
-                for uv_name, uv_coords in pre_geo.get("uv_layers", []):
+                me_tgt.from_pydata(verts, edges if not faces else [], faces)
+                if len(me_tgt.polygons) == len(smooth_flags):
+                    me_tgt.polygons.foreach_set("use_smooth", smooth_flags)
+                for uv_name, uv_coords in uv_layers_data:
                     uvl = me_tgt.uv_layers.get(uv_name) or me_tgt.uv_layers.new(name=uv_name)
                     if len(me_tgt.loops) == len(uv_coords):
+                        if HAS_NUMPY and blob is not None:
+                            flat_uv = next((ua for uname, ua in blob.uv_arrays if uname == uv_name), None)
+                            if flat_uv is not None and len(flat_uv) == len(me_tgt.loops) * 2:
+                                uvl.data.foreach_set("uv", flat_uv)
+                                continue
                         for li, (u_v, v_v) in enumerate(uv_coords):
                             uvl.uv[li].vector = (u_v, v_v)
                 me_tgt.update()

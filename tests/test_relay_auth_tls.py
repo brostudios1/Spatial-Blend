@@ -229,6 +229,15 @@ async def _run_avatar_and_kick_tests() -> None:
         assert w_obs.get("is_host") is False
         assert abs(float(w_obs.get("avatar_scale", 0)) - 10.0) < 1e-4, f"Expected max scale 10.0, got {w_obs}"
 
+        # 4b. Verify host_broadcast_events (including motion_path_state) relay cleanly without unknown_type error
+        await blender_host.send_json({
+            "type": "motion_path_state",
+            "object_id": "Cube",
+            "points": [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+        })
+        mp_ev = await _recv_until_type(session_host, "motion_path_state")
+        assert mp_ev.get("object_id") == "Cube" and len(mp_ev.get("points", [])) == 2, f"motion_path_state relay failed: {mp_ev}"
+
         # 5. Presence sync: VR sends 2 active pointers + scale clamping, then F9-style switch to DESKTOP
         await guest_vr.send_json({
             "type": "presence",
@@ -258,10 +267,16 @@ async def _run_avatar_and_kick_tests() -> None:
         assert abs(float(p_pc.get("avatar_scale", 0)) - 0.5) < 1e-4
         assert p_pc["secondary_pointer"]["active"] is False, "DESKTOP mode must force secondary_pointer inactive"
 
-        # 6. Lease acquired by guest_vr on 'Cube', then non-host kick attempt must be rejected
+        # 6. Lease acquired by guest_vr on 'Cube', verify newly-guarded ops & transform_multi respect lease, and non-host kick attempt is rejected
         await guest_vr.send_json({"type": "lease_acquire", "object_id": "Cube"})
         lu1 = await _recv_until_type(session_host, "lease_update")
         assert lu1.get("owner_id") == w_g1["peer_id"]
+
+        for guarded_op, extra in (("apply_transforms", {"object_id": "Cube"}), ("duplicate", {"object_id": "Cube"}), ("transform_multi", {"object_id": "", "params": {"transforms": [{"object_id": "Cube", "pos": [1.0, 0.0, 0.0]}]}})):
+            pkt = {"type": "cmd", "op": guarded_op, "object_id": extra.get("object_id", ""), "params": extra.get("params", {})}
+            await guest_obs.send_json(pkt)
+            ack_blocked = await _recv_until_type(guest_obs, "cmd_ack")
+            assert ack_blocked.get("ok") is False and "leased" in str(ack_blocked.get("message", "")).lower(), f"Expected lease denial on {guarded_op}, got {ack_blocked}"
 
         await guest_obs.send_json({"type": "kick_peer", "target_peer_id": w_g1["peer_id"], "reason": "Unauthorized"})
         err_kick = await _recv_until_type(guest_obs, "error")
@@ -442,10 +457,127 @@ async def _run_cloud_multi_room_tests() -> None:
         await srv.stop()
 
 
+async def _run_p5_te_atomic_lease_and_sbva() -> None:
+    """Phase 5 Track E: atomic transform_multi lease contention & SBVA sender rewrite guard."""
+    port = _free_port()
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port)
+    await srv.start()
+    url = f"ws://127.0.0.1:{port}"
+    try:
+        h = AsyncWebSocketClient(url)
+        await h.connect()
+        await h.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "te-room", "name": "H"})
+        await _recv_until_type(h, "welcome")
+
+        c1 = AsyncWebSocketClient(url)
+        await c1.connect()
+        await c1.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "te-room", "name": "C1"})
+        await _recv_until_type(c1, "welcome")
+
+        c2 = AsyncWebSocketClient(url)
+        await c2.connect()
+        await c2.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "te-room", "name": "C2"})
+        w2 = await _recv_until_type(c2, "welcome")
+
+        await c1.send_json({"type": "cmd", "req_id": "c1_lock", "op": "apply_transforms", "object_id": "LockedObj", "params": {}})
+        _ = await asyncio.wait_for(h.recv_message(), timeout=3.0)
+
+        # C2 attempts transform_multi touching FreeObj + LockedObj -> rejected atomically, FreeObj remains unleased!
+        await c2.send_json({
+            "type": "cmd",
+            "req_id": "c2_multi",
+            "op": "transform_multi",
+            "object_id": "FreeObj",
+            "params": {"transforms": [{"object_id": "FreeObj", "pos": [0, 1, 0]}, {"object_id": "LockedObj", "pos": [1, 1, 0]}]},
+        })
+        denied = await _recv_until_type(c2, "cmd_ack")
+        assert not denied.get("ok") and "leased" in denied.get("message", "").lower(), f"Expected lease denial: {denied}"
+        assert "FreeObj" not in srv.rooms["te-room"].leases, "Atomic pre-check failed: FreeObj was partially leased!"
+
+        # SBVA sender rewrite stamps authoritative peer_id and drops invalid rate
+        spoofed = struct.pack("<4sBBHI", b"SBVA", 1, 0, 5, 16000) + b"spoof" + b"\x01\x00" * 16
+        rewritten = relay.rewrite_sbva_sender(spoofed, w2["peer_id"])
+        assert rewritten is not None
+        _, _, plen, sr = struct.unpack_from("<BBHI", rewritten, 4)
+        assert sr == 16000 and rewritten[12:12 + plen].decode("utf-8") == w2["peer_id"]
+        bad_sr = struct.pack("<4sBBHI", b"SBVA", 1, 0, 2, 123) + b"ab\x00\x00"
+        assert relay.rewrite_sbva_sender(bad_sr, w2["peer_id"]) is None
+
+        await c2.close()
+        await c1.close()
+        await h.close()
+    finally:
+        await srv.stop()
+
+
+async def _run_p5_th8_fuzz_and_sanitization() -> None:
+    """Phase 5 Track H8: malformed hello frames, NaN/cursor sanitization, and ping finite guard."""
+    port = _free_port()
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port)
+    await srv.start()
+    url = f"ws://127.0.0.1:{port}"
+    try:
+        # Bad UTF-8 and non-dict JSON hello must close cleanly (1002)
+        for bad_op, bad_pay in ((0x1, b"\xff\xfe"), (0x1, b"[1,2,3]"), (0x2, b"\x00\x01")):
+            rr, rw = await asyncio.open_connection("127.0.0.1", port)
+            rw.write(
+                (
+                    f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+            )
+            await rw.drain()
+            await asyncio.wait_for(rr.readuntil(b"\r\n\r\n"), timeout=3.0)
+            mask = b"\x01\x02\x03\x04"
+            m_pay = bytes(bad_pay[i] ^ mask[i % 4] for i in range(len(bad_pay)))
+            rw.write(struct.pack("!BB", 0x80 | bad_op, 0x80 | len(bad_pay)) + mask + m_pay)
+            await rw.drain()
+            hdr = await asyncio.wait_for(rr.readexactly(2), timeout=3.0)
+            assert (hdr[0] & 0x0F) == 0x8
+            cpay = await rr.readexactly(hdr[1] & 0x7F)
+            assert struct.unpack("!H", cpay[:2])[0] == 1002
+            rw.close()
+
+        c1 = AsyncWebSocketClient(url)
+        await c1.connect()
+        await c1.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "th8", "name": "A"})
+        await _recv_until_type(c1, "welcome")
+
+        c2 = AsyncWebSocketClient(url)
+        await c2.connect()
+        await c2.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "th8", "name": "B"})
+        await _recv_until_type(c2, "welcome")
+
+        evil = (
+            b'{"type":"presence","tool":"grab\\u0007extra","avatar_scale":NaN,'
+            b'"head_transform":{"pos":[1,NaN,3],"rot":[0,0,0,1],"fov":Infinity},'
+            b'"primary_pointer":{"active":true,"origin":[0,0,0],"end_point":[1,2,NaN],"is_interacting":true},'
+            b'"cursor":{"rogue":99,"pos":[9,9,9]}}'
+        )
+        await c2.send_frame(0x1, evil)
+        p = await _recv_until_type(c1, "presence")
+        json.dumps(p, allow_nan=False)
+        assert "rogue" not in p["cursor"] and "fov" not in p["head_transform"]
+        assert p["cursor"]["pos"] == [1.0, 2.0, 0.0]
+
+        await c2.send_frame(0x1, b'{"type":"ping","t":NaN}')
+        pong = await _recv_until_type(c2, "pong")
+        assert isinstance(pong["t"], float) and pong["t"] == pong["t"]
+
+        await c2.close()
+        await c1.close()
+    finally:
+        await srv.stop()
+
+
 def main() -> int:
     asyncio.run(_run_auth_tests())
     asyncio.run(_run_avatar_and_kick_tests())
     asyncio.run(_run_cloud_multi_room_tests())
+    asyncio.run(_run_p5_te_atomic_lease_and_sbva())
+    asyncio.run(_run_p5_th8_fuzz_and_sanitization())
     print("RELAY AUTH TEST: ALL PASSED")
     return 0
 

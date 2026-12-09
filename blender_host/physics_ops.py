@@ -14,6 +14,7 @@ Features:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 try:
@@ -135,11 +136,29 @@ class PhysicsOpsHandler:
         rb = obj.rigid_body
         rb.type = rb_type
         if "mass" in params:
-            rb.mass = max(0.01, float(params["mass"]))
+            try:
+                m_val = float(params["mass"])
+            except (TypeError, ValueError, OverflowError):
+                return OpResult(False, "physics_set_rigidbody", obj.name, "Invalid mass parameter", self.engine.revision, [], [])
+            if not math.isfinite(m_val):
+                return OpResult(False, "physics_set_rigidbody", obj.name, "Non-finite mass parameter", self.engine.revision, [], [])
+            rb.mass = max(0.01, m_val)
         if "friction" in params:
-            rb.friction = max(0.0, min(1.0, float(params["friction"])))
+            try:
+                f_val = float(params["friction"])
+            except (TypeError, ValueError, OverflowError):
+                return OpResult(False, "physics_set_rigidbody", obj.name, "Invalid friction parameter", self.engine.revision, [], [])
+            if not math.isfinite(f_val):
+                return OpResult(False, "physics_set_rigidbody", obj.name, "Non-finite friction parameter", self.engine.revision, [], [])
+            rb.friction = max(0.0, min(1.0, f_val))
         if "restitution" in params:
-            rb.restitution = max(0.0, min(1.0, float(params["restitution"])))
+            try:
+                r_val = float(params["restitution"])
+            except (TypeError, ValueError, OverflowError):
+                return OpResult(False, "physics_set_rigidbody", obj.name, "Invalid restitution parameter", self.engine.revision, [], [])
+            if not math.isfinite(r_val):
+                return OpResult(False, "physics_set_rigidbody", obj.name, "Non-finite restitution parameter", self.engine.revision, [], [])
+            rb.restitution = max(0.0, min(1.0, r_val))
         shape = str(params.get("collision_shape", "")).upper()
         if shape in ("CONVEX_HULL", "MESH", "BOX", "SPHERE", "CAPSULE", "CYLINDER", "CONE"):
             rb.collision_shape = shape
@@ -172,7 +191,13 @@ class PhysicsOpsHandler:
                 if hasattr(mod.settings, attr):
                     setattr(mod.settings, attr, val)
         if "quality" in params:
-            mod.settings.quality = max(1, min(20, int(params["quality"])))
+            try:
+                q_raw = float(params["quality"])
+            except (TypeError, ValueError, OverflowError):
+                return OpResult(False, "physics_set_cloth", obj.name, "Invalid cloth quality", self.engine.revision, [], [])
+            if not math.isfinite(q_raw):
+                return OpResult(False, "physics_set_cloth", obj.name, "Non-finite cloth quality", self.engine.revision, [], [])
+            mod.settings.quality = max(1, min(20, int(round(q_raw))))
         if "pin_vertex_group" in params:
             mod.settings.vertex_group_mass = str(params["pin_vertex_group"])
         if "use_self_collision" in params:
@@ -197,7 +222,13 @@ class PhysicsOpsHandler:
         if mod is None:
             mod = obj.modifiers.new(name="Softbody", type="SOFT_BODY")
         if "mass" in params and hasattr(mod.settings, "mass"):
-            mod.settings.mass = max(0.01, float(params["mass"]))
+            try:
+                sm_val = float(params["mass"])
+            except (TypeError, ValueError, OverflowError):
+                return OpResult(False, "physics_set_softbody", obj.name, "Invalid softbody mass", self.engine.revision, [], [])
+            if not math.isfinite(sm_val):
+                return OpResult(False, "physics_set_softbody", obj.name, "Non-finite softbody mass", self.engine.revision, [], [])
+            mod.settings.mass = max(0.01, sm_val)
         if "use_goal" in params and hasattr(mod.settings, "use_goal"):
             mod.settings.use_goal = bool(params["use_goal"])
         self.engine.revision += 1
@@ -229,10 +260,16 @@ class PhysicsOpsHandler:
         from mesh_ops import OpResult
 
         scene = self.engine._scene()
-        self._bake_start = max(1, int(params.get("start_frame", scene.frame_start)))
-        self._bake_end = max(self._bake_start + 1, int(params.get("end_frame", scene.frame_end)))
+        try:
+            b_start = max(1, int(params.get("start_frame", scene.frame_start)))
+            b_end = max(b_start + 1, int(params.get("end_frame", scene.frame_end)))
+            fpt = max(1, min(4, int(params.get("frames_per_tick", 2))))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "physics_bake_start", "", "Invalid physics bake frame parameters", self.engine.revision, [], [])
+        self._bake_start = b_start
+        self._bake_end = b_end
         self._bake_cursor = self._bake_start
-        self._frames_per_tick = max(1, min(4, int(params.get("frames_per_tick", 2))))
+        self._frames_per_tick = fpt
         self._baking = True
         scene.frame_set(self._bake_start)
         return OpResult(

@@ -17,6 +17,7 @@ Features:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 try:
@@ -516,7 +517,13 @@ class AnimOpsHandler:
         if obj is None:
             return OpResult(False, "slide_clip", object_id, f"Object '{object_id}' not found", self.engine.revision, [], [])
 
-        delta = int(params.get("delta_frames", 0))
+        try:
+            delta = int(params.get("delta_frames", 0))
+            c_start = int(params["clip_start"]) if "clip_start" in params else None
+            c_end = int(params["clip_end"]) if "clip_end" in params else None
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "slide_clip", obj.name, "Invalid frame value in slide_clip", self.engine.revision, [], [])
+        delta = max(-100000, min(100000, delta))
         if delta != 0:
             for cbag in cbags:
                 for fc in cbag.fcurves:
@@ -526,13 +533,13 @@ class AnimOpsHandler:
                         kp.handle_right.x += float(delta)
                     fc.update()
 
-        if "clip_start" in params:
-            obj["sb_clip_start"] = int(params["clip_start"])
+        if c_start is not None:
+            obj["sb_clip_start"] = c_start
         elif "sb_clip_start" in obj:
             obj["sb_clip_start"] = int(obj["sb_clip_start"]) + delta
 
-        if "clip_end" in params:
-            obj["sb_clip_end"] = int(params["clip_end"])
+        if c_end is not None:
+            obj["sb_clip_end"] = c_end
         elif "sb_clip_end" in obj:
             obj["sb_clip_end"] = int(obj["sb_clip_end"]) + delta
 
@@ -554,13 +561,22 @@ class AnimOpsHandler:
 
         scene = self.engine._scene()
         orig_frame = int(scene.frame_current)
-        offsets = params.get("offsets") or [-1, 1]
+        raw_offsets = params.get("offsets")
+        if raw_offsets is None:
+            offsets = [-1, 1]
+        elif not isinstance(raw_offsets, (list, tuple)):
+            return OpResult(False, "get_onion_skin", object_id, "offsets must be a list of frame offsets", self.engine.revision, [], [])
+        else:
+            try:
+                offsets = [max(-120, min(120, int(x))) for x in raw_offsets[:16]]
+            except (TypeError, ValueError, OverflowError):
+                return OpResult(False, "get_onion_skin", object_id, "Invalid offset integer in get_onion_skin", self.engine.revision, [], [])
         targets = [bpy.data.objects[object_id]] if object_id and object_id in bpy.data.objects else [o for o in scene.objects if o.type in ("MESH", "ARMATURE")]
 
         ghosts: list[dict[str, Any]] = []
         try:
             for off in offsets:
-                fr = max(scene.frame_start, min(scene.frame_end, orig_frame + int(off)))
+                fr = max(scene.frame_start, min(scene.frame_end, orig_frame + off))
                 scene.frame_set(fr)
                 for obj in targets:
                     loc, rot, scl = obj.matrix_world.decompose()
@@ -835,7 +851,13 @@ class AnimOpsHandler:
         f_end = max(kf_frames) if kf_frames else int(scene.frame_end)
         f_start = max(int(scene.frame_start), f_start)
         f_end = max(f_start + 1, min(int(scene.frame_end), f_end))
-        step = max(1, int(params.get("step", max(1, (f_end - f_start) // 32))))
+        try:
+            raw_step = int(params.get("step", max(1, (f_end - f_start) // 32)))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "get_motion_path", obj.name, "Invalid motion path step", self.engine.revision, [], [])
+        if raw_step < 1:
+            return OpResult(False, "get_motion_path", obj.name, "Motion path step must be >= 1", self.engine.revision, [], [])
+        step = min(1000, raw_step)
 
         arc_pts: list[list[float]] = []
         kf_nodes: list[dict[str, Any]] = []

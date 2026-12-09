@@ -1254,6 +1254,236 @@ func _run_assertions(main_node: Node) -> void:
 	var top_bar_min_w: float = top_bar_node.get_combined_minimum_size().x if top_bar_node != null else 9999.0
 	_check(top_bar_node != null and top_bar_min_w <= 1260.0, "P4-S28: DesktopTopBar fits within 1280x720 (min_w=%.1f <= 1260.0)" % top_bar_min_w)
 
+	# P5-TB: Desktop frame viewport clamp keeps flattened panels bounded in 720p
+	main_node.window_mgr.set_panel_visible("properties", true)
+	var tb_pf: PanelContainer = main_node.window_mgr.get_desktop_panel_frame("properties")
+	_check(tb_pf != null, "P5-TB: Flattened properties DesktopPanelFrame created")
+	if tb_pf != null:
+		tb_pf.position = Vector2(9999.0, 9999.0)
+		main_node.window_mgr._clamp_desktop_frame_position(tb_pf)
+		var vp_rect_sz: Vector2 = main_node.get_viewport().get_visible_rect().size
+		var eff_vp_sz: Vector2 = Vector2(1440.0, 900.0) if (vp_rect_sz.x < 320.0 or vp_rect_sz.y < 240.0) else vp_rect_sz
+		_check(tb_pf.position.x + tb_pf.size.x <= eff_vp_sz.x + 1.0 and tb_pf.position.y + tb_pf.size.y <= eff_vp_sz.y + 1.0,
+			"P5-TB: _clamp_desktop_frame_position keeps oversized coords inside viewport (pos=%s sz=%s vp=%s)" % [str(tb_pf.position), str(tb_pf.size), str(eff_vp_sz)])
+	main_node.window_mgr.set_panel_visible("properties", false)
+
+	# P5-TB: DesktopController RMB-fly/hotkey guards & modal numeric Backspace clear
+	main_node.mesh_builder.apply_scene_state({"cameras": [{"name": "ModalBoxCam", "pos": [1.0, 0.0, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "lens": 35.0, "active": false}]})
+	var tb_oid: String = "ModalBoxCam"
+	main_node._on_local_object_selected(tb_oid, false)
+	var tb_dc: DesktopController = main_node.desktop_ctrl
+	var tb_box_n: Node3D = mesh_builder.get_object_node(tb_oid)
+	var tb_start_pos: Vector3 = tb_box_n.position
+	tb_dc._rmb_flying = true
+	var ev_s := InputEventKey.new()
+	ev_s.keycode = KEY_S
+	ev_s.pressed = true
+	tb_dc._handle_hotkey(ev_s)
+	_check(tb_dc._modal_mode.is_empty(), "P5-TB: KEY_S ignored during RMB fly")
+	tb_dc._rmb_flying = false
+	var ev_sr := InputEventKey.new()
+	ev_sr.keycode = KEY_R
+	ev_sr.pressed = true
+	ev_sr.shift_pressed = true
+	tb_dc._handle_hotkey(ev_sr)
+	_check(tb_dc._modal_mode.is_empty(), "P5-TB: Shift+R modifier combo ignored by single-key hotkeys")
+	var ev_g := InputEventKey.new()
+	ev_g.keycode = KEY_G
+	ev_g.pressed = true
+	tb_dc._handle_hotkey(ev_g)
+	_check(tb_dc._modal_mode == "grab", "P5-TB: KEY_G starts modal grab")
+	tb_dc._modal_numeric = "1.5"
+	tb_dc._apply_modal_numeric_value()
+	_check(absf(tb_box_n.position.x - (tb_start_pos.x + 1.5)) < 0.01, "P5-TB: Modal numeric 1.5 offsets X")
+	tb_dc._modal_numeric = ""
+	tb_dc._apply_modal_numeric_value()
+	_check(tb_box_n.position.distance_to(tb_start_pos) < 0.01, "P5-TB: Clearing modal numeric resets transform to start")
+	tb_dc._cancel_modal_transform()
+
+	# 17. Phase 5 Track C: RadialPuppet Clockwise Math, 14 Radial Contexts & Hand Swap Sync
+	var tc_wp: UIWorkspacePalette = _main_node.workspace_palette
+	var tc_rp: RadialPuppet = tc_wp.radial_puppet
+	var tc_crm: ContextRadialMenu = tc_wp.context_radial
+	var tc_anchor := Transform3D(Basis.IDENTITY, Vector3(0.1, 1.3, 0.3))
+	var tc_eye := Vector3(0.0, 1.4, 1.3)
+	tc_rp.set_last_op_meta("bevel", "offset", 0.1, 0.0, 1.0)
+	tc_rp.open_puppet(tc_anchor, tc_eye)
+	var tc_stick_cases: Array[Array] = [[Vector2(0.0, 1.0), 0.0], [Vector2(1.0, 0.0), 0.25], [Vector2(0.0, -1.0), 0.5], [Vector2(-1.0, 0.0), 0.75]]
+	for sc in tc_stick_cases:
+		tc_rp.scrub_stick(sc[0])
+		_check(absf(tc_rp._puppet_value - float(sc[1])) < 0.02 and tc_rp._puppet_needle.visible, "P5-TC: RadialPuppet clockwise stick %s -> %.2f with needle visible" % [str(sc[0]), float(sc[1])])
+	tc_rp.close_puppet(false, Vector2.ZERO)
+
+	var tc_contexts: Array[Array] = [
+		["object", "MESH", "vertex"], ["edit", "MESH", "vertex"], ["edit", "MESH", "edge"],
+		["edit", "MESH", "face"], ["edit", "ARMATURE", "vertex"], ["pose", "ARMATURE", "vertex"],
+		["sculpt", "MESH", "vertex"], ["paint", "MESH", "vertex"], ["weight_paint", "MESH", "vertex"],
+		["animation", "MESH", "vertex"], ["nodes", "MESH", "vertex"], ["orb_select", "MESH", "vertex"],
+		["shading", "MESH", "vertex"], ["empty", "MESH", "vertex"],
+	]
+	for ctx_c in tc_contexts:
+		tc_crm.set_context_metadata(ctx_c[1], ctx_c[2])
+		var items_c: Array[Dictionary] = tc_crm.get_items_for_context(ctx_c[0])
+		_check(items_c.size() >= 4 and items_c.size() <= 8, "P5-TC: Context radial %s/%s/%s has %d slices [4..8]" % [ctx_c[0], ctx_c[1], ctx_c[2], items_c.size()])
+	tc_crm.set_context_metadata("MESH", "vertex")
+
+	var was_right: bool = vr_rig.is_palette_on_right()
+	_main_node._on_hand_swap_requested()
+	_check(vr_rig.is_palette_on_right() != was_right and vr_rig.input_router.left_handed == vr_rig.is_palette_on_right(), "P5-TC: Hand swap syncs vr_rig and VRInputRouter.left_handed")
+	_main_node._on_hand_swap_requested()
+
+	# 18. Phase 5 Track D: Hardened SBTP Degenerate/NaN/OOB-Edge Decode & Zero-Length Bone Guard
+	var td_ov := EditTopologyOverlay.new()
+	_main_node.add_child(td_ov)
+	var oid_b: PackedByteArray = "DegObj".to_utf8_buffer()
+	var npad: int = oid_b.size() + ((4 - (oid_b.size() % 4)) % 4)
+	var pkt := PackedByteArray()
+	pkt.resize(48 + npad + 2 * 12 + 1 * 8)
+	pkt.fill(0)
+	pkt[0] = 0x53; pkt[1] = 0x42; pkt[2] = 0x54; pkt[3] = 0x50
+	pkt.encode_u16(4, 1)
+	pkt.encode_u16(6, oid_b.size())
+	pkt.encode_u32(8, 1)
+	pkt.encode_u32(12, 2) # v_count=2
+	pkt.encode_u32(16, 1) # e_count=1
+	pkt.encode_u32(36, EditTopologyOverlay.SBTP_EDIT_ACTIVE)
+	for bi in range(oid_b.size()):
+		pkt[48 + bi] = oid_b[bi]
+	var cur: int = 48 + npad
+	pkt.encode_float(cur, NAN)
+	pkt.encode_float(cur + 4, INF)
+	pkt.encode_float(cur + 8, 1.0)
+	pkt.encode_u32(cur + 24, 0)
+	pkt.encode_u32(cur + 28, 999) # intentional out-of-range edge index!
+	var dec_id: String = td_ov.apply_sbtp_packet(pkt, _main_node.mesh_builder)
+	var tc_deg: EditTopologyOverlay.TopologyCache = td_ov.get_topology("DegObj")
+	_check(dec_id == "DegObj" and tc_deg != null and tc_deg.verts[0].is_finite(), "P5-TD: SBTP decoder sanitizes NaN/Inf vertices & survives OOB edge index")
+	td_ov.queue_free()
+
+	_main_node.armature_mgr.apply_armatures_state([{"id": "ZeroRig", "mode": "EDIT", "bones": [{"name": "ZeroBone", "head": [0, 0, 0], "tail": [0, 0, 0]}]}])
+	_check(_main_node.armature_mgr.get_armature_state("ZeroRig").get("mode", "") == "EDIT", "P5-TD: SpatialArmatureManager handles zero-length degenerate bone without Basis error")
+	_main_node.armature_mgr.apply_armatures_state([])
+
+	# 19. Phase 5 Track E: VoiceChatManager SBVA Round-Trip & PeerPresence Scale Clamping
+	var te_pcm := PackedFloat32Array()
+	te_pcm.resize(64)
+	for si in range(64):
+		te_pcm[si] = sin(float(si) * 0.25) * 0.5
+	var te_pkt: PackedByteArray = VoiceChatManager.pack_voice_packet("peer_voice_a", te_pcm, 16000)
+	var te_dec: Dictionary = VoiceChatManager.unpack_voice_packet(te_pkt)
+	_check(bool(te_dec.get("ok", false)) and str(te_dec.get("peer_id", "")) == "peer_voice_a" and (te_dec.get("samples", PackedFloat32Array()) as PackedFloat32Array).size() == 64, "P5-TE: SBVA voice packet pack/unpack preserves peer_id & PCM samples")
+	var te_vcm := VoiceChatManager.new()
+	_main_node.add_child(te_vcm)
+	te_vcm.set_local_peer_id("local_self")
+	_check(not te_vcm.receive_voice_packet(VoiceChatManager.pack_voice_packet("local_self", te_pcm, 16000)), "P5-TE: VoiceChatManager rejects local loopback packet")
+	te_vcm.set_peer_muted("peer_voice_a", true)
+	_check(not te_vcm.receive_voice_packet(te_pkt), "P5-TE: VoiceChatManager drops muted peer packet")
+	te_vcm.remove_peer("peer_voice_a")
+	te_vcm.queue_free()
+
+	_main_node.peer_presence.update_presence({"peer_id": "te_p1", "display_name": "RemoteTester", "avatar_scale": NAN, "mode": "VR"})
+	var te_av: RemotePeerAvatar = _main_node.peer_presence.get_peer_avatar("te_p1")
+	_check(te_av != null and is_equal_approx(te_av.target_avatar_scale, 1.0), "P5-TE: RemotePeerAvatar NaN avatar_scale sanitizes to 1.0")
+	_main_node.peer_presence.update_presence({"peer_id": "te_p1", "avatar_scale": 999.0, "mode": "DESKTOP"})
+	_check(is_equal_approx(te_av.target_avatar_scale, RemotePeerAvatar.MAX_AVATAR_SCALE) and te_av.mode == "DESKTOP", "P5-TE: RemotePeerAvatar clamps 999.0 to 10.0 & updates VR->DESKTOP")
+	_main_node.peer_presence.remove_peer("te_p1")
+
+	# P5-TH3 Checks: SBMS NaN/index sanitization, SpatialTransformGizmo ray picking & UIUVEditor/LookDev finite/layout guards
+	var th3_mb: SpatialMeshBuilder = main_node.mesh_builder
+	var th3_pkt := PackedByteArray()
+	th3_pkt.resize(80)
+	th3_pkt.encode_u8(0, 0x53)
+	th3_pkt.encode_u8(1, 0x42)
+	th3_pkt.encode_u8(2, 0x4D)
+	th3_pkt.encode_u8(3, 0x53)
+	th3_pkt.encode_u8(4, 1)
+	th3_pkt.encode_u8(5, 1)
+	var th3_nb := "TH3Sanitize".to_utf8_buffer()
+	th3_pkt.encode_u16(6, th3_nb.size())
+	th3_pkt.encode_u32(8, 1)
+	th3_pkt.encode_u32(12, 3)
+	th3_pkt.encode_u32(16, 4)
+	th3_pkt.encode_u32(20, 0)
+	th3_pkt.encode_float(24, NAN)
+	th3_pkt.encode_float(28, 1.0)
+	th3_pkt.encode_float(32, 2.0)
+	for off in [36, 40, 44, 48]:
+		th3_pkt.encode_float(off, 0.0)
+	th3_pkt.encode_float(52, NAN)
+	th3_pkt.encode_float(56, 1.0)
+	th3_pkt.encode_float(60, 1.0)
+	th3_pkt.encode_float(64, NAN)
+	th3_pkt.encode_float(76, 1.0)
+	th3_pkt.append_array(th3_nb)
+	while (th3_pkt.size() % 4) != 0:
+		th3_pkt.append(0)
+	for f in [NAN, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]:
+		var fb := PackedByteArray()
+		fb.resize(4)
+		fb.encode_float(0, f)
+		th3_pkt.append_array(fb)
+	for _i in range(9):
+		var nb := PackedByteArray()
+		nb.resize(4)
+		nb.encode_float(0, 0.0)
+		th3_pkt.append_array(nb)
+	for idx in [0, 1, 2, 99]:
+		var ib := PackedByteArray()
+		ib.resize(4)
+		ib.encode_s32(0, idx)
+		th3_pkt.append_array(ib)
+	_check(th3_mb.apply_binary_mesh(th3_pkt) == "TH3Sanitize", "P5-TH3: SBMS malformed NaN/index packet decoded without crash")
+	var th3_node: Node3D = th3_mb.get_object_node("TH3Sanitize")
+	_check(th3_node != null and th3_node.position.is_finite() and th3_node.scale.is_finite() and th3_node.quaternion.is_finite(), "P5-TH3: SBMS NaN transforms & zero quat sanitized")
+	var th3_gz: SpatialTransformGizmo = main_node.transform_gizmo
+	th3_gz.attach_to(th3_node, "TH3Sanitize")
+	th3_gz.set_handles_enabled(true)
+	th3_gz.set_mode("move")
+	th3_gz.update_transform()
+	var th3_piv: Vector3 = th3_gz.global_position
+	_check(str(th3_gz.pick_handle_by_ray(th3_piv + Vector3(0.02, 0.02, 2.0), Vector3(0, 0, -1)).get("axis_id", "")) == "free", "P5-TH3: Gizmo Move center picks 'free'")
+	var th3_ax: float = ((SpatialTransformGizmo.AXIS_START + SpatialTransformGizmo.AXIS_END) * 0.5) * th3_gz._gizmo_scale
+	_check(str(th3_gz.pick_handle_by_ray(th3_piv + Vector3(th3_ax, 0.0, 2.0), Vector3(0, 0, -1)).get("axis_id", "")) == "x", "P5-TH3: Gizmo Move X shaft picks 'x'")
+	th3_gz.set_mode("rotate")
+	th3_gz.update_transform()
+	var th3_rr: float = SpatialTransformGizmo.ROTATE_RING_RADIUS * th3_gz._gizmo_scale
+	_check(str(th3_gz.pick_handle_by_ray(th3_piv + Vector3(th3_rr, 2.0, 0.0), Vector3(0, -1, 0)).get("axis_id", "")) == "y", "P5-TH3: Gizmo Rotate Y ring picks 'y'")
+	th3_gz.attach_to(null, "")
+	th3_mb.remove_object("TH3Sanitize")
+	main_node.render_lookdev.apply_world_state({"mode": "NISHITA", "strength": NAN, "air_density": INF, "dust_density": NAN})
+	main_node.render_lookdev.apply_compositor_state({"exposure": NAN, "glare_threshold": INF, "glare_enabled": true})
+	var th3_env: Environment = main_node.render_lookdev._world_env.environment if (main_node.render_lookdev._world_env != null) else null
+	_check(th3_env != null and is_finite(th3_env.ambient_light_energy) and is_finite(th3_env.tonemap_exposure), "P5-TH3: LookDev NaN world/compositor state sanitized")
+	var th3_uv_p: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("uv_editor")
+	_check(th3_uv_p != null and th3_uv_p.root_control.get_child_count() > 0 and th3_uv_p.root_control.get_child(0) is MarginContainer, "P5-TH3: UIUVEditorPanel wrapped in full-rect MarginContainer (no horizontal button clip)")
+
+	# P5-TH9: Outliner & Properties full-rect MarginContainer + HFlowContainer wrapping + Timeline label gutter
+	var th9_out_p: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("outliner")
+	_check(th9_out_p != null and th9_out_p.root_control.get_child_count() > 0 and th9_out_p.root_control.get_child(0) is MarginContainer, "P5-TH9: UIOutlinerPanel wrapped in full-rect MarginContainer")
+	main_node.outliner_panel.refresh([{"id": "Box", "type": "MESH", "visible": true, "locked": false}], [{"name": "ColA"}, {"name": "ColB"}], "Box")
+	var th9_lb: VBoxContainer = main_node.outliner_panel.get("_list_box") as VBoxContainer
+	var has_hflow: bool = false
+	if th9_lb != null:
+		for ch in th9_lb.get_children():
+			if ch is HFlowContainer and not ch.is_queued_for_deletion():
+				has_hflow = true
+				break
+	_check(has_hflow, "P5-TH9: Outliner collections strip uses HFlowContainer")
+	var th9_prop_p: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("properties")
+	_check(th9_prop_p != null and th9_prop_p.root_control.get_child_count() > 0 and th9_prop_p.root_control.get_child(0) is MarginContainer, "P5-TH9: UIPropertiesPanel wrapped in full-rect MarginContainer")
+	var tl_start_x: float = main_node.spatial_timeline._frame_to_x(main_node.spatial_timeline.frame_start)
+	_check(tl_start_x >= -SpatialTimeline.BOARD_WIDTH * 0.29, "P5-TH9: SpatialTimeline reserves left track-label gutter before playhead/loop bracket")
+
+	# P5-TH11: Non-finite avatar_scale & voice PCM packet guards
+	main_node.set_local_avatar_scale(NAN)
+	_check(absf(float(main_node.get("_local_avatar_scale")) - 1.0) < 0.001, "P5-TH11: set_local_avatar_scale(NAN) resets safely to 1.0")
+	_check(absf(main_node.vr_rig.set_avatar_scale(INF) - 1.0) < 0.001 and main_node.world_root.global_transform.is_finite(), "P5-TH11: vr_rig.set_avatar_scale(INF) keeps finite world_root transform")
+	var bad_pcm := PackedFloat32Array([NAN, INF, -2.5, 0.5])
+	var sbva_nan: PackedByteArray = VoiceChatManager.pack_voice_packet("p_th11", bad_pcm)
+	var dec_nan: Dictionary = VoiceChatManager.unpack_voice_packet(sbva_nan)
+	var dec_s: PackedFloat32Array = dec_nan.get("samples", PackedFloat32Array())
+	_check(bool(dec_nan.get("ok", false)) and dec_s.size() == 4 and absf(dec_s[0]) < 0.001 and absf(dec_s[1]) < 0.001 and absf(dec_s[2] + 1.0) < 0.001, "P5-TH11: VoiceChatManager.pack_voice_packet sanitizes NAN/INF/out-of-range PCM")
+
 	_assertions_completed = true
 
 

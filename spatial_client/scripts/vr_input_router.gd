@@ -365,8 +365,10 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 		if _dom_by_hold_fired:
 			deep_options_scrubbed.emit(dstick)
 			if dstick.length() >= 0.28:
-				var ang: float = atan2(dstick.y, dstick.x)
-				var norm: float = clampf(fposmod(ang + PI * 0.5, TAU) / TAU, 0.0, 1.0)
+				var ang: float = atan2(dstick.x, dstick.y)
+				if ang < 0.0:
+					ang += TAU
+				var norm: float = clampf(ang / TAU, 0.0, 1.0)
 				var pkey: String = _puppet_param_override if not _puppet_param_override.is_empty() else ("weight" if active_interaction_mode == "weight_paint" else "strength")
 				radial_puppet_changed.emit(pkey, norm, active_interaction_mode)
 	elif not dom_by_now and _dom_by_pressed:

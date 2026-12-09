@@ -38,7 +38,7 @@ def _ensure_dirs() -> None:
 
 
 def _safe_filename(name: str, default_stem: str, ext: str) -> str:
-    cleaned = "".join(c for c in name.strip() if c.isalnum() or c in ("-", "_", ".", " ")).strip()
+    cleaned = "".join(c for c in name.strip() if c.isalnum() or c in ("-", "_", ".", " ")).strip().lstrip(".")
     if not cleaned:
         cleaned = f"{default_stem}_{time.strftime('%Y%m%d_%H%M%S')}"
     if not cleaned.lower().endswith(ext.lower()):
@@ -189,6 +189,8 @@ class FileOpsHandler:
         req_dir = str(params.get("directory", "")).strip()
         target_dir = req_dir if (req_dir and os.path.isdir(req_dir)) else SAVES_DIR
         raw_name = str(params.get("path") or params.get("filename") or "").strip()
+        if _is_relative_escape(raw_name):
+            return OpResult(False, "save_as" if save_as else "save_blend", "", "Path traversal ('..') is not allowed", self.engine.revision, [], [])
         if not save_as and not raw_name and bpy.data.filepath:
             out_path = bpy.data.filepath
         else:
@@ -304,8 +306,11 @@ class FileOpsHandler:
         ext = ext_map.get(fmt, ".glb")
         req_dir = str(params.get("directory", "")).strip()
         target_exp = req_dir if (req_dir and os.path.isdir(req_dir)) else EXPORTS_DIR
+        raw_out_name = str(params.get("path") or params.get("filename") or "").strip()
+        if _is_relative_escape(raw_out_name):
+            return OpResult(False, "export_asset", "", "Path traversal ('..') is not allowed", self.engine.revision, [], [])
         out_path = _resolve_path(
-            str(params.get("path") or params.get("filename") or ""),
+            raw_out_name,
             target_exp,
             "spatialblend_export",
             ext,

@@ -239,9 +239,10 @@ func _spawn_bone_gizmo(arm_id: String, bone_name: String, head: Vector3, tail: V
 	area.set_meta(&"sb_armature_id", arm_id)
 	area.set_meta(&"sb_bone_name", bone_name)
 
-	var up_dir: Vector3 = vec.normalized()
-	if absf(up_dir.dot(Vector3.UP)) < 0.99:
-		area.basis = Basis.looking_at(up_dir, Vector3.UP) * Basis(Vector3.RIGHT, -PI * 0.5)
+	if vec.length_squared() > 1e-8:
+		var up_dir: Vector3 = vec.normalized()
+		if absf(up_dir.dot(Vector3.UP)) < 0.99:
+			area.basis = Basis.looking_at(up_dir, Vector3.UP) * Basis(Vector3.RIGHT, -PI * 0.5)
 
 	var mi := MeshInstance3D.new()
 	var cyl := CylinderMesh.new()

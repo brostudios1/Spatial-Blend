@@ -606,12 +606,14 @@ func align_rig_to_camera_transform(target_world_xform: Transform3D) -> void:
 
 
 func set_avatar_scale(new_scale: float) -> float:
-	var clamped: float = clampf(new_scale, 0.1, 10.0)
+	var safe_scale: float = new_scale if is_finite(new_scale) else 1.0
+	var clamped: float = clampf(safe_scale, 0.1, 10.0)
 	if _world_root != null:
 		# Smaller world_root makes the user feel proportionally larger in avatar space.
 		var target_world_scale: float = clampf(1.0 / clamped, WORLD_MIN_SCALE, WORLD_MAX_SCALE)
 		var pivot_world: Vector3 = xr_camera.global_position if xr_camera != null else _world_root.global_position
-		var cur_scale: float = maxf(_world_root.global_transform.basis.get_scale().x, 0.0001)
+		var raw_s: float = _world_root.global_transform.basis.get_scale().x
+		var cur_scale: float = maxf(raw_s if is_finite(raw_s) else 1.0, 0.0001)
 		var ratio: float = target_world_scale / cur_scale
 		var delta_basis: Basis = Basis.from_scale(Vector3.ONE * ratio)
 		_world_root.global_transform = Transform3D(
@@ -624,7 +626,10 @@ func set_avatar_scale(new_scale: float) -> float:
 func get_avatar_scale() -> float:
 	if _world_root == null:
 		return 1.0
-	var ws: float = maxf(_world_root.global_transform.basis.get_scale().x, 0.01)
+	var raw_s: float = _world_root.global_transform.basis.get_scale().x
+	if not is_finite(raw_s):
+		return 1.0
+	var ws: float = maxf(raw_s, 0.01)
 	return clampf(1.0 / ws, 0.1, 10.0)
 
 
@@ -736,7 +741,8 @@ func _process(delta: float) -> void:
 				var pnorm: float = _v2_palette.update_radial_puppet_hand(dom_ctrl.global_transform, pal_stick)
 				if pnorm >= 0.0:
 					var pkey: String = input_router._puppet_param_override if not input_router._puppet_param_override.is_empty() else ("weight" if input_router.active_interaction_mode == "weight_paint" else "strength")
-					input_router.radial_puppet_changed.emit(pkey, pnorm, input_router.active_interaction_mode)
+					if pkey != "shapekey":
+						input_router.radial_puppet_changed.emit(pkey, pnorm, input_router.active_interaction_mode)
 				_laser_mesh.visible = false
 				_laser_hit_dot.visible = false
 				_prev_dom_trigger = dom_trigger

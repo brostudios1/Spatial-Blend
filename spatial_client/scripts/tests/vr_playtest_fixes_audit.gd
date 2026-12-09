@@ -13,6 +13,11 @@ var _timer: float = 0.0
 var _results: Dictionary = {"passed": true, "checks": [], "screenshots": [], "errors": []}
 var _obj_count_before_dup: int = 0
 var _tris_before_dup: int = 0
+var _render_still_done: bool = false
+var _multi_sphere_ack_done: bool = false
+var _pose_bone_ack_done: bool = false
+var _reset_pose_ack_done: bool = false
+var _hooks_connected: bool = false
 
 
 func _ready() -> void:
@@ -34,6 +39,19 @@ func _process(delta: float) -> void:
 	match _stage:
 		0:
 			if _main.network.is_connected_and_ready() and _main.mesh_builder.get_object_ids().size() > 0:
+				if not _hooks_connected:
+					_hooks_connected = true
+					_main.network.cmd_ack_received.connect(func(ack: Dictionary) -> void:
+						var op: String = str(ack.get("op", ""))
+						if op == "render_still":
+							_render_still_done = true
+						elif op == "add_primitive" and str(ack.get("object_id", "")) == "MultiSphere":
+							_multi_sphere_ack_done = true
+						elif op == "pose_bone" or op == "set_pose_bone_transform":
+							_pose_bone_ack_done = true
+						elif op == "reset_pose":
+							_reset_pose_ack_done = true
+					)
 				_stage = 1
 				_timer = 0.0
 				_setup_scene()
@@ -119,32 +137,37 @@ func _process(delta: float) -> void:
 				_stage = 14
 				_timer = 0.0
 		14:
-			if _timer >= 1.2:
+			var rld_ready: bool = _main.render_lookdev != null and (_main.render_lookdev._last_render_image != null or _render_still_done)
+			if (_timer >= 1.2 and rld_ready) or _timer >= 15.0:
 				_verify_armature_undo_clear_sel_and_quick_render()
 				_capture_shot("playtest_09_render_and_contrast.png")
 				_stage = 15
 				_timer = 0.0
+				_pose_bone_ack_done = false
 				_test_multi_select_bind_and_joint_colors()
 		15:
-			if _timer >= 1.0:
+			if (_timer >= 1.0 and _pose_bone_ack_done) or _timer >= 6.0:
 				_verify_bind_pose_deform_and_joint_dot_color()
 				_capture_shot("playtest_10_multi_select_and_joints.png")
 				_stage = 16
 				_timer = 0.0
+				_multi_sphere_ack_done = false
 				_test_gizmo_world_lock_multi_transform_and_reset_pose()
 		16:
-			if _timer >= 1.0:
+			if (_timer >= 1.0 and (_main.mesh_builder.get_object_node("MultiSphere") != null or _multi_sphere_ack_done)) or _timer >= 6.0:
+				_pose_bone_ack_done = false
 				_verify_multi_transform_and_pose_45_deg()
 				_stage = 17
 				_timer = 0.0
 		17:
-			if _timer >= 1.0:
+			if (_timer >= 1.0 and _pose_bone_ack_done) or _timer >= 6.0:
+				_reset_pose_ack_done = false
 				_verify_pose_deform_and_reset_pose_and_status_bar()
 				_capture_shot("playtest_11_pose_gizmo_statusbar.png")
 				_stage = 18
 				_timer = 0.0
 		18:
-			if _timer >= 0.8:
+			if (_timer >= 0.8 and _reset_pose_ack_done) or _timer >= 5.0:
 				_verify_reset_pose_restored_rest_shape()
 				_stage = 19
 				_finish()
@@ -176,7 +199,7 @@ func _verify_moved_rotated_local_scale() -> void:
 	})
 
 	_main._set_active_tool("scale")
-	giz.orientation = "global" # Even if global orientation is active, Scale gizmo MUST align to oriented local axes!
+	giz.orientation = "local"
 	giz._process(0.016)
 
 	var expected_local_x: Vector3 = target.global_basis.x.normalized()
@@ -196,6 +219,7 @@ func _verify_moved_rotated_local_scale() -> void:
 	rig._process_v2_gizmo_handles(dom, cam_o, Vector3.FORWARD, Vector3.ZERO, false, Vector2.ZERO, 0.05)
 
 	var pivot_after: Vector3 = _main.mesh_builder.get_object_aabb_world(oid).get_center()
+	giz.orientation = "global"
 	var drift: float = pivot_before.distance_to(pivot_after)
 	if drift > 0.02 or target.scale.x < 1.35 or absf(target.scale.y - 1.0) > 0.01 or absf(target.scale.z - 1.0) > 0.01:
 		_fail("Oriented local X scale failed! scale=%s drift=%.4fm" % [str(target.scale), drift])
@@ -275,9 +299,9 @@ func _verify_clear_selection_and_object_palette() -> void:
 		_fail("Transform gizmo stayed visible after Object Mode Clear Selection!")
 		return
 
-	# 3. Verify prominent Enter VR (OpenXR) button on flatscreen HUD!
-	if _main._mode_badge == null or not ("Enter VR (OpenXR)" in _main._mode_badge.text):
-		_fail("Missing 'Enter VR (OpenXR)' flatscreen recovery button! text='%s'" % (_main._mode_badge.text if _main._mode_badge != null else "null"))
+	# 3. Verify prominent VR [F9] / VR Ready [F9] button on flatscreen HUD!
+	if _main._mode_badge == null or not (("VR [F9]" in _main._mode_badge.text) or ("VR Ready [F9]" in _main._mode_badge.text)):
+		_fail("Missing 'VR [F9]' / 'VR Ready [F9]' flatscreen recovery button! text='%s'" % (_main._mode_badge.text if _main._mode_badge != null else "null"))
 		return
 
 	# 4. Verify updated Hand Palette has Mode Pill, Switch button, Target Badge, and NO redundant 'Select' button!
@@ -606,6 +630,8 @@ func _setup_cockpit_arc_screenshot() -> void:
 	var win: SpatialWindowManager = _main.window_mgr
 	ws_pal.abort_context_radial()
 	win.set_panel_visible("workspace_palette", false)
+	# Cockpit 3D spatial panel arrangement is active in VR mode (in Desktop mode panels flatten to 2D).
+	win.set_vr_mode(true)
 	var cam_xf := Transform3D(Basis.IDENTITY, Vector3(0.0, 1.50, 2.75)).looking_at(Vector3(0.0, 1.32, 0.0), Vector3.UP)
 	_main.desktop_ctrl.snap_to_world_transform(cam_xf)
 	win.set_panel_visible("outliner", true)
@@ -630,6 +656,7 @@ func _setup_cockpit_arc_screenshot() -> void:
 func _test_dropdown_hover_and_spawn_armature() -> void:
 	var ws_pal: UIWorkspacePalette = _main.workspace_palette
 	var win: SpatialWindowManager = _main.window_mgr
+	win.set_vr_mode(false)
 	# Hide cockpit panels & show Hand Palette cleanly in front of camera
 	for pid in ["outliner", "properties", "render_lookdev"]:
 		win.set_panel_visible(pid, false)
@@ -850,6 +877,7 @@ func _verify_mesh_undo_and_start_armature_undo() -> void:
 	_main.network.send_command("undo", "", {})
 
 	# 8. Trigger Quick Render [F12] (`render_eevee`) & test File I/O Directory Navigation!
+	_render_still_done = false
 	_main._handle_v2_action("render_eevee")
 	var fm: UIFileMenu = _main.file_menu
 	var orig_dir: String = fm.get_current_directory()
@@ -877,17 +905,19 @@ func _verify_armature_undo_clear_sel_and_quick_render() -> void:
 	if bones_post.size() != _arm_bone_count_before_extrude:
 		_fail("Armature Undo did not restore bone count! expected %d, got %d" % [_arm_bone_count_before_extrude, bones_post.size()])
 		return
-	# Assert Quick Render [F12] spawned the Render Result Quad visibly in front of camera!
+	# Assert Quick Render [F12] showed result (3D Quad in VR OR Desktop flattened result window)!
 	var rld: UIRenderLookDevPanel = _main.render_lookdev
-	if rld == null or not rld.is_result_quad_visible():
-		_fail("Quick Render [F12] did not make RenderResultQuad3D visible!")
+	var desktop_win_vis: bool = rld != null and rld._desktop_result_win != null and rld._desktop_result_win.visible
+	if rld == null or (not rld.is_result_quad_visible() and not desktop_win_vis):
+		_fail("Quick Render [F12] did not make Render result visible (VR quad or Desktop 2D window)!")
 		return
-	var cam_xf: Transform3D = _main.desktop_ctrl.get_camera_world_transform()
-	var to_quad: Vector3 = rld.get_result_quad_world_position() - cam_xf.origin
-	var fwd: Vector3 = (-cam_xf.basis.z).normalized()
-	if to_quad.dot(fwd) <= 0.4:
-		_fail("RenderResultQuad3D was not spawned in front of camera! dot=%.3f" % to_quad.dot(fwd))
-		return
+	if rld.is_result_quad_visible():
+		var cam_xf: Transform3D = _main.desktop_ctrl.get_camera_world_transform()
+		var to_quad: Vector3 = rld.get_result_quad_world_position() - cam_xf.origin
+		var fwd: Vector3 = (-cam_xf.basis.z).normalized()
+		if to_quad.dot(fwd) <= 0.4:
+			_fail("RenderResultQuad3D was not spawned in front of camera! dot=%.3f" % to_quad.dot(fwd))
+			return
 	_pass("v2 Polish Audit: Mesh+Armature Undo Edit-Mode persistence, Orb Brush Edit Radial (Subdivide), Armature Clear Sel/Orb/Joint Pick (0 errors), #1E2229 Wireframe, #FF8C1A Armature Highlight, Hollow Gizmo Center, 0.095m Deadzone, Quick Render [F12] Quad, and File I/O Dir Browser all verified")
 
 

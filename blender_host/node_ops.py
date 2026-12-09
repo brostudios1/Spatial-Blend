@@ -135,10 +135,22 @@ def _write_socket_default(sock: Any, value: Any) -> bool:
         sock.default_value = bool(value)
         return True
     if stype == "INT":
-        sock.default_value = int(round(float(value)))
+        try:
+            fval = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(fval):
+            return False
+        sock.default_value = int(round(fval))
         return True
     if stype == "VALUE":
-        sock.default_value = float(value)
+        try:
+            fval = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(fval):
+            return False
+        sock.default_value = fval
         return True
     if stype == "STRING":
         sock.default_value = str(value)
@@ -146,7 +158,12 @@ def _write_socket_default(sock: Any, value: Any) -> bool:
     if isinstance(value, (list, tuple)):
         cur = sock.default_value
         n = len(cur)
-        floats = [float(x) for x in value[:n]]
+        try:
+            floats = [float(x) for x in value[:n]]
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not all(math.isfinite(x) for x in floats):
+            return False
         while len(floats) < n:
             floats.append(1.0 if len(floats) == 3 else 0.0)
         sock.default_value = tuple(floats)
@@ -363,9 +380,18 @@ class NodeOpsHandler:
             return OpResult(False, "add_node", object_id, f"Unknown node '{idname}': {exc}", self.engine.revision, [], [])
 
         pos3d = params.get("pos3d")
-        if isinstance(pos3d, list) and len(pos3d) == 3:
-            node["sb_pos3d"] = [float(pos3d[0]), float(pos3d[1]), float(pos3d[2])]
-            node.location = (float(pos3d[0]) * 420.0, float(pos3d[1]) * 420.0)
+        if isinstance(pos3d, (list, tuple)) and len(pos3d) == 3:
+            try:
+                px, py, pz = float(pos3d[0]), float(pos3d[1]), float(pos3d[2])
+            except (TypeError, ValueError, OverflowError):
+                px, py, pz = float("nan"), 0.0, 0.0
+            if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
+                nt.nodes.remove(node)
+                if self.engine._undo_stack:
+                    self.engine._undo_stack.pop()
+                return OpResult(False, "add_node", object_id, "Non-finite pos3d coordinates", self.engine.revision, [], [])
+            node["sb_pos3d"] = [px, py, pz]
+            node.location = (px * 420.0, py * 420.0)
         else:
             node.location = (0.0, 120.0)
 
@@ -433,12 +459,18 @@ class NodeOpsHandler:
         node_name = str(params.get("node_name", ""))
         pos3d = params.get("pos3d")
         obj, nt, _ = self._resolve_node_tree(object_id, kind, create_if_missing=False)
-        if nt is None or node_name not in nt.nodes or not isinstance(pos3d, list) or len(pos3d) != 3:
+        if nt is None or node_name not in nt.nodes or not isinstance(pos3d, (list, tuple)) or len(pos3d) != 3:
             return OpResult(False, "move_node", object_id, "Invalid move_node parameters", self.engine.revision, [], [])
+        try:
+            px, py, pz = float(pos3d[0]), float(pos3d[1]), float(pos3d[2])
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "move_node", object_id, "Invalid move_node coordinates", self.engine.revision, [], [])
+        if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
+            return OpResult(False, "move_node", object_id, "Non-finite move_node coordinates", self.engine.revision, [], [])
 
         node = nt.nodes[node_name]
-        node["sb_pos3d"] = [float(pos3d[0]), float(pos3d[1]), float(pos3d[2])]
-        node.location = (float(pos3d[0]) * 420.0, float(pos3d[1]) * 420.0)
+        node["sb_pos3d"] = [px, py, pz]
+        node.location = (px * 420.0, py * 420.0)
         return OpResult(
             True,
             "move_node",
@@ -666,8 +698,15 @@ class NodeOpsHandler:
         obj, nt, _ = self._resolve_node_tree(object_id, kind, create_if_missing=True)
         if nt is None:
             return OpResult(False, "node_reroute", object_id, "No active node tree", self.engine.revision, [], [])
+        try:
+            rx = float(params.get("x", 0.0))
+            ry = float(params.get("y", 120.0))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "node_reroute", object_id, "Invalid reroute coordinates", self.engine.revision, [], [])
+        if not (math.isfinite(rx) and math.isfinite(ry)):
+            return OpResult(False, "node_reroute", object_id, "Non-finite reroute coordinates", self.engine.revision, [], [])
         n = nt.nodes.new(type="NodeReroute")
-        n.location = (float(params.get("x", 0.0)), float(params.get("y", 120.0)))
+        n.location = (rx, ry)
         self.engine.revision += 1
         return OpResult(
             True,

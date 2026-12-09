@@ -348,7 +348,7 @@ func _bench_1_outliner_collections() -> Dictionary:
 	await _pump_frames(4)
 	if ws_pal._active_workspace != "Layout":
 		return _fail("Workspace did not switch to Layout (got %s)" % ws_pal._active_workspace)
-	if not win.get_panel("outliner").visible:
+	if not win.is_panel_visible("outliner"):
 		return _fail("Outliner panel did not become visible in Layout workspace")
 
 	# 3. Verify '+ Col' button exists on UIOutlinerPanel & create collection 'HeroAssets'
@@ -422,7 +422,11 @@ func _bench_1_outliner_collections() -> Dictionary:
 	await _pump_frames(2)
 
 	# 8. Save .blend to temp path, reset scene, reload, and verify Outliner hierarchy matches!
-	var tmp_blend: String = OS.get_user_data_dir().path_join("sb_bench1_audit.blend")
+	var tmp_dir: String = OS.get_environment("SB_STRESS_TMP_DIR").strip_edges()
+	if tmp_dir.is_empty():
+		tmp_dir = OS.get_user_data_dir()
+	DirAccess.make_dir_recursive_absolute(tmp_dir)
+	var tmp_blend: String = tmp_dir.path_join("sb_bench1_audit.blend")
 	idx = _ack_log.size()
 	_app.file_menu.command_requested.emit("save_blend", "", {"path": tmp_blend})
 	var ack_sv: Dictionary = await _wait_ack("save_blend", idx)
@@ -454,6 +458,7 @@ func _bench_1_outliner_collections() -> Dictionary:
 				found_hero_with_base = true
 	if not found_hero_with_base:
 		return _fail("Reloaded .blend collection 'HeroAssets' does not contain 'BaseMesh'")
+	DirAccess.remove_absolute(tmp_blend)
 
 	return _pass("Y-tap palette, Layout Outliner, HeroAssets collection, BaseMesh rename/eye/lock, Diorama<->1:1, and .blend save/reload verified")
 
@@ -593,7 +598,7 @@ func _bench_2_blender_donut() -> Dictionary:
 	await _pump_frames(4)
 	var icing_verts_before_mods: int = _get_mesh_vert_count("Icing")
 
-	if not props_panel.visible:
+	if not _app.window_mgr.is_panel_visible("properties"):
 		_app.properties_panel.open_at_tab(1, Transform3D.IDENTITY)
 		await _pump_frames(2)
 	else:
@@ -688,7 +693,7 @@ func _bench_3_hard_surface() -> Dictionary:
 	await _pump_frames(4)
 
 	# 2. Add Mirror (X) modifier via UIPropertiesPanel
-	if not props_panel.visible:
+	if not _app.window_mgr.is_panel_visible("properties"):
 		_app.properties_panel.open_at_tab(1, Transform3D.IDENTITY)
 		await _pump_frames(2)
 	else:
@@ -986,7 +991,7 @@ func _bench_5_geonodes_scatter() -> Dictionary:
 	await _pump_frames(4)
 	var base_icing_verts: int = _get_mesh_vert_count("Icing")
 
-	if not props_panel.visible:
+	if not _app.window_mgr.is_panel_visible("properties"):
 		_app.properties_panel.open_at_tab(1, Transform3D.IDENTITY)
 		await _pump_frames(2)
 	else:
@@ -1224,7 +1229,11 @@ func _bench_6_uv_texpaint_undo() -> Dictionary:
 	await _pump_frames(4)
 
 	var sbtx_before: int = _sbtx_count
-	var new_tex_btn: Button = _find_button_exact(uv_panel.root_control, "New Tex 1024")
+	var new_tex_btn: Button = _find_button_exact(uv_panel.root_control, "Tex 1K")
+	if new_tex_btn == null:
+		new_tex_btn = _find_button_exact(uv_panel.root_control, "New Tex 1024")
+	if new_tex_btn == null:
+		return _fail("'Tex 1K' button missing from UIUVEditorPanel")
 	idx = _ack_log.size()
 	new_tex_btn.pressed.emit()
 	await _wait_ack("paint_new_texture", idx)
@@ -1247,9 +1256,11 @@ func _bench_6_uv_texpaint_undo() -> Dictionary:
 	var center_uv: Vector2 = uv_probe["uv"]
 
 	# 4. Stroke 1: Mix RED across center of Cylinder!
-	var mix_btn: Button = _find_button_exact(uv_panel.root_control, "Brush: Mix")
+	var mix_btn: Button = _find_button_exact(uv_panel.root_control, "Mix")
 	if mix_btn == null:
-		return _fail("'Brush: Mix' button missing from UIUVEditorPanel")
+		mix_btn = _find_button_exact(uv_panel.root_control, "Brush: Mix")
+	if mix_btn == null:
+		return _fail("'Mix' button missing from UIUVEditorPanel")
 	mix_btn.pressed.emit()
 	ir.emit_swatch_orb_pick(Color(0.95, 0.10, 0.10, 1.0))
 	_app.uv_paint.brush_radius_uv = 0.05
@@ -1275,9 +1286,11 @@ func _bench_6_uv_texpaint_undo() -> Dictionary:
 		return _fail("Stroke 1 (Mix Red) did not paint red at UV (%d,%d): got %s" % [px_x, px_y, str(col_after_s1)])
 
 	# 5. Stroke 2: Soften overlapping the edge of the red stroke!
-	var soft_btn: Button = _find_button_exact(uv_panel.root_control, "Brush: Soften")
+	var soft_btn: Button = _find_button_exact(uv_panel.root_control, "Soften")
 	if soft_btn == null:
-		return _fail("'Brush: Soften' button missing from UIUVEditorPanel")
+		soft_btn = _find_button_exact(uv_panel.root_control, "Brush: Soften")
+	if soft_btn == null:
+		return _fail("'Soften' button missing from UIUVEditorPanel")
 	soft_btn.pressed.emit()
 	_app.uv_paint.brush_radius_uv = 0.08
 	_app.uv_paint.brush_strength = 1.0
@@ -1287,7 +1300,7 @@ func _bench_6_uv_texpaint_undo() -> Dictionary:
 	ir.primary_stroke_started.emit(ray_o, ray_d, 1.0, "texture_paint")
 	ir.primary_stroke_ended.emit("texture_paint")
 	await _wait_ack("paint_dabs", idx)
-	await _wait_condition(func() -> bool: return _sbtx_count > sbtx_before)
+	await _wait_condition(func() -> bool: return _sbtx_count > sbtx_before and not _app.uv_paint.is_decoding())
 	await _pump_frames(8)
 
 	var col_after_s2: Color = img.get_pixel(px_x, px_y)
@@ -1302,7 +1315,7 @@ func _bench_6_uv_texpaint_undo() -> Dictionary:
 	var ack_u: Dictionary = await _wait_ack("paint_undo", idx)
 	if not bool(ack_u.get("ok", false)):
 		return _fail("paint_undo failed on Support Stick Left: %s" % str(ack_u.get("msg", "")))
-	await _wait_condition(func() -> bool: return _sbtx_count > sbtx_before)
+	await _wait_condition(func() -> bool: return _sbtx_count > sbtx_before and not _app.uv_paint.is_decoding())
 	await _pump_frames(8)
 
 	var col_after_undo: Color = img.get_pixel(px_x, px_y)
@@ -1418,7 +1431,7 @@ func _bench_7_rigging_weights_ik_shapekeys() -> Dictionary:
 	# 4. Select Armature, open Properties Constr tab, click '+IK (Bone)', bind IK_Control.L via Drag-to-Slot!
 	_select_object_via_outliner("AvatarRig")
 	await _pump_frames(4)
-	if not props_panel.visible:
+	if not _app.window_mgr.is_panel_visible("properties"):
 		_app.properties_panel.open_at_tab(3, Transform3D.IDENTITY)
 		await _pump_frames(2)
 	else:
@@ -1601,7 +1614,7 @@ func _bench_8_timeline_cloth_render() -> Dictionary:
 	# Enable Collision on Cube via UIPropertiesPanel Physics tab
 	_select_object_via_outliner("Cube")
 	await _pump_frames(3)
-	if not props_panel.visible:
+	if not _app.window_mgr.is_panel_visible("properties"):
 		_app.properties_panel.open_at_tab(4, Transform3D.IDENTITY)
 		await _pump_frames(2)
 	else:

@@ -34,6 +34,32 @@ class SculptDrawHandler:
     def __init__(self, engine: Any) -> None:
         self.engine = engine
 
+    @staticmethod
+    def _parse_finite_float(val: Any, default: float) -> float | None:
+        raw = default if val is None else val
+        try:
+            f = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return f if math.isfinite(f) else None
+
+    @staticmethod
+    def _parse_finite_points(raw_pts: Any) -> list[list[float]] | None:
+        if not isinstance(raw_pts, (list, tuple)) or not raw_pts:
+            return None
+        out: list[list[float]] = []
+        for p in raw_pts:
+            if not isinstance(p, (list, tuple)) or len(p) != 3:
+                return None
+            try:
+                coords = [float(p[0]), float(p[1]), float(p[2])]
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not all(math.isfinite(c) for c in coords):
+                return None
+            out.append(coords)
+        return out
+
     # ------------------------------------------------------------------
     # 6-DoF Volumetric Sculpt Brushes (Pressure + X/Y/Z Symmetry)
     # ------------------------------------------------------------------
@@ -46,14 +72,22 @@ class SculptDrawHandler:
             return OpResult(False, "sculpt_stroke", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
 
         brush = str(params.get("brush", "draw")).lower()
-        points_g = params.get("points") or []
+        points_g = self._parse_finite_points(params.get("points"))
         normals_g = params.get("normals") or []
-        if not points_g:
-            return OpResult(False, "sculpt_stroke", object_id, "No sculpt points provided", self.engine.revision, [], [])
+        if points_g is None:
+            return OpResult(False, "sculpt_stroke", object_id, "Invalid or empty sculpt points", self.engine.revision, [], [])
 
-        radius = max(0.02, min(3.0, float(params.get("radius", 0.28))))
-        pressure = max(0.05, min(1.0, float(params.get("pressure", 1.0))))
-        base_strength = max(0.01, min(2.0, float(params.get("strength", 0.14))))
+        raw_rad = self._parse_finite_float(params.get("radius"), 0.28)
+        raw_prs = self._parse_finite_float(params.get("pressure"), 1.0)
+        raw_str = self._parse_finite_float(params.get("strength"), 0.14)
+        if raw_rad is None or raw_prs is None or raw_str is None:
+            return OpResult(False, "sculpt_stroke", object_id, "Invalid sculpt brush parameters", self.engine.revision, [], [])
+        if "delta" in params and params["delta"] is not None:
+            if self._parse_finite_points([params["delta"]]) is None:
+                return OpResult(False, "sculpt_stroke", object_id, "Invalid sculpt grab delta", self.engine.revision, [], [])
+        radius = max(0.02, min(3.0, raw_rad))
+        pressure = max(0.05, min(1.0, raw_prs))
+        base_strength = max(0.01, min(2.0, raw_str))
         strength = base_strength * (0.25 + 0.75 * pressure)
         invert = bool(params.get("invert", False))
         sign = -1.0 if invert else 1.0
@@ -241,15 +275,24 @@ class SculptDrawHandler:
     def op_add_ribbon_stroke(self, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult, godot_vec_to_blender
 
-        pts_g = params.get("points") or []
+        pts_g = self._parse_finite_points(params.get("points"))
         pressures = params.get("pressures") or []
-        if len(pts_g) < 2:
-            return OpResult(False, "add_ribbon_stroke", "", "Need at least 2 points for 3D stroke", self.engine.revision, [], [])
+        if pts_g is None or len(pts_g) < 2:
+            return OpResult(False, "add_ribbon_stroke", "", "Need at least 2 finite points for 3D stroke", self.engine.revision, [], [])
 
-        radius = max(0.004, min(0.5, float(params.get("radius", 0.025))))
+        raw_rad = self._parse_finite_float(params.get("radius"), 0.025)
+        if raw_rad is None:
+            return OpResult(False, "add_ribbon_stroke", "", "Invalid ribbon radius", self.engine.revision, [], [])
+        radius = max(0.004, min(0.5, raw_rad))
         ribbon_flat = bool(params.get("flat_ribbon", False))
         mirror_x = bool(params.get("mirror_x", False))
-        color = params.get("color") or [0.28, 0.84, 1.0, 1.0]
+        raw_color = params.get("color") or [0.28, 0.84, 1.0, 1.0]
+        try:
+            color = [max(0.0, min(1.0, float(raw_color[ci] if ci < len(raw_color) else 1.0))) for ci in range(4)]
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "add_ribbon_stroke", "", "Invalid ribbon color", self.engine.revision, [], [])
+        if not all(math.isfinite(c) for c in color):
+            return OpResult(False, "add_ribbon_stroke", "", "Non-finite ribbon color", self.engine.revision, [], [])
         name = str(params.get("name", "RibbonStroke"))
 
         self.engine._push_undo()
@@ -296,35 +339,45 @@ class SculptDrawHandler:
         if obj is None or obj.type != "CURVE":
             return OpResult(False, "move_curve_point", object_id, f"Curve '{object_id}' not found", self.engine.revision, [], [])
 
-        spline_idx = int(params.get("spline_index", 0))
-        pt_idx = int(params.get("point_index", 0))
+        try:
+            spline_idx = int(params.get("spline_index", 0))
+            pt_idx = int(params.get("point_index", 0))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "move_curve_point", object_id, "Invalid spline/point index", self.engine.revision, [], [])
         pos_g = params.get("pos")
-        if not isinstance(pos_g, list) or len(pos_g) != 3:
-            return OpResult(False, "move_curve_point", object_id, "Missing target 'pos'", self.engine.revision, [], [])
+        if self._parse_finite_points([pos_g]) is None:
+            return OpResult(False, "move_curve_point", object_id, "Invalid or non-finite target 'pos'", self.engine.revision, [], [])
+        rad_override: float | None = None
+        if "radius" in params:
+            rad_override = self._parse_finite_float(params["radius"], 1.0)
+            if rad_override is None:
+                return OpResult(False, "move_curve_point", object_id, "Invalid curve point radius", self.engine.revision, [], [])
 
         if spline_idx < 0 or spline_idx >= len(obj.data.splines):
             return OpResult(False, "move_curve_point", object_id, "Invalid spline index", self.engine.revision, [], [])
 
         spline = obj.data.splines[spline_idx]
+        if spline.type == "BEZIER":
+            if pt_idx < 0 or pt_idx >= len(spline.bezier_points):
+                return OpResult(False, "move_curve_point", object_id, "Invalid bezier point index", self.engine.revision, [], [])
+        elif pt_idx < 0 or pt_idx >= len(spline.points):
+            return OpResult(False, "move_curve_point", object_id, "Invalid spline point index", self.engine.revision, [], [])
+
         inv_mw = obj.matrix_world.inverted()
         local_co = inv_mw @ Vector(godot_vec_to_blender(pos_g))
 
         self.engine._record_drag_undo("move_curve_point", obj.name, bool(params.get("record_undo", True)))
 
         if spline.type == "BEZIER":
-            if pt_idx < 0 or pt_idx >= len(spline.bezier_points):
-                return OpResult(False, "move_curve_point", object_id, "Invalid bezier point index", self.engine.revision, [], [])
             bp = spline.bezier_points[pt_idx]
             delta = local_co - bp.co
             bp.co = local_co
             bp.handle_left += delta
             bp.handle_right += delta
         else:
-            if pt_idx < 0 or pt_idx >= len(spline.points):
-                return OpResult(False, "move_curve_point", object_id, "Invalid spline point index", self.engine.revision, [], [])
             spline.points[pt_idx].co = (local_co.x, local_co.y, local_co.z, 1.0)
-            if "radius" in params:
-                spline.points[pt_idx].radius = max(0.05, min(3.0, float(params["radius"])))
+            if rad_override is not None:
+                spline.points[pt_idx].radius = max(0.05, min(3.0, rad_override))
 
         obj.data.update_tag()
         self.engine.revision += 1
@@ -338,16 +391,28 @@ class SculptDrawHandler:
         """Create/append a native Blender 5.3 Grease Pencil 3 stroke (`bpy.data.grease_pencils`)."""
         from mesh_ops import OpResult, godot_vec_to_blender
 
-        pts_g = params.get("points") or []
+        pts_g = self._parse_finite_points(params.get("points"))
         pressures = params.get("pressures") or []
-        if len(pts_g) < 2:
-            return OpResult(False, "add_gp3_stroke", object_id, "Need at least 2 points for Grease Pencil 3 stroke", self.engine.revision, [], [])
+        if pts_g is None or len(pts_g) < 2:
+            return OpResult(False, "add_gp3_stroke", object_id, "Need at least 2 finite points for Grease Pencil 3 stroke", self.engine.revision, [], [])
 
-        radius = max(0.003, min(0.3, float(params.get("radius", 0.018))))
-        color = params.get("color") or [1.0, 0.85, 0.25, 1.0]
+        raw_rad = self._parse_finite_float(params.get("radius"), 0.018)
+        if raw_rad is None:
+            return OpResult(False, "add_gp3_stroke", object_id, "Invalid GP3 stroke radius", self.engine.revision, [], [])
+        radius = max(0.003, min(0.3, raw_rad))
+        raw_color = params.get("color") or [1.0, 0.85, 0.25, 1.0]
+        try:
+            color = [max(0.0, min(1.0, float(raw_color[ci] if ci < len(raw_color) else 1.0))) for ci in range(4)]
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "add_gp3_stroke", object_id, "Invalid GP3 stroke color", self.engine.revision, [], [])
+        if not all(math.isfinite(c) for c in color):
+            return OpResult(False, "add_gp3_stroke", object_id, "Non-finite GP3 stroke color", self.engine.revision, [], [])
         layer_name = str(params.get("layer", "VR_Strokes"))
         scene = self.engine._scene()
-        frame_num = int(params.get("frame", scene.frame_current))
+        try:
+            frame_num = int(params.get("frame", scene.frame_current))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "add_gp3_stroke", object_id, "Invalid GP3 frame number", self.engine.revision, [], [])
 
         self.engine._push_undo()
 
@@ -436,12 +501,15 @@ class SculptDrawHandler:
         """Remove Grease Pencil 3 strokes passing within radius of any erase point."""
         from mesh_ops import OpResult, godot_vec_to_blender
 
-        pts_g = params.get("points") or []
-        if not pts_g:
-            return OpResult(False, "erase_gp3_stroke", object_id, "No erase points provided", self.engine.revision, [], [])
-        radius = max(0.01, min(2.0, float(params.get("radius", 0.12))))
+        pts_g = self._parse_finite_points(params.get("points"))
+        if pts_g is None:
+            return OpResult(False, "erase_gp3_stroke", object_id, "Invalid or empty erase points", self.engine.revision, [], [])
+        raw_rad = self._parse_finite_float(params.get("radius"), 0.12)
+        if raw_rad is None:
+            return OpResult(False, "erase_gp3_stroke", object_id, "Invalid erase radius", self.engine.revision, [], [])
+        radius = max(0.01, min(2.0, raw_rad))
         r_sq = radius * radius
-        pts_w = [Vector(godot_vec_to_blender(p)) for p in pts_g if isinstance(p, list) and len(p) == 3]
+        pts_w = [Vector(godot_vec_to_blender(p)) for p in pts_g]
         if not pts_w:
             return OpResult(False, "erase_gp3_stroke", object_id, "No valid erase points", self.engine.revision, [], [])
 

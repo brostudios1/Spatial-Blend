@@ -595,8 +595,13 @@ func _clamp_desktop_frame_position(frame: PanelContainer) -> void:
 	var vp_sz: Vector2 = vp.get_visible_rect().size if vp != null else Vector2(1440.0, 900.0)
 	if vp_sz.x < 320.0 or vp_sz.y < 240.0:
 		vp_sz = Vector2(1440.0, 900.0)
+	var max_w: float = maxf(280.0, vp_sz.x - 32.0)
+	var max_h: float = maxf(180.0, vp_sz.y - 76.0)
+	frame.custom_minimum_size = Vector2(minf(frame.custom_minimum_size.x, max_w), minf(frame.custom_minimum_size.y, max_h))
+	if frame.size.x > max_w or frame.size.y > max_h:
+		frame.size = Vector2(minf(frame.size.x, max_w), minf(frame.size.y, max_h))
 	var max_x: float = maxf(16.0, vp_sz.x - frame.size.x - 16.0)
-	var max_y: float = maxf(60.0, vp_sz.y - frame.size.y - 16.0)
+	var max_y: float = maxf(58.0, vp_sz.y - frame.size.y - 16.0)
 	frame.position = Vector2(
 		clampf(frame.position.x, 16.0, max_x),
 		clampf(frame.position.y, 58.0, max_y)

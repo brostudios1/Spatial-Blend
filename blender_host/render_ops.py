@@ -104,6 +104,7 @@ class RenderLookDevHandler:
         self._proc: subprocess.Popen[str] | None = None
         self._proc_lock = threading.Lock()
         self._render_cancel_flag = threading.Event()
+        self._render_job_seq: int = 0
         self._event_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._last_render_path: str = ""
 
@@ -350,29 +351,45 @@ class RenderLookDevHandler:
         _link_image(denoise, cb)
         _link_image(cb, out_n)
 
-        if "glare_enabled" in params:
-            glare.mute = not bool(params["glare_enabled"])
-        if "glare_threshold" in params and "Threshold" in glare.inputs:
-            glare.inputs["Threshold"].default_value = max(0.0, min(10.0, float(params["glare_threshold"])))
-        if "glare_mix" in params:
-            if "Strength" in glare.inputs:
-                glare.inputs["Strength"].default_value = max(0.0, min(2.0, float(params["glare_mix"])))
-            elif hasattr(glare, "mix"):
-                glare.mix = max(-1.0, min(1.0, float(params["glare_mix"])))
-        if "glare_size" in params:
-            if "Size" in glare.inputs:
-                glare.inputs["Size"].default_value = max(1, min(9, int(params["glare_size"])))
-            elif hasattr(glare, "size"):
-                glare.size = max(1, min(9, int(params["glare_size"])))
-
-        if "denoise_enabled" in params:
-            denoise.mute = not bool(params["denoise_enabled"])
-
         vs = scene.view_settings
-        if "exposure" in params:
-            vs.exposure = max(-5.0, min(5.0, float(params["exposure"])))
-        if "gamma" in params:
-            vs.gamma = max(0.1, min(4.0, float(params["gamma"])))
+        try:
+            if "glare_enabled" in params:
+                glare.mute = not bool(params["glare_enabled"])
+            if "glare_threshold" in params and "Threshold" in glare.inputs:
+                gt = float(params["glare_threshold"])
+                if not math.isfinite(gt):
+                    return OpResult(False, "compositor_update", "", "Non-finite glare_threshold", self.engine.revision, [], [])
+                glare.inputs["Threshold"].default_value = max(0.0, min(10.0, gt))
+            if "glare_mix" in params:
+                gm = float(params["glare_mix"])
+                if not math.isfinite(gm):
+                    return OpResult(False, "compositor_update", "", "Non-finite glare_mix", self.engine.revision, [], [])
+                if "Strength" in glare.inputs:
+                    glare.inputs["Strength"].default_value = max(0.0, min(2.0, gm))
+                elif hasattr(glare, "mix"):
+                    glare.mix = max(-1.0, min(1.0, gm))
+            if "glare_size" in params:
+                gsz = max(1, min(9, int(params["glare_size"])))
+                if "Size" in glare.inputs:
+                    glare.inputs["Size"].default_value = gsz
+                elif hasattr(glare, "size"):
+                    glare.size = gsz
+
+            if "denoise_enabled" in params:
+                denoise.mute = not bool(params["denoise_enabled"])
+
+            if "exposure" in params:
+                ex = float(params["exposure"])
+                if not math.isfinite(ex):
+                    return OpResult(False, "compositor_update", "", "Non-finite exposure", self.engine.revision, [], [])
+                vs.exposure = max(-5.0, min(5.0, ex))
+            if "gamma" in params:
+                gam = float(params["gamma"])
+                if not math.isfinite(gam):
+                    return OpResult(False, "compositor_update", "", "Non-finite gamma", self.engine.revision, [], [])
+                vs.gamma = max(0.1, min(4.0, gam))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "compositor_update", "", "Invalid compositor numeric parameter", self.engine.revision, [], [])
         if "view_transform" in params:
             req_vt = str(params["view_transform"])
             valid_vts = [e.identifier for e in vs.bl_rna.properties["view_transform"].enum_items]
@@ -403,6 +420,14 @@ class RenderLookDevHandler:
                 return OpResult(False, "render_queue_start", "", "A render is already in progress (cancel it first)", self.engine.revision, [], [])
 
         scene = self.engine._scene()
+        try:
+            samples = max(4, min(512, int(params.get("samples", 32))))
+            width_rq = max(256, min(3840, int(params.get("width", 1280))))
+            height_rq = max(256, min(2160, int(params.get("height", 720))))
+            frame_num = int(params.get("frame", scene.frame_current))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "render_queue_start", "", "Invalid samples/resolution/frame parameters", self.engine.revision, [], [])
+
         if scene.camera is None:
             self.engine._op_place_camera("", {"name": "RenderCamera", "pos": params.get("cam_pos", [0.0, 1.6, 2.8]), "rot": params.get("cam_rot", [0.0, 0.0, 0.0, 1.0]), "lens": 35.0})
 
@@ -410,7 +435,6 @@ class RenderLookDevHandler:
         if eng not in ("BLENDER_EEVEE", "CYCLES"):
             eng = "BLENDER_EEVEE"
         scene.render.engine = eng
-        samples = max(4, min(512, int(params.get("samples", 32))))
         if eng == "CYCLES" and hasattr(scene, "cycles"):
             scene.cycles.samples = samples
             dev = str(params.get("device", "GPU")).upper()
@@ -419,17 +443,23 @@ class RenderLookDevHandler:
         elif hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
             scene.eevee.taa_render_samples = samples
 
-        scene.render.resolution_x = max(256, min(3840, int(params.get("width", 1280))))
-        scene.render.resolution_y = max(256, min(2160, int(params.get("height", 720))))
+        scene.render.resolution_x = width_rq
+        scene.render.resolution_y = height_rq
         scene.render.resolution_percentage = 100
         scene.render.film_transparent = bool(params.get("transparent_bg", False))
         scene.render.image_settings.file_format = "PNG"
 
         os.makedirs(RENDERS_DIR, exist_ok=True)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
+        with self._proc_lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return OpResult(False, "render_queue_start", "", "A render is already in progress (cancel it first)", self.engine.revision, [], [])
+            self._render_job_seq += 1
+            job_id = self._render_job_seq
+            job_cancel_ev = threading.Event()
+            self._render_cancel_flag = job_cancel_ev
+        stamp = f"{time.strftime('%Y%m%d_%H%M%S')}_{job_id}"
         tmp_blend = os.path.join(tempfile.gettempdir(), f"sb_render_snap_{os.getpid()}_{stamp}.blend")
         out_prefix = os.path.join(RENDERS_DIR, f"render_{stamp}_")
-        frame_num = int(params.get("frame", scene.frame_current))
 
         # Embed dirty/generated painted textures in render snapshot before launching subprocess
         for img in bpy.data.images:
@@ -461,8 +491,8 @@ class RenderLookDevHandler:
 
         t = threading.Thread(
             target=self._render_worker_thread,
-            args=(cmd, tmp_blend, out_prefix, frame_num, eng, scene.render.resolution_x, scene.render.resolution_y, owner_peer_id),
-            name="SBRenderQueue",
+            args=(cmd, tmp_blend, out_prefix, frame_num, eng, scene.render.resolution_x, scene.render.resolution_y, owner_peer_id, job_cancel_ev),
+            name=f"SBRenderQueue-{job_id}",
             daemon=True,
         )
         t.start()
@@ -516,10 +546,13 @@ class RenderLookDevHandler:
         width: int,
         height: int,
         owner_peer_id: str = "",
+        cancel_ev: threading.Event | None = None,
     ) -> None:
+        ev = cancel_ev if cancel_ev is not None else self._render_cancel_flag
         saved_path = f"{out_prefix}{frame_num:04d}.png"
+        proc: subprocess.Popen[str] | None = None
         try:
-            if self._render_cancel_flag.is_set():
+            if ev.is_set():
                 return
             proc = subprocess.Popen(
                 cmd,
@@ -531,7 +564,7 @@ class RenderLookDevHandler:
             )
             with self._proc_lock:
                 self._proc = proc
-                if self._render_cancel_flag.is_set():
+                if ev.is_set():
                     try:
                         proc.terminate()
                     except Exception:
@@ -539,7 +572,7 @@ class RenderLookDevHandler:
 
             assert proc.stdout is not None
             for raw_line in proc.stdout:
-                if self._render_cancel_flag.is_set():
+                if ev.is_set():
                     break
                 prog, status, spath = parse_render_progress_line(raw_line)
                 if spath:
@@ -555,7 +588,7 @@ class RenderLookDevHandler:
                     }))
 
             rc = proc.wait()
-            if self._render_cancel_flag.is_set():
+            if ev.is_set():
                 return
 
             if rc == 0 and os.path.isfile(saved_path):
@@ -604,7 +637,8 @@ class RenderLookDevHandler:
             }))
         finally:
             with self._proc_lock:
-                self._proc = None
+                if proc is not None and self._proc is proc:
+                    self._proc = None
             try:
                 if os.path.isfile(tmp_blend):
                     os.remove(tmp_blend)

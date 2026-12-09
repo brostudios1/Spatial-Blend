@@ -12,6 +12,7 @@ Features:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 try:
@@ -131,8 +132,14 @@ class DeformOpsHandler:
         kb = obj.data.shape_keys.key_blocks.get(kname)
         if kb is None:
             return OpResult(False, "shapekey_set_value", object_id, f"Shape key '{kname}' not found", self.engine.revision, [], [])
+        try:
+            raw_val = float(params.get("value", 0.0))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "shapekey_set_value", obj.name, "Invalid shape key value", self.engine.revision, [], [])
+        if not math.isfinite(raw_val):
+            return OpResult(False, "shapekey_set_value", obj.name, "Shape key value must be finite", self.engine.revision, [], [])
         self.engine._record_drag_undo("shapekey", f"{obj.name}:{kb.name}", bool(params.get("record_undo", True)))
-        kb.value = max(0.0, min(1.0, float(params.get("value", 0.0))))
+        kb.value = max(0.0, min(1.0, raw_val))
         if self.engine.anim_ops.auto_key:
             kb.keyframe_insert(data_path="value", frame=int(self.engine._scene().frame_current))
         obj.data.update()
@@ -155,10 +162,22 @@ class DeformOpsHandler:
         kb = obj.data.shape_keys.key_blocks.get(kname)
         if kb is None:
             return OpResult(False, "shapekey_keyframe", object_id, f"Shape key '{kname}' not found", self.engine.revision, [], [])
-        dirty = []
+        raw_val: float | None = None
         if "value" in params:
+            try:
+                raw_val = float(params["value"])
+            except (TypeError, ValueError, OverflowError):
+                return OpResult(False, "shapekey_keyframe", obj.name, "Invalid shape key value", self.engine.revision, [], [])
+            if not math.isfinite(raw_val):
+                return OpResult(False, "shapekey_keyframe", obj.name, "Shape key value must be finite", self.engine.revision, [], [])
+        try:
+            frame = int(params.get("frame", self.engine._scene().frame_current))
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "shapekey_keyframe", obj.name, "Invalid frame number", self.engine.revision, [], [])
+        dirty = []
+        if raw_val is not None:
             self.engine._record_drag_undo("shapekey", f"{obj.name}:{kb.name}", True)
-            kb.value = max(0.0, min(1.0, float(params["value"])))
+            kb.value = max(0.0, min(1.0, raw_val))
             obj.data.update()
             try:
                 self.engine._view_layer().update()
@@ -245,13 +264,25 @@ class DeformOpsHandler:
                 elif isinstance(getattr(con, k), bool):
                     setattr(con, k, bool(v))
                 elif isinstance(getattr(con, k), int):
-                    setattr(con, k, int(round(float(v))))
+                    try:
+                        iv = float(v)
+                    except (TypeError, ValueError, OverflowError):
+                        return OpResult(False, "constraint_update", obj.name, f"Invalid int value for '{k}'", self.engine.revision, [], [])
+                    if not math.isfinite(iv):
+                        return OpResult(False, "constraint_update", obj.name, f"Non-finite value for '{k}'", self.engine.revision, [], [])
+                    setattr(con, k, int(round(iv)))
                 elif isinstance(getattr(con, k), float):
-                    setattr(con, k, float(v))
+                    try:
+                        fv = float(v)
+                    except (TypeError, ValueError, OverflowError):
+                        return OpResult(False, "constraint_update", obj.name, f"Invalid float value for '{k}'", self.engine.revision, [], [])
+                    if not math.isfinite(fv):
+                        return OpResult(False, "constraint_update", obj.name, f"Non-finite value for '{k}'", self.engine.revision, [], [])
+                    setattr(con, k, fv)
                 else:
                     setattr(con, k, str(v))
-            except Exception:
-                pass
+            except Exception as exc:
+                return OpResult(False, "constraint_update", obj.name, f"Constraint property '{k}' rejected value: {exc}", self.engine.revision, [], [])
 
         self.engine._view_layer().update()
         self.engine.revision += 1

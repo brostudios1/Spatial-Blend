@@ -115,27 +115,41 @@ func set_canvas_texture(tex: Texture2D) -> void:
 
 
 func _build_ui(root: Control) -> void:
+	var margin := MarginContainer.new()
+	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	margin.add_theme_constant_override(&"margin_left", 8)
+	margin.add_theme_constant_override(&"margin_right", 8)
+	margin.add_theme_constant_override(&"margin_top", 6)
+	margin.add_theme_constant_override(&"margin_bottom", 8)
+	root.add_child(margin)
+
 	var vbox := VBoxContainer.new()
+	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vbox.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	vbox.add_theme_constant_override(&"separation", 5)
-	root.add_child(vbox)
+	margin.add_child(vbox)
 
 	var hdr := HBoxContainer.new()
 	hdr.name = "InnerHeader"
+	hdr.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	vbox.add_child(hdr)
 	_title_label = Label.new()
 	_title_label.text = "2D UV EDITOR"
 	_title_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_title_label.clip_text = true
 	_title_label.add_theme_font_size_override(&"font_size", 12)
 	_title_label.add_theme_color_override(&"font_color", Color(0.40, 0.90, 1.0))
 	hdr.add_child(_title_label)
 
 	var close_btn := Button.new()
 	close_btn.text = "X"
+	close_btn.custom_minimum_size = Vector2(30, 26)
 	close_btn.pressed.connect(func() -> void: _window_mgr.set_panel_visible(_panel_id, false))
 	hdr.add_child(close_btn)
 
 	# Row 1: Unwrap & Packing
 	var r1 := HBoxContainer.new()
+	r1.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	r1.add_theme_constant_override(&"separation", 4)
 	vbox.add_child(r1)
 	_add_btn(r1, "Smart Unwrap", func() -> void: _emit_uv("uv_unwrap", {"method": "SMART", "margin": 0.02}))
@@ -145,32 +159,34 @@ func _build_ui(root: Control) -> void:
 
 	# Row 2: Seams, Checker & Blank Paint Textures
 	var r2 := HBoxContainer.new()
+	r2.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	r2.add_theme_constant_override(&"separation", 4)
 	vbox.add_child(r2)
 	_add_btn(r2, "Mark Seam", func() -> void: _emit_uv("uv_mark_seam", {"clear": false, "use_active_selection": true}))
 	_add_btn(r2, "Clear Seam", func() -> void: _emit_uv("uv_mark_seam", {"clear": true, "use_active_selection": true}))
-	_add_btn(r2, "Checker On/Off", func() -> void:
+	_add_btn(r2, "Checker", func() -> void:
 		_checker_enabled = not _checker_enabled
 		_emit_uv("uv_checker_toggle", {"enabled": _checker_enabled, "resolution": 1024})
 	)
-	_add_btn(r2, "New Tex 1024", func() -> void: _emit_uv("paint_new_texture", {"width": 1024, "height": 1024}))
-	_add_btn(r2, "New Tex 2048", func() -> void: _emit_uv("paint_new_texture", {"width": 2048, "height": 2048}))
+	_add_btn(r2, "Tex 1K", func() -> void: _emit_uv("paint_new_texture", {"width": 1024, "height": 1024}))
+	_add_btn(r2, "Tex 2K", func() -> void: _emit_uv("paint_new_texture", {"width": 2048, "height": 2048}))
 
 	# Row 3: 3D Texture Paint Brush Blend Modes (Mix / Soften / Smear / Erase / Fill)
 	var r3 := HBoxContainer.new()
+	r3.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	r3.add_theme_constant_override(&"separation", 4)
 	vbox.add_child(r3)
-	_add_btn(r3, "Brush: Mix", func() -> void: paint_blend_mode_selected.emit("draw"))
-	_add_btn(r3, "Brush: Soften", func() -> void: paint_blend_mode_selected.emit("soften"))
-	_add_btn(r3, "Brush: Smear", func() -> void: paint_blend_mode_selected.emit("smear"))
-	_add_btn(r3, "Brush: Erase", func() -> void: paint_blend_mode_selected.emit("erase"))
-	_add_btn(r3, "Flood Fill", func() -> void: paint_flood_fill_requested.emit())
+	_add_btn(r3, "Mix", func() -> void: paint_blend_mode_selected.emit("draw"))
+	_add_btn(r3, "Soften", func() -> void: paint_blend_mode_selected.emit("soften"))
+	_add_btn(r3, "Smear", func() -> void: paint_blend_mode_selected.emit("smear"))
+	_add_btn(r3, "Erase", func() -> void: paint_blend_mode_selected.emit("erase"))
+	_add_btn(r3, "Fill", func() -> void: paint_flood_fill_requested.emit())
 
 	# UV Viewport Canvas
 	_canvas = UVCanvasControl.new()
 	_canvas.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_canvas.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_canvas.custom_minimum_size = Vector2(360, 360)
+	_canvas.custom_minimum_size = Vector2(320, 320)
 	vbox.add_child(_canvas)
 
 
@@ -184,7 +200,8 @@ func _add_btn(parent: Control, txt: String, cb: Callable) -> void:
 	var b := Button.new()
 	b.text = txt
 	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	b.custom_minimum_size = Vector2(0, 28)
 	b.clip_text = true
-	b.add_theme_font_size_override(&"font_size", 9)
+	b.add_theme_font_size_override(&"font_size", 10)
 	b.pressed.connect(cb)
 	parent.add_child(b)

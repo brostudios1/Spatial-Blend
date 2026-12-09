@@ -369,6 +369,21 @@ func _stamp_local_dab(
 	var x1: int = mini(w - 1, int(ceil(cx + rpx)))
 	var y1: int = mini(h - 1, int(ceil(cy + rpx)))
 	var denom: float = maxf(0.01, 1.0 - hardness)
+	var avg_col := Color(0.0, 0.0, 0.0, 1.0)
+	if mode == "soften":
+		var cnt: int = 0
+		var sr: float = 0.0
+		var sg: float = 0.0
+		var sb: float = 0.0
+		for py in range(y0, y1 + 1):
+			for px in range(x0, x1 + 1):
+				var pc: Color = img.get_pixel(px, py)
+				sr += pc.r
+				sg += pc.g
+				sb += pc.b
+				cnt += 1
+		if cnt > 0:
+			avg_col = Color(sr / float(cnt), sg / float(cnt), sb / float(cnt), 1.0)
 
 	for py in range(y0, y1 + 1):
 		var dy: float = float(py) + 0.5 - cy
@@ -383,6 +398,13 @@ func _stamp_local_dab(
 			if mode == "erase":
 				dst.a = maxf(0.0, dst.a * (1.0 - a))
 				img.set_pixel(px, py, dst)
+			elif mode == "soften":
+				img.set_pixel(px, py, Color(
+					lerpf(dst.r, avg_col.r, a),
+					lerpf(dst.g, avg_col.g, a),
+					lerpf(dst.b, avg_col.b, a),
+					dst.a
+				))
 			else:
 				img.set_pixel(px, py, dst.lerp(col, a))
 
@@ -394,6 +416,13 @@ func _stamp_local_dab(
 # ---------------------------------------------------------------------------
 # Async Worker Thread for SBTX Binary Decoding (Zero VR Frame Drops!)
 # ---------------------------------------------------------------------------
+
+func is_decoding() -> bool:
+	_decode_mutex.lock()
+	var busy: bool = _decode_running or (not _decode_queue.is_empty())
+	_decode_mutex.unlock()
+	return busy
+
 
 func _decode_worker_loop() -> void:
 	while true:
@@ -436,8 +465,21 @@ func _apply_decoded_sbtx_on_main(flags: int, ahash: int, ahash_hex: String, rx: 
 	if oid.is_empty():
 		return
 	if (flags & SBTX_FLAG_FULL_TEXTURE) != 0:
+		var tw: int = tile_img.get_width()
+		var th: int = tile_img.get_height()
+		if _local_textures.has(oid):
+			var rec_full: Dictionary = _local_textures[oid]
+			var existing_img: Image = rec_full.get("image", null) as Image
+			var existing_tex: ImageTexture = rec_full.get("texture", null) as ImageTexture
+			if existing_img != null and existing_tex != null and existing_img.get_width() == tw and existing_img.get_height() == th:
+				existing_img.blit_rect(tile_img, Rect2i(0, 0, tw, th), Vector2i.ZERO)
+				existing_tex.update(existing_img)
+				if _mesh_builder != null:
+					_mesh_builder.set_object_paint_texture(oid, existing_tex)
+				texture_updated.emit(oid, existing_tex)
+				return
 		var tex: ImageTexture = ImageTexture.create_from_image(tile_img)
-		_local_textures[oid] = {"image": tile_img, "texture": tex, "width": tile_img.get_width(), "height": tile_img.get_height()}
+		_local_textures[oid] = {"image": tile_img, "texture": tex, "width": tw, "height": th}
 		if _mesh_builder != null:
 			_mesh_builder.set_object_paint_texture(oid, tex)
 		texture_updated.emit(oid, tex)

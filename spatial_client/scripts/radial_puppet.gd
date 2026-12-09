@@ -85,9 +85,14 @@ func scrub_stick(stick: Vector2) -> void:
 		return
 	if stick.length() < 0.28:
 		return
-	var angle: float = atan2(stick.y, stick.x)
-	var norm: float = clampf(fposmod(PI * 0.5 - angle, TAU) / TAU, 0.0, 1.0)
+	var ang: float = atan2(stick.x, stick.y)
+	if ang < 0.0:
+		ang += TAU
+	var norm: float = clampf(ang / TAU, 0.0, 1.0)
 	_puppet_value = lerpf(_puppet_min, _puppet_max, norm)
+	if _puppet_needle != null:
+		_puppet_needle.visible = true
+		_puppet_needle.position = Vector3(sin(ang) * 0.10, cos(ang) * 0.10, 0.014)
 	_refresh_visual()
 
 
