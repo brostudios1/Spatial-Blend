@@ -128,32 +128,44 @@ func _build_ui(root: Control) -> void:
 	lbl.add_theme_color_override(&"font_color", Color(0.40, 0.88, 1.0))
 	hdr.add_child(lbl)
 
+	var close_btn := _mini_btn("X", func() -> void:
+		_window_mgr.set_panel_visible(_panel_id, false)
+	)
+	close_btn.tooltip_text = "Close Outliner panel"
+	hdr.add_child(close_btn)
+
+	var act_row := HBoxContainer.new()
+	act_row.name = "OutlinerActions"
+	act_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	act_row.add_theme_constant_override(&"separation", 4)
+	vbox.add_child(act_row)
+
 	var add_col := _mini_btn("+ Col", func() -> void:
 		command_requested.emit("create_collection", "", {"name": "Collection"})
 	)
-	hdr.add_child(add_col)
+	add_col.tooltip_text = "Create a new scene Collection"
+	act_row.add_child(add_col)
 
 	var parent_btn := _mini_btn("Parent", func() -> void:
 		if not _selected_id.is_empty():
 			parent_selected_requested.emit(_selected_id)
 	)
-	hdr.add_child(parent_btn)
+	parent_btn.tooltip_text = "Parent selected objects to the active object"
+	act_row.add_child(parent_btn)
 
 	var unparent_btn := _mini_btn("Unparent", func() -> void:
 		if not _selected_id.is_empty():
 			command_requested.emit("parent_object", _selected_id, {"parent_id": ""})
 	)
-	hdr.add_child(unparent_btn)
+	unparent_btn.tooltip_text = "Detach selected object from its parent"
+	act_row.add_child(unparent_btn)
 
-	var unhide_btn := _mini_btn("Alt+H", func() -> void:
-		command_requested.emit("unhide_elements", "", {})
+	var unhide_btn := _mini_btn("Unhide All", func() -> void:
+		command_requested.emit("unhide_elements", _selected_id, {"unhide_all": true})
 	)
-	hdr.add_child(unhide_btn)
-
-	var close_btn := _mini_btn("X", func() -> void:
-		_window_mgr.set_panel_visible(_panel_id, false)
-	)
-	hdr.add_child(close_btn)
+	unhide_btn.name = "OutlinerUnhideAllBtn"
+	unhide_btn.tooltip_text = "Unhide all hidden objects (or hidden Edit Mode elements)"
+	act_row.add_child(unhide_btn)
 
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL

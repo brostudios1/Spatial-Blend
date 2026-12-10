@@ -303,7 +303,7 @@ func _build_visuals() -> void:
 	vmm.transform_format = MultiMesh.TRANSFORM_3D
 	vmm.use_colors = true
 	var vmesh := BoxMesh.new()
-	vmesh.size = Vector3(0.018, 0.018, 0.018)
+	vmesh.size = Vector3(0.009, 0.009, 0.009)
 	vmm.mesh = vmesh
 	_vert_multimesh.multimesh = vmm
 	var vmat := StandardMaterial3D.new()

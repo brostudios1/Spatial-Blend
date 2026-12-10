@@ -4,6 +4,25 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.9] — 2026-12-10
+
+> **Platform Note:** Standalone packages are built for **Windows (x64)** and **Linux (x64)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
+
+### Added
+- **Live 2D Camera Monitor (`ui_camera_monitor.gd`):** Added a resizable (`S`/`M`/`L`) 2D camera monitor window with a multi-camera dropdown, live Timeline motion updates, Blender focal-length FOV sync, and camera proxy layer exclusion.
+- **VR-First Point-and-Click & Modifier Controls:** Added a Boolean modifier `OBJECT` target dropdown with live `FLOAT` cut status, 1-click `+Bool Cutter` in Properties, `[ACTIVE]` / `[SELECTED]` / `[CUTTER]` multi-selection role badges, VR Virtual Keyboard (`KB`) buttons on File/LookDev path fields, and VR Workspace Palette shortcuts for Grid Snap, Tape Measure, 3D Curve Tube, Weight Paint, and Command Search.
+- **Expanded Automated Regression Coverage:** Expanded `spatial_client/tests/test_godot_headless.gd` to **328** passing checks (+35) and `tests/test_blender_workflows.py` to **39** passing checks (+1).
+
+### Changed
+- **Blender 5.3 Material Preview ↔ Godot 4.7 Workspace Parity:**
+  - Cached Blender's bundled `forest.exr` Material Preview HDRI once to a native Radiance `.hdr` file (`spatialblend_studio_hdri.hdr` in OS temp) so Godot renders real HDRI reflections on Chrome, Gold, and PBR materials while keeping `BG_COLOR` for SpatialBlend's unified bluish backdrop and grid.
+  - Tuned `TONE_MAPPER_AGX` (`exposure = 1.02`, `adjustment_saturation = 0.96`), disabled default workspace bloom (`glow_enabled = false`), and re-enabled soft directional ground shadows (`shadow_opacity = 0.34`, `shadow_blur = 3.2`).
+- **3D Grease Pencil 3 Stroke Tubes:** Upgraded `rebuild_gp3_strokes()` in `mesh_builder.gd` from 1px `PRIMITIVE_LINES` to 6-sided 3D cylindrical tubes (`PRIMITIVE_TRIANGLES`) honoring per-point radii.
+- **Frame-Grid Timeline & Gizmo Ergonomics:** Upgraded `SpatialTimeline` with a frame-grid canvas, zoom/pan controls, and `S`/`M`/`L` window resizing; scaled the XYZ transform gizmo to 50% size/width (30% idle opacity) and Edit Mode vertex dots to 50% size.
+
+### Fixed
+- **VR Radial & Menu Audits:** Cleared stale `_sculpt_brush_override` on workspace tile switches, exposed `Paste Mirrored` (`paste_pose_mirror`) in VR Pose radial, fixed `bridge_edge_loops` / `parent_selected` / `join_or_parent` prerequisite prompts, fixed `uv_checker_toggle` ON/OFF state, and replaced raw `Alt+H` with a clear `Unhide All` button in Outliner.
+
 ## [0.1.0-alpha.8] — 2026-12-09
 
 > **Platform Note:** Standalone packages are built for **Windows (x64)** and **Linux (x64)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).

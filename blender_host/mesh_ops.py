@@ -564,9 +564,32 @@ class BlenderMeshEngine:
         self.deform_ops = DeformOpsHandler(self)
         self.physics_ops = PhysicsOpsHandler(self)
         self.render_ops = RenderLookDevHandler(self)
+        self._ensure_studio_hdri_cache()
 
         if not keep_default_scene:
             self._prepare_studio_scene()
+
+    def _ensure_studio_hdri_cache(self) -> None:
+        """Cache Blender's bundled Material Preview HDRI (forest.exr) as Radiance .hdr once for Godot 1:1 parity."""
+        try:
+            import tempfile
+            out_hdr = os.path.join(tempfile.gettempdir(), "spatialblend_studio_hdri.hdr")
+            if os.path.isfile(out_hdr) and os.path.getsize(out_hdr) > 1024:
+                return
+            ver_dir = f"{bpy.app.version[0]}.{bpy.app.version[1]}"
+            exr_path = os.path.join(os.path.dirname(bpy.app.binary_path), ver_dir, "datafiles", "studiolights", "world", "forest.exr")
+            if not os.path.isfile(exr_path):
+                return
+            img = bpy.data.images.load(exr_path, check_existing=False)
+            try:
+                _ = img.pixels[0]
+                img.filepath_raw = out_hdr
+                img.file_format = "HDR"
+                img.save()
+            finally:
+                bpy.data.images.remove(img)
+        except Exception:
+            pass
 
     def _scene(self) -> Any:
         return getattr(bpy.context, "scene", None) or bpy.data.scenes[0]
@@ -734,12 +757,13 @@ class BlenderMeshEngine:
                             "value": bool(val),
                         })
 
-            # Standard Blender RNA properties on every modifier (prioritize primary artist sliders first!)
+            # Standard Blender RNA properties on every modifier (prioritize object slots & primary sliders first!)
             prio_order = {
+                "object": 0, "mirror_object": 0, "target": 0, "offset_object": 0,
                 "levels": 0, "render_levels": 1, "thickness": 0, "offset": 1,
                 "width": 0, "segments": 1, "count": 0, "ratio": 0, "voxel_size": 0,
-                "operation": 0, "solver": 1, "use_axis": 0, "use_clip": 1,
-                "use_mirror_merge": 2, "relative_offset_displace": 1, "use_relative_offset": 2,
+                "operation": 1, "solver": 2, "use_axis": 1, "use_clip": 2,
+                "use_mirror_merge": 3, "relative_offset_displace": 1, "use_relative_offset": 2,
             }
             ordered_props = sorted(
                 mod.bl_rna.properties,
@@ -821,6 +845,16 @@ class BlenderMeshEngine:
                             "kind": "ENUM",
                             "value": str(val),
                             "items": enum_items,
+                        })
+                elif ptype == "POINTER":
+                    fixed = getattr(prop, "fixed_type", None)
+                    fixed_id = str(getattr(fixed, "identifier", "")) if fixed is not None else ""
+                    if fixed_id == "Object":
+                        props_out.append({
+                            "prop": pid,
+                            "label": str(prop.name or pid),
+                            "kind": "OBJECT",
+                            "value": str(val.name) if val is not None else "",
                         })
 
             result.append({

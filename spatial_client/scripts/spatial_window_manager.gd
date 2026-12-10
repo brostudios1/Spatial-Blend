@@ -356,6 +356,41 @@ func set_panel_visible(panel_id: String, vis: bool) -> void:
 	_apply_panel_render_mode(p)
 
 
+func resize_panel(panel_id: String, new_size_m: Vector2, new_viewport_px: Vector2i = Vector2i.ZERO) -> bool:
+	var p: SpatialPanel = get_panel(panel_id)
+	if p == null:
+		return false
+	var clamped_m := Vector2(clampf(new_size_m.x, 0.36, 1.45), clampf(new_size_m.y, 0.22, 0.85))
+	p.size_m = clamped_m
+	if new_viewport_px.x > 0 and new_viewport_px.y > 0:
+		p.viewport_px = Vector2i(clampi(new_viewport_px.x, 640, 2200), clampi(new_viewport_px.y, 320, 1280))
+	if p.sub_viewport != null:
+		p.sub_viewport.size = p.viewport_px
+		p.sub_viewport.size_2d_override = Vector2i(maxi(320, p.viewport_px.x / 2), maxi(200, p.viewport_px.y / 2))
+	if p.mesh_quad != null and p.mesh_quad.mesh is QuadMesh:
+		(p.mesh_quad.mesh as QuadMesh).size = clamped_m
+	if p.xr_quad != null:
+		p.xr_quad.set(&"quad_size", clamped_m)
+	if p.hit_area != null:
+		for ch in p.hit_area.get_children():
+			if ch is CollisionShape3D and (ch as CollisionShape3D).shape is BoxShape3D:
+				((ch as CollisionShape3D).shape as BoxShape3D).size = Vector3(clamped_m.x + 0.024, clamped_m.y + 0.024, 0.032)
+	if p.handle_area != null:
+		p.handle_area.position = Vector3(0.0, clamped_m.y * 0.5 + 0.016 + HANDLE_HEIGHT_M * 0.60, 0.0)
+		for ch in p.handle_area.get_children():
+			if ch is CollisionShape3D and (ch as CollisionShape3D).shape is BoxShape3D:
+				((ch as CollisionShape3D).shape as BoxShape3D).size = Vector3(clamped_m.x * 0.76, HANDLE_HEIGHT_M + 0.008, 0.036)
+	if p.handle_mesh != null and p.handle_mesh.mesh is BoxMesh:
+		(p.handle_mesh.mesh as BoxMesh).size = Vector3(clamped_m.x * 0.72, HANDLE_HEIGHT_M, 0.012)
+	if p.desktop_frame != null:
+		var desk_w: float = clampf(float(p.viewport_px.x) * 0.52, 420.0, 1120.0)
+		var desk_h: float = clampf(float(p.viewport_px.y) * 0.54 + 34.0, 220.0, 620.0)
+		p.desktop_frame.size = Vector2(desk_w, desk_h)
+		p.desktop_frame.custom_minimum_size = Vector2(minf(desk_w, 420.0), minf(desk_h, 220.0))
+		_clamp_desktop_frame_position(p.desktop_frame)
+	return true
+
+
 func pin_panel_in_world(panel_id: String, world_xform: Transform3D) -> void:
 	var p: SpatialPanel = get_panel(panel_id)
 	if p == null:

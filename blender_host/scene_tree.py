@@ -394,12 +394,24 @@ class SceneTreeHandler:
 
         if not hasattr(mod, prop_name):
             return OpResult(False, "set_modifier_target", object_id, f"Modifier '{mod_name}' has no object slot '{prop_name}'", self.engine.revision, [], [])
+        if target_obj is not None and target_obj == obj:
+            return OpResult(False, "set_modifier_target", object_id, f"Cannot bind '{obj.name}' as its own modifier target", self.engine.revision, [], [])
 
         self.engine._push_undo()
         try:
             setattr(mod, prop_name, target_obj)
         except Exception as exc:
             return OpResult(False, "set_modifier_target", object_id, f"Cannot bind '{target_id}': {exc}", self.engine.revision, [], [])
+
+        dirty = [obj.name]
+        if mod.type == "BOOLEAN" and target_obj is not None:
+            if hasattr(mod, "solver"):
+                mod.solver = "FLOAT"
+            target_obj["sb_is_cutter"] = True
+            target_obj.display_type = "WIRE"
+            target_obj.hide_render = True
+            if target_obj.name not in dirty:
+                dirty.append(target_obj.name)
 
         self.engine.revision += 1
         return OpResult(
@@ -408,7 +420,7 @@ class SceneTreeHandler:
             obj.name,
             f"Bound '{target_obj.name if target_obj else 'None'}' -> {mod.name}.{prop_name}",
             self.engine.revision,
-            [obj.name],
+            dirty,
             [],
         )
 

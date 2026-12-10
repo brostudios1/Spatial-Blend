@@ -11,6 +11,7 @@ extends Node3D
 
 signal command_requested(op: String, object_id: String, params: Dictionary)
 signal status_toast(message: String, color: Color)
+signal keyboard_requested(purpose: String, prompt: String, initial_text: String)
 
 const SBTX_HEADER_SIZE: int = 32
 const SBTX_FLAG_RENDER_RESULT: int = 0x04
@@ -667,9 +668,22 @@ func _build_ui(root: Control) -> void:
 			command_requested.emit("world_set_mode", "", {"mode": "HDRI", "hdri_path": _hdri_path_edit.text.strip_edges(), "strength": 1.0})
 	)
 
+	var hdri_row := HBoxContainer.new()
+	hdri_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vbox.add_child(hdri_row)
 	_hdri_path_edit = LineEdit.new()
 	_hdri_path_edit.placeholder_text = "Path to .hdr / .exr file..."
-	vbox.add_child(_hdri_path_edit)
+	_hdri_path_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hdri_row.add_child(_hdri_path_edit)
+	var hdri_kb_btn := Button.new()
+	hdri_kb_btn.name = "HdriKBBtn"
+	hdri_kb_btn.text = "KB"
+	hdri_kb_btn.tooltip_text = "Open VR Virtual Keyboard to enter HDRI file path"
+	hdri_kb_btn.add_theme_font_size_override(&"font_size", 10)
+	hdri_kb_btn.pressed.connect(func() -> void:
+		keyboard_requested.emit("hdri_path", "Enter HDRI (.hdr / .exr) Path:", _hdri_path_edit.text)
+	)
+	hdri_row.add_child(hdri_kb_btn)
 
 	_add_slider(vbox, "Sun Elev", 0.0, 1.5, 0.45, func(v: float) -> void:
 		command_requested.emit("world_set_mode", "", {"mode": "NISHITA", "sun_elevation": v})
@@ -712,12 +726,57 @@ func _build_ui(root: Control) -> void:
 
 	var eng_row := HBoxContainer.new()
 	vbox.add_child(eng_row)
-	_add_btn(eng_row, "EEVEE", func() -> void: _engine = "BLENDER_EEVEE")
-	_add_btn(eng_row, "CYCLES", func() -> void: _engine = "CYCLES")
-	_add_btn(eng_row, "720p", func() -> void: _res_w = 1280; _res_h = 720)
-	_add_btn(eng_row, "1080p", func() -> void: _res_w = 1920; _res_h = 1080)
-	_add_btn(eng_row, "1024 Sq", func() -> void: _res_w = 1024; _res_h = 1024)
-	_add_btn(eng_row, "Alpha BG", func() -> void: _transparent_bg = not _transparent_bg)
+	var eng_btns: Dictionary = {}
+	var res_btns: Dictionary = {}
+	var sync_render_toggles := func() -> void:
+		if eng_btns.has("BLENDER_EEVEE"):
+			(eng_btns["BLENDER_EEVEE"] as Button).button_pressed = (_engine == "BLENDER_EEVEE")
+		if eng_btns.has("CYCLES"):
+			(eng_btns["CYCLES"] as Button).button_pressed = (_engine == "CYCLES")
+		if res_btns.has("720p"):
+			(res_btns["720p"] as Button).button_pressed = (_res_w == 1280 and _res_h == 720)
+		if res_btns.has("1080p"):
+			(res_btns["1080p"] as Button).button_pressed = (_res_w == 1920 and _res_h == 1080)
+		if res_btns.has("1024 Sq"):
+			(res_btns["1024 Sq"] as Button).button_pressed = (_res_w == 1024 and _res_h == 1024)
+	for ep in [["BLENDER_EEVEE", "EEVEE"], ["CYCLES", "CYCLES"]]:
+		var ek: String = str(ep[0])
+		var eb := Button.new()
+		eb.text = str(ep[1])
+		eb.toggle_mode = true
+		eb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		eb.add_theme_font_size_override(&"font_size", 10)
+		eb.pressed.connect(func() -> void:
+			_engine = ek
+			sync_render_toggles.call()
+		)
+		eng_row.add_child(eb)
+		eng_btns[ek] = eb
+	for rp in [["720p", 1280, 720], ["1080p", 1920, 1080], ["1024 Sq", 1024, 1024]]:
+		var rk: String = str(rp[0])
+		var rw: int = int(rp[1])
+		var rh: int = int(rp[2])
+		var rb := Button.new()
+		rb.text = rk
+		rb.toggle_mode = true
+		rb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		rb.add_theme_font_size_override(&"font_size", 10)
+		rb.pressed.connect(func() -> void:
+			_res_w = rw
+			_res_h = rh
+			sync_render_toggles.call()
+		)
+		eng_row.add_child(rb)
+		res_btns[rk] = rb
+	var alpha_btn := Button.new()
+	alpha_btn.text = "Alpha BG"
+	alpha_btn.toggle_mode = true
+	alpha_btn.button_pressed = _transparent_bg
+	alpha_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	alpha_btn.add_theme_font_size_override(&"font_size", 10)
+	alpha_btn.toggled.connect(func(on: bool) -> void: _transparent_bg = on)
+	eng_row.add_child(alpha_btn)
+	sync_render_toggles.call()
 
 	_add_slider(vbox, "Samples", 8.0, 256.0, 32.0, func(v: float) -> void: _samples = int(round(v)))
 

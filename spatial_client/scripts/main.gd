@@ -27,6 +27,9 @@ var blender_portal: BlenderWindowPortal
 
 # SpatialBlend v2 Subsystems (Phases 1-4)
 var _studio_env_node: WorldEnvironment = null
+var _studio_key_light: DirectionalLight3D = null
+var _studio_fill_light: DirectionalLight3D = null
+var _studio_rim_light: DirectionalLight3D = null
 var _studio_grid_node: MeshInstance3D = null
 var window_mgr: SpatialWindowManager = null
 var workspace_palette: UIWorkspacePalette = null
@@ -44,7 +47,11 @@ var armature_mgr: SpatialArmatureManager = null
 # Phase 5 Spatial Subsystems (UV, 3D Texture/Weight Paint, Look-Dev & Async Render Queue)
 var uv_editor: UIUVEditorPanel = null
 var uv_paint: SpatialUVPaintController = null
+const UICameraMonitorScript = preload("res://scripts/ui_camera_monitor.gd")
+
 var render_lookdev: UIRenderLookDevPanel = null
+var camera_monitor: Node3D = null
+var _uv_checker_enabled: bool = false
 var voice_chat: VoiceChatManager = null
 var _hidden_peer_ui: Dictionary = {} # peer_id -> true
 var _last_users_ui_sig: String = ""
@@ -124,6 +131,10 @@ var _desktop_kicked_banner: PanelContainer = null
 var _desktop_kicked_lbl: Label = null
 var _kicked_dialog: AcceptDialog = null
 var _mode_badge: Button
+var _desktop_panels_menu: MenuButton = null
+var _desktop_workspace_menu: MenuButton = null
+var _desktop_tools_menu: MenuButton = null
+var _desktop_mat_btn: Button = null
 var _status_pill: Label
 var _stats_label: Label
 var _modal_banner: Label
@@ -764,20 +775,120 @@ func _apply_desktop_active_state() -> void:
 # Programmatic Scene Construction
 # ---------------------------------------------------------------------------
 
+func _find_blender_studio_hdri(hdri_filename: String = "spatialblend_studio_hdri.hdr") -> String:
+	var candidates: Array[String] = []
+	for env_var in ["TEMP", "TMP", "TMPDIR"]:
+		var td: String = OS.get_environment(env_var).strip_edges()
+		if not td.is_empty():
+			candidates.append(td.path_join(hdri_filename))
+	candidates.append("/tmp".path_join(hdri_filename))
+	candidates.append(OS.get_cache_dir().path_join(hdri_filename))
+	candidates.append(OS.get_user_data_dir().path_join(hdri_filename))
+	for p in candidates:
+		if not p.is_empty() and FileAccess.file_exists(p):
+			return p
+	return ""
+
+
+func _build_studio_hdri_sky() -> Sky:
+	# 1. Prefer Blender's native Material Preview HDRI (`forest.exr`, cached to Radiance .hdr by
+	#    blender_host on startup so Godot loads full 32-bit HDR float reflections with zero EXR codec errors!)
+	var hdr_path: String = _find_blender_studio_hdri("spatialblend_studio_hdri.hdr")
+	if not hdr_path.is_empty():
+		var hdr_img: Image = Image.load_from_file(hdr_path)
+		if hdr_img != null and not hdr_img.is_empty():
+			var hdr_tex := ImageTexture.create_from_image(hdr_img)
+			var hdr_mat := PanoramaSkyMaterial.new()
+			hdr_mat.panorama = hdr_tex
+			hdr_mat.energy_multiplier = 1.0
+			var hdr_sky := Sky.new()
+			hdr_sky.sky_material = hdr_mat
+			return hdr_sky
+
+	# 2. Fallback: Procedurally generated 256x128 HDR (RGBAF) equirectangular studio dome
+	var w: int = 256
+	var h: int = 128
+	var img: Image = Image.create(w, h, false, Image.FORMAT_RGBAF)
+	for y in range(h):
+		var v: float = (float(y) + 0.5) / float(h)
+		var elev: float = (0.5 - v) * PI
+		for x in range(w):
+			var u: float = (float(x) + 0.5) / float(w)
+			var az: float = u * TAU
+			var dir := Vector3(cos(elev) * cos(az), sin(elev), cos(elev) * sin(az))
+
+			var col: Color
+			if elev >= 0.0:
+				var t_sky: float = pow(clampf(elev / (PI * 0.5), 0.0, 1.0), 0.65)
+				col = Color(0.78, 0.84, 0.90).lerp(Color(0.46, 0.60, 0.78), t_sky)
+				var band: float = exp(-pow(elev / 0.24, 2.0))
+				var wave: float = 0.5 + 0.5 * sin(az * 5.0 + 0.6) * cos(az * 11.0 - 0.3)
+				var canopy_tint := Color(0.28, 0.34, 0.24).lerp(Color(0.82, 0.86, 0.92), wave)
+				col = col.lerp(canopy_tint, band * 0.55)
+			else:
+				var t_gnd: float = pow(clampf(-elev / (PI * 0.5), 0.0, 1.0), 0.70)
+				var g_var: float = 0.5 + 0.5 * sin(az * 4.0 + elev * 6.0)
+				col = Color(0.48, 0.50, 0.46).lerp(Color(0.32, 0.34, 0.36), t_gnd)
+				col = col * (0.90 + 0.18 * g_var)
+
+			var sun_dir := Vector3(0.52, 0.58, 0.62).normalized()
+			var sun_dot: float = maxf(0.0, dir.dot(sun_dir))
+			var sun_glow: float = pow(sun_dot, 36.0) * 6.5 + pow(sun_dot, 6.0) * 0.75
+			col.r += sun_glow * 1.05
+			col.g += sun_glow * 0.98
+			col.b += sun_glow * 0.86
+
+			var fill_dir := Vector3(-0.68, 0.42, 0.60).normalized()
+			var fill_dot: float = maxf(0.0, dir.dot(fill_dir))
+			var fill_glow: float = pow(fill_dot, 18.0) * 2.4 + pow(fill_dot, 4.0) * 0.35
+			col.r += fill_glow * 0.88
+			col.g += fill_glow * 0.94
+			col.b += fill_glow * 1.04
+
+			var rim_dir := Vector3(-0.25, 0.52, -0.82).normalized()
+			var rim_dot: float = maxf(0.0, dir.dot(rim_dir))
+			var rim_glow: float = pow(rim_dot, 20.0) * 2.2
+			col.r += rim_glow * 0.95
+			col.g += rim_glow * 0.97
+			col.b += rim_glow * 1.0
+
+			img.set_pixel(x, y, Color(col.r, col.g, col.b, 1.0))
+
+	var pano_tex := ImageTexture.create_from_image(img)
+	var sky_mat := PanoramaSkyMaterial.new()
+	sky_mat.panorama = pano_tex
+	sky_mat.energy_multiplier = 1.05
+	var sky := Sky.new()
+	sky.sky_material = sky_mat
+	return sky
+
+
 func _build_studio_environment() -> void:
 	var env := Environment.new()
-	var sky := Sky.new()
-	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.11, 0.14, 0.21)
-	sky_mat.sky_horizon_color = Color(0.18, 0.22, 0.30)
-	sky_mat.ground_bottom_color = Color(0.08, 0.09, 0.12)
-	sky_mat.ground_horizon_color = Color(0.14, 0.16, 0.22)
-	sky.sky_material = sky_mat
-	env.background_mode = Environment.BG_SKY
-	env.sky = sky
+	# Decouple SpatialBlend's unified bluish studio backdrop (BG_COLOR) from the full-brightness
+	# Blender Material Preview HDRI cubemap used for 360-degree Ambient + Metallic Reflections!
+	env.background_mode = Environment.BG_COLOR
+	env.background_color = Color(0.10, 0.14, 0.22)
+	env.background_energy_multiplier = 1.0
+	env.sky = _build_studio_hdri_sky()
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = 0.65
-	env.tonemap_mode = Environment.TONE_MAPPER_ACES
+	env.ambient_light_sky_contribution = 1.0
+	env.ambient_light_energy = 1.0
+	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
+	# Match Blender 5.3 Material Preview AgX tone (natural saturation, zero default bloom aura!)
+	env.tonemap_mode = Environment.TONE_MAPPER_AGX
+	env.tonemap_exposure = 1.02
+	env.adjustment_enabled = true
+	env.adjustment_brightness = 1.0
+	env.adjustment_contrast = 1.0
+	env.adjustment_saturation = 0.96
+	env.ssao_enabled = true
+	env.ssao_radius = 0.45
+	env.ssao_intensity = 0.20
+	env.glow_enabled = false
+	env.glow_intensity = 0.28
+	env.glow_bloom = 0.12
+	env.glow_hdr_threshold = 1.18
 
 	var world_env := WorldEnvironment.new()
 	world_env.name = "StudioEnvironment"
@@ -785,21 +896,35 @@ func _build_studio_environment() -> void:
 	add_child(world_env)
 	_studio_env_node = world_env
 
+	# Soft viewport key light matching forest.exr sun direction for clean Blender-like ground shadows
 	var key_light := DirectionalLight3D.new()
 	key_light.name = "StudioKeyLight"
-	key_light.rotation_degrees = Vector3(-48.0, 35.0, 0.0)
-	key_light.light_energy = 1.15
+	key_light.rotation_degrees = Vector3(-48.0, 28.0, 0.0)
+	key_light.light_color = Color(1.0, 0.99, 0.97)
+	key_light.light_energy = 0.42
 	key_light.shadow_enabled = true
-	key_light.shadow_blur = 1.6
+	key_light.shadow_opacity = 0.34
+	key_light.shadow_blur = 3.2
 	add_child(key_light)
+	_studio_key_light = key_light
 
 	var fill_light := DirectionalLight3D.new()
 	fill_light.name = "StudioFillLight"
-	fill_light.rotation_degrees = Vector3(-25.0, -145.0, 0.0)
-	fill_light.light_color = Color(0.75, 0.86, 1.0)
-	fill_light.light_energy = 0.40
+	fill_light.rotation_degrees = Vector3(-16.0, -50.0, 0.0)
+	fill_light.light_color = Color(0.92, 0.96, 1.0)
+	fill_light.light_energy = 0.16
 	fill_light.shadow_enabled = false
 	add_child(fill_light)
+	_studio_fill_light = fill_light
+
+	var rim_light := DirectionalLight3D.new()
+	rim_light.name = "StudioRimLight"
+	rim_light.rotation_degrees = Vector3(-24.0, 145.0, 0.0)
+	rim_light.light_color = Color(0.96, 0.98, 1.0)
+	rim_light.light_energy = 0.14
+	rim_light.shadow_enabled = false
+	add_child(rim_light)
+	_studio_rim_light = rim_light
 
 
 func _build_world_graph() -> void:
@@ -940,6 +1065,11 @@ func _build_network_and_controllers() -> void:
 	add_child(render_lookdev)
 	render_lookdev.setup(window_mgr, _studio_env_node, vr_rig.input_router)
 
+	camera_monitor = UICameraMonitorScript.new()
+	camera_monitor.name = "UICameraMonitorPanel"
+	add_child(camera_monitor)
+	camera_monitor.setup(window_mgr, mesh_builder, world_root)
+
 	transform_gizmo = SpatialTransformGizmo.new()
 	transform_gizmo.name = "SpatialTransformGizmo"
 	world_root.add_child(transform_gizmo)
@@ -956,6 +1086,7 @@ func _build_network_and_controllers() -> void:
 	spatial_timeline = SpatialTimeline.new()
 	spatial_timeline.name = "SpatialTimeline"
 	add_child(spatial_timeline)
+	spatial_timeline.setup(window_mgr)
 
 	armature_mgr = SpatialArmatureManager.new()
 	armature_mgr.name = "SpatialArmatureManager"
@@ -1086,6 +1217,215 @@ func _build_hud_overlay() -> void:
 
 	hbox.add_child(VSeparator.new())
 
+	# Desktop Navigation Menus mirroring VR Studio Palette & Context Radials 1-to-1
+	_desktop_panels_menu = MenuButton.new()
+	_desktop_panels_menu.name = "DesktopPanelsMenuBtn"
+	_desktop_panels_menu.text = "Panels ▾"
+	_desktop_panels_menu.flat = false
+	_desktop_panels_menu.tooltip_text = "Open Studio Panels (Materials [N], Outliner, UV, LookDev, Nodes, Timeline, Files)"
+	_style_top_btn.call(_desktop_panels_menu)
+	_desktop_panels_menu.add_theme_stylebox_override(&"normal", nc_norm)
+	var panels_popup: PopupMenu = _desktop_panels_menu.get_popup()
+	panels_popup.name = "DesktopPanelsPopup"
+	var panel_items: Array[Array] = [
+		["open_properties_tab:0", "Materials & Color [N]"],
+		["open_properties_tab:1", "Modifiers"],
+		["open_properties_tab:2", "Shape Keys & Weights"],
+		["open_properties_tab:3", "Constraints"],
+		["open_properties_tab:4", "Physics (RB / Cloth / Soft)"],
+		["__sep", "Studio Windows"],
+		["toggle_outliner", "Outliner (Scene Tree)"],
+		["open_uv_editor", "UV Editor"],
+		["open_lookdev", "LookDev & Render"],
+		["toggle_camera_monitor", "Camera Monitor (Live 2D)"],
+		["toggle_nodes_view", "3D Nodes (Geo / Shader)"],
+		["toggle_timeline", "Spatial Timeline"],
+		["open_files", "Files / I/O"],
+		["toggle_toolbar", "Studio Palette [T]"],
+		["arrange_cockpit", "Arrange Cockpit Arc"],
+		["open_settings", "Settings & Ergonomics"],
+		["__sep", ""],
+		["open_search", "Command Search [F3]"],
+	]
+	for pi in range(panel_items.size()):
+		var pkey: String = str(panel_items[pi][0])
+		var plbl: String = str(panel_items[pi][1])
+		if pkey == "__sep":
+			panels_popup.add_separator(plbl, pi)
+		else:
+			panels_popup.add_item(plbl, pi)
+	panels_popup.id_pressed.connect(func(id: int) -> void:
+		if id >= 0 and id < panel_items.size():
+			var act_key: String = str(panel_items[id][0])
+			if act_key != "__sep":
+				_handle_v2_action(act_key)
+	)
+	hbox.add_child(_desktop_panels_menu)
+
+	_desktop_workspace_menu = MenuButton.new()
+	_desktop_workspace_menu.name = "DesktopWorkspaceMenuBtn"
+	_desktop_workspace_menu.text = "WS: Simple ▾"
+	_desktop_workspace_menu.flat = false
+	_desktop_workspace_menu.tooltip_text = "Switch Workspace, Interaction Mode [Ctrl+Tab], or Viewport Shading [Z]"
+	_style_top_btn.call(_desktop_workspace_menu)
+	var ws_popup: PopupMenu = _desktop_workspace_menu.get_popup()
+	ws_popup.name = "DesktopWorkspacePopup"
+	var add_token_submenu := func(parent_p: PopupMenu, node_name: String, menu_label: String, rows: Array) -> void:
+		var sub := PopupMenu.new()
+		sub.name = node_name
+		for ri in range(rows.size()):
+			var rtok: String = str(rows[ri][0])
+			var rlbl: String = str(rows[ri][1])
+			if rtok == "__sep":
+				sub.add_separator(rlbl, ri)
+			else:
+				sub.add_item(rlbl, ri)
+		sub.id_pressed.connect(func(id: int) -> void:
+			if id >= 0 and id < rows.size():
+				var tok: String = str(rows[id][0])
+				if tok != "__sep":
+					_dispatch_desktop_menu_token(tok)
+		)
+		parent_p.add_child(sub)
+		parent_p.add_submenu_node_item(menu_label, sub)
+	ws_popup.add_separator("Workspaces (Same as VR)", 100)
+	for wi in range(UIWorkspacePalette.WORKSPACES.size()):
+		ws_popup.add_item(str(UIWorkspacePalette.WORKSPACES[wi]), wi)
+	ws_popup.add_separator("", 101)
+	add_token_submenu.call(ws_popup, "DesktopModesSubmenu", "Mode [Ctrl+Tab]", [
+		["act:mode:object", "Object Mode"],
+		["act:mode:edit", "Edit Mode [Tab]"],
+		["act:mode:sculpt", "Sculpt Mode"],
+		["act:mode:draw", "Grease Pencil 3 Draw"],
+		["act:toggle_tex_paint", "Texture Paint"],
+		["act:mode:weight_paint", "Weight Paint"],
+		["act:mode:pose", "Pose Mode"],
+	])
+	add_token_submenu.call(ws_popup, "DesktopShadingSubmenu", "Shading [Z]", [
+		["act:shade:material", "Material (PBR)"],
+		["act:shade:solid", "Solid Clay"],
+		["act:shade:solid_wire", "Faces + Wireframe"],
+		["act:shade:wireframe", "Wireframe"],
+		["act:shade:xray", "X-Ray"],
+		["act:shade:face_orientation", "Face Orientation"],
+		["act:shade:uv_grid", "UV Map Grid"],
+	])
+	ws_popup.id_pressed.connect(func(id: int) -> void:
+		if id >= 0 and id < UIWorkspacePalette.WORKSPACES.size():
+			var ws_name: String = str(UIWorkspacePalette.WORKSPACES[id])
+			var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+			if workspace_palette != null:
+				workspace_palette.set_workspace(ws_name)
+			window_mgr.apply_workspace_layout(ws_name, cam_xf)
+			_sync_desktop_workspace_label(ws_name)
+			_show_toast("Workspace: %s" % ws_name, Color(0.38, 0.88, 1.0))
+	)
+	hbox.add_child(_desktop_workspace_menu)
+
+	_desktop_tools_menu = MenuButton.new()
+	_desktop_tools_menu.name = "DesktopToolsMenuBtn"
+	_desktop_tools_menu.text = "Tools ▾"
+	_desktop_tools_menu.flat = false
+	_desktop_tools_menu.tooltip_text = "All VR Workspace Tools (Modeling, Sculpt & Draw, Swatches, GeoNodes, Rigging & Anim)"
+	_style_top_btn.call(_desktop_tools_menu)
+	var tools_popup: PopupMenu = _desktop_tools_menu.get_popup()
+	tools_popup.name = "DesktopToolsPopup"
+	add_token_submenu.call(tools_popup, "DesktopToolsModeling", "Modeling", [
+		["act:extrude", "Extrude [E]"],
+		["act:inset", "Inset [I]"],
+		["act:bevel", "Bevel [Ctrl+B]"],
+		["act:subdivide", "Subdivide"],
+		["act:loop_cut", "Loop Cut [Ctrl+R]"],
+		["act:add_bool_cyl", "+ Bool Cutter"],
+		["act:duplicate", "Duplicate [Shift+D]"],
+		["act:duplicate_elements", "Duplicate Elements"],
+		["act:separate_selection", "Separate [P]"],
+		["act:knife_bisect", "Knife Bisect [K]"],
+		["act:bridge_loops", "Bridge Loops"],
+		["act:merge_verts", "Merge Verts [M]"],
+		["act:fill_face", "Fill Face [F]"],
+		["act:select_edge_loop", "Loop Select"],
+		["act:relax_loops", "Relax Loops"],
+		["act:smooth", "Smooth"],
+		["act:join_objects", "Join Meshes [Ctrl+J]"],
+		["act:delete", "Delete [X]"],
+	])
+	add_token_submenu.call(tools_popup, "DesktopToolsSculpt", "Sculpt & Draw", [
+		["tool:sculpt_draw", "Draw Brush"],
+		["tool:sculpt_clay", "Clay Strips"],
+		["tool:sculpt_inflate", "Inflate"],
+		["tool:sculpt_grab", "Grab Brush"],
+		["tool:sculpt_smooth", "Smooth Brush"],
+		["tool:sculpt_crease", "Crease"],
+		["tool:sculpt_pinch", "Pinch"],
+		["tool:gp3_draw", "Grease Pencil 3"],
+		["__sep", ""],
+		["act:voxel_remesh", "Voxel Remesh"],
+		["act:toggle_sym_x", "Symmetry X"],
+		["act:toggle_sym_y", "Symmetry Y"],
+		["act:toggle_sym_z", "Symmetry Z"],
+	])
+	add_token_submenu.call(tools_popup, "DesktopToolsShading", "Shading Swatches", [
+		["act:open_materials", "Open Material Studio [N]"],
+		["__sep", "Quick PBR Swatches"],
+		["swatch:clay", "Clay Matte"],
+		["swatch:chrome", "Chrome"],
+		["swatch:gold", "Gold"],
+		["swatch:plastic_cyan", "Cyan Gloss"],
+		["swatch:emerald", "Emerald"],
+		["swatch:neon_glow", "Neon Glow"],
+		["swatch:glass", "Glass"],
+		["__sep", ""],
+		["act:unpack_shader", "3D Shader Nodes"],
+	])
+	add_token_submenu.call(tools_popup, "DesktopToolsGeoNodes", "GeoNodes", [
+		["act:toggle_nodes_view", "Show / Hide Nodes"],
+		["act:unpack_geonodes", "Unpack GeoNodes"],
+		["act:pack_geonodes", "Pack Node Orb"],
+		["__sep", "Add Geometry Node"],
+		["act:add_gn_distribute", "+ Distribute Points"],
+		["act:add_gn_instance", "+ Instance on Points"],
+		["act:add_gn_join", "+ Join Geometry"],
+		["act:add_gn_objinfo", "+ Object Info"],
+		["act:add_gn_subsurf", "+ Subdiv Node"],
+	])
+	add_token_submenu.call(tools_popup, "DesktopToolsAnim", "Rigging & Anim", [
+		["act:toggle_timeline", "Spatial Timeline"],
+		["act:play_pause", "Play / Pause [Space]"],
+		["act:insert_keyframe", "Insert Keyframe [I]"],
+		["act:toggle_autokey", "Auto-Key"],
+		["act:toggle_onion", "Onion Skin +/-1"],
+		["__sep", "Armatures & Posing"],
+		["act:add_single_bone", "+ Single Bone"],
+		["act:add_armature", "+ Humanoid Rig"],
+		["act:bind_auto_weights", "Bind Auto-Weights [Ctrl+P]"],
+		["act:parent_selected", "Parent Selected (2+ Sel)"],
+		["act:clear_parent", "Unparent [Alt+P]"],
+		["act:mode:pose", "Pose Bones"],
+		["act:copy_pose", "Copy Pose [Ctrl+C]"],
+		["act:paste_pose", "Paste Pose [Ctrl+V]"],
+		["act:paste_pose_mirror", "Paste Mirrored [Ctrl+Sh+V]"],
+		["act:reset_pose", "Reset Pose [Alt+R]"],
+	])
+	tools_popup.add_separator("Viewport & Precision", 200)
+	var util_tokens: Array[Array] = [
+		["act:toggle_snap", "Toggle Grid Snap"],
+		["act:toggle_proportional", "Proportional Edit [O]"],
+		["act:toggle_transform_space", "World / Local Space"],
+		["act:toggle_scope", "Isolate / Solo [/]"],
+		["act:frame_selected", "Frame Selected [F]"],
+	]
+	for ui in range(util_tokens.size()):
+		tools_popup.add_item(str(util_tokens[ui][1]), 300 + ui)
+	tools_popup.id_pressed.connect(func(id: int) -> void:
+		var uidx: int = id - 300
+		if uidx >= 0 and uidx < util_tokens.size():
+			_dispatch_desktop_menu_token(str(util_tokens[uidx][0]))
+	)
+	hbox.add_child(_desktop_tools_menu)
+
+	hbox.add_child(VSeparator.new())
+
 	# Selection Mode Strip (1=Obj, 2=Vert, 3=Edge, 4=Face)
 	for sm in [["object", "Obj"], ["vertex", "Vert"], ["edge", "Edge"], ["face", "Face"]]:
 		var sid: String = str(sm[0])
@@ -1114,56 +1454,64 @@ func _build_hud_overlay() -> void:
 		hbox.add_child(btn)
 		_tool_buttons[tid] = btn
 
-	for aitem in [
-		["extrude", "Ext"],
-		["inset", "Inset"],
-		["bevel", "Bev"],
-		["subdivide", "Sub"],
-		["smooth", "Smo"],
-		["delete", "Del"],
-	]:
-		var aid: String = str(aitem[0])
-		var abtn := Button.new()
-		abtn.text = str(aitem[1])
-		_style_top_btn.call(abtn)
-		abtn.pressed.connect(func() -> void: _handle_quick_action(aid))
-		hbox.add_child(abtn)
-
 	hbox.add_child(VSeparator.new())
 
 	var add_menu := MenuButton.new()
-	add_menu.text = "+ Add"
+	add_menu.name = "DesktopAddMenuBtn"
+	add_menu.text = "+ Add ▾"
 	add_menu.flat = false
 	_style_top_btn.call(add_menu)
 	var popup: PopupMenu = add_menu.get_popup()
+	popup.name = "DesktopAddPopup"
 	var add_items: Array[Array] = [
 		["cube", "Cube"],
-		["sphere", "Sphere"],
+		["quad_sphere", "Quad-Sphere"],
+		["sphere", "UV Sphere"],
 		["cylinder", "Cylinder"],
 		["cone", "Cone"],
 		["torus", "Torus"],
 		["plane", "Plane"],
 		["monkey", "Suzanne"],
-		["__cam", "Camera at View"],
-		["__light", "Point Light"],
+		["__sep", "Rigging & Scene"],
+		["__single_bone", "Single Bone"],
 		["__rig", "Avatar Rig (19 Bones)"],
+		["__area_light", "Area Light"],
+		["__light", "Point Light"],
+		["__cam", "Camera at View"],
 	]
 	for i in range(add_items.size()):
-		popup.add_item(str(add_items[i][1]), i)
+		if str(add_items[i][0]) == "__sep":
+			popup.add_separator(str(add_items[i][1]), i)
+		else:
+			popup.add_item(str(add_items[i][1]), i)
 	popup.id_pressed.connect(func(id: int) -> void:
 		if id < 0 or id >= add_items.size():
 			return
 		var key: String = str(add_items[id][0])
-		if key == "__cam":
+		if key == "__sep":
+			return
+		elif key == "__cam":
 			_handle_quick_action("place_camera")
 		elif key == "__light":
 			_handle_quick_action("add_point_light")
+		elif key == "__area_light":
+			_handle_quick_action("add_area_light")
+		elif key == "__single_bone":
+			_handle_v2_action("add_single_bone")
 		elif key == "__rig":
 			_handle_quick_action("add_armature")
 		else:
 			_request_add_primitive(key)
 	)
 	hbox.add_child(add_menu)
+
+	_desktop_mat_btn = Button.new()
+	_desktop_mat_btn.name = "DesktopMatBtn"
+	_desktop_mat_btn.text = "Mat"
+	_desktop_mat_btn.tooltip_text = "Materials, PBR Surface & Properties [N]"
+	_style_top_btn.call(_desktop_mat_btn)
+	_desktop_mat_btn.pressed.connect(func() -> void: _handle_v2_action("open_properties_tab:0"))
+	hbox.add_child(_desktop_mat_btn)
 
 	var render_btn := Button.new()
 	render_btn.text = "Render"
@@ -1174,7 +1522,7 @@ func _build_hud_overlay() -> void:
 
 	_param_label = Label.new()
 	_param_label.text = "Amt: 0.25"
-	_param_label.custom_minimum_size = Vector2(56, 0)
+	_param_label.custom_minimum_size = Vector2(48, 0)
 	_param_label.add_theme_font_size_override(&"font_size", 11)
 	hbox.add_child(_param_label)
 
@@ -1183,7 +1531,7 @@ func _build_hud_overlay() -> void:
 	_param_slider.max_value = 1.0
 	_param_slider.step = 0.01
 	_param_slider.value = spatial_palette.get_parameter_value()
-	_param_slider.custom_minimum_size = Vector2(58, 18)
+	_param_slider.custom_minimum_size = Vector2(48, 18)
 	_param_slider.value_changed.connect(func(v: float) -> void:
 		spatial_palette.set_parameter_value(v)
 		_refresh_param_hud_label()
@@ -1837,6 +2185,14 @@ func _wire_signals() -> void:
 
 	mesh_builder.scene_metadata_updated.connect(func(outliner: Array, mods_rna: Array, skeys: Array) -> void:
 		spatial_palette.refresh_dynamic_panels(outliner, mods_rna, skeys, _selected_object_id)
+		if properties_panel != null:
+			var scene_names: Array[String] = []
+			for oi in outliner:
+				if oi is Dictionary:
+					var onm: String = str((oi as Dictionary).get("id", "")).strip_edges()
+					if not onm.is_empty():
+						scene_names.append(onm)
+			properties_panel.set_scene_object_names(scene_names)
 		_refresh_selection_ui_state()
 	)
 
@@ -2148,6 +2504,7 @@ func _wire_v2_signals() -> void:
 	workspace_palette.workspace_selected.connect(func(ws: String) -> void:
 		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
 		window_mgr.apply_workspace_layout(ws, cam_xf)
+		_sync_desktop_workspace_label(ws)
 		_show_toast("Workspace: %s" % ws, Color(0.38, 0.88, 1.0))
 	)
 	workspace_palette.tool_selected.connect(_set_active_tool)
@@ -2293,6 +2650,16 @@ func _wire_v2_signals() -> void:
 	)
 
 	properties_panel.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+		if op == "add_boolean_cutter":
+			if oid.is_empty():
+				_show_toast("Boolean Cutter requires a selected target Mesh object first", Color(1.0, 0.72, 0.28))
+				return
+			if _in_edit_mode:
+				_show_toast("Switch to Object Mode before adding a live Boolean Cutter", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command(op, oid, params)
+			_show_toast("Added Boolean Cutter on '%s' — grab the crimson cylinder to carve live!" % oid, Color(0.32, 0.96, 0.78))
+			return
 		network.send_command(op, oid, params)
 	)
 	properties_panel.drag_to_slot_bound.connect(func(owner_id: String, mname: String, dropped_id: String) -> void:
@@ -2360,6 +2727,21 @@ func _wire_v2_signals() -> void:
 		network.send_command(op, oid, params)
 	)
 	render_lookdev.status_toast.connect(_show_toast)
+	render_lookdev.keyboard_requested.connect(func(purpose: String, prompt: String, init_t: String) -> void:
+		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		virtual_keyboard.open_for(purpose, prompt, init_t, cam_xf)
+	)
+	if camera_monitor != null:
+		camera_monitor.render_requested.connect(func(cam_name: String) -> void:
+			var r_cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+			if render_lookdev != null:
+				render_lookdev.show_rendering_placeholder(r_cam_xf, "BLENDER_EEVEE")
+			var rparams: Dictionary = {"engine": "BLENDER_EEVEE", "width": 1280, "height": 720, "samples": 24}
+			if not cam_name.is_empty():
+				rparams["camera_name"] = cam_name
+			network.send_command("render_still", cam_name, rparams)
+			_show_toast("Rendering Blender camera '%s'..." % (cam_name if not cam_name.is_empty() else "Active"), Color(0.28, 0.96, 0.72))
+		)
 	# Shape Key RadialPuppet scrubbing is routed once via workspace_palette.f9_parameter_adjusted.
 
 	virtual_keyboard.submitted.connect(_on_virtual_keyboard_submitted)
@@ -2369,7 +2751,11 @@ func _wire_v2_signals() -> void:
 	)
 	node_graph.graph_visibility_changed.connect(workspace_palette.set_nodes_view_active)
 	spatial_timeline.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
-		network.send_command(op, oid, params)
+		var eff_oid: String = oid if not oid.is_empty() else _get_target_object_id()
+		if op in ["insert_keyframe", "delete_keyframe", "set_keyframe_interpolation"] and eff_oid.is_empty():
+			_show_toast("Select an object or pose bone first to edit Keyframes", Color(1.0, 0.72, 0.28))
+			return
+		network.send_command(op, eff_oid, params)
 	)
 	armature_mgr.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
 		network.send_command(op, oid, params)
@@ -2401,6 +2787,12 @@ func _on_v2_scene_state_received(state: Dictionary) -> void:
 	outliner_panel.refresh(mesh_builder.get_outliner_entries(), mesh_builder.get_collections(), _selected_object_id)
 	if not _selected_object_id.is_empty():
 		properties_panel.refresh_for_object(mesh_builder.get_object_meta(_selected_object_id))
+	if camera_monitor != null:
+		camera_monitor.refresh_cameras()
+	if _studio_key_light != null and mesh_builder != null:
+		# Soften fallback studio key light when the Blender scene supplies its own lights
+		var has_scene_lights: bool = not mesh_builder._light_nodes.is_empty()
+		_studio_key_light.light_energy = 0.14 if has_scene_lights else 0.28
 	if state.get("armatures") is Array:
 		armature_mgr.apply_armatures_state(state.get("armatures"))
 		if not _selected_object_id.is_empty():
@@ -2493,6 +2885,13 @@ func _on_virtual_keyboard_submitted(purpose: String, text: String) -> void:
 			if _password_edit != null:
 				_password_edit.text = text.strip_edges()
 			_sync_network_panel_ui()
+		"file_path":
+			if file_menu != null:
+				file_menu.navigate_to_directory(text.strip_edges())
+		"hdri_path":
+			if render_lookdev != null and render_lookdev._hdri_path_edit != null:
+				render_lookdev._hdri_path_edit.text = text.strip_edges()
+				network.send_command("world_set_mode", "", {"mode": "HDRI", "hdri_path": text.strip_edges(), "strength": 1.0})
 
 
 func _execute_command_search(raw_query: String) -> void:
@@ -2538,10 +2937,36 @@ func _execute_command_search(raw_query: String) -> void:
 	_handle_v2_action(q)
 
 
+func _sync_desktop_workspace_label(ws_name: String) -> void:
+	if _desktop_workspace_menu == null:
+		return
+	var short_lbl: String = str(UIWorkspacePalette.WORKSPACE_SHORT_LABELS.get(ws_name, ws_name))
+	_desktop_workspace_menu.text = "WS: %s ▾" % short_lbl
+
+
+func _dispatch_desktop_menu_token(token: String) -> void:
+	if token.begins_with("tool:"):
+		_set_active_tool(token.substr(5))
+	elif token.begins_with("swatch:"):
+		var oid: String = _get_target_object_id()
+		if oid.is_empty():
+			_show_toast("Select an object first to apply Material Swatch", Color(1.0, 0.72, 0.28))
+			return
+		network.send_command("apply_swatch", oid, {"swatch": token.substr(7)})
+	elif token.begins_with("act:"):
+		_handle_v2_action(token.substr(4))
+	elif not token.is_empty() and token != "__sep":
+		_handle_v2_action(token)
+
+
 func _handle_v2_action(action_id: String) -> void:
 	var oid: String = _get_target_object_id()
 	var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
 
+	if action_id.begins_with("open_properties_tab:"):
+		var req_tab: int = int(action_id.substr(20))
+		properties_panel.open_at_tab(req_tab, cam_xf)
+		return
 	if action_id.begins_with("shade:"):
 		var sm: String = action_id.substr(6)
 		mesh_builder.set_viewport_shading(sm)
@@ -2651,47 +3076,65 @@ func _handle_v2_action(action_id: String) -> void:
 			network.send_command("add_armature", "", {"preset": "single_bone", "name": "Armature"})
 			_show_toast("Added Single Bone Armature (Select & press [Tab] to Edit Bones)", Color(0.32, 0.96, 0.78))
 		"add_bone":
-			if not oid.is_empty():
-				network.send_command("add_bone", oid, {})
+			if oid.is_empty():
+				_show_toast("Select an Armature in Edit Mode first to Add Bone", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("add_bone", oid, {})
 		"extrude_bone":
-			if not oid.is_empty():
-				network.send_command("extrude_bone", oid, {
-					"bone_name": armature_mgr.active_bone_name,
-					"part": armature_mgr.active_bone_part,
-					"length": 0.35,
-				})
+			if oid.is_empty():
+				_show_toast("Select an Armature bone in Edit Mode first to Extrude Bone", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("extrude_bone", oid, {
+				"bone_name": armature_mgr.active_bone_name,
+				"part": armature_mgr.active_bone_part,
+				"length": 0.35,
+			})
 		"subdivide_bone":
-			if not oid.is_empty():
-				network.send_command("subdivide_bone", oid, {"bone_name": armature_mgr.active_bone_name, "cuts": 1})
+			if oid.is_empty():
+				_show_toast("Select an Armature bone in Edit Mode first to Subdivide Bone", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("subdivide_bone", oid, {"bone_name": armature_mgr.active_bone_name, "cuts": 1})
 		"delete_bone":
-			if not oid.is_empty():
-				network.send_command("delete_bone", oid, {"bone_name": armature_mgr.active_bone_name})
+			if oid.is_empty():
+				_show_toast("Select an Armature bone in Edit Mode first to Delete Bone", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("delete_bone", oid, {"bone_name": armature_mgr.active_bone_name})
 		"duplicate_bone":
-			if not oid.is_empty():
-				network.send_command("duplicate_bone", oid, {"bone_name": armature_mgr.active_bone_name})
+			if oid.is_empty():
+				_show_toast("Select an Armature bone in Edit Mode first to Duplicate Bone", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("duplicate_bone", oid, {"bone_name": armature_mgr.active_bone_name})
 		"parent_bone_edit":
-			if not oid.is_empty():
-				network.send_command("parent_bone_edit", oid, {"connected": false})
+			if oid.is_empty():
+				_show_toast("Select child & parent bones in Armature Edit Mode first", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("parent_bone_edit", oid, {"connected": false})
 		"clear_bone_parent":
-			if not oid.is_empty():
-				network.send_command("clear_bone_parent", oid, {"bone_name": armature_mgr.active_bone_name})
+			if oid.is_empty():
+				_show_toast("Select an Armature bone in Edit Mode first to Clear Parent", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("clear_bone_parent", oid, {"bone_name": armature_mgr.active_bone_name})
 		"symmetrize_armature":
-			if not oid.is_empty():
-				network.send_command("symmetrize_armature", oid, {})
+			if oid.is_empty():
+				_show_toast("Select an Armature first to Symmetrize Bones (.L -> .R)", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("symmetrize_armature", oid, {})
 		"toggle_armature_x_mirror":
-			if not oid.is_empty():
-				network.send_command("set_armature_x_mirror", oid, {})
+			if oid.is_empty():
+				_show_toast("Select an Armature first to toggle X-Mirror", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("set_armature_x_mirror", oid, {})
 		"bind_auto_weights":
 			var bind_sel: Array[String] = _selected_object_ids.duplicate()
 			if bind_sel.is_empty() and not oid.is_empty():
 				bind_sel.append(oid)
-			if not bind_sel.is_empty():
-				network.send_command("parent_to_armature", oid, {
-					"bind_mode": "auto_weights",
-					"selected_objects": bind_sel,
-				})
-			else:
-				_show_toast("Select a Mesh and Armature (or click Bind Auto-Wts with one selected)", Color(1.0, 0.72, 0.28))
+			if bind_sel.is_empty():
+				_show_toast("Select a Mesh + Armature (or active Mesh) first to Bind Auto-Weights", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("parent_to_armature", oid, {
+				"bind_mode": "auto_weights",
+				"selected_objects": bind_sel,
+			})
 		"toggle_multi_select":
 			_multi_select_mode = not _multi_select_mode
 			if vr_rig != null:
@@ -2830,6 +3273,9 @@ func _handle_v2_action(action_id: String) -> void:
 			uv_editor.toggle_visible(cam_xf, oid)
 		"open_lookdev":
 			render_lookdev.toggle_visible(cam_xf)
+		"toggle_camera_monitor":
+			if camera_monitor != null:
+				camera_monitor.toggle_visible(cam_xf)
 		"toggle_tex_paint":
 			var on_tp: bool = uv_paint.active_mode != "texture_paint"
 			uv_paint.set_paint_mode("texture_paint" if on_tp else "", oid)
@@ -2879,20 +3325,39 @@ func _handle_v2_action(action_id: String) -> void:
 				var pcol: Color = uv_paint.brush_color if uv_paint != null else Color(0.2, 0.75, 0.98, 1.0)
 				network.send_command("paint_flood_fill", oid, {"color": [pcol.r, pcol.g, pcol.b, 1.0]})
 		"paint_new_texture":
-			if not oid.is_empty():
-				network.send_command("paint_new_texture", oid, {"width": 1024, "height": 1024})
+			if oid.is_empty():
+				_show_toast("Select a Mesh first to create a 1K Paint Texture", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("paint_new_texture", oid, {"width": 1024, "height": 1024})
 		"paint_undo":
-			if not oid.is_empty():
-				network.send_command("paint_undo", oid, {})
+			if oid.is_empty():
+				_show_toast("Select a painted Mesh first to Undo Paint", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("paint_undo", oid, {})
 		"paint_redo":
-			if not oid.is_empty():
-				network.send_command("paint_redo", oid, {})
+			if oid.is_empty():
+				_show_toast("Select a painted Mesh first to Redo Paint", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("paint_redo", oid, {})
+		"uv_checker_toggle":
+			if oid.is_empty():
+				_show_toast("Select a Mesh first to toggle UV Checker", Color(1.0, 0.72, 0.28))
+				return
+			_uv_checker_enabled = not _uv_checker_enabled
+			network.send_command("uv_checker_toggle", oid, {"enabled": _uv_checker_enabled, "resolution": 1024})
+			_show_toast("UV Checker: %s" % ("ON" if _uv_checker_enabled else "OFF"), Color(1.0, 0.82, 0.22))
 		"uv_checker_on":
-			if not oid.is_empty():
-				network.send_command("uv_checker_toggle", oid, {"enabled": true, "resolution": 1024})
+			if oid.is_empty():
+				_show_toast("Select a Mesh first to enable UV Checker", Color(1.0, 0.72, 0.28))
+				return
+			_uv_checker_enabled = true
+			network.send_command("uv_checker_toggle", oid, {"enabled": true, "resolution": 1024})
 		"uv_checker_off":
-			if not oid.is_empty():
-				network.send_command("uv_checker_toggle", oid, {"enabled": false})
+			if oid.is_empty():
+				_show_toast("Select a Mesh first to disable UV Checker", Color(1.0, 0.72, 0.28))
+				return
+			_uv_checker_enabled = false
+			network.send_command("uv_checker_toggle", oid, {"enabled": false})
 		"open_keyboard":
 			virtual_keyboard.open_for("search", "F3 Universal Command Search:", "", cam_xf)
 		"open_search":
@@ -2913,23 +3378,35 @@ func _handle_v2_action(action_id: String) -> void:
 		"load_reference":
 			network.send_command("load_reference_image", "", {})
 		"knife_bisect":
-			if not oid.is_empty():
-				network.send_command("knife_bisect", oid, {"plane_no": [1.0, 0.0, 0.0]})
-		"bridge_loops":
-			if not oid.is_empty():
-				network.send_command("bridge_edge_loops", oid, mesh_builder.get_selection_params())
+			if oid.is_empty() or _selection_mode == "object":
+				_show_toast("Enter Edit Mode on a Mesh first to Knife Bisect", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("knife_bisect", oid, {"plane_no": [1.0, 0.0, 0.0]})
+		"bridge_loops", "bridge_edge_loops":
+			if oid.is_empty() or _selection_mode == "object":
+				_show_toast("Enter Edit Mode and select 2 edge loops first to Bridge", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("bridge_edge_loops", oid, mesh_builder.get_selection_params())
 		"relax_loops":
-			if not oid.is_empty():
-				network.send_command("relax_edge_loops", oid, mesh_builder.get_selection_params())
+			if oid.is_empty() or _selection_mode == "object":
+				_show_toast("Enter Edit Mode and select an edge loop first to Relax", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("relax_edge_loops", oid, mesh_builder.get_selection_params())
 		"curve_loops":
-			if not oid.is_empty():
-				network.send_command("curve_edge_loops", oid, mesh_builder.get_selection_params())
+			if oid.is_empty() or _selection_mode == "object":
+				_show_toast("Enter Edit Mode and select an edge loop first to Curve", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("curve_edge_loops", oid, mesh_builder.get_selection_params())
 		"space_edge_loops":
-			if not oid.is_empty():
-				network.send_command("space_edge_loops", oid, mesh_builder.get_selection_params())
+			if oid.is_empty() or _selection_mode == "object":
+				_show_toast("Enter Edit Mode and select an edge loop first to Space Evenly", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("space_edge_loops", oid, mesh_builder.get_selection_params())
 		"flatten_elements":
-			if not oid.is_empty():
-				network.send_command("flatten_elements", oid, mesh_builder.get_selection_params())
+			if oid.is_empty() or _selection_mode == "object":
+				_show_toast("Enter Edit Mode and select 3+ vertices/faces first to Flatten", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("flatten_elements", oid, mesh_builder.get_selection_params())
 		"unpack_geonodes":
 			if not oid.is_empty():
 				network.send_command("unpack_node_tree", oid, {"tree_kind": "GEOMETRY"})
@@ -2993,11 +3470,46 @@ func _handle_v2_action(action_id: String) -> void:
 			mesh_builder.clear_subobject_selection()
 		"join_objects":
 			if _in_edit_mode or _selection_mode != "object":
-				_show_toast("Switch to Object Mode [Tab] to Join meshes", Color(1.0, 0.72, 0.28))
+				_show_toast("Join Meshes requires Object Mode (exit Edit Mode first)", Color(1.0, 0.72, 0.28))
 				return
-			if not oid.is_empty():
-				var join_ids: Array[String] = mesh_builder.get_selected_object_ids()
-				network.send_command("join_objects", oid, {"selection_mode": "object", "source_ids": join_ids})
+			var join_ids: Array[String] = mesh_builder.get_selected_object_ids()
+			if oid.is_empty() or join_ids.size() < 2:
+				_show_toast("Join Meshes requires 2+ selected Mesh objects (use Multi-Select or Shift+Click)", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("join_objects", oid, {"selection_mode": "object", "source_ids": join_ids})
+		"parent_selected":
+			if _in_edit_mode or _selection_mode != "object":
+				_show_toast("Parent Objects requires Object Mode (exit Edit Mode first)", Color(1.0, 0.72, 0.28))
+				return
+			var psel: Array[String] = mesh_builder.get_selected_object_ids()
+			if oid.is_empty() or psel.size() < 2:
+				_show_toast("Parent requires 2+ selected objects (Active orange = Parent, Cyan = Child)", Color(1.0, 0.72, 0.28))
+				return
+			var pcount: int = 0
+			for cid in psel:
+				if cid != oid:
+					network.send_command("parent_object", cid, {"parent_id": oid})
+					pcount += 1
+			_show_toast("Parented %d object(s) -> '%s'" % [pcount, oid], Color(0.32, 0.96, 0.78))
+		"clear_parent":
+			if oid.is_empty():
+				_show_toast("Select an object first to Unparent", Color(1.0, 0.72, 0.28))
+				return
+			var usel: Array[String] = mesh_builder.get_selected_object_ids()
+			if usel.is_empty():
+				usel = [oid]
+			for uid in usel:
+				network.send_command("parent_object", uid, {"parent_id": ""})
+			_show_toast("Cleared parent on %d object(s)" % usel.size(), Color(0.36, 0.88, 1.0))
+		"add_bool_cyl":
+			if oid.is_empty():
+				_show_toast("Boolean Cutter requires a selected target Mesh object first", Color(1.0, 0.72, 0.28))
+				return
+			if _in_edit_mode:
+				_show_toast("Switch to Object Mode before adding a live Boolean Cutter", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("add_boolean_cutter", oid, {"primitive": "cylinder", "operation": "DIFFERENCE"})
+			_show_toast("Added Boolean Cutter on '%s' — grab the crimson cylinder to carve live!" % oid, Color(0.32, 0.96, 0.78))
 		"apply_transforms":
 			if not oid.is_empty():
 				network.send_command("apply_transforms", oid, {"location": false, "rotation": true, "scale": true})
@@ -3010,8 +3522,10 @@ func _handle_v2_action(action_id: String) -> void:
 			else:
 				network.send_command("linked_duplicate", oid, {"selection_mode": "object"})
 		"select_edge_loop":
-			if not oid.is_empty():
-				network.send_command("select_edge_loop", oid, mesh_builder.get_selection_params())
+			if oid.is_empty() or _selection_mode == "object":
+				_show_toast("Enter Edit Mode and select an Edge first to Select Edge Loop", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("select_edge_loop", oid, mesh_builder.get_selection_params())
 		"toggle_scope":
 			_toggle_isolate_scope()
 		"arrange_cockpit":
@@ -3059,32 +3573,36 @@ func _handle_v2_action(action_id: String) -> void:
 		"play_pause":
 			spatial_timeline.toggle_play_pause()
 		"insert_keyframe":
-			if not oid.is_empty():
-				var ik_params: Dictionary = {"frame": spatial_timeline.frame_current}
-				if _is_selected_object_armature() and _active_blender_ui_mode == "pose" and not armature_mgr.active_bone_name.is_empty():
-					ik_params["bone_name"] = armature_mgr.active_bone_name
-				network.send_command("insert_keyframe", oid, ik_params)
+			if oid.is_empty():
+				_show_toast("Select an object or pose bone first to Insert Keyframe", Color(1.0, 0.72, 0.28))
+				return
+			var ik_params: Dictionary = {"frame": spatial_timeline.frame_current}
+			if _is_selected_object_armature() and _active_blender_ui_mode == "pose" and not armature_mgr.active_bone_name.is_empty():
+				ik_params["bone_name"] = armature_mgr.active_bone_name
+			network.send_command("insert_keyframe", oid, ik_params)
 		"toggle_autokey":
 			spatial_timeline.toggle_auto_key()
 		"toggle_onion":
 			spatial_timeline.toggle_onion_skin(oid)
 		"join_or_parent":
 			if _in_edit_mode or _selection_mode != "object":
-				_show_toast("Switch to Object Mode [Tab] to Join or Parent", Color(1.0, 0.72, 0.28))
+				_show_toast("Switch to Object Mode to Join or Parent", Color(1.0, 0.72, 0.28))
 				return
-			if not oid.is_empty():
-				var sel_jp: Array[String] = mesh_builder.get_selected_object_ids()
-				var all_meshes: bool = true
+			var sel_jp: Array[String] = mesh_builder.get_selected_object_ids()
+			if oid.is_empty() or sel_jp.size() < 2:
+				_show_toast("Multi-select 2+ objects first (Active = Target/Parent)", Color(1.0, 0.72, 0.28))
+				return
+			var all_meshes: bool = true
+			for jid in sel_jp:
+				if str(mesh_builder.get_object_meta(jid).get("obj_type", "MESH")).to_upper() != "MESH":
+					all_meshes = false
+					break
+			if all_meshes:
+				network.send_command("join_objects", oid, {"selection_mode": "object", "source_ids": sel_jp})
+			else:
 				for jid in sel_jp:
-					if str(mesh_builder.get_object_meta(jid).get("obj_type", "MESH")).to_upper() != "MESH":
-						all_meshes = false
-						break
-				if all_meshes:
-					network.send_command("join_objects", oid, {"selection_mode": "object", "source_ids": sel_jp})
-				else:
-					for jid in sel_jp:
-						if jid != oid:
-							network.send_command("parent_object", jid, {"parent_id": oid})
+					if jid != oid:
+						network.send_command("parent_object", jid, {"parent_id": oid})
 		"origin_to_geometry":
 			if not oid.is_empty():
 				network.send_command("origin_to_geometry", oid, {})
@@ -3124,20 +3642,36 @@ func _handle_v2_action(action_id: String) -> void:
 			if not oid.is_empty():
 				network.send_command(action_id, oid, {})
 		"delete_keyframe":
-			if not oid.is_empty():
-				network.send_command("delete_keyframe", oid, {"frame": spatial_timeline.frame_current})
+			if oid.is_empty():
+				_show_toast("Select an animated object first to Delete Keyframe", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("delete_keyframe", oid, {"frame": spatial_timeline.frame_current})
 		"cycle_interp":
-			if not oid.is_empty():
-				network.send_command("set_keyframe_interpolation", oid, {"frame": spatial_timeline.frame_current})
+			if oid.is_empty():
+				_show_toast("Select an animated object first to change Keyframe Interpolation", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("set_keyframe_interpolation", oid, {"frame": spatial_timeline.frame_current})
 		"copy_pose":
-			if not oid.is_empty():
-				network.send_command("copy_pose", oid, {})
+			if oid.is_empty():
+				_show_toast("Select an Armature in Pose Mode first to Copy Pose", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("copy_pose", oid, {})
 		"paste_pose":
-			if not oid.is_empty():
-				network.send_command("paste_pose", oid, {})
+			if oid.is_empty():
+				_show_toast("Select an Armature in Pose Mode first to Paste Pose", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("paste_pose", oid, {})
+		"paste_pose_mirror":
+			if oid.is_empty():
+				_show_toast("Select an Armature in Pose Mode first (Copy Pose, then Paste Mirrored)", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("paste_pose", oid, {"mirror": true})
+			_show_toast("Pasted Mirrored Pose on '%s'" % oid, Color(0.32, 0.96, 0.78))
 		"paste_pose_world":
-			if not oid.is_empty():
-				network.send_command("paste_pose", oid, {"world_space": true})
+			if oid.is_empty():
+				_show_toast("Select an Armature in Pose Mode first to Paste World Pose", Color(1.0, 0.72, 0.28))
+				return
+			network.send_command("paste_pose", oid, {"world_space": true})
 		"convert_rotation_mode":
 			if not oid.is_empty():
 				network.send_command("convert_rotation_mode", oid, {"mode": "QUATERNION", "bake": false})
@@ -3197,6 +3731,7 @@ func _handle_v2_action(action_id: String) -> void:
 			if action_id.begins_with("weight_mode:"):
 				var wm: String = action_id.substr(12).to_upper()
 				uv_paint.weight_mode = wm
+				_sync_context_dock_ui()
 				_show_toast("Weight Brush Mode: %s" % wm, Color(1.0, 0.78, 0.24))
 				return
 			if action_id.begins_with("bone_part:"):
@@ -3259,6 +3794,8 @@ func _on_bone_selected(arm_id: String, bone_name: String, part: String, additive
 		})
 	if workspace_palette != null:
 		workspace_palette.sync_armature_dock_state(part, armature_mgr.is_armature_x_mirror(arm_id))
+	if properties_panel != null:
+		properties_panel.set_active_bone_name(bone_name)
 	_show_toast("Bone: %s (%s)" % [bone_name, part.to_upper()], Color(1.0, 0.86, 0.28) if _in_edit_mode else Color(0.28, 0.94, 1.0))
 
 
@@ -3267,7 +3804,7 @@ func _resolve_active_radial_context_kind() -> String:
 		return "nodes"
 	if _active_blender_ui_mode == "weight_paint" or (uv_paint != null and uv_paint.active_mode == "weight_paint"):
 		return "weight_paint"
-	if _active_blender_ui_mode == "sculpt" or _active_tool == "sculpt":
+	if _active_blender_ui_mode == "sculpt" or _active_tool == "sculpt" or _active_tool.begins_with("sculpt_"):
 		return "sculpt"
 	if _active_blender_ui_mode == "texture_paint" or _active_tool == "texture_paint" or (uv_paint != null and uv_paint.active_mode == "texture_paint"):
 		return "paint"

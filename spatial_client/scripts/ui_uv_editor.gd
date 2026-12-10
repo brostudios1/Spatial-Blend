@@ -164,10 +164,19 @@ func _build_ui(root: Control) -> void:
 	vbox.add_child(r2)
 	_add_btn(r2, "Mark Seam", func() -> void: _emit_uv("uv_mark_seam", {"clear": false, "use_active_selection": true}))
 	_add_btn(r2, "Clear Seam", func() -> void: _emit_uv("uv_mark_seam", {"clear": true, "use_active_selection": true}))
-	_add_btn(r2, "Checker", func() -> void:
-		_checker_enabled = not _checker_enabled
+	var chk_btn := Button.new()
+	chk_btn.text = "Checker"
+	chk_btn.toggle_mode = true
+	chk_btn.button_pressed = _checker_enabled
+	chk_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	chk_btn.custom_minimum_size = Vector2(0, 28)
+	chk_btn.clip_text = true
+	chk_btn.add_theme_font_size_override(&"font_size", 10)
+	chk_btn.toggled.connect(func(on: bool) -> void:
+		_checker_enabled = on
 		_emit_uv("uv_checker_toggle", {"enabled": _checker_enabled, "resolution": 1024})
 	)
+	r2.add_child(chk_btn)
 	_add_btn(r2, "Tex 1K", func() -> void: _emit_uv("paint_new_texture", {"width": 1024, "height": 1024}))
 	_add_btn(r2, "Tex 2K", func() -> void: _emit_uv("paint_new_texture", {"width": 2048, "height": 2048}))
 
@@ -176,10 +185,24 @@ func _build_ui(root: Control) -> void:
 	r3.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	r3.add_theme_constant_override(&"separation", 4)
 	vbox.add_child(r3)
-	_add_btn(r3, "Mix", func() -> void: paint_blend_mode_selected.emit("draw"))
-	_add_btn(r3, "Soften", func() -> void: paint_blend_mode_selected.emit("soften"))
-	_add_btn(r3, "Smear", func() -> void: paint_blend_mode_selected.emit("smear"))
-	_add_btn(r3, "Erase", func() -> void: paint_blend_mode_selected.emit("erase"))
+	var blend_btns: Dictionary = {}
+	for bp in [["draw", "Mix"], ["soften", "Soften"], ["smear", "Smear"], ["erase", "Erase"]]:
+		var bk: String = str(bp[0])
+		var bb := Button.new()
+		bb.text = str(bp[1])
+		bb.toggle_mode = true
+		bb.button_pressed = (bk == "draw")
+		bb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		bb.custom_minimum_size = Vector2(0, 28)
+		bb.clip_text = true
+		bb.add_theme_font_size_override(&"font_size", 10)
+		bb.pressed.connect(func() -> void:
+			for k in blend_btns.keys():
+				(blend_btns[k] as Button).button_pressed = (str(k) == bk)
+			paint_blend_mode_selected.emit(bk)
+		)
+		r3.add_child(bb)
+		blend_btns[bk] = bb
 	_add_btn(r3, "Fill", func() -> void: paint_flood_fill_requested.emit())
 
 	# UV Viewport Canvas
@@ -192,6 +215,8 @@ func _build_ui(root: Control) -> void:
 
 func _emit_uv(op: String, params: Dictionary) -> void:
 	if _selected_object_id.is_empty():
+		if _title_label != null:
+			_title_label.text = "UV & Paint: Select a mesh first!"
 		return
 	command_requested.emit(op, _selected_object_id, params)
 

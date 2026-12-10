@@ -1930,6 +1930,42 @@ def test_p5_th9_weight_and_rig_validation_and_singular_scale() -> None:
     _assert(eng.execute_command("extrude_bone", aid, {"delta_pos": [0.0, 0.4, 0.0], "length": 0.4}).ok, "singular armature extrude_bone failed")
 
 
+def test_vr_todo_boolean_modifier_object_rna_and_target_cut() -> None:
+    """VR UI Audit: introspect_modifiers_rna exposes Boolean/Mirror OBJECT pointers and set_modifier_target executes live cut."""
+    eng = _fresh_engine()
+    r_cube = eng.execute_command("add_primitive", "", {"primitive": "cube", "pos": [0.0, 0.5, 0.0]})
+    r_cyl = eng.execute_command("add_primitive", "", {"primitive": "cylinder", "pos": [0.25, 0.5, 0.0]})
+    _assert(r_cube.ok and r_cyl.ok, "add cube/cylinder failed")
+    cube_id, cyl_id = r_cube.object_id, r_cyl.object_id
+
+    rm = eng.execute_command("add_modifier", cube_id, {"mod_type": "BOOLEAN"})
+    _assert(rm.ok, f"add_modifier BOOLEAN failed: {rm.message}")
+
+    rna = eng.introspect_modifiers_rna(bpy.data.objects[cube_id])
+    bool_mods = [m for m in rna if m.get("type") == "BOOLEAN"]
+    _assert(len(bool_mods) == 1, f"Expected 1 BOOLEAN modifier in RNA, got {bool_mods}")
+    obj_props = [p for p in bool_mods[0].get("props", []) if p.get("kind") == "OBJECT" and p.get("prop") == "object"]
+    _assert(len(obj_props) == 1 and obj_props[0].get("value") == "", f"Expected unbound OBJECT prop on Boolean: {bool_mods[0]}")
+
+    # Self-binding must be rejected
+    r_self = eng.execute_command("set_modifier_target", cube_id, {"modifier_name": bool_mods[0]["name"], "prop": "object", "target_object_id": cube_id})
+    _assert(not r_self.ok, "Self-binding Boolean target should fail")
+
+    # Binding cylinder marks it as WIRE cutter, sets FLOAT solver, and modifies evaluated cube geometry
+    before_tris = len(eng.serialize_object_mesh(bpy.data.objects[cube_id]))
+    r_bind = eng.execute_command("set_modifier_target", cube_id, {"modifier_name": bool_mods[0]["name"], "prop": "object", "target_object_id": cyl_id})
+    _assert(r_bind.ok, f"set_modifier_target failed: {r_bind.message}")
+    _assert(cube_id in r_bind.dirty_objects and cyl_id in r_bind.dirty_objects, f"Expected both cube & cutter dirty: {r_bind.dirty_objects}")
+    cyl_obj = bpy.data.objects[cyl_id]
+    _assert(bool(cyl_obj.get("sb_is_cutter", False)) and cyl_obj.display_type == "WIRE" and cyl_obj.hide_render, "Bound Boolean cutter must become WIRE + hide_render")
+    after_tris = len(eng.serialize_object_mesh(bpy.data.objects[cube_id]))
+    _assert(after_tris > before_tris, f"Boolean cut should increase evaluated mesh payload ({before_tris} -> {after_tris})")
+
+    rna2 = eng.introspect_modifiers_rna(bpy.data.objects[cube_id])
+    obj_props2 = [p for p in rna2[0].get("props", []) if p.get("kind") == "OBJECT" and p.get("prop") == "object"]
+    _assert(obj_props2 and obj_props2[0].get("value") == cyl_id, f"Expected bound target '{cyl_id}' in RNA: {obj_props2}")
+
+
 def main() -> None:
     runner = TestRunner()
     runner.run("W1: Object & Scene Management", test_w1_object_and_scene_management)
@@ -1970,6 +2006,7 @@ def main() -> None:
     runner.run("P5-TH6: Sculpt, GP3 & Curve Validation + Undo Regression", test_p5_th6_sculpt_gp3_curves_validation_and_undo)
     runner.run("P5-TH7: Checker Backup, GeoNodes & Slot Orphan Purge", test_p5_th7_checker_backup_geonodes_and_slot_orphan_purge)
     runner.run("P5-TH9: Weight/Rig Validation & Singular Scale Safety", test_p5_th9_weight_and_rig_validation_and_singular_scale)
+    runner.run("VR-Audit: Modifier OBJECT RNA & Live Boolean Target Cut", test_vr_todo_boolean_modifier_object_rna_and_target_cut)
     sys.exit(runner.summary())
 
 

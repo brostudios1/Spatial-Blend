@@ -23,6 +23,7 @@ var _router: VRInputRouter = null
 var _panel_id: String = "properties"
 var _selected_id: String = ""
 var _last_meta: Dictionary = {}
+var _scene_object_names: Array[String] = []
 
 var _header_label: Label = null
 var _xfm_label: Label = null
@@ -86,6 +87,27 @@ func bind_router(router: VRInputRouter) -> void:
 	_router = router
 	if _router != null and not _router.drag_to_slot_dropped.is_connected(_on_router_drag_to_slot_dropped):
 		_router.drag_to_slot_dropped.connect(_on_router_drag_to_slot_dropped)
+
+
+var _active_bone_name: String = ""
+
+
+func set_active_bone_name(bname: String) -> void:
+	_active_bone_name = bname
+
+
+func set_scene_object_names(names: Array[String]) -> void:
+	var cleaned: Array[String] = []
+	for n in names:
+		var s: String = str(n).strip_edges()
+		if not s.is_empty() and not (s in cleaned):
+			cleaned.append(s)
+	cleaned.sort()
+	if cleaned == _scene_object_names:
+		return
+	_scene_object_names = cleaned
+	if not _last_meta.is_empty() and not _is_dragging_slider:
+		_refresh_modifiers(_last_meta)
 
 
 func open_at_tab(tab_idx: int, anchor_xform: Transform3D) -> void:
@@ -455,12 +477,58 @@ func _refresh_modifiers(obj_meta: Dictionary) -> void:
 		_add_mini(mrow, "Del", func() -> void: command_requested.emit("remove_modifier", _selected_id, {"modifier_name": mname}))
 
 		var props: Array = m.get("props", []) if m.get("props") is Array else []
+		if mtype == "BOOLEAN":
+			var bound_cutter: String = ""
+			for pr_b in props:
+				if pr_b is Dictionary and str(pr_b.get("kind", "")) == "OBJECT":
+					bound_cutter = str(pr_b.get("value", "")).strip_edges()
+					break
+			var bstatus := Label.new()
+			bstatus.name = "BoolStatus_" + mname
+			bstatus.text = ("CUTTER: %s (Live Cut Active)" % bound_cutter) if not bound_cutter.is_empty() else "No Cutter Selected — pick below or click +Bool Cutter"
+			bstatus.clip_text = true
+			bstatus.add_theme_font_size_override(&"font_size", 9)
+			bstatus.add_theme_color_override(&"font_color", Color(1.0, 0.78, 0.28) if not bound_cutter.is_empty() else Color(1.0, 0.50, 0.36))
+			mcard.add_child(bstatus)
 		for pr in props.slice(0, 8):
 			if not (pr is Dictionary):
 				continue
 			var kind: String = str(pr.get("kind", ""))
 			var pid: String = str(pr.get("prop", ""))
-			if kind == "FLOAT" or kind == "INT":
+			if kind == "OBJECT":
+				var orow := HBoxContainer.new()
+				mcard.add_child(orow)
+				var ol := Label.new()
+				ol.text = "Cutter" if (mtype == "BOOLEAN" and pid == "object") else str(pr.get("label", pid))
+				ol.custom_minimum_size = Vector2(90, 0)
+				ol.add_theme_font_size_override(&"font_size", 9)
+				orow.add_child(ol)
+				var oopt := OptionButton.new()
+				oopt.name = "ModTargetOpt_%s_%s" % [mname, pid]
+				oopt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				oopt.add_theme_font_size_override(&"font_size", 9)
+				var cur_obj: String = str(pr.get("value", "")).strip_edges()
+				var choices: Array[String] = [""]
+				oopt.add_item("(None)", 0)
+				for sname in _scene_object_names:
+					if sname != _selected_id and not (sname in choices):
+						choices.append(sname)
+						oopt.add_item(sname, choices.size() - 1)
+				if not cur_obj.is_empty() and not (cur_obj in choices):
+					choices.append(cur_obj)
+					oopt.add_item(cur_obj, choices.size() - 1)
+				var sel_o: int = choices.find(cur_obj)
+				oopt.select(sel_o if sel_o >= 0 else 0)
+				oopt.item_selected.connect(func(ii: int) -> void:
+					if ii >= 0 and ii < choices.size():
+						command_requested.emit("set_modifier_target", _selected_id, {
+							"modifier_name": mname,
+							"prop": pid,
+							"target_object_id": choices[ii],
+						})
+				)
+				orow.add_child(oopt)
+			elif kind == "FLOAT" or kind == "INT":
 				var prow := HBoxContainer.new()
 				mcard.add_child(prow)
 				var pl := Label.new()
@@ -884,6 +952,15 @@ func _build_ui(root: Control) -> void:
 	var add_mod_row2 := HBoxContainer.new()
 	add_mod_row2.add_theme_constant_override(&"separation", 3)
 	tab_mod.add_child(add_mod_row2)
+	var bool_cut_btn := Button.new()
+	bool_cut_btn.name = "PropsAddBoolCutterBtn"
+	bool_cut_btn.text = "+Bool Cutter"
+	bool_cut_btn.tooltip_text = "Spawn wireframe cutting cylinder & wire live Boolean Difference on selected mesh"
+	bool_cut_btn.add_theme_font_size_override(&"font_size", 9)
+	bool_cut_btn.pressed.connect(func() -> void:
+		command_requested.emit("add_boolean_cutter", _selected_id, {"primitive": "cylinder", "operation": "DIFFERENCE"})
+	)
+	add_mod_row2.add_child(bool_cut_btn)
 	for mt2 in [["SHRINKWRAP", "+Shrinkwrap"], ["DECIMATE", "+Decimate"], ["NODES", "+GeoNodes"], ["REMESH", "+Remesh"]]:
 		var mtype2: String = str(mt2[0])
 		_add_mini(add_mod_row2, str(mt2[1]), func() -> void:
@@ -986,14 +1063,16 @@ func _build_ui(root: Control) -> void:
 		)
 	_add_mini(c_row2, "+IK (Bone)", func() -> void:
 		if not _selected_id.is_empty():
-			var bone_choice: String = "Forearm.L"
+			var bone_choice: String = _active_bone_name if not _active_bone_name.is_empty() else "Forearm.L"
 			var bones_v: Variant = _last_meta.get("bones", [])
 			if bones_v is Array and not (bones_v as Array).is_empty():
 				var names: Array[String] = []
 				for b in bones_v:
 					if b is Dictionary:
 						names.append(str(b.get("name", "")))
-				if "LowerBone" in names:
+				if not _active_bone_name.is_empty() and _active_bone_name in names:
+					bone_choice = _active_bone_name
+				elif "LowerBone" in names:
 					bone_choice = "LowerBone"
 				elif "Forearm.L" in names:
 					bone_choice = "Forearm.L"

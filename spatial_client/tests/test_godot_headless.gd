@@ -1254,6 +1254,59 @@ func _run_assertions(main_node: Node) -> void:
 	var top_bar_min_w: float = top_bar_node.get_combined_minimum_size().x if top_bar_node != null else 9999.0
 	_check(top_bar_node != null and top_bar_min_w <= 1260.0, "P4-S28: DesktopTopBar fits within 1280x720 (min_w=%.1f <= 1260.0)" % top_bar_min_w)
 
+	# Desktop Top Bar <-> VR Menu Visual Parity
+	var pmenu_btn: MenuButton = main_node._hud_layer.find_child("DesktopPanelsMenuBtn", true, false) as MenuButton
+	var wmenu_btn: MenuButton = main_node._hud_layer.find_child("DesktopWorkspaceMenuBtn", true, false) as MenuButton
+	var tmenu_btn: MenuButton = main_node._hud_layer.find_child("DesktopToolsMenuBtn", true, false) as MenuButton
+	var amenu_btn: MenuButton = main_node._hud_layer.find_child("DesktopAddMenuBtn", true, false) as MenuButton
+	var mat_btn: Button = main_node._hud_layer.find_child("DesktopMatBtn", true, false) as Button
+	_check(pmenu_btn != null and wmenu_btn != null and tmenu_btn != null and amenu_btn != null and mat_btn != null,
+		"DesktopTopBarParity: Panels, WS, Tools, +Add, and Mat controls mounted on DesktopTopBar")
+	if mat_btn != null and main_node.properties_panel != null and main_node.properties_panel._tabs != null:
+		main_node.window_mgr.set_panel_visible("properties", false)
+		mat_btn.pressed.emit()
+		_check(main_node.window_mgr.is_panel_visible("properties") and main_node.properties_panel._tabs.current_tab == 0,
+			"DesktopTopBarParity: Mat button opens Properties directly on Material tab (0)")
+		main_node._handle_v2_action("open_properties_tab:1")
+		_check(main_node.properties_panel._tabs.current_tab == 1, "DesktopTopBarParity: open_properties_tab:1 selects Mods tab")
+		main_node._handle_v2_action("open_properties_tab:4")
+		_check(main_node.properties_panel._tabs.current_tab == 4, "DesktopTopBarParity: open_properties_tab:4 selects Physics tab")
+		main_node.window_mgr.set_panel_visible("properties", false)
+	if wmenu_btn != null and main_node.workspace_palette != null:
+		var wp_popup: PopupMenu = wmenu_btn.get_popup()
+		var model_idx: int = UIWorkspacePalette.WORKSPACES.find("Modeling")
+		var shade_idx: int = UIWorkspacePalette.WORKSPACES.find("Shading")
+		var simple_idx: int = UIWorkspacePalette.WORKSPACES.find("Simple")
+		if model_idx >= 0:
+			wp_popup.id_pressed.emit(model_idx)
+			_check(main_node.workspace_palette._active_workspace == "Modeling" and wmenu_btn.text == "WS: Model ▾",
+				"DesktopTopBarParity: WS menu switches workspace to Modeling and syncs label (%s)" % wmenu_btn.text)
+		if shade_idx >= 0:
+			wp_popup.id_pressed.emit(shade_idx)
+			_check(main_node.workspace_palette._active_workspace == "Shading" and wmenu_btn.text == "WS: Shade ▾",
+				"DesktopTopBarParity: WS menu switches workspace to Shading and syncs label (%s)" % wmenu_btn.text)
+		if simple_idx >= 0:
+			wp_popup.id_pressed.emit(simple_idx)
+		_check(wp_popup.find_child("DesktopModesSubmenu", true, false) != null and wp_popup.find_child("DesktopShadingSubmenu", true, false) != null,
+			"DesktopTopBarParity: WS menu exposes Mode and Shading submenus")
+	if tmenu_btn != null:
+		var tp: PopupMenu = tmenu_btn.get_popup()
+		var has_all_subs: bool = (
+			tp.find_child("DesktopToolsModeling", true, false) != null
+			and tp.find_child("DesktopToolsSculpt", true, false) != null
+			and tp.find_child("DesktopToolsShading", true, false) != null
+			and tp.find_child("DesktopToolsGeoNodes", true, false) != null
+			and tp.find_child("DesktopToolsAnim", true, false) != null
+		)
+		_check(has_all_subs, "DesktopTopBarParity: Tools menu exposes all 5 VR workspace submenus")
+	if amenu_btn != null:
+		var ap: PopupMenu = amenu_btn.get_popup()
+		var add_labels: PackedStringArray = PackedStringArray()
+		for ai in range(ap.item_count):
+			add_labels.append(ap.get_item_text(ai))
+		_check(("Quad-Sphere" in add_labels) and ("Single Bone" in add_labels) and ("Area Light" in add_labels),
+			"DesktopTopBarParity: +Add menu matches VR primitives (Quad-Sphere, Single Bone, Area Light)")
+
 	# P5-TB: Desktop frame viewport clamp keeps flattened panels bounded in 720p
 	main_node.window_mgr.set_panel_visible("properties", true)
 	var tb_pf: PanelContainer = main_node.window_mgr.get_desktop_panel_frame("properties")
@@ -1483,6 +1536,201 @@ func _run_assertions(main_node: Node) -> void:
 	var dec_nan: Dictionary = VoiceChatManager.unpack_voice_packet(sbva_nan)
 	var dec_s: PackedFloat32Array = dec_nan.get("samples", PackedFloat32Array())
 	_check(bool(dec_nan.get("ok", false)) and dec_s.size() == 4 and absf(dec_s[0]) < 0.001 and absf(dec_s[1]) < 0.001 and absf(dec_s[2] + 1.0) < 0.001, "P5-TH11: VoiceChatManager.pack_voice_packet sanitizes NAN/INF/out-of-range PCM")
+
+	# VR-UI-Audit: Modifier OBJECT Target Picker, +Bool Cutter, Multi-Selection Badges, Pose Mirror, & Frame-Grid Timeline Zoom/Resize
+	props_panel.set_scene_object_names(["BaseCube", "CutCyl", "HelperBox"])
+	props_panel.refresh_for_object({
+		"object_id": "BaseCube",
+		"obj_type": "MESH",
+		"pos": [0.0, 0.5, 0.0],
+		"scale": [1.0, 1.0, 1.0],
+		"modifiers_rna": [{
+			"name": "Boolean",
+			"type": "BOOLEAN",
+			"show_viewport": true,
+			"props": [
+				{"prop": "object", "label": "Object", "kind": "OBJECT", "value": "CutCyl"},
+				{"prop": "operation", "label": "Operation", "kind": "ENUM", "value": "DIFFERENCE", "items": ["INTERSECT", "UNION", "DIFFERENCE"]},
+			],
+		}],
+	})
+	var mod_opt: OptionButton = props_panel._mod_box.find_child("ModTargetOpt_Boolean_object", true, false) as OptionButton
+	var bool_st_lbl: Label = props_panel._mod_box.find_child("BoolStatus_Boolean", true, false) as Label
+	var props_bc_btn: Button = main_node.window_mgr.get_panel("properties").root_control.find_child("PropsAddBoolCutterBtn", true, false) as Button
+	_check(mod_opt != null and mod_opt.item_count >= 3 and mod_opt.get_item_text(mod_opt.selected) == "CutCyl",
+		"VRAudit: Modifier OBJECT target OptionButton renders & selects bound cutter 'CutCyl'")
+	_check(bool_st_lbl != null and "CutCyl" in bool_st_lbl.text, "VRAudit: Boolean modifier card displays live cutter status banner")
+	_check(props_bc_btn != null, "VRAudit: Properties Mods tab exposes 1-click +Bool Cutter button")
+
+	# Multi-selection role badges ([ACTIVE] vs [SELECTED])
+	var mb_a: SpatialMeshBuilder.MeshEntry = mesh_builder._get_or_create_entry("BaseCube")
+	var mb_b: SpatialMeshBuilder.MeshEntry = mesh_builder._get_or_create_entry("HelperBox")
+	var mb_c: SpatialMeshBuilder.MeshEntry = mesh_builder._get_or_create_entry("CutCyl")
+	mb_c.is_cutter = true
+	mesh_builder.set_selected_objects("BaseCube", ["BaseCube", "HelperBox"])
+	_check(mb_a.role_badge != null and mb_a.role_badge.visible and mb_a.role_badge.text == "[ACTIVE]",
+		"VRAudit: Primary multi-selected object displays [ACTIVE] role badge")
+	_check(mb_b.role_badge != null and mb_b.role_badge.visible and mb_b.role_badge.text == "[SELECTED]",
+		"VRAudit: Secondary multi-selected object displays [SELECTED] role badge")
+	mesh_builder.set_selected_object("CutCyl")
+	_check(mb_c.role_badge != null and mb_c.role_badge.visible and "CUTTER" in mb_c.role_badge.text,
+		"VRAudit: Boolean cutter object displays [CUTTER] role badge")
+
+	# Pose Radial includes paste_pose_mirror
+	var pose_items: Array[Dictionary] = workspace_palette.context_radial.get_items_for_context("pose")
+	var has_paste_mir: bool = false
+	for pi_d in pose_items:
+		if str(pi_d.get("id", "")) == "paste_pose_mirror":
+			has_paste_mir = true
+	_check(has_paste_mir, "VRAudit: VR Pose radial exposes Paste Mirrored (paste_pose_mirror)")
+
+	# Prerequisite toast fires when Parent Objects clicked with <2 selected objects
+	mesh_builder.set_selected_object("BaseCube")
+	var pre_toast_cnt: int = main_node._toast_box.get_child_count() if main_node._toast_box != null else 0
+	main_node._handle_v2_action("parent_selected")
+	_check(main_node._toast_box != null and main_node._toast_box.get_child_count() > pre_toast_cnt,
+		"VRAudit: parent_selected displays prerequisite prompt toast when <2 objects selected")
+
+	# Frame-Grid SpatialTimeline panel, zoom scaling, and window resize
+	var tl_panel: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("timeline")
+	_check(tl_panel != null and timeline._grid_canvas != null, "VRAudit: SpatialTimeline mounted as SpatialWindowManager frame-grid panel")
+	timeline.apply_timeline_state({
+		"frame_current": 10,
+		"frame_start": 1,
+		"frame_end": 60,
+		"fps": 24,
+		"is_playing": false,
+		"auto_key": false,
+		"tracks": [
+			{"object_id": "BaseCube", "clip_start": 1, "clip_end": 48, "keyframes": [
+				{"frame": 1, "interpolation": "BEZIER"},
+				{"frame": 20, "interpolation": "LINEAR"},
+				{"frame": 40, "interpolation": "CONSTANT"},
+			]}
+		],
+	})
+	var cw_before: float = timeline.get_cell_width_px()
+	timeline.set_zoom(2.5)
+	_check(timeline.get_cell_width_px() > cw_before * 2.0 and timeline._grid_canvas.custom_minimum_size.x > 600.0,
+		"VRAudit: SpatialTimeline set_zoom(2.5) scales frame cell width & canvas cleanly")
+	var sz_before: Vector2 = tl_panel.size_m
+	_check(timeline.set_board_size_preset("L") and tl_panel.size_m.x > sz_before.x and tl_panel.size_m.y > sz_before.y,
+		"VRAudit: SpatialTimeline set_board_size_preset('L') resizes SpatialPanel cleanly")
+	timeline.set_board_size_preset("M")
+	timeline.set_zoom(1.0)
+
+	# VR-Schema-Audit: Full End-to-End VR Control Schema & Parity Assertions
+	# 1. Sculpt workspace brush tile clears stale radial _sculpt_brush_override & resolves radial context
+	main_node.vr_rig.set_sculpt_brush("clay_strips")
+	main_node.vr_rig.set_active_tool("sculpt_inflate")
+	_check(main_node.vr_rig._active_sculpt_brush_name() == "inflate",
+		"VRSchema: Sculpt workspace tile clears stale radial _sculpt_brush_override")
+	main_node.node_graph.visible = false
+	main_node.uv_paint.active_mode = ""
+	main_node._active_blender_ui_mode = "object"
+	main_node._active_tool = "sculpt_draw"
+	_check(main_node._resolve_active_radial_context_kind() == "sculpt",
+		"VRSchema: _resolve_active_radial_context_kind recognizes sculpt_* workspace tools")
+	main_node._active_tool = "select"
+
+	# 2. Edit-Edge radial bridge_edge_loops routes cleanly & prerequisite toasts fire
+	main_node._selected_object_id = ""
+	main_node._selected_object_ids.clear()
+	mesh_builder.set_selected_object("")
+	if main_node._toast_box != null:
+		for tc in main_node._toast_box.get_children():
+			tc.free()
+	main_node._handle_v2_action("bridge_edge_loops")
+	_check(main_node._toast_box != null and main_node._toast_box.get_child_count() >= 1,
+		"VRSchema: Edit-Edge radial bridge_edge_loops handled cleanly with prerequisite prompt")
+
+	# 3. join_or_parent shows prerequisite toast with <2 objects selected
+	mesh_builder.set_selected_object("BaseCube")
+	var pre_t3: int = main_node._toast_box.get_child_count() if main_node._toast_box != null else 0
+	main_node._handle_v2_action("join_or_parent")
+	_check(main_node._toast_box != null and main_node._toast_box.get_child_count() > pre_t3,
+		"VRSchema: join_or_parent displays prerequisite prompt when <2 objects selected")
+
+	# 4. Paint radial uv_checker_toggle toggles ON and OFF cleanly
+	var uvc0: bool = bool(main_node.get("_uv_checker_enabled"))
+	main_node._handle_v2_action("uv_checker_toggle")
+	var uvc1: bool = bool(main_node.get("_uv_checker_enabled"))
+	main_node._handle_v2_action("uv_checker_toggle")
+	var uvc2: bool = bool(main_node.get("_uv_checker_enabled"))
+	_check(uvc1 != uvc0 and uvc2 == uvc0,
+		"VRSchema: Paint radial uv_checker_toggle cleanly toggles ON and OFF")
+
+	# 5. Outliner Unhide All label & VR Keyboard buttons on File Menu / LookDev
+	var out_unhide_b: Button = main_node.window_mgr.get_panel("outliner").root_control.find_child("OutlinerUnhideAllBtn", true, false) as Button
+	var fm_kb_b: Button = main_node.window_mgr.get_panel("file_menu").root_control.find_child("PathKBBtn", true, false) as Button
+	var ld_kb_b: Button = main_node.window_mgr.get_panel("render_lookdev").root_control.find_child("HdriKBBtn", true, false) as Button
+	_check(out_unhide_b != null and out_unhide_b.text == "Unhide All",
+		"VRSchema: Outliner uses clear 'Unhide All' button instead of raw 'Alt+H' shortcut")
+	_check(fm_kb_b != null and ld_kb_b != null,
+		"VRSchema: File Menu & LookDev path fields expose VR Virtual Keyboard (KB) buttons")
+
+	# 6. UIWorkspacePalette exposes key VR parity tiles (Snap, Select All, Measure, Smooth, Curve Draw, Point Light, Search)
+	workspace_palette.set_workspace("Layout")
+	var has_snap_tile: bool = false
+	var has_meas_tile: bool = false
+	for ch in workspace_palette._action_grid.get_children():
+		if ch is Button:
+			var bt: String = (ch as Button).text
+			if "Grid Snap" in bt:
+				has_snap_tile = true
+			if "Tape Measure" in bt:
+				has_meas_tile = true
+	workspace_palette.set_workspace("Sculpt & Draw")
+	var has_curve_tile: bool = false
+	var has_wp_tile: bool = false
+	for ch in workspace_palette._action_grid.get_children():
+		if ch is Button:
+			var bt2: String = (ch as Button).text
+			if "3D Curve Tube" in bt2:
+				has_curve_tile = true
+			if "Weight Paint" in bt2:
+				has_wp_tile = true
+	workspace_palette.open_windows_page()
+	var has_search_tile: bool = false
+	for ch in workspace_palette._action_grid.get_children():
+		if ch is Button and "Command Search" in (ch as Button).text:
+			has_search_tile = true
+	workspace_palette.close_subpage()
+	workspace_palette.set_workspace("Simple")
+	_check(has_snap_tile and has_meas_tile and has_curve_tile and has_wp_tile and has_search_tile,
+		"VRSchema: Workspace Palette surfaces Grid Snap, Tape Measure, 3D Curve Tube, Weight Paint & Command Search in VR")
+
+	# CameraMonitor + Gizmo 50%/30% + Edit Verts 50% + Blender AgX Parity
+	_check(is_equal_approx(SpatialTransformGizmo.FREE_RADIUS, 0.0475) and is_equal_approx(SpatialTransformGizmo.AXIS_LENGTH, 0.22) and is_equal_approx(SpatialTransformGizmo.IDLE_OPACITY_MULT, 0.30),
+		"ViewportPolish: XYZ Gizmo scaled to 50% size/width with 30% idle opacity")
+	var v_box: BoxMesh = main_node.topo_overlay._vert_multimesh.multimesh.mesh as BoxMesh
+	var v_sph: SphereMesh = main_node.mesh_builder._vert_multimesh.multimesh.mesh as SphereMesh
+	_check(v_box != null and is_equal_approx(v_box.size.x, 0.009) and v_sph != null and is_equal_approx(v_sph.radius, 0.011),
+		"ViewportPolish: Edit Mode vertex dots scaled to 50% size")
+	_check(main_node._studio_env_node != null and main_node._studio_env_node.environment.tonemap_mode == Environment.TONE_MAPPER_AGX and main_node._studio_env_node.environment.ssao_enabled,
+		"ViewportPolish: Godot studio environment uses Blender 5.3 AgX tonemapper & SSAO")
+	mesh_builder.apply_scene_state({
+		"cameras": [
+			{"name": "HeroCam", "pos": [0.0, 1.5, 4.0], "rot": [0.0, 0.0, 0.0, 1.0], "lens": 50.0, "active": true},
+			{"name": "WideCam", "pos": [3.0, 2.0, 3.0], "rot": [0.0, 0.38, 0.0, 0.92], "lens": 24.0, "active": false},
+		]
+	})
+	main_node.camera_monitor.set_monitor_visible(true)
+	main_node.camera_monitor.refresh_cameras()
+	var cm_opt: OptionButton = main_node.camera_monitor._cam_option
+	_check(cm_opt != null and cm_opt.item_count == 2 and main_node.camera_monitor.get_selected_camera_name() == "HeroCam",
+		"CameraMonitor: Multi-camera dropdown populates all Blender cameras")
+	var fov_50: float = main_node.camera_monitor._feed_camera.fov
+	main_node.camera_monitor.select_camera("WideCam")
+	var fov_24: float = main_node.camera_monitor._feed_camera.fov
+	_check(main_node.camera_monitor.get_selected_camera_name() == "WideCam" and fov_24 > fov_50 + 10.0,
+		"CameraMonitor: Switching camera updates live 2D feed & Blender focal-length FOV")
+	_check((main_node.camera_monitor._feed_camera.cull_mask & (1 << 9)) == 0,
+		"CameraMonitor: Excludes camera proxy layer so lens is never obstructed")
+	_check(main_node.camera_monitor.set_size_preset("L"),
+		"CameraMonitor: Resizes monitor window cleanly via S/M/L presets")
+	main_node.camera_monitor.set_size_preset("M")
+	main_node.camera_monitor.set_monitor_visible(false)
 
 	_assertions_completed = true
 

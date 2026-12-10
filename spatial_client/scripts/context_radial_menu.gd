@@ -125,7 +125,7 @@ func get_items_for_context(target_kind: String) -> Array[Dictionary]:
 			return [
 				{"id": "paint_flood_fill", "icon": "▧", "label": "Flood Fill", "hotkey": "Fill", "color": Color(0.32, 0.96, 0.82)},
 				{"id": "paint_new_texture", "icon": "✚", "label": "New 1K Tex", "hotkey": "Tex", "color": Color(0.28, 0.90, 1.0)},
-				{"id": "uv_checker_on", "icon": "▦", "label": "UV Checker", "hotkey": "Chk", "color": Color(1.0, 0.82, 0.22)},
+				{"id": "uv_checker_toggle", "icon": "▦", "label": "UV Checker", "hotkey": "Chk", "color": Color(1.0, 0.82, 0.22)},
 				{"id": "uv_smart_unwrap", "icon": "◫", "label": "Smart UV", "hotkey": "Ctrl+U", "color": Color(0.76, 0.56, 1.0)},
 				{"id": "toggle_tex_paint", "icon": "✕", "label": "Exit Paint", "hotkey": "Obj", "color": Color(1.0, 0.44, 0.34)},
 				{"id": "paint_undo", "icon": "↶", "label": "Paint Undo", "hotkey": "Ctrl+Z", "color": Color(0.98, 0.72, 0.26)},
@@ -159,7 +159,7 @@ func get_items_for_context(target_kind: String) -> Array[Dictionary]:
 				{"id": "insert_keyframe", "icon": "◆", "label": "Insert Key", "hotkey": "I", "color": Color(1.0, 0.82, 0.22)},
 				{"id": "copy_pose", "icon": "❐", "label": "Copy Pose", "hotkey": "Ctrl+C", "color": Color(0.28, 0.90, 1.0)},
 				{"id": "reset_pose", "icon": "↻", "label": "Reset Pose", "hotkey": "Alt+R", "color": Color(0.26, 0.94, 0.78)},
-				{"id": "bind_auto_weights", "icon": "★", "label": "Bind Auto-Wt", "hotkey": "Ctrl+P", "color": Color(0.32, 0.96, 0.62)},
+				{"id": "paste_pose_mirror", "icon": "⇄", "label": "Paste Mirror", "hotkey": "Ctrl+Sh+V", "color": Color(0.32, 0.96, 0.62)},
 				{"id": "delete_keyframe", "icon": "✕", "label": "Delete Key", "hotkey": "Alt+I", "color": Color(1.0, 0.36, 0.34)},
 				{"id": "paste_pose", "icon": "⎀", "label": "Paste Pose", "hotkey": "Ctrl+V", "color": Color(0.76, 0.56, 1.0)},
 				{"id": "mode_edit", "icon": "✎", "label": "Edit Bones", "hotkey": "Tab", "color": Color(1.0, 0.72, 0.24)},

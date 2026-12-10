@@ -315,6 +315,16 @@ func _build_ui(root: Control) -> void:
 	_path_edit.text_submitted.connect(func(txt: String) -> void: navigate_to_directory(txt))
 	nav_row.add_child(_path_edit)
 
+	var path_kb_b := Button.new()
+	path_kb_b.name = "PathKBBtn"
+	path_kb_b.text = "KB"
+	path_kb_b.tooltip_text = "Open VR Virtual Keyboard to enter a folder path"
+	path_kb_b.add_theme_font_size_override(&"font_size", 10)
+	path_kb_b.pressed.connect(func() -> void:
+		keyboard_requested.emit("file_path", "Enter Folder Path:", _path_edit.text)
+	)
+	nav_row.add_child(path_kb_b)
+
 	var go_b := Button.new()
 	go_b.text = "Go"
 	go_b.add_theme_font_size_override(&"font_size", 10)

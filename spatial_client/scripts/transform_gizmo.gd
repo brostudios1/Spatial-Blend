@@ -25,13 +25,14 @@ signal handle_transform_delta(mode: String, axis: Vector3, delta_val: float, sna
 signal angle_snap_tick(degrees: float)
 
 const GIZMO_COLLISION_LAYER: int = 32
-const FREE_RADIUS: float = 0.095
-const AXIS_START: float = 0.135
-const AXIS_LENGTH: float = 0.44
+const FREE_RADIUS: float = 0.0475
+const AXIS_START: float = 0.0675
+const AXIS_LENGTH: float = 0.22
 const AXIS_END: float = AXIS_START + AXIS_LENGTH
-const ROTATE_RING_RADIUS: float = 0.44
-const INNER_RING_RADIUS: float = 0.24
-const OUTER_RING_RADIUS: float = 0.44
+const ROTATE_RING_RADIUS: float = 0.22
+const INNER_RING_RADIUS: float = 0.12
+const OUTER_RING_RADIUS: float = 0.22
+const IDLE_OPACITY_MULT: float = 0.30
 
 var mode: String = "move" # move | rotate | scale
 var orientation: String = "global" # global | local | normal | cursor
@@ -387,7 +388,7 @@ func pick_handle_by_ray(ray_origin: Vector3, ray_dir: Vector3, tip_pos: Vector3 
 	if visible and _handles_enabled_for_tool:
 		# 1a. Center Free Modify Circle/Orb (tighter hollow ring on bone joints/verts so target remains clearly visible!)
 		var precision_free: bool = _is_precision_sub_target()
-		var free_r: float = ((FREE_RADIUS * 0.56 + 0.018) if precision_free else (FREE_RADIUS + 0.030)) * gs
+		var free_r: float = ((FREE_RADIUS * 0.60 + 0.010) if precision_free else (FREE_RADIUS + 0.016)) * gs
 		var to_piv: Vector3 = pivot - ray_origin
 		var t_piv: float = maxf(0.0, to_piv.dot(unit_d))
 		var closest_on_ray: Vector3 = ray_origin + unit_d * t_piv
@@ -413,13 +414,13 @@ func pick_handle_by_ray(ray_origin: Vector3, ray_dir: Vector3, tip_pos: Vector3 
 
 		if mode == "move" or mode == "scale":
 			# 1b. Move & Scale Axis Shafts (start cleanly outside Free Circle -> zero overlap!)
-			var tube_r: float = 0.095 * gs
+			var tube_r: float = 0.055 * gs
 			for sp in axis_specs:
 				var aid: String = str(sp[0])
 				var local_ax: Vector3 = sp[1] as Vector3
 				var world_ax: Vector3 = sp[2] as Vector3
 				var seg_a: Vector3 = pivot + world_ax * (AXIS_START * gs)
-				var seg_b: Vector3 = pivot + world_ax * ((AXIS_END + 0.05) * gs)
+				var seg_b: Vector3 = pivot + world_ax * ((AXIS_END + 0.03) * gs)
 				var res: Dictionary = _closest_ray_to_segment(ray_origin, unit_d, seg_a, seg_b)
 				var dist_seg: float = float(res["dist"])
 				var seg_pt: Vector3 = res["seg_pt"] as Vector3
@@ -442,7 +443,7 @@ func pick_handle_by_ray(ray_origin: Vector3, ray_dir: Vector3, tip_pos: Vector3 
 		elif mode == "rotate":
 			# 1c. Rotate Single-Ring Perimeters (HOLLOW center -> ZERO solid-disc overlap!)
 			var ring_r: float = ROTATE_RING_RADIUS * gs
-			var ring_tol: float = 0.092 * gs
+			var ring_tol: float = 0.055 * gs
 			for sp in axis_specs:
 				var aid: String = str(sp[0])
 				var local_ax: Vector3 = sp[1] as Vector3
@@ -567,12 +568,12 @@ func _refresh_handle_highlights() -> void:
 	var free_hot: bool = (active_key == "free")
 	if _free_orb_mat != null and _free_halo_mat != null and _free_group != null:
 		if free_hot:
-			_free_orb_mat.albedo_color = Color(1.0, 0.92, 0.30, 0.95)
-			_free_halo_mat.albedo_color = Color(1.0, 0.96, 0.50, 1.0)
+			_free_orb_mat.albedo_color = Color(1.0, 0.92, 0.30, 0.65)
+			_free_halo_mat.albedo_color = Color(1.0, 0.96, 0.50, 0.88)
 			_free_group.scale = Vector3(1.18, 1.18, 1.18)
 		else:
-			_free_orb_mat.albedo_color = Color(0.86, 0.94, 1.0, 0.42)
-			_free_halo_mat.albedo_color = Color(0.32, 0.92, 1.0, 0.92)
+			_free_orb_mat.albedo_color = Color(0.86, 0.94, 1.0, 0.42 * IDLE_OPACITY_MULT)
+			_free_halo_mat.albedo_color = Color(0.32, 0.92, 1.0, 0.92 * IDLE_OPACITY_MULT)
 			_free_group.scale = Vector3.ONE
 
 	# Update X/Y/Z handle visuals for active mode
@@ -596,11 +597,11 @@ func _refresh_handle_highlights() -> void:
 			if m is StandardMaterial3D:
 				var sm: StandardMaterial3D = m as StandardMaterial3D
 				if is_hot:
-					sm.albedo_color = Color(1.0, 0.92, 0.28, 1.0)
+					sm.albedo_color = Color(1.0, 0.92, 0.28, 0.85)
 				elif is_dim:
-					sm.albedo_color = Color(base_col.r, base_col.g, base_col.b, 0.42)
+					sm.albedo_color = Color(base_col.r, base_col.g, base_col.b, 0.42 * IDLE_OPACITY_MULT)
 				else:
-					sm.albedo_color = Color(base_col.r, base_col.g, base_col.b, 0.96)
+					sm.albedo_color = Color(base_col.r, base_col.g, base_col.b, 0.96 * IDLE_OPACITY_MULT)
 
 	# Update floating hover/axis hint badge right above gizmo!
 	if _hover_hint_label != null:
@@ -769,22 +770,22 @@ func _build_handles() -> void:
 	f_sph.radius = FREE_RADIUS * 0.62
 	f_sph.height = FREE_RADIUS * 1.24
 	_free_orb.mesh = f_sph
-	_free_orb_mat = _unshaded_mat(Color(0.86, 0.94, 1.0, 0.18), 84)
+	_free_orb_mat = _unshaded_mat(Color(0.86, 0.94, 1.0, 0.18 * IDLE_OPACITY_MULT), 84)
 	_free_orb.material_override = _free_orb_mat
 	free_area.add_child(_free_orb)
 
 	_free_halo = MeshInstance3D.new()
 	var f_tor := TorusMesh.new()
-	f_tor.inner_radius = FREE_RADIUS - 0.006
-	f_tor.outer_radius = FREE_RADIUS + 0.006
+	f_tor.inner_radius = FREE_RADIUS - 0.003
+	f_tor.outer_radius = FREE_RADIUS + 0.003
 	_free_halo.mesh = f_tor
-	_free_halo_mat = _unshaded_mat(Color(0.32, 0.92, 1.0, 0.92), 85)
+	_free_halo_mat = _unshaded_mat(Color(0.32, 0.92, 1.0, 0.92 * IDLE_OPACITY_MULT), 85)
 	_free_halo.material_override = _free_halo_mat
 	free_area.add_child(_free_halo)
 
 	var f_cs := CollisionShape3D.new()
 	var f_shape := SphereShape3D.new()
-	f_shape.radius = FREE_RADIUS + 0.015
+	f_shape.radius = FREE_RADIUS + 0.008
 	f_cs.shape = f_shape
 	free_area.add_child(f_cs)
 	_free_group.add_child(free_area)
@@ -815,13 +816,13 @@ func _build_handles() -> void:
 		var col: Color = spec[2]
 		var rot_deg: Vector3 = spec[3]
 
-		# --- 1. MOVE ARROW HANDLE (slim precision shaft + crisp arrow cone + X/Y/Z badge!) ---
+		# --- 1. MOVE ARROW HANDLE (50% slim precision shaft + crisp arrow cone + X/Y/Z badge!) ---
 		var m_area := _create_gizmo_area("Move_" + aid, "move", aid, dir)
-		var m_mat: StandardMaterial3D = _unshaded_mat(col, 82)
+		var m_mat: StandardMaterial3D = _unshaded_mat(Color(col.r, col.g, col.b, 0.96 * IDLE_OPACITY_MULT), 82)
 		var shaft := MeshInstance3D.new()
 		var cyl := CylinderMesh.new()
-		cyl.top_radius = 0.0085
-		cyl.bottom_radius = 0.0085
+		cyl.top_radius = 0.00425
+		cyl.bottom_radius = 0.00425
 		cyl.height = AXIS_LENGTH
 		shaft.mesh = cyl
 		shaft.position = Vector3(0.0, AXIS_START + AXIS_LENGTH * 0.5, 0.0)
@@ -830,20 +831,20 @@ func _build_handles() -> void:
 
 		var tip := MeshInstance3D.new()
 		var cone := CylinderMesh.new()
-		cone.top_radius = 0.0015
-		cone.bottom_radius = 0.023
-		cone.height = 0.062
+		cone.top_radius = 0.0008
+		cone.bottom_radius = 0.0115
+		cone.height = 0.031
 		tip.mesh = cone
-		tip.position = Vector3(0.0, AXIS_END + 0.026, 0.0)
+		tip.position = Vector3(0.0, AXIS_END + 0.013, 0.0)
 		tip.material_override = m_mat
 		m_area.add_child(tip)
 
-		var m_lbl := _make_axis_badge(aid.to_upper(), col, Vector3(0.0, AXIS_END + 0.095, 0.0))
+		var m_lbl := _make_axis_badge(aid.to_upper(), col, Vector3(0.0, AXIS_END + 0.048, 0.0))
 		m_area.add_child(m_lbl)
 
 		var cs := CollisionShape3D.new()
 		var bshape := BoxShape3D.new()
-		bshape.size = Vector3(0.11, AXIS_LENGTH + 0.08, 0.11)
+		bshape.size = Vector3(0.06, AXIS_LENGTH + 0.04, 0.06)
 		cs.shape = bshape
 		cs.position = Vector3(0.0, AXIS_START + AXIS_LENGTH * 0.55, 0.0)
 		m_area.add_child(cs)
@@ -851,13 +852,13 @@ func _build_handles() -> void:
 		_move_group.add_child(m_area)
 		_handle_visuals["move:" + aid] = {"node": m_area, "mats": [m_mat], "base_col": col}
 
-		# --- 2. ROTATE SINGLE-RING HANDLE (slim precision ring per axis, hollow center!) ---
+		# --- 2. ROTATE SINGLE-RING HANDLE (50% slim precision ring per axis, hollow center!) ---
 		var r_area := _create_gizmo_area("Rotate_" + aid, "rotate", aid, dir)
-		var r_mat: StandardMaterial3D = _unshaded_mat(col, 82)
+		var r_mat: StandardMaterial3D = _unshaded_mat(Color(col.r, col.g, col.b, 0.96 * IDLE_OPACITY_MULT), 82)
 		var ring := MeshInstance3D.new()
 		var tm := TorusMesh.new()
-		tm.inner_radius = ROTATE_RING_RADIUS - 0.0095
-		tm.outer_radius = ROTATE_RING_RADIUS + 0.0095
+		tm.inner_radius = ROTATE_RING_RADIUS - 0.00475
+		tm.outer_radius = ROTATE_RING_RADIUS + 0.00475
 		tm.rings = 48
 		ring.mesh = tm
 		ring.material_override = r_mat
@@ -868,23 +869,23 @@ func _build_handles() -> void:
 			var sang: float = (TAU * float(seg_i)) / 8.0
 			var r_cs := CollisionShape3D.new()
 			var r_sph := SphereShape3D.new()
-			r_sph.radius = 0.068
+			r_sph.radius = 0.036
 			r_cs.shape = r_sph
 			r_cs.position = Vector3(cos(sang) * ROTATE_RING_RADIUS, 0.0, sin(sang) * ROTATE_RING_RADIUS)
 			r_area.add_child(r_cs)
 
 		# Crisp axis letter badge cleanly placed on ring rim
 		var badge_ang: float = 0.65 if aid == "x" else (2.35 if aid == "y" else 3.90)
-		var r_lbl := _make_axis_badge(aid.to_upper(), col, Vector3(cos(badge_ang) * (ROTATE_RING_RADIUS + 0.055), 0.0, sin(badge_ang) * (ROTATE_RING_RADIUS + 0.055)))
+		var r_lbl := _make_axis_badge(aid.to_upper(), col, Vector3(cos(badge_ang) * (ROTATE_RING_RADIUS + 0.028), 0.0, sin(badge_ang) * (ROTATE_RING_RADIUS + 0.028)))
 		r_area.add_child(r_lbl)
 
 		r_area.rotation_degrees = rot_deg
 		_rotate_group.add_child(r_area)
 		_handle_visuals["rotate:" + aid] = {"node": r_area, "mats": [r_mat], "base_col": col}
 
-		# --- 3. SCALE CUBE-TIP HANDLE (slim shaft + compact cube tip + X/Y/Z badge!) ---
+		# --- 3. SCALE CUBE-TIP HANDLE (50% slim shaft + compact cube tip + X/Y/Z badge!) ---
 		var s_area := _create_gizmo_area("Scale_" + aid, "scale", aid, dir)
-		var s_mat: StandardMaterial3D = _unshaded_mat(col, 82)
+		var s_mat: StandardMaterial3D = _unshaded_mat(Color(col.r, col.g, col.b, 0.96 * IDLE_OPACITY_MULT), 82)
 		var s_shaft := MeshInstance3D.new()
 		s_shaft.mesh = cyl
 		s_shaft.position = Vector3(0.0, AXIS_START + AXIS_LENGTH * 0.5, 0.0)
@@ -893,13 +894,13 @@ func _build_handles() -> void:
 
 		var cube := MeshInstance3D.new()
 		var bm := BoxMesh.new()
-		bm.size = Vector3(0.046, 0.046, 0.046)
+		bm.size = Vector3(0.023, 0.023, 0.023)
 		cube.mesh = bm
-		cube.position = Vector3(0.0, AXIS_END + 0.020, 0.0)
+		cube.position = Vector3(0.0, AXIS_END + 0.010, 0.0)
 		cube.material_override = s_mat
 		s_area.add_child(cube)
 
-		var s_lbl := _make_axis_badge(aid.to_upper(), col, Vector3(0.0, AXIS_END + 0.095, 0.0))
+		var s_lbl := _make_axis_badge(aid.to_upper(), col, Vector3(0.0, AXIS_END + 0.048, 0.0))
 		s_area.add_child(s_lbl)
 
 		var s_cs := CollisionShape3D.new()
@@ -927,11 +928,13 @@ func _make_axis_badge(txt: String, col: Color, local_pos: Vector3) -> Label3D:
 	var lbl := Label3D.new()
 	lbl.text = txt
 	lbl.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	lbl.pixel_size = 0.0014
-	lbl.font_size = 28
-	lbl.outline_size = 6
+	lbl.pixel_size = 0.0010
+	lbl.font_size = 20
+	lbl.outline_size = 4
 	lbl.position = local_pos
-	lbl.modulate = col.lightened(0.25)
+	var c_lit: Color = col.lightened(0.25)
+	lbl.modulate = Color(c_lit.r, c_lit.g, c_lit.b, 0.45)
+	lbl.outline_modulate = Color(0.0, 0.0, 0.0, 0.45)
 	lbl.no_depth_test = true
 	lbl.render_priority = 90
 	return lbl

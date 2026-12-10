@@ -550,6 +550,8 @@ func is_active() -> bool:
 func set_active_tool(tool_name: String) -> void:
 	_active_tool = tool_name
 	var is_sculpt_t: bool = (tool_name == "sculpt" or tool_name.begins_with("sculpt_"))
+	if tool_name.begins_with("sculpt_"):
+		_sculpt_brush_override = ""
 	if _sculpt_brush_sphere != null and not is_sculpt_t:
 		_sculpt_brush_sphere.visible = false
 	if _select_orb_sphere != null and tool_name != "orb_select":

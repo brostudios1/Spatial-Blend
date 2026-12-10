@@ -25,6 +25,7 @@ class MeshEntry:
 	var body: StaticBody3D
 	var collider: CollisionShape3D
 	var lease_label: Label3D
+	var role_badge: Label3D
 	var solid_material: StandardMaterial3D
 	var wire_material: StandardMaterial3D
 	var base_color: Color = Color(0.78, 0.82, 0.88, 1.0)
@@ -176,7 +177,7 @@ func apply_binary_mesh(packet: PackedByteArray) -> String:
 		entry.root.position = pos
 		entry.root.quaternion = rot
 		entry.root.scale = Vector3(maxf(scl.x, 0.001), maxf(scl.y, 0.001), maxf(scl.z, 0.001))
-	entry.solid_material.albedo_color = Color.WHITE if entry.texture_type != "solid" else base_color
+	entry.solid_material.albedo_color = Color.WHITE if entry.texture_type != "solid" else base_color.linear_to_srgb()
 
 	if v_count == 0 or i_count == 0:
 		entry.mesh_instance.mesh = null
@@ -445,11 +446,12 @@ func _apply_material_metadata(entry: MeshEntry, meta: Dictionary) -> void:
 		entry.base_color = Color(float(c_arr[0]), float(c_arr[1]), float(c_arr[2]), float(c_arr[3] if c_arr.size() > 3 else 1.0))
 
 	entry.solid_material.metallic = clampf(float(meta.get("metallic", 0.05)), 0.0, 1.0)
-	entry.solid_material.roughness = clampf(float(meta.get("roughness", 0.45)), 0.02, 1.0)
+	entry.solid_material.metallic_specular = 0.60
+	entry.solid_material.roughness = clampf(float(meta.get("roughness", 0.45)), 0.04, 1.0)
 	var em: float = float(meta.get("emission", 0.0))
 	if em > 0.01:
 		entry.solid_material.emission_enabled = true
-		entry.solid_material.emission = entry.base_color
+		entry.solid_material.emission = entry.base_color.linear_to_srgb()
 		entry.solid_material.emission_energy_multiplier = em
 	else:
 		entry.solid_material.emission_enabled = false
@@ -463,7 +465,7 @@ func _apply_material_metadata(entry: MeshEntry, meta: Dictionary) -> void:
 			entry.solid_material.uv1_triplanar = false
 		else:
 			entry.solid_material.albedo_texture = null
-			entry.solid_material.albedo_color = entry.base_color
+			entry.solid_material.albedo_color = entry.base_color.linear_to_srgb()
 	else:
 		entry.solid_material.albedo_texture = _get_or_build_procedural_texture(tex_type, entry.base_color)
 		entry.solid_material.albedo_color = Color.WHITE
@@ -1066,8 +1068,8 @@ func _build_subobject_visualizers() -> void:
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.use_colors = true
 	var sphere := SphereMesh.new()
-	sphere.radius = 0.022
-	sphere.height = 0.044
+	sphere.radius = 0.011
+	sphere.height = 0.022
 	sphere.radial_segments = 10
 	sphere.rings = 6
 	mm.mesh = sphere
@@ -1352,10 +1354,13 @@ func _rebuild_scene_cameras(cams: Array) -> void:
 		var is_sel: bool = (cname == _selected_id)
 		var col: Color = Color(0.24, 0.94, 1.0) if is_sel else (Color(1.0, 0.84, 0.22) if bool(item.get("active", false)) else Color(0.65, 0.72, 0.82))
 		var wnode: MeshInstance3D = holder.get_node_or_null("CamWire") as MeshInstance3D
-		if wnode != null and wnode.material_override is StandardMaterial3D:
-			(wnode.material_override as StandardMaterial3D).albedo_color = col
+		if wnode != null:
+			wnode.layers = 1 << 9
+			if wnode.material_override is StandardMaterial3D:
+				(wnode.material_override as StandardMaterial3D).albedo_color = col
 		var lnode: Label3D = holder.get_node_or_null("CamLabel") as Label3D
 		if lnode != null:
+			lnode.layers = 1 << 9
 			lnode.text = "CAM: %s (%dmm)" % [cname, int(item.get("lens", 35))]
 			lnode.modulate = col
 		holder.visible = (cname != _hidden_camera_proxy_id)
@@ -2013,6 +2018,37 @@ func get_collections() -> Array:
 	return _last_collections
 
 
+func get_camera_names() -> Array[String]:
+	var names: Array[String] = []
+	for c in _last_cameras:
+		if c is Dictionary:
+			var cname: String = str(c.get("name", ""))
+			if not cname.is_empty() and not (cname in names):
+				names.append(cname)
+	return names
+
+
+func get_camera_lens_mm(cam_name: String) -> float:
+	for c in _last_cameras:
+		if c is Dictionary:
+			var cname: String = str(c.get("name", ""))
+			if (not cam_name.is_empty() and cname == cam_name) or (cam_name.is_empty() and bool(c.get("active", false))):
+				return maxf(5.0, float(c.get("lens", 50.0)))
+	if not _last_cameras.is_empty() and _last_cameras[0] is Dictionary:
+		return maxf(5.0, float((_last_cameras[0] as Dictionary).get("lens", 50.0)))
+	return 50.0
+
+
+func get_camera_live_local_transform(cam_name: String) -> Transform3D:
+	var target_name: String = cam_name if not cam_name.is_empty() else get_active_or_first_camera_name()
+	if not target_name.is_empty() and _camera_nodes.has(target_name):
+		var holder: Node3D = _camera_nodes[target_name] as Node3D
+		if holder != null and is_instance_valid(holder):
+			var b_cam: Basis = Basis(holder.quaternion.normalized()) * Basis(Vector3.RIGHT, -PI * 0.5)
+			return Transform3D(b_cam, holder.position)
+	return get_camera_world_transform_by_name(target_name)
+
+
 func get_active_or_first_camera_name() -> String:
 	var first_name: String = ""
 	for c in _last_cameras:
@@ -2091,11 +2127,11 @@ void fragment() {
 	if _primary_sel_overlay_mat == null:
 		_primary_sel_overlay_mat = _build_selection_rim_overlay(Color(1.0, 0.60, 0.0, 1.0), 0.78, false) # Bright Blender orange (#FF9900)
 	if _secondary_sel_overlay_mat == null:
-		_secondary_sel_overlay_mat = _build_selection_rim_overlay(Color(0.878, 0.310, 0.086, 1.0), 0.68, false) # Deep amber/red-orange (#E04F16)
+		_secondary_sel_overlay_mat = _build_selection_rim_overlay(Color(0.15, 0.91, 1.0, 1.0), 0.76, false) # High-contrast Electric Cyan (#26E8FF)
 	if _primary_sel_xray_overlay_mat == null:
 		_primary_sel_xray_overlay_mat = _build_selection_rim_overlay(Color(1.0, 0.68, 0.06, 1.0), 0.80, true)
 	if _secondary_sel_xray_overlay_mat == null:
-		_secondary_sel_xray_overlay_mat = _build_selection_rim_overlay(Color(0.96, 0.36, 0.10, 1.0), 0.72, true)
+		_secondary_sel_xray_overlay_mat = _build_selection_rim_overlay(Color(0.22, 0.94, 1.0, 1.0), 0.80, true)
 
 
 func _build_selection_rim_overlay(rim_col: Color, rim_strength: float, xray_in_front: bool = false) -> ShaderMaterial:
@@ -2204,26 +2240,67 @@ func rebuild_gp3_strokes(gp_list: Array) -> void:
 			if pts_raw.size() < 2:
 				continue
 			var c_arr: Array = st.get("color", [1.0, 0.85, 0.25, 1.0]) if st.get("color") is Array else [1.0, 0.85, 0.25, 1.0]
-			var col := Color(float(c_arr[0]), float(c_arr[1]), float(c_arr[2]), 1.0) if c_arr.size() >= 3 else Color.YELLOW
+			var col := Color(float(c_arr[0]), float(c_arr[1]), float(c_arr[2]), 1.0).linear_to_srgb() if c_arr.size() >= 3 else Color.YELLOW
+			var base_r: float = clampf(float(st.get("radius", 0.022)), 0.008, 0.15)
+			var rads_raw: Array = st.get("radii", []) if st.get("radii") is Array else []
 
-			var line_pts := PackedVector3Array()
-			for i in range(pts_raw.size() - 1):
-				var a: Array = pts_raw[i]
-				var b: Array = pts_raw[i + 1]
-				if a.size() == 3 and b.size() == 3:
-					line_pts.append(Vector3(float(a[0]), float(a[1]), float(a[2])))
-					line_pts.append(Vector3(float(b[0]), float(b[1]), float(b[2])))
-			if line_pts.size() < 2:
+			var pts: Array[Vector3] = []
+			for pt_raw in pts_raw:
+				if pt_raw is Array and (pt_raw as Array).size() == 3:
+					pts.append(Vector3(float(pt_raw[0]), float(pt_raw[1]), float(pt_raw[2])))
+			if pts.size() < 2:
+				continue
+
+			# Build real 6-sided 3D stroke tube (matches Blender GP3 stroke thickness instead of 1px lines!)
+			const SIDES: int = 6
+			var verts := PackedVector3Array()
+			var rings: Array[Array] = []
+			for i in range(pts.size()):
+				var p: Vector3 = pts[i]
+				var tang: Vector3
+				if i == 0:
+					tang = pts[1] - pts[0]
+				elif i == pts.size() - 1:
+					tang = pts[i] - pts[i - 1]
+				else:
+					tang = pts[i + 1] - pts[i - 1]
+				if tang.length_squared() < 1e-8:
+					tang = Vector3.UP
+				else:
+					tang = tang.normalized()
+				var ref_up: Vector3 = Vector3.UP if absf(tang.dot(Vector3.UP)) < 0.92 else Vector3.RIGHT
+				var bx: Vector3 = tang.cross(ref_up).normalized()
+				var by: Vector3 = tang.cross(bx).normalized()
+				var r: float = clampf(float(rads_raw[i]), 0.006, 0.15) if (i < rads_raw.size() and float(rads_raw[i]) > 0.001) else base_r
+				var ring: Array[Vector3] = []
+				for s in range(SIDES):
+					var ang: float = (TAU * float(s)) / float(SIDES)
+					ring.append(p + (bx * cos(ang) + by * sin(ang)) * r)
+				rings.append(ring)
+
+			for i in range(rings.size() - 1):
+				var r0: Array = rings[i]
+				var r1: Array = rings[i + 1]
+				for s in range(SIDES):
+					var sn: int = (s + 1) % SIDES
+					var a0: Vector3 = r0[s]
+					var b0: Vector3 = r0[sn]
+					var a1: Vector3 = r1[s]
+					var b1: Vector3 = r1[sn]
+					verts.append(a0); verts.append(b0); verts.append(b1)
+					verts.append(a0); verts.append(b1); verts.append(a1)
+			if verts.size() < 3:
 				continue
 			var arr: Array = []
 			arr.resize(Mesh.ARRAY_MAX)
-			arr[Mesh.ARRAY_VERTEX] = line_pts
+			arr[Mesh.ARRAY_VERTEX] = verts
 			var am := ArrayMesh.new()
-			am.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arr)
+			am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arr)
 			var mi := MeshInstance3D.new()
 			mi.mesh = am
 			var mat := StandardMaterial3D.new()
 			mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 			mat.albedo_color = col
 			mi.material_override = mat
 			_gp3_root.add_child(mi)
@@ -2284,6 +2361,10 @@ func set_selected_objects(primary_id: String, all_ids: Array[String]) -> void:
 		touched[_selected_id] = true
 	for cid in _selected_ids:
 		touched[cid] = true
+	for eid in _entries.keys():
+		var e_chk: MeshEntry = _entries[eid]
+		if e_chk != null and e_chk.is_cutter:
+			touched[eid] = true
 	for oid in touched.keys():
 		if _entries.has(oid):
 			_update_entry_visual_state(_entries[oid])
@@ -2845,6 +2926,18 @@ func _get_or_create_entry(object_id: String) -> MeshEntry:
 	entry.lease_label.visible = false
 	entry.root.add_child(entry.lease_label)
 
+	entry.role_badge = Label3D.new()
+	entry.role_badge.name = "RoleBadge"
+	entry.role_badge.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	entry.role_badge.no_depth_test = true
+	entry.role_badge.render_priority = 62
+	entry.role_badge.font_size = 44
+	entry.role_badge.pixel_size = 0.0042
+	entry.role_badge.outline_size = 10
+	entry.role_badge.outline_modulate = Color(0.04, 0.06, 0.10, 0.94)
+	entry.role_badge.visible = false
+	entry.root.add_child(entry.role_badge)
+
 	_entries[object_id] = entry
 	if _pending_leases.has(object_id):
 		var pl: Dictionary = _pending_leases[object_id]
@@ -2888,6 +2981,60 @@ func is_object_nested_visual(object_id: String) -> bool:
 	return is_entry_nested_in_another(_entries[object_id])
 
 
+func _has_bound_boolean_modifier(object_id: String, match_cutter_id: String = "") -> bool:
+	var meta: Variant = _last_objects_meta.get(object_id, null)
+	if not (meta is Dictionary):
+		return false
+	var mods: Variant = (meta as Dictionary).get("modifiers_rna", null)
+	if not (mods is Array):
+		return false
+	for m in mods:
+		if not (m is Dictionary) or str(m.get("type", "")) != "BOOLEAN":
+			continue
+		var props: Variant = m.get("props", null)
+		if not (props is Array):
+			continue
+		for pr in props:
+			if pr is Dictionary and str(pr.get("kind", "")) == "OBJECT":
+				var bound: String = str(pr.get("value", "")).strip_edges()
+				if not bound.is_empty() and (match_cutter_id.is_empty() or bound == match_cutter_id):
+					return true
+	return false
+
+
+func _update_entry_role_badge(entry: MeshEntry, is_primary_sel: bool, is_secondary_sel: bool, has_remote_lease: bool) -> void:
+	if entry == null or entry.role_badge == null or not is_instance_valid(entry.role_badge):
+		return
+	if has_remote_lease or not entry.root.visible:
+		entry.role_badge.visible = false
+		return
+
+	var badge_text: String = ""
+	var badge_col: Color = Color.WHITE
+	if entry.is_cutter:
+		var cutter_relevant: bool = is_primary_sel or is_secondary_sel or (not _selected_id.is_empty() and _has_bound_boolean_modifier(_selected_id, entry.object_id))
+		if cutter_relevant:
+			badge_text = "[ACTIVE CUTTER]" if is_primary_sel else "[CUTTER]"
+			badge_col = Color(1.0, 0.78, 0.18) if is_primary_sel else Color(1.0, 0.34, 0.38)
+	elif _selected_ids.size() >= 2 and (is_primary_sel or is_secondary_sel):
+		badge_text = "[ACTIVE]" if is_primary_sel else "[SELECTED]"
+		badge_col = Color(1.0, 0.72, 0.14) if is_primary_sel else Color(0.22, 0.94, 1.0)
+	elif is_primary_sel and _has_bound_boolean_modifier(entry.object_id):
+		badge_text = "[BOOL TARGET]"
+		badge_col = Color(1.0, 0.80, 0.28)
+
+	if badge_text.is_empty():
+		entry.role_badge.visible = false
+		return
+	entry.role_badge.visible = true
+	entry.role_badge.text = badge_text
+	entry.role_badge.modulate = badge_col
+	var top_y: float = 0.65
+	if entry.mesh_instance != null and entry.mesh_instance.mesh != null:
+		top_y = entry.mesh_instance.mesh.get_aabb().end.y + 0.32
+	entry.role_badge.position = Vector3(0.0, top_y, 0.0)
+
+
 func _update_entry_visual_state(entry: MeshEntry) -> void:
 	var is_primary_sel: bool = (entry.object_id == _selected_id)
 	var is_secondary_sel: bool = (not is_primary_sel) and (entry.object_id in _selected_ids)
@@ -2907,8 +3054,9 @@ func _update_entry_visual_state(entry: MeshEntry) -> void:
 	)
 
 	_ensure_shading_materials()
+	_update_entry_role_badge(entry, is_primary_sel, is_secondary_sel, has_remote_lease)
 	# Apply unmistakable high-contrast Fresnel rim overlay in Object Mode (X-ray depth_test_disabled if nested inside another shape!):
-	# Primary Active = Bright Blender Orange (#FF9900), Secondary Multi-Selected = Deep Amber/Red-Orange (#E04F16)!
+	# Primary Active = Bright Blender Orange (#FF9900), Secondary Multi-Selected = Electric Cyan (#26E8FF)!
 	if _selection_mode == "object" and not entry.is_cutter and not has_remote_lease and _v2_shading_mode != "wireframe":
 		if is_primary_sel:
 			entry.mesh_instance.material_overlay = _primary_sel_xray_overlay_mat if is_nested_sel else _primary_sel_overlay_mat
@@ -3023,13 +3171,13 @@ func _update_entry_visual_state(entry: MeshEntry) -> void:
 			entry.wire_material.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
 			entry.wire_material.render_priority = 48
 			entry.wire_material.albedo_color = (
-				Color(1.0, 0.72, 0.10, 0.92) if is_primary_sel else Color(0.96, 0.38, 0.14, 0.86)
+				Color(1.0, 0.72, 0.10, 0.92) if is_primary_sel else Color(0.22, 0.94, 1.0, 0.90)
 			)
 		else:
 			entry.wire_material.albedo_color = (
 				Color(0.118, 0.133, 0.161, 0.96) # High-contrast dark charcoal (#1E2229) for Faces+Wire & Edit topology over light surfaces!
 				if (_selection_mode != "object" or _v2_shading_mode == "solid_wire")
-				else (Color(1.0, 0.60, 0.0, 1.0) if is_primary_sel else Color(0.878, 0.310, 0.086, 1.0)) # #FF9900 primary vs #E04F16 secondary!
+				else (Color(1.0, 0.60, 0.0, 1.0) if is_primary_sel else Color(0.15, 0.91, 1.0, 1.0)) # #FF9900 primary vs #26E8FF secondary!
 			)
 		entry.lease_label.visible = false
 	else:

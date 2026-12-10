@@ -587,6 +587,7 @@ func _build_palette_ui(root: Control) -> void:
 
 	_workspace_dropdown_btn = _make_animated_button("WS: Simple ▾", true)
 	_workspace_dropdown_btn.name = "WorkspaceDropdownBtn"
+	_workspace_dropdown_btn.tooltip_text = "Switch VR Workspace (Simple, Layout, Modeling, Sculpt & Draw, Shading, GeoNodes, Animation)"
 	_workspace_dropdown_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_workspace_dropdown_btn.custom_minimum_size = Vector2(110, 26)
 	_workspace_dropdown_btn.clip_text = true
@@ -598,6 +599,7 @@ func _build_palette_ui(root: Control) -> void:
 
 	var net_hdr_btn := _make_animated_button("Session", false)
 	net_hdr_btn.name = "NetworkHeaderBtn"
+	net_hdr_btn.tooltip_text = "Open Session, Host/Client Setup, Avatar Scale & Peer List"
 	net_hdr_btn.custom_minimum_size = Vector2(56, 26)
 	net_hdr_btn.clip_text = true
 	net_hdr_btn.add_theme_font_size_override(&"font_size", 10)
@@ -614,6 +616,7 @@ func _build_palette_ui(root: Control) -> void:
 
 	_vr_mode_header_btn = _make_animated_button("Flat [F9]" if _is_vr_mode_active else "VR [F9]", false)
 	_vr_mode_header_btn.name = "VRModeHeaderBtn"
+	_vr_mode_header_btn.tooltip_text = "Switch between OpenXR VR and Desktop Flatscreen mode"
 	_vr_mode_header_btn.custom_minimum_size = Vector2(64, 26)
 	_vr_mode_header_btn.clip_text = true
 	_vr_mode_header_btn.add_theme_font_size_override(&"font_size", 10)
@@ -629,6 +632,7 @@ func _build_palette_ui(root: Control) -> void:
 	band1.add_child(_vr_mode_header_btn)
 
 	var swap_btn := _make_animated_button("Swap L/R", false)
+	swap_btn.tooltip_text = "Swap Dominant / Support Hand Palette"
 	swap_btn.custom_minimum_size = Vector2(62, 26)
 	swap_btn.clip_text = true
 	swap_btn.add_theme_font_size_override(&"font_size", 10)
@@ -636,6 +640,7 @@ func _build_palette_ui(root: Control) -> void:
 	band1.add_child(swap_btn)
 
 	var redock_btn := _make_animated_button("Re-Dock", false)
+	redock_btn.tooltip_text = "Re-Dock Hand Palette back to Support Wrist"
 	redock_btn.custom_minimum_size = Vector2(58, 26)
 	redock_btn.clip_text = true
 	redock_btn.add_theme_font_size_override(&"font_size", 10)
@@ -710,20 +715,25 @@ func _build_palette_ui(root: Control) -> void:
 	vbox.add_child(_context_strip)
 
 	for item in [
-		["tool_select", "Point Select", "select"],
-		["tool_orb_select", "Orb Select", "orb_select"],
-		["clear_selection", "Clear Sel", ""],
-		["open_add_primitives", "+ Shape", ""],
-		["open_windows", "Windows / Options", ""],
-		["render_eevee", "Render [F12]", ""],
+		["undo", "Undo", "", "Undo last Blender action"],
+		["redo", "Redo", "", "Redo undone Blender action"],
+		["tool_select", "Point Select", "select", "Ray / Point Select tool"],
+		["tool_orb_select", "Orb Select", "orb_select", "Volumetric Sphere Selection Orb"],
+		["clear_selection", "Clear Sel", "", "Deselect all objects or elements"],
+		["open_add_primitives", "+ Shape", "", "Add 3D Meshes, Rigs, Lights, Camera, Splats"],
+		["open_windows", "Windows / Options", "", "Open Properties, Outliner, UV, LookDev, Files, Search, Settings"],
+		["render_eevee", "Render [F12]", "", "Render still frame from active Blender camera"],
 	]:
 		var aid: String = str(item[0])
 		var tool_key: String = str(item[2])
 		var is_tog: bool = (not tool_key.is_empty()) or (aid == "open_windows")
 		var b := _make_animated_button(str(item[1]), is_tog)
+		b.tooltip_text = str(item[3])
 		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		if aid == "open_windows":
-			b.size_flags_stretch_ratio = 1.65
+		if aid == "undo" or aid == "redo":
+			b.size_flags_stretch_ratio = 0.68
+		elif aid == "open_windows":
+			b.size_flags_stretch_ratio = 1.55
 		b.clip_text = true
 		b.add_theme_font_size_override(&"font_size", 9)
 		if aid == "clear_selection":
@@ -1035,13 +1045,14 @@ func _rebuild_mode_context_dock() -> void:
 		"pose":
 			_mode_dock_badge.text = "POSE ▸"
 			for pi_pose in [
-				["tool:rotate", "Rotate [R]"],
+				["tool:rotate", "Rot [R]"],
 				["tool:move", "Move [G]"],
 				["insert_keyframe", "Key [I]"],
-				["reset_pose", "Reset Pose"],
+				["copy_pose", "Copy"],
+				["paste_pose_mirror", "Paste Mir"],
 				["paste_pose_world", "Paste W"],
 				["convert_rotation_mode", "Conv Rot"],
-				["clear_selection", "Clear Sel"],
+				["reset_pose", "Reset"],
 				["mode:edit", "Edit Bones"],
 			]:
 				var pb_pose := _make_animated_button(str(pi_pose[1]), false)
@@ -1288,13 +1299,21 @@ func _rebuild_action_tiles(ws_name: String) -> void:
 		"Layout":
 			tiles = [
 				["page:add_primitives", "+ Add 3D Shape", "(Primitives)"],
+				["act:add_bool_cyl", "+ Bool Cutter", "[Live Cut]"],
+				["act:parent_selected", "Parent Objs", "[2+ Sel]"],
+				["act:clear_parent", "Unparent", "[Alt+P]"],
+				["act:join_objects", "Join Meshes", "[2+ Sel]"],
+				["act:toggle_snap", "Grid Snap", "[Snap]"],
+				["act:select_all", "Select All", "[A]"],
+				["act:hide_selected", "Hide Sel", "[H]"],
+				["act:unhide_all", "Unhide All", "[Show]"],
+				["act:toggle_measure", "Tape Measure", "[3D Dist]"],
 				["act:add_single_bone", "+ Single Bone", "[Armature]"],
 				["act:add_armature", "+ Humanoid Rig", "[Rig]"],
-				["act:bind_auto_weights", "Bind Auto-Wts", "[Ctrl+P]"],
+				["act:bind_auto_weights", "Bind Auto-Wts", "[2+ Sel]"],
 				["act:mode:pose", "Pose Bones", "[Pose]"],
 				["act:add_area_light", "+ Area Light", "[Area]"],
 				["act:place_camera", "+ Camera", "[Cam]"],
-				["act:join_objects", "Join Meshes", "[Ctrl+J]"],
 			]
 		"Modeling":
 			tiles = [
@@ -1303,6 +1322,8 @@ func _rebuild_action_tiles(ws_name: String) -> void:
 				["act:bevel", "Bevel", "[Ctrl+B]"],
 				["act:subdivide", "Subdivide", "[Sub]"],
 				["act:loop_cut", "Loop Cut", "[Ctrl+R]"],
+				["act:smooth", "Smooth Verts", "[Smooth]"],
+				["act:add_bool_cyl", "+ Bool Cutter", "[Live Cut]"],
 				["act:duplicate_elements", "Dup Elements", "[Shift+D]"],
 				["act:separate_selection", "Separate", "[P]"],
 				["act:knife_bisect", "Knife Bisect", "[K]"],
@@ -1310,7 +1331,10 @@ func _rebuild_action_tiles(ws_name: String) -> void:
 				["act:merge_verts", "Merge Verts", "[M]"],
 				["act:fill_face", "Fill Face", "[F]"],
 				["act:select_edge_loop", "Loop Select", "[Alt+Clk]"],
-				["act:relax_loops", "Relax Loops", "[Smooth]"],
+				["act:select_linked", "Select Linked", "[L]"],
+				["act:relax_loops", "Relax Loops", "[Relax]"],
+				["act:hide_selected", "Hide Sel", "[H]"],
+				["act:unhide_all", "Unhide All", "[Show]"],
 			]
 		"Sculpt & Draw":
 			tiles = [
@@ -1322,6 +1346,9 @@ func _rebuild_action_tiles(ws_name: String) -> void:
 				["tool:sculpt_crease", "Crease", "[Cr]"],
 				["tool:sculpt_pinch", "Pinch", "[Pn]"],
 				["tool:gp3_draw", "Grease Pencil 3", "[GP3]"],
+				["tool:curve_draw", "3D Curve Tube", "[Curve]"],
+				["act:mode:paint", "Texture Paint", "[Tex]"],
+				["act:mode:weight_paint", "Weight Paint", "[Wts]"],
 				["act:voxel_remesh", "Voxel Remesh", "[Ctrl+R]"],
 				["act:toggle_sym_x", "Symmetry X", "[Sym X]"],
 				["act:toggle_sym_y", "Symmetry Y", "[Sym Y]"],
@@ -1336,6 +1363,8 @@ func _rebuild_action_tiles(ws_name: String) -> void:
 				["swatch:emerald", "Emerald", "[PBR]"],
 				["swatch:neon_glow", "Neon Glow", "[Emit]"],
 				["swatch:glass", "Glass", "[Trans]"],
+				["act:mode:paint", "Texture Paint", "[Paint]"],
+				["act:open_uv_editor", "UV Editor", "[UV]"],
 				["act:unpack_shader", "3D Shader Nodes", "[Nodes]"],
 			]
 		"GeoNodes":
@@ -1352,10 +1381,12 @@ func _rebuild_action_tiles(ws_name: String) -> void:
 		"Animation":
 			tiles = [
 				["act:toggle_timeline", "Spatial Timeline", "[Timeline]"],
+				["act:toggle_camera_monitor", "Camera Monitor", "[Live 2D]"],
 				["act:play_pause", "Play / Pause", "[Space]"],
 				["act:insert_keyframe", "Insert Key", "[I]"],
 				["act:toggle_autokey", "Auto-Key Puppet", "[Rec]"],
 				["act:toggle_onion", "Onion Skin +/-1", "[Ghost]"],
+				["act:mode:weight_paint", "Weight Paint", "[Wts]"],
 				["act:add_armature", "+ Avatar Rig", "[Rig]"],
 				["act:reset_pose", "Reset Pose", "[Alt+R]"],
 				["act:render_still", "Render Frame", "[F12]"],
@@ -1384,7 +1415,10 @@ func _rebuild_primitives_tiles() -> void:
 		["act:add_single_bone", "+ Single Bone", "[Armature]"],
 		["act:add_armature", "+ Humanoid Rig", "[Rig]"],
 		["act:add_area_light", "+ Area Light", "[Light]"],
+		["act:add_point_light", "+ Point Light", "[Light]"],
+		["act:add_sun_light", "+ Sun Light", "[Light]"],
 		["act:place_camera", "+ Camera", "[Cam]"],
+		["prim:gaussian_splat", "+ 3DGS Splat", "[Splat]"],
 	]
 	_populate_tile_grid(prim_tiles)
 
@@ -1404,9 +1438,12 @@ func _rebuild_windows_tiles() -> void:
 		["act:toggle_outliner", "Outliner", "[Panel]"],
 		["act:open_uv_editor", "UV Editor", "[Panel]"],
 		["act:open_lookdev", "LookDev", "[Panel]"],
+		["act:toggle_camera_monitor", "Camera Monitor", "[Live 2D]"],
 		["act:open_files", "Files / I/O", "[Panel]"],
+		["act:open_search", "Command Search", "[F3]"],
 		["act:arrange_cockpit", "Arrange Cockpit", "[Arc]"],
 		["act:toggle_nodes_view", "3D Nodes", "[Graph]"],
+		["act:toggle_portal", "Blender Portal", "[Live]"],
 		["page:settings", "Settings", "[Ergonomics]"],
 	]
 	_populate_tile_grid(win_tiles)
@@ -1514,6 +1551,7 @@ func _populate_tile_grid(tiles: Array[Array]) -> void:
 		var label_txt: String = "%s\n%s" % [title_txt, str(entry[2])]
 		var is_tool: bool = cmd_key.begins_with("tool:")
 		var btn := _make_animated_button(label_txt, is_tool)
+		btn.tooltip_text = "%s (%s)" % [title_txt, str(entry[2])]
 		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		btn.size_flags_vertical = Control.SIZE_EXPAND_FILL
 		btn.clip_text = true
