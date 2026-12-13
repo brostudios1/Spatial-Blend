@@ -4,6 +4,28 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.10] — 2026-12-12
+
+> **Platform Note:** Standalone packages are built for **Windows (x64)** and **Linux (x64)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
+
+### Added
+- **Official Blender 5.3 SVG Iconography (`blender_icons.gd`, `assets/blender_icons/`):** Added 117 official Blender 5.3 SVG icons (rasterized at exact UI pixel sizes) across Properties tabs, Outliner rows/collections/visibility controls, Timeline transport & keying bar, UV Editor, File Browser, Camera Monitor, 3D Node Graph, Workspace Hand Palette, and 3D Context Radial slices.
+- **Blender-Parity Right-Side `N`-Panels (`ui_uv_editor.gd`, `ui_node_sidebar.gd`):**
+  - **UV Editor Sidebar (`Image` / `Tool` / `View`):** Added a collapsible `[N]` right sidebar with `UV Vertex` X/Y readouts, `Image` properties (`Source`, `X`/`Y`, `Float Buffer`, `Blank` / `UV Grid` / `Color Grid`, `Color Space`, `View as Render`, `Metadata`), `Tool` unwrap/seam/texture-paint actions, and `View` display controls wired to `uv_set_image_props`.
+  - **3D Node Editor Sidebar (`Item` / `Tool` / `View` / `Options`):** Added `UINodeSidebarPanel` auto-docked beside the unpacked 3D Node Graph (`[N] SIDEBAR`), exposing active node selection, custom `Label`/`Color`/`Mute`/`Delete`, live Blender `enum_props` dropdowns, and full scrollable input `Properties` wired to `set_node_props` and `set_node_input`.
+- **Expanded Modeling, Sculpting, GP3 & VR Studio QoL Tools (`vr_qol_tools.gd`, `mesh_ops.py`, `sculpt_draw_ops.py`):**
+  - Added Edit Mode `Separate (P)` & `Rip (V)`, Sculpt Masking (`M`/`Alt+M` with live charcoal `SBMS` vertex shading) & Dyntopo (`Ctrl+D`), and Grease Pencil 3 `+Layer` & Onion-Skinning controls.
+  - Added 17 VR comfort & precision tools in Settings: Viewpoint Bookmarks, `1:1` Scale & Level-Horizon haptic detents, Eye Recenter, `30°/45°` Comfort Snap-Turn, Live Puppeteer Keyframing, Looping GP3 Stroke Recording, Touch Eyedropper, Projected Surface Brush Ring, Turntable Inspect, Live Scene Budget telemetry, Translucent Mirror Plane + centerline clip, Mid-Grab Axis Guide + Stamp Copy, Lockable Reference Boards, 1-Click Curve Spin/Loft, and Floor Bounds Snap.
+- **Expanded Automated Regression Coverage:** Expanded `spatial_client/tests/test_godot_headless.gd` to **375** passing checks (+47) and `tests/test_blender_workflows.py` to **42** passing checks (+3).
+
+### Changed
+- **Full Expanded 3D Shader/Geometry Nodes (`spatial_node_graph.gd`, `node_ops.py`):** Upgraded 3D Node Cards to render Blender's top-to-bottom layout with color-coded header bars, active-node cyan rim, inline `enum_props` dropdown pills (`Multiscatter GGX`, `Random Walk`, `All`), `RGBA` color swatches, `0..1` factor fill bars, and all 34 live `Principled BSDF` inputs.
+- **Camera Monitor & Timeline Ergonomics (`ui_camera_monitor.gd`, `spatial_timeline.gd`):** Added Blender Focal Length (`lens` mm), DOF (`use_dof` / `focus_distance`), Passepartout/Rule-of-Thirds/Safe Area guides, `View [0]`, `Active`, and `Render [F12]` controls alongside the multi-camera dropdown; added Timeline track scrolling, L-bracket corner resize, and draggable keyframe diamonds.
+- **VR Pointing Laser, Sound Effects & Haptics (`vr_input_router.gd`, `vr_rig_controller.gd`, `ui_workspace_palette.gd`):** Added a visible 3D `CylinderMesh` menu pointing laser with smooth hover, plus toggles for UI Sound Effects and Controller Vibration (Haptics); reassigned dominant `B`/`Y` tap to Deselect.
+
+### Fixed
+- **Live Camera Monitor, Texture Paint & Boolean Undo:** Moved `CameraMonitor` `_feed_viewport` to a standalone `SubViewport` for live VR spawning, wired Texture Paint trigger aim + Band 2 color swatches, fixed Boolean Cutter Undo persistence and high-contrast dropdown hover, and removed duplicate `×` close button text across UV Editor, File Menu, and Camera Monitor.
+
 ## [0.1.0-alpha.9] — 2026-12-10
 
 > **Platform Note:** Standalone packages are built for **Windows (x64)** and **Linux (x64)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
