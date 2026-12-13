@@ -99,6 +99,48 @@ def _socket_color(sock: Any) -> list[float]:
     return SOCKET_TYPE_COLORS.get(stype, [0.65, 0.65, 0.65, 1.0])
 
 
+_SKIP_NODE_ENUMS = {"color_tag", "warning_propagation", "bl_icon", "type"}
+
+
+def _read_node_enum_props(node: Any) -> list[dict[str, Any]]:
+    """Introspect editable Blender 5.3 enum dropdowns on any Shader/Geometry node."""
+    out: list[dict[str, Any]] = []
+    try:
+        for prop in node.bl_rna.properties:
+            if prop.type != "ENUM" or prop.is_readonly or prop.identifier in _SKIP_NODE_ENUMS:
+                continue
+            items = [{"id": it.identifier, "name": it.name} for it in prop.enum_items]
+            if not items:
+                continue
+            cur_val = str(getattr(node, prop.identifier, items[0]["id"]))
+            cur_lbl = next((it["name"] for it in items if it["id"] == cur_val), cur_val)
+            out.append({
+                "identifier": prop.identifier,
+                "name": prop.name,
+                "value": cur_val,
+                "value_label": cur_lbl,
+                "items": items[:16],
+            })
+            if len(out) >= 4:
+                break
+    except Exception:
+        pass
+    return out
+
+
+def _read_socket_bounds(sock: Any) -> tuple[float, float]:
+    try:
+        prop = sock.bl_rna.properties.get("default_value")
+        if prop is not None and prop.type in ("FLOAT", "INT"):
+            smin = float(getattr(prop, "soft_min", 0.0))
+            smax = float(getattr(prop, "soft_max", 1.0))
+            if math.isfinite(smin) and math.isfinite(smax) and smax > smin:
+                return round(smin, 4), round(smax, 4)
+    except Exception:
+        pass
+    return 0.0, 1.0
+
+
 def _read_socket_default(sock: Any) -> Any:
     if not hasattr(sock, "default_value"):
         return None
@@ -258,6 +300,7 @@ class NodeOpsHandler:
             for s_idx, sock in enumerate(node.inputs):
                 if getattr(sock, "hide", False) or sock.type == "CUSTOM":
                     continue
+                s_min, s_max = _read_socket_bounds(sock)
                 inputs_out.append({
                     "index": s_idx,
                     "name": sock.name,
@@ -266,6 +309,8 @@ class NodeOpsHandler:
                     "color": _socket_color(sock),
                     "is_linked": bool(sock.is_linked),
                     "value": _read_socket_default(sock),
+                    "min": s_min,
+                    "max": s_max,
                 })
 
             outputs_out: list[dict[str, Any]] = []
@@ -281,11 +326,18 @@ class NodeOpsHandler:
                     "is_linked": bool(sock.is_linked),
                 })
 
+            raw_col = getattr(node, "color", (0.20, 0.28, 0.38))
+            node_col = [round(float(raw_col[0]), 3), round(float(raw_col[1]), 3), round(float(raw_col[2]), 3)] if len(raw_col) >= 3 else [0.20, 0.28, 0.38]
             nodes_out.append({
                 "name": node.name,
                 "label": node.label or node.name,
+                "custom_label": str(getattr(node, "label", "")),
                 "idname": node.bl_idname,
                 "mute": bool(getattr(node, "mute", False)),
+                "hide": bool(getattr(node, "hide", False)),
+                "use_custom_color": bool(getattr(node, "use_custom_color", False)),
+                "color": node_col,
+                "enum_props": _read_node_enum_props(node),
                 "pos3d": p3,
                 "inputs": inputs_out,
                 "outputs": outputs_out,
@@ -311,6 +363,7 @@ class NodeOpsHandler:
             "object_id": object_id,
             "tree_kind": str(tree_kind).upper(),
             "tree_name": nt.name,
+            "use_nodes": True,
             "packed": packed,
             "nodes": nodes_out,
             "links": links_out,
@@ -659,6 +712,70 @@ class NodeOpsHandler:
                 "socket_type": sock_type,
                 "nodes": filtered,
             }],
+        )
+
+    def op_set_node_props(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Update Node Editor N-panel properties (label, custom color, mute, hide)."""
+        from mesh_ops import OpResult
+
+        kind = str(params.get("tree_kind", "GEOMETRY")).upper()
+        node_name = str(params.get("node_name", ""))
+        obj, nt, _ = self._resolve_node_tree(object_id, kind, create_if_missing=False)
+        if nt is None or node_name not in nt.nodes:
+            return OpResult(False, "set_node_props", object_id, f"Node '{node_name}' not found", self.engine.revision, [], [])
+
+        col_tuple: tuple[float, float, float] | None = None
+        if "color" in params and params["color"] is not None:
+            raw_c = params["color"]
+            if not isinstance(raw_c, (list, tuple)) or len(raw_c) < 3:
+                return OpResult(False, "set_node_props", object_id, "Invalid node color RGB array", self.engine.revision, [], [])
+            try:
+                rgb = [float(raw_c[0]), float(raw_c[1]), float(raw_c[2])]
+            except (TypeError, ValueError, OverflowError):
+                return OpResult(False, "set_node_props", object_id, "Non-numeric node color", self.engine.revision, [], [])
+            if not all(math.isfinite(x) for x in rgb):
+                return OpResult(False, "set_node_props", object_id, "Node color must be finite", self.engine.revision, [], [])
+            col_tuple = (max(0.0, min(1.0, rgb[0])), max(0.0, min(1.0, rgb[1])), max(0.0, min(1.0, rgb[2])))
+
+        enum_change: tuple[str, str] | None = None
+        if "enum_prop" in params and isinstance(params["enum_prop"], dict):
+            ep_id = str(params["enum_prop"].get("identifier", ""))
+            ep_val = str(params["enum_prop"].get("value", ""))
+            node_chk = nt.nodes[node_name]
+            prop_rna = node_chk.bl_rna.properties.get(ep_id) if ep_id else None
+            if prop_rna is None or prop_rna.type != "ENUM" or prop_rna.is_readonly:
+                return OpResult(False, "set_node_props", object_id, f"Unknown enum property '{ep_id}'", self.engine.revision, [], [])
+            valid_ids = {it.identifier for it in prop_rna.enum_items}
+            if ep_val not in valid_ids:
+                return OpResult(False, "set_node_props", object_id, f"Invalid enum value '{ep_val}' for '{ep_id}'", self.engine.revision, [], [])
+            enum_change = (ep_id, ep_val)
+
+        node = nt.nodes[node_name]
+        self.engine._push_undo()
+        if "label" in params:
+            node.label = str(params["label"])[:64]
+        if "use_custom_color" in params:
+            node.use_custom_color = bool(params["use_custom_color"])
+        if col_tuple is not None:
+            node.color = col_tuple
+        if "mute" in params:
+            node.mute = bool(params["mute"])
+        if "hide" in params:
+            node.hide = bool(params["hide"])
+        if enum_change is not None:
+            setattr(node, enum_change[0], enum_change[1])
+
+        self.engine.revision += 1
+        dirty = [obj.name] if obj is not None and obj.type in ("MESH", "CURVE") else []
+        return OpResult(
+            True,
+            "set_node_props",
+            obj.name if obj else "",
+            f"Updated properties on node '{node.name}'",
+            self.engine.revision,
+            dirty,
+            [],
+            extra_events=[self.serialize_node_tree(obj.name if obj else "", kind, nt, packed=False)],
         )
 
     def op_node_mute(self, object_id: str, params: dict[str, Any]) -> Any:

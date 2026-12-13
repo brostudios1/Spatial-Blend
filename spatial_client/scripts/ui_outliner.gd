@@ -47,6 +47,7 @@ func refresh(outliner_entries: Array, collections: Array, selected_id: String) -
 				if not _selected_id.is_empty():
 					command_requested.emit("move_to_collection", _selected_id, {"collection": cname})
 			)
+			BlenderIcons.apply_button_icon(mv_btn, "outliner_collection", 12)
 			col_row.add_child(mv_btn)
 
 	for item in outliner_entries:
@@ -64,9 +65,24 @@ func refresh(outliner_entries: Array, collections: Array, selected_id: String) -
 		_list_box.add_child(row)
 
 		var prefix: String = ("  └ " if not parent_name.is_empty() else "")
-		var badge: String = "[%s]" % otype.left(3)
+		var icon_name: String = "outliner_ob_mesh"
+		match otype.to_upper():
+			"ARMATURE":
+				icon_name = "outliner_ob_armature"
+			"CAMERA":
+				icon_name = "outliner_ob_camera"
+			"LIGHT":
+				icon_name = "outliner_ob_light"
+			"CURVE":
+				icon_name = "outliner_ob_curve"
+			"GPENCIL", "GREASEPENCIL":
+				icon_name = "outliner_ob_greasepencil"
+			"EMPTY":
+				icon_name = "outliner_ob_empty"
+			_:
+				icon_name = "outliner_ob_mesh"
 		var sel_btn := Button.new()
-		sel_btn.text = "%s%s %s%s" % [prefix, badge, oid, (" -> " + pbone if not pbone.is_empty() else "")]
+		sel_btn.text = "%s%s%s" % [prefix, oid, (" -> " + pbone if not pbone.is_empty() else "")]
 		sel_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		sel_btn.clip_text = true
 		sel_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
@@ -74,16 +90,21 @@ func refresh(outliner_entries: Array, collections: Array, selected_id: String) -
 		sel_btn.set_pressed_no_signal(oid == _selected_id)
 		sel_btn.add_theme_font_size_override(&"font_size", 10)
 		sel_btn.pressed.connect(func() -> void: object_selected.emit(oid))
+		BlenderIcons.apply_button_icon(sel_btn, icon_name, 14)
 		row.add_child(sel_btn)
 
-		var eye_btn := _mini_btn("Eye" if vis else "Off", func() -> void:
+		var eye_btn := _mini_btn("" if BlenderIcons.get_icon("hide_off") != null else ("Eye" if vis else "Off"), func() -> void:
 			command_requested.emit("set_visibility", oid, {"visible": not vis})
 		)
+		eye_btn.tooltip_text = "Hide in Viewport" if vis else "Show in Viewport"
+		BlenderIcons.apply_button_icon(eye_btn, "hide_off" if vis else "hide_on", 13)
 		row.add_child(eye_btn)
 
-		var lock_btn := _mini_btn("Lck" if locked else "Unl", func() -> void:
+		var lock_btn := _mini_btn("" if BlenderIcons.get_icon("restrict_select_off") != null else ("Lck" if locked else "Unl"), func() -> void:
 			command_requested.emit("set_lock", oid, {"locked": not locked})
 		)
+		lock_btn.tooltip_text = "Unlock Selection" if locked else "Lock Selection"
+		BlenderIcons.apply_button_icon(lock_btn, "restrict_select_on" if locked else "restrict_select_off", 13)
 		row.add_child(lock_btn)
 
 		var up_btn := _mini_btn("^", func() -> void:
@@ -99,9 +120,11 @@ func refresh(outliner_entries: Array, collections: Array, selected_id: String) -
 		var ren_btn := _mini_btn("Ren", func() -> void: rename_requested.emit(oid))
 		row.add_child(ren_btn)
 
-		var del_btn := _mini_btn("Del", func() -> void:
+		var del_btn := _mini_btn("" if BlenderIcons.get_icon("trash") != null else "Del", func() -> void:
 			command_requested.emit("delete", oid, {"selection_mode": "object"})
 		)
+		del_btn.tooltip_text = "Delete Object"
+		BlenderIcons.apply_button_icon(del_btn, "trash", 13)
 		row.add_child(del_btn)
 
 
@@ -140,10 +163,11 @@ func _build_ui(root: Control) -> void:
 	act_row.add_theme_constant_override(&"separation", 4)
 	vbox.add_child(act_row)
 
-	var add_col := _mini_btn("+ Col", func() -> void:
+	var add_col := _mini_btn("New Collection", func() -> void:
 		command_requested.emit("create_collection", "", {"name": "Collection"})
 	)
 	add_col.tooltip_text = "Create a new scene Collection"
+	BlenderIcons.apply_button_icon(add_col, "collection_new", 13)
 	act_row.add_child(add_col)
 
 	var parent_btn := _mini_btn("Parent", func() -> void:
@@ -151,6 +175,7 @@ func _build_ui(root: Control) -> void:
 			parent_selected_requested.emit(_selected_id)
 	)
 	parent_btn.tooltip_text = "Parent selected objects to the active object"
+	BlenderIcons.apply_button_icon(parent_btn, "outliner_ob_empty", 13)
 	act_row.add_child(parent_btn)
 
 	var unparent_btn := _mini_btn("Unparent", func() -> void:
@@ -158,6 +183,7 @@ func _build_ui(root: Control) -> void:
 			command_requested.emit("parent_object", _selected_id, {"parent_id": ""})
 	)
 	unparent_btn.tooltip_text = "Detach selected object from its parent"
+	BlenderIcons.apply_button_icon(unparent_btn, "x", 13)
 	act_row.add_child(unparent_btn)
 
 	var unhide_btn := _mini_btn("Unhide All", func() -> void:
@@ -165,6 +191,7 @@ func _build_ui(root: Control) -> void:
 	)
 	unhide_btn.name = "OutlinerUnhideAllBtn"
 	unhide_btn.tooltip_text = "Unhide all hidden objects (or hidden Edit Mode elements)"
+	BlenderIcons.apply_button_icon(unhide_btn, "hide_off", 13)
 	act_row.add_child(unhide_btn)
 
 	var scroll := ScrollContainer.new()

@@ -1965,6 +1965,194 @@ def test_vr_todo_boolean_modifier_object_rna_and_target_cut() -> None:
     obj_props2 = [p for p in rna2[0].get("props", []) if p.get("kind") == "OBJECT" and p.get("prop") == "object"]
     _assert(obj_props2 and obj_props2[0].get("value") == cyl_id, f"Expected bound target '{cyl_id}' in RNA: {obj_props2}")
 
+    # Batch 1: Undo after binding Boolean cutter must revert display_type, hide_render, and sb_is_cutter
+    r_undo = eng.execute_command("undo", "", {})
+    _assert(r_undo.ok, f"Batch1: undo after set_modifier_target failed: {r_undo.message}")
+    cyl_after = bpy.data.objects[cyl_id]
+    _assert(cyl_after.display_type == "TEXTURED", f"Batch1: undo did not restore cutter display_type (got {cyl_after.display_type})")
+    _assert(cyl_after.hide_render is False, "Batch1: undo did not restore cutter hide_render == False")
+    _assert("sb_is_cutter" not in cyl_after, "Batch1: undo did not clear sb_is_cutter custom property")
+
+
+def test_batch4_and_batch5_camera_separate_rip_mask_dyntopo_gp3() -> None:
+    """Batch 4/5: Camera DOF/guides, Edit Separate (P) & Rip (V), Sculpt Mask/Dyntopo, and GP3 Layers/Onion Skin."""
+    eng = _fresh_engine()
+
+    # 1. Batch 4 Camera DOF & composition guides
+    rc = eng.execute_command("place_camera", "", {"name": "TestCam", "pos": [0.0, 1.5, 4.0]})
+    _assert(rc.ok, f"place_camera failed: {rc.message}")
+    r_cam = eng.execute_command("set_camera_props", rc.object_id, {
+        "lens": 85.0,
+        "use_dof": True,
+        "focus_distance": 3.5,
+        "show_passepartout": True,
+        "show_composition_thirds": True,
+        "set_active": True,
+    })
+    _assert(r_cam.ok, f"set_camera_props failed: {r_cam.message}")
+    cam_obj = bpy.data.objects[rc.object_id]
+    _assert(abs(cam_obj.data.lens - 85.0) < 0.01, "lens not applied")
+    _assert(cam_obj.data.dof.use_dof is True and abs(cam_obj.data.dof.focus_distance - 3.5) < 0.01, "DOF not applied")
+    _assert(cam_obj.data.show_composition_thirds is True, "composition thirds not applied")
+
+    # 2. Batch 5.2 Edit Mode Separate (P) & Rip (V)
+    r_cube = eng.execute_command("add_primitive", "", {"primitive": "cube", "pos": [0.0, 0.0, 0.0]})
+    _assert(r_cube.ok, "add_primitive cube failed")
+    cid = r_cube.object_id
+    eng.execute_command("set_edit_mode", cid, {"enabled": True, "selection_mode": "face"})
+    eng.execute_command("select_elements", cid, {"selection_mode": "face", "indices": [0]})
+    r_sep = eng.execute_command("separate_selected", cid, {"selection_mode": "face", "indices": [0]})
+    _assert(r_sep.ok and len(r_sep.dirty_objects) == 2, f"separate_selected failed: {r_sep.message}")
+    part_id = r_sep.dirty_objects[1]
+    _assert(bpy.data.objects.get(part_id) is not None and len(bpy.data.objects[part_id].data.polygons) == 1, "Separated part mesh invalid")
+    _assert(len(bpy.data.objects[cid].data.polygons) == 5, "Source mesh did not lose separated face")
+
+    r_rip = eng.execute_command("rip_selected", cid, {"selection_mode": "edge", "indices": [0], "offset": 0.08})
+    _assert(r_rip.ok, f"rip_selected failed: {r_rip.message}")
+    _assert(len(bpy.data.objects[cid].data.vertices) > 8, "Rip did not split vertices")
+    eng.execute_command("set_edit_mode", cid, {"enabled": False})
+
+    # 3. Batch 5.3 Sculpt Masking + Dyntopo
+    r_sph = eng.execute_command("add_primitive", "", {"primitive": "uv_sphere", "pos": [2.0, 0.0, 0.0]})
+    _assert(r_sph.ok, "add uv_sphere failed")
+    sid = r_sph.object_id
+    v_before = len(bpy.data.objects[sid].data.vertices)
+    r_msk = eng.execute_command("sculpt_stroke", sid, {
+        "brush": "mask",
+        "points": [[2.0, 0.5, 0.0]],
+        "normals": [[0.0, 1.0, 0.0]],
+        "radius": 0.6,
+        "strength": 1.0,
+    })
+    _assert(r_msk.ok, f"sculpt mask stroke failed: {r_msk.message}")
+    ma = bpy.data.objects[sid].data.attributes.get(".sculpt_mask")
+    _assert(ma is not None and any(d.value > 0.1 for d in ma.data), "Sculpt mask attribute not painted")
+    sbms_masked = eng.serialize_object_mesh(bpy.data.objects[sid])
+    unp_masked = unpack_sbms_packet(sbms_masked)
+    _assert(unp_masked.get("colors") is not None and float(unp_masked["colors"][:, 0].min()) < 0.75, "Sculpt mask did not stream dark charcoal vertex colors in SBMS")
+    r_clr = eng.execute_command("sculpt_mask_clear", sid, {"action": "clear"})
+    _assert(r_clr.ok and all(d.value == 0.0 for d in bpy.data.objects[sid].data.attributes[".sculpt_mask"].data), "sculpt_mask_clear failed")
+    r_dyn = eng.execute_command("sculpt_stroke", sid, {
+        "brush": "draw",
+        "points": [[2.0, 0.5, 0.0]],
+        "normals": [[0.0, 1.0, 0.0]],
+        "radius": 0.5,
+        "strength": 0.6,
+        "dyntopo": True,
+    })
+    _assert(r_dyn.ok and len(bpy.data.objects[sid].data.vertices) > v_before, "Dyntopo stroke did not dynamically subdivide local mesh")
+
+    # 4. Batch 5.4 GP3 Layers & Onion-Skinning
+    r_gp1 = eng.execute_command("gp3_layer_op", "", {"action": "add", "layer": "Inks"})
+    _assert(r_gp1.ok, f"gp3_layer_op add failed: {r_gp1.message}")
+    gp_id = r_gp1.object_id
+    r_gp2 = eng.execute_command("gp3_layer_op", gp_id, {"action": "toggle_onion_skin", "layer": "Inks"})
+    _assert(r_gp2.ok, f"gp3_layer_op toggle_onion_skin failed: {r_gp2.message}")
+    _assert(len(bpy.data.objects[gp_id].data.layers) >= 1, "GP3 layer not created")
+
+
+def test_batch6_vr_qol_mirror_spin_loft_and_floor_snap() -> None:
+    """Batch 6: Mirror plane centerline clip, 1-click Curve Spin, Curve Bridge Loft, and Floor Bounds Snap."""
+    eng = _fresh_engine()
+
+    # 1. Mirror modifier with centerline clip (use_clip)
+    rc = eng.execute_command("add_primitive", "", {"primitive": "cube", "pos": [0.5, 1.4, 0.0]})
+    _assert(rc.ok, "add cube failed")
+    cid = rc.object_id
+    r_mir = eng.execute_command("enable_mirror_clip", cid, {"axis_x": True, "use_clip": True})
+    _assert(r_mir.ok, f"enable_mirror_clip failed: {r_mir.message}")
+    m_mod = next((m for m in bpy.data.objects[cid].modifiers if m.type == "MIRROR"), None)
+    _assert(m_mod is not None and m_mod.use_axis[0] and m_mod.use_clip, "Mirror modifier use_clip not enabled")
+
+    # 2. Snap to floor Z=0.0
+    r_flr = eng.execute_command("snap_to_floor", cid, {"floor_z": 0.0})
+    _assert(r_flr.ok, f"snap_to_floor failed: {r_flr.message}")
+    obj_c = bpy.data.objects[cid]
+    min_z = min((obj_c.matrix_world @ Vector(co)).z for co in obj_c.bound_box)
+    _assert(abs(min_z) < 0.02, f"Expected object bottom flush on Z=0.0, got {min_z}")
+
+    # 3. 1-Click Curve Spin Lathe
+    r_cv1 = eng.execute_command("add_curve_stroke", "", {"points": [[0.2, 0.0, 0.0], [0.45, 0.4, 0.0], [0.3, 0.9, 0.0]], "radius": 0.02})
+    _assert(r_cv1.ok, "add_curve_stroke 1 failed")
+    r_spin = eng.execute_command("curve_spin_lathe", r_cv1.object_id, {"steps": 16})
+    _assert(r_spin.ok and bpy.data.objects.get(r_spin.object_id) is not None, f"curve_spin_lathe failed: {r_spin.message}")
+    _assert(len(bpy.data.objects[r_spin.object_id].data.polygons) >= 16, "Revolved spin mesh has too few faces")
+
+    # 4. 1-Click Curve Bridge Loft between 2 curves
+    r_cv2 = eng.execute_command("add_curve_stroke", "", {"points": [[0.2, 0.0, 0.6], [0.45, 0.4, 0.6], [0.3, 0.9, 0.6]], "radius": 0.02})
+    _assert(r_cv2.ok, "add_curve_stroke 2 failed")
+    r_loft = eng.execute_command("curve_bridge_loft", r_cv1.object_id, {"selected_objects": [r_cv1.object_id, r_cv2.object_id], "samples": 12})
+    _assert(r_loft.ok and bpy.data.objects.get(r_loft.object_id) is not None, f"curve_bridge_loft failed: {r_loft.message}")
+    _assert(len(bpy.data.objects[r_loft.object_id].data.polygons) >= 10, "Lofted mesh has too few quad faces")
+
+
+def test_uv_and_node_npanel_sidebar_ops() -> None:
+    """Verify Blender 5.3 UV Editor Image N-panel (`uv_set_image_props`) and Node N-panel (`set_node_props`)."""
+    eng = _fresh_engine()
+    r_add = eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "NPanelCube"})
+    _assert(r_add.ok, f"add_primitive failed: {r_add.message}")
+    oid = r_add.object_id
+
+    # 1. UV Editor N-panel Image props (UV_GRID, 512x512, sRGB, view_as_render)
+    r_uv = eng.execute_command("uv_set_image_props", oid, {
+        "generated_type": "UV_GRID",
+        "width": 512,
+        "height": 512,
+        "use_generated_float": False,
+        "color_space": "sRGB",
+        "use_view_as_render": True,
+    })
+    _assert(r_uv.ok, f"uv_set_image_props failed: {r_uv.message}")
+    layout_ev = next((e for e in r_uv.extra_events if isinstance(e, dict) and e.get("type") == "uv_layout_result"), None)
+    _assert(layout_ev is not None, "uv_set_image_props must emit uv_layout_result with updated image_props")
+    ip = layout_ev.get("image_props", {})
+    _assert(ip.get("width") == 512 and ip.get("height") == 512 and ip.get("generated_type") == "UV_GRID", f"Unexpected image_props: {ip}")
+    _assert(bool(ip.get("use_view_as_render")) is True, "use_view_as_render did not persist on Blender image")
+
+    # 2. Node Editor N-panel Node props (label, use_custom_color, color, mute)
+    r_unp = eng.execute_command("unpack_node_tree", oid, {"tree_kind": "GEOMETRY"})
+    _assert(r_unp.ok, f"unpack_node_tree failed: {r_unp.message}")
+    r_addn = eng.execute_command("add_node", oid, {"tree_kind": "GEOMETRY", "idname": "GeometryNodeTransform"})
+    _assert(r_addn.ok, f"add_node failed: {r_addn.message}")
+    nt_ev = next((e for e in r_addn.extra_events if isinstance(e, dict) and e.get("type") == "node_tree_state"), None)
+    _assert(nt_ev is not None, "add_node missing node_tree_state")
+    xf_node = next((n for n in nt_ev["nodes"] if n.get("idname") == "GeometryNodeTransform"), None)
+    _assert(xf_node is not None, "GeometryNodeTransform not serialized")
+
+    r_np = eng.execute_command("set_node_props", oid, {
+        "tree_kind": "GEOMETRY",
+        "node_name": xf_node["name"],
+        "label": "Hero Transform",
+        "use_custom_color": True,
+        "color": [0.22, 0.45, 0.72],
+        "mute": True,
+    })
+    _assert(r_np.ok, f"set_node_props failed: {r_np.message}")
+    nt_ev2 = next((e for e in r_np.extra_events if isinstance(e, dict) and e.get("type") == "node_tree_state"), None)
+    xf2 = next((n for n in nt_ev2["nodes"] if n.get("name") == xf_node["name"]), None)
+    _assert(xf2 is not None and xf2.get("label") == "Hero Transform", f"Node label not updated: {xf2}")
+    _assert(bool(xf2.get("use_custom_color")) is True and bool(xf2.get("mute")) is True, f"Node color/mute not updated: {xf2}")
+    _assert(abs(float(xf2["color"][2]) - 0.72) < 0.02, f"Node custom RGB mismatch: {xf2['color']}")
+
+    # 3. Shader Node Principled BSDF full expanded sockets + enum_props round-trip
+    r_sh = eng.execute_command("unpack_node_tree", oid, {"tree_kind": "SHADER"})
+    _assert(r_sh.ok, f"unpack_node_tree SHADER failed: {r_sh.message}")
+    sh_ev = next((e for e in r_sh.extra_events if isinstance(e, dict) and e.get("type") == "node_tree_state"), None)
+    bsdf = next((n for n in sh_ev["nodes"] if n.get("idname") == "ShaderNodeBsdfPrincipled"), None)
+    _assert(bsdf is not None and len(bsdf.get("inputs", [])) >= 20, f"Expected full Blender 5.3 Principled BSDF sockets, got {len(bsdf.get('inputs', [])) if bsdf else 0}")
+    ep_ids = [ep["identifier"] for ep in bsdf.get("enum_props", [])]
+    _assert("distribution" in ep_ids and "subsurface_method" in ep_ids, f"Missing Principled BSDF enum_props: {ep_ids}")
+    r_ep = eng.execute_command("set_node_props", oid, {
+        "tree_kind": "SHADER",
+        "node_name": bsdf["name"],
+        "enum_prop": {"identifier": "distribution", "value": "GGX"},
+    })
+    _assert(r_ep.ok, f"set_node_props enum_prop failed: {r_ep.message}")
+    sh_ev2 = next((e for e in r_ep.extra_events if isinstance(e, dict) and e.get("type") == "node_tree_state"), None)
+    bsdf2 = next((n for n in sh_ev2["nodes"] if n.get("name") == bsdf["name"]), None)
+    dist_ep = next((ep for ep in bsdf2.get("enum_props", []) if ep["identifier"] == "distribution"), None)
+    _assert(dist_ep is not None and dist_ep.get("value") == "GGX", f"distribution enum not updated: {dist_ep}")
+
 
 def main() -> None:
     runner = TestRunner()
@@ -2007,6 +2195,9 @@ def main() -> None:
     runner.run("P5-TH7: Checker Backup, GeoNodes & Slot Orphan Purge", test_p5_th7_checker_backup_geonodes_and_slot_orphan_purge)
     runner.run("P5-TH9: Weight/Rig Validation & Singular Scale Safety", test_p5_th9_weight_and_rig_validation_and_singular_scale)
     runner.run("VR-Audit: Modifier OBJECT RNA & Live Boolean Target Cut", test_vr_todo_boolean_modifier_object_rna_and_target_cut)
+    runner.run("Batch4-5: Camera DOF/Guides, Separate/Rip, Sculpt Mask/Dyntopo & GP3 Layers", test_batch4_and_batch5_camera_separate_rip_mask_dyntopo_gp3)
+    runner.run("Batch6: VR QoL Mirror Clip, Curve Spin, Curve Loft & Floor Snap", test_batch6_vr_qol_mirror_spin_loft_and_floor_snap)
+    runner.run("NPanel: UV Image & Node Sidebar Properties Round-Trip", test_uv_and_node_npanel_sidebar_ops)
     sys.exit(runner.summary())
 
 

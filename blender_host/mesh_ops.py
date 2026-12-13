@@ -437,6 +437,9 @@ class _ObjectSnapshot:
     hidden_verts: list[bool] = field(default_factory=list)
     hidden_edges: list[bool] = field(default_factory=list)
     hidden_faces: list[bool] = field(default_factory=list)
+    display_type: str = "TEXTURED"
+    hide_render: bool = False
+    sb_is_cutter: bool = False
     _blob: Any = None
 
 
@@ -1268,6 +1271,9 @@ class BlenderMeshEngine:
                         hidden_verts=hidden_verts,
                         hidden_edges=hidden_edges,
                         hidden_faces=hidden_faces,
+                        display_type=str(getattr(obj, "display_type", "TEXTURED")),
+                        hide_render=bool(getattr(obj, "hide_render", False)),
+                        sb_is_cutter=bool(obj.get("sb_is_cutter", False)),
                         _blob=blob,
                     )
                 )
@@ -1928,6 +1934,12 @@ class BlenderMeshEngine:
             obj.location = Vector(snap.location)
             obj.rotation_quaternion = Quaternion(snap.rotation_quaternion)
             obj.scale = Vector(snap.scale)
+            obj.display_type = snap.display_type
+            obj.hide_render = snap.hide_render
+            if snap.sb_is_cutter:
+                obj["sb_is_cutter"] = True
+            elif "sb_is_cutter" in obj:
+                del obj["sb_is_cutter"]
             if snap.material_slots and getattr(obj, "data", None) is not None and hasattr(obj.data, "materials"):
                 cur_slot_names = [s.material.name if s.material else "" for s in obj.material_slots]
                 snap_slot_names = [sn for sn, _ in snap.material_slots]
@@ -2216,6 +2228,7 @@ class BlenderMeshEngine:
                 indices_cw = np.zeros((0,), dtype=np.uint32)
                 edge_indices = np.zeros((0,), dtype=np.uint32)
                 uvs = None
+                colors_arr = None
             else:
                 vert_cos = np.empty(n_verts * 3, dtype=np.float32)
                 mesh.vertices.foreach_get("co", vert_cos)
@@ -2242,6 +2255,17 @@ class BlenderMeshEngine:
                     uvs = uv_flat.reshape(n_loops, 2)
                     uvs[:, 1] = 1.0 - uvs[:, 1]
 
+                # Stream dark-charcoal vertex mask shading when a Blender Sculpt Mask is painted
+                colors_arr = None
+                mask_attr = obj.data.attributes.get(".sculpt_mask") if hasattr(obj.data, "attributes") else None
+                if mask_attr is not None and len(mask_attr.data) == n_verts:
+                    mv = np.empty(n_verts, dtype=np.float32)
+                    mask_attr.data.foreach_get("value", mv)
+                    if float(np.max(mv)) > 0.01:
+                        lm = np.clip(mv[loop_vidx], 0.0, 1.0)
+                        shade = 1.0 - 0.72 * lm
+                        colors_arr = np.column_stack([shade, shade, shade, np.ones_like(shade)]).astype(np.float32)
+
                 tri_loops = np.empty(n_tris * 3, dtype=np.int32)
                 mesh.loop_triangles.foreach_get("loops", tri_loops)
                 indices_cw = tri_loops.reshape(n_tris, 3)[:, [0, 2, 1]].astype(np.uint32).reshape(-1)
@@ -2262,6 +2286,8 @@ class BlenderMeshEngine:
                         normals_g = np.vstack([normals_g, loose_nrm_g])
                         if uvs is not None:
                             uvs = np.vstack([uvs, np.zeros((len(loose_vidx), 2), dtype=np.float32)])
+                        if colors_arr is not None:
+                            colors_arr = np.vstack([colors_arr, np.ones((len(loose_vidx), 4), dtype=np.float32)])
                         v_to_loop[loose_vidx] = np.arange(base_idx, base_idx + len(loose_vidx), dtype=np.int32)
 
                     edge_indices = v_to_loop[edge_verts].astype(np.uint32)
@@ -2394,6 +2420,7 @@ class BlenderMeshEngine:
             base_color=color,
             normals=normals_g,
             uvs=uvs,
+            colors=colors_arr if (colors_arr is not None and len(colors_arr) == len(positions_g)) else None,
             edge_indices=edge_indices,
         )
 
@@ -2782,6 +2809,12 @@ class BlenderMeshEngine:
             "loop_cut": self._op_loop_cut,
             "fill_face": self._op_fill_face,
             "dissolve_elements": self._op_dissolve_elements,
+            "separate_selected": self._op_separate_selected,
+            "rip_selected": self._op_rip_selected,
+            "enable_mirror_clip": self._op_enable_mirror_clip,
+            "curve_spin_lathe": self._op_curve_spin_lathe,
+            "curve_bridge_loft": self._op_curve_bridge_loft,
+            "snap_to_floor": self._op_snap_to_floor,
             "knife_bisect": self._op_knife_bisect,
             "bridge_edge_loops": self._op_bridge_edge_loops,
             "relax_edge_loops": self._op_relax_edge_loops,
@@ -2794,7 +2827,9 @@ class BlenderMeshEngine:
             "move_curve_point": lambda oid, p: self.sculpt_draw.op_move_curve_point(oid, p),
             "add_gp3_stroke": lambda oid, p: self.sculpt_draw.op_add_gp3_stroke(oid, p),
             "erase_gp3_stroke": lambda oid, p: self.sculpt_draw.op_erase_gp3_stroke(oid, p),
+            "gp3_layer_op": lambda oid, p: self.sculpt_draw.op_gp3_layer_op(oid, p),
             "sculpt_stroke": lambda oid, p: self.sculpt_draw.op_sculpt_stroke(oid, p),
+            "sculpt_mask_clear": lambda oid, p: self.sculpt_draw.op_sculpt_mask_clear(oid, p),
             "voxel_remesh": self._op_voxel_remesh,
             # Phase 3: Spatial 3D Node Editor (GeoNodes / Shader / Compositor)
             "unpack_node_tree": lambda oid, p: self.node_ops.op_unpack_node_tree(oid, p),
@@ -2805,6 +2840,7 @@ class BlenderMeshEngine:
             "link_sockets": lambda oid, p: self.node_ops.op_link_sockets(oid, p),
             "unlink_sockets": lambda oid, p: self.node_ops.op_unlink_sockets(oid, p),
             "set_node_input": lambda oid, p: self.node_ops.op_set_node_input(oid, p),
+            "set_node_props": lambda oid, p: self.node_ops.op_set_node_props(oid, p),
             "bind_object_socket": lambda oid, p: self.node_ops.op_bind_object_socket(oid, p),
             "get_node_catalog": lambda oid, p: self.node_ops.op_get_node_catalog(oid, p),
             "node_mute": lambda oid, p: self.node_ops.op_node_mute(oid, p),
@@ -2848,6 +2884,7 @@ class BlenderMeshEngine:
             "uv_unwrap": lambda oid, p: self.uv_paint.op_uv_unwrap(oid, p),
             "uv_pack_islands": lambda oid, p: self.uv_paint.op_uv_pack_islands(oid, p),
             "uv_checker_toggle": lambda oid, p: self.uv_paint.op_uv_checker_toggle(oid, p),
+            "uv_set_image_props": lambda oid, p: self.uv_paint.op_uv_set_image_props(oid, p),
             "uv_get_layout": lambda oid, p: self.uv_paint.op_uv_get_layout(oid, p),
             "paint_new_texture": lambda oid, p: self.uv_paint.op_paint_new_texture(oid, p),
             "paint_dabs": lambda oid, p: self.uv_paint.op_paint_dabs(oid, p),
@@ -3988,6 +4025,319 @@ class BlenderMeshEngine:
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
 
+    def _op_enable_mirror_clip(self, object_id: str, params: dict[str, Any]) -> OpResult:
+        """Ensure a Blender Mirror modifier with centerline clipping (use_clip) is active on the mesh."""
+        obj = self._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "enable_mirror_clip", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
+        self._push_undo()
+        mod = next((m for m in obj.modifiers if m.type == "MIRROR"), None)
+        if mod is None:
+            mod = obj.modifiers.new(name="Mirror", type="MIRROR")
+        mod.use_axis[0] = bool(params.get("axis_x", True))
+        mod.use_clip = bool(params.get("use_clip", True))
+        mod.use_mirror_merge = True
+        self.revision += 1
+        return OpResult(True, "enable_mirror_clip", obj.name, f"Mirror plane + centerline clip enabled on '{obj.name}'", self.revision, [obj.name], [])
+
+    def _op_curve_spin_lathe(self, object_id: str, params: dict[str, Any]) -> OpResult:
+        """1-Click Curve Spin / Lathe: revolve a curve spline (or mesh profile) 360 deg via bmesh.ops.spin."""
+        obj = self._find_object(object_id, allow_curve=True)
+        if obj is None:
+            return OpResult(False, "curve_spin_lathe", object_id, f"Object '{object_id}' not found", self.revision, [], [])
+        profile: list[tuple[float, float, float]] = []
+        if obj.type == "CURVE" and obj.data.splines:
+            spline = obj.data.splines[0]
+            if spline.type == "BEZIER":
+                profile = [(float(p.co.x), float(p.co.y), float(p.co.z)) for p in spline.bezier_points]
+            else:
+                profile = [(float(p.co.x), float(p.co.y), float(p.co.z)) for p in spline.points]
+        elif obj.type == "MESH":
+            profile = [(float(v.co.x), float(v.co.y), float(v.co.z)) for v in obj.data.vertices]
+        if len(profile) < 2:
+            return OpResult(False, "curve_spin_lathe", object_id, "Profile needs at least 2 points to Spin", self.revision, [], [])
+        self._push_undo()
+        bm = bmesh.new()
+        try:
+            prev = None
+            for co in profile:
+                v = bm.verts.new(Vector(co))
+                if prev is not None:
+                    bm.edges.new((prev, v))
+                prev = v
+            bm.verts.ensure_lookup_table()
+            bm.edges.ensure_lookup_table()
+            steps = max(4, min(64, int(params.get("steps", 24))))
+            bmesh.ops.spin(
+                bm,
+                geom=list(bm.verts) + list(bm.edges),
+                cent=Vector((0.0, 0.0, 0.0)),
+                axis=Vector((0.0, 0.0, 1.0)),
+                angle=math.tau,
+                steps=steps,
+                use_merge=True,
+            )
+            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+            mesh = bpy.data.meshes.new(f"{obj.name}_Spin")
+            bm.to_mesh(mesh)
+        finally:
+            bm.free()
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+        new_obj = bpy.data.objects.new(f"{obj.name}_Spin", mesh)
+        new_obj.matrix_world = obj.matrix_world.copy()
+        self._scene().collection.objects.link(new_obj)
+        self.revision += 1
+        return OpResult(True, "curve_spin_lathe", new_obj.name, f"Revolved curve into '{new_obj.name}'", self.revision, [new_obj.name], [])
+
+    def _op_curve_bridge_loft(self, object_id: str, params: dict[str, Any]) -> OpResult:
+        """1-Click Curve Bridge Loft: loft a clean quad mesh between 2 curves or 2 splines."""
+        samples = max(4, min(64, int(params.get("samples", 16))))
+        curves: list[Any] = []
+        for name in (params.get("selected_objects", []) or []):
+            o = self._find_object(str(name), allow_curve=True)
+            if o is not None and o.type == "CURVE" and o not in curves:
+                curves.append(o)
+        base_name = object_id or "Curve"
+        if len(curves) < 2:
+            obj = self._find_object(object_id, allow_curve=True)
+            if obj is None or obj.type != "CURVE" or len(obj.data.splines) < 2:
+                return OpResult(False, "curve_bridge_loft", object_id, "Select 2 Curve objects (or a Curve with 2 splines) to Loft", self.revision, [], [])
+            curves = [obj, obj]
+            base_name = obj.name
+        else:
+            base_name = curves[0].name
+
+        def _spline_pts(c_obj: Any, s_idx: int) -> list[Vector]:
+            sp = c_obj.data.splines[s_idx]
+            pts = [Vector((float(p.co.x), float(p.co.y), float(p.co.z))) for p in (sp.bezier_points if sp.type == "BEZIER" else sp.points)]
+            return [c_obj.matrix_world @ p for p in pts]
+
+        def _resample(pts: list[Vector], n: int) -> list[Vector]:
+            if len(pts) < 2:
+                return [pts[0].copy() for _ in range(n)] if pts else []
+            segs = [(pts[i + 1] - pts[i]).length for i in range(len(pts) - 1)]
+            total = sum(segs)
+            if total <= 1e-8:
+                return [pts[0].copy() for _ in range(n)]
+            out: list[Vector] = []
+            for i in range(n):
+                t = total * (i / (n - 1))
+                acc = 0.0
+                for j, sl in enumerate(segs):
+                    if acc + sl >= t or j == len(segs) - 1:
+                        u = 0.0 if sl <= 1e-8 else max(0.0, min(1.0, (t - acc) / sl))
+                        out.append(pts[j].lerp(pts[j + 1], u))
+                        break
+                    acc += sl
+            return out
+
+        pts_a = _spline_pts(curves[0], 0)
+        pts_b = _spline_pts(curves[1], 1 if curves[0] is curves[1] else 0)
+        row_a, row_b = _resample(pts_a, samples), _resample(pts_b, samples)
+        if len(row_a) < 2 or len(row_b) < 2:
+            return OpResult(False, "curve_bridge_loft", object_id, "Degenerate curve spline", self.revision, [], [])
+
+        self._push_undo()
+        bm = bmesh.new()
+        try:
+            va = [bm.verts.new(p) for p in row_a]
+            vb = [bm.verts.new(p) for p in row_b]
+            bm.verts.ensure_lookup_table()
+            for i in range(samples - 1):
+                try:
+                    bm.faces.new((va[i], va[i + 1], vb[i + 1], vb[i]))
+                except ValueError:
+                    pass
+            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+            mesh = bpy.data.meshes.new(f"{base_name}_Loft")
+            bm.to_mesh(mesh)
+        finally:
+            bm.free()
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+        new_obj = bpy.data.objects.new(f"{base_name}_Loft", mesh)
+        self._scene().collection.objects.link(new_obj)
+        self.revision += 1
+        return OpResult(True, "curve_bridge_loft", new_obj.name, f"Lofted surface '{new_obj.name}'", self.revision, [new_obj.name], [])
+
+    def _op_snap_to_floor(self, object_id: str, params: dict[str, Any]) -> OpResult:
+        """Align active object's world bounding-box bottom flush with studio floor Z=0."""
+        obj = self._find_object(object_id, allow_curve=True, allow_any=True)
+        if obj is None:
+            return OpResult(False, "snap_to_floor", object_id, f"Object '{object_id}' not found", self.revision, [], [])
+        mw = obj.matrix_world
+        min_z = min((mw @ Vector(corner)).z for corner in obj.bound_box)
+        floor_z = float(params.get("floor_z", 0.0))
+        if not math.isfinite(floor_z):
+            floor_z = 0.0
+        self._push_undo()
+        bpy.context.view_layer.update()
+        mw = obj.matrix_world
+        min_z = min((mw @ Vector(corner)).z for corner in obj.bound_box)
+        obj.location.z -= (min_z - floor_z)
+        bpy.context.view_layer.update()
+        self.revision += 1
+        return OpResult(True, "snap_to_floor", obj.name, f"Snapped '{obj.name}' flush to floor Z={floor_z:.2f}", self.revision, [obj.name], [])
+
+    def _op_separate_selected(self, object_id: str, params: dict[str, Any]) -> OpResult:
+        """Edit-Mode Separate (P): split selected geometry (or LOOSE parts) into a new mesh object."""
+        obj = self._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "separate_selected", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
+        sel_mode = str(params.get("selection_mode", "face")).lower()
+        sep_type = str(params.get("type", "SELECTED")).upper()
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            bm.verts.ensure_lookup_table()
+            bm.edges.ensure_lookup_table()
+            bm.faces.ensure_lookup_table()
+            verts, edges, faces = self._resolve_bmesh_targets(obj, bm, sel_mode, params)
+            if sep_type == "LOOSE":
+                seen: set[int] = set()
+                islands: list[list[Any]] = []
+                for v in bm.verts:
+                    if v.index in seen:
+                        continue
+                    stack, comp = [v], []
+                    seen.add(v.index)
+                    while stack:
+                        cur = stack.pop()
+                        comp.append(cur)
+                        for e in cur.link_edges:
+                            ov = e.other_vert(cur)
+                            if ov.index not in seen:
+                                seen.add(ov.index)
+                                stack.append(ov)
+                    islands.append(comp)
+                if len(islands) < 2:
+                    return OpResult(False, "separate_selected", object_id, "No loose parts to separate", self.revision, [], [])
+                islands.sort(key=len, reverse=True)
+                keep_v_idx = {v.index for comp in islands[1:] for v in comp}
+                sep_faces = [f for f in bm.faces if all(v.index in keep_v_idx for v in f.verts)]
+            else:
+                sep_faces = list(faces)
+                if not sep_faces and edges:
+                    ev = {v.index for e in edges for v in e.verts}
+                    sep_faces = [f for f in bm.faces if all(v.index in ev for v in f.verts)]
+                if not sep_faces and verts:
+                    vv = {v.index for v in verts}
+                    sep_faces = [f for f in bm.faces if all(v.index in vv for v in f.verts)]
+                if not sep_faces:
+                    return OpResult(False, "separate_selected", object_id, "Select at least one face (or connected loop) to Separate", self.revision, [], [])
+
+            self._push_undo()
+            new_mesh = obj.data.copy()
+            new_mesh.name = f"{obj.data.name}_Part"
+            new_obj = bpy.data.objects.new(f"{obj.name}_Part", new_mesh)
+            new_obj.matrix_world = obj.matrix_world.copy()
+            for coll in obj.users_collection:
+                coll.objects.link(new_obj)
+            if not obj.users_collection:
+                self._scene().collection.objects.link(new_obj)
+
+            nbm = bmesh.new()
+            try:
+                nbm.from_mesh(new_mesh)
+                nbm.verts.ensure_lookup_table()
+                nbm.faces.ensure_lookup_table()
+                sep_f_idx = {f.index for f in sep_faces}
+                del_f = [f for f in nbm.faces if f.index not in sep_f_idx]
+                if del_f:
+                    bmesh.ops.delete(nbm, geom=del_f, context="FACES")
+                nbm.verts.ensure_lookup_table()
+                del_v = [v for v in nbm.verts if not v.link_faces]
+                if del_v:
+                    bmesh.ops.delete(nbm, geom=del_v, context="VERTS")
+                nbm.to_mesh(new_mesh)
+            finally:
+                nbm.free()
+            new_mesh.update()
+
+            bmesh.ops.delete(bm, geom=sep_faces, context="FACES")
+            bm.verts.ensure_lookup_table()
+            orphan_v = [v for v in bm.verts if not v.link_faces and not v.link_edges]
+            if orphan_v:
+                bmesh.ops.delete(bm, geom=orphan_v, context="VERTS")
+            bm.to_mesh(obj.data)
+            obj.data.update()
+        finally:
+            bm.free()
+        self._clear_selection_store(obj.name)
+        self.revision += 1
+        return OpResult(
+            True,
+            "separate_selected",
+            obj.name,
+            f"Separated selection into '{new_obj.name}'",
+            self.revision,
+            [obj.name, new_obj.name],
+            [],
+            topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
+        )
+
+
+    def _op_rip_selected(self, object_id: str, params: dict[str, Any]) -> OpResult:
+        """Edit-Mode Rip (V): split selected edges/vertices and offset the torn side slightly."""
+        obj = self._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "rip_selected", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
+        sel_mode = str(params.get("selection_mode", "edge")).lower()
+        offset = max(0.01, min(1.0, float(params.get("offset", 0.06))))
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            bm.verts.ensure_lookup_table()
+            bm.edges.ensure_lookup_table()
+            bm.faces.ensure_lookup_table()
+            verts, edges, faces = self._resolve_bmesh_targets(obj, bm, sel_mode, params)
+            split_edges = list(edges)
+            if not split_edges and verts:
+                split_edges = list({e for v in verts for e in v.link_edges})
+            if not split_edges and faces:
+                split_edges = list({e for f in faces for e in f.edges})
+            if not split_edges:
+                return OpResult(False, "rip_selected", object_id, "Select at least one vertex or edge to Rip", self.revision, [], [])
+
+            acc = Vector((0.0, 0.0, 0.0))
+            cnt = 0
+            for e in split_edges:
+                for f in e.link_faces:
+                    acc += f.normal
+                    cnt += 1
+            nudge = (acc / cnt).normalized() * offset if (cnt > 0 and acc.length > 1e-6) else Vector((0.0, 0.0, offset))
+
+            self._push_undo()
+            before_count = len(bm.verts)
+            split_verts_arg = list({v for e in split_edges for v in e.verts}) if len(split_edges) == 1 else []
+            bmesh.ops.split_edges(bm, edges=split_edges, verts=split_verts_arg, use_verts=bool(split_verts_arg))
+            bm.verts.ensure_lookup_table()
+            if len(bm.verts) <= before_count:
+                # Fallback for single boundary/hinge edge: detach one adjacent face cleanly along the edge
+                adj_faces = [f for e in split_edges for f in e.link_faces]
+                if adj_faces:
+                    bmesh.ops.split(bm, geom=[adj_faces[0]], use_only_faces=True)
+                    bm.verts.ensure_lookup_table()
+            for v in bm.verts[before_count:]:
+                v.co += nudge
+            bm.to_mesh(obj.data)
+            obj.data.update()
+        finally:
+            bm.free()
+        self.revision += 1
+        return OpResult(
+            True,
+            "rip_selected",
+            obj.name,
+            f"Ripped {len(split_edges)} edge(s) on '{obj.name}'",
+            self.revision,
+            [obj.name],
+            [],
+            topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
+        )
+
+
     def _op_add_boolean_cutter(self, object_id: str, params: dict[str, Any]) -> OpResult:
         target = self._find_object(object_id)
         if target is None:
@@ -4324,6 +4674,7 @@ class BlenderMeshEngine:
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
 
+
     def _op_delete_elements(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id, allow_any=True)
         if obj is None:
@@ -4385,6 +4736,7 @@ class BlenderMeshEngine:
             [],
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
+
 
     def _op_duplicate(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id, allow_curve=True, allow_any=True)
@@ -4482,6 +4834,7 @@ class BlenderMeshEngine:
             [],
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
+
 
     def _op_separate_selection(self, object_id: str, params: dict[str, Any]) -> OpResult:
         """Edit Mode P: separate selected BMesh faces/verts into a brand-new Mesh object."""
@@ -4595,6 +4948,7 @@ class BlenderMeshEngine:
             [],
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
+
 
     def _op_join_objects(self, object_id: str, params: dict[str, Any]) -> OpResult:
         """Object Mode Ctrl+J: join one or more source mesh objects into active target mesh."""
@@ -4979,7 +5333,21 @@ class BlenderMeshEngine:
             return OpResult(False, "set_camera_props", object_id, f"Camera '{object_id}' not found", self.revision, [], [])
         self._record_drag_undo("camera", obj.name, bool(params.get("record_undo", True)))
         if "lens" in params:
-            obj.data.lens = max(8.0, min(250.0, float(params["lens"])))
+            lens_v = float(params["lens"])
+            if math.isfinite(lens_v):
+                obj.data.lens = max(8.0, min(250.0, lens_v))
+        if "use_dof" in params and hasattr(obj.data, "dof"):
+            obj.data.dof.use_dof = bool(params["use_dof"])
+        if "focus_distance" in params and hasattr(obj.data, "dof"):
+            fd = float(params["focus_distance"])
+            if math.isfinite(fd):
+                obj.data.dof.focus_distance = max(0.1, min(500.0, fd))
+        if "show_passepartout" in params and hasattr(obj.data, "show_passepartout"):
+            obj.data.show_passepartout = bool(params["show_passepartout"])
+        if "show_composition_thirds" in params and hasattr(obj.data, "show_composition_thirds"):
+            obj.data.show_composition_thirds = bool(params["show_composition_thirds"])
+        if "show_safe_areas" in params and hasattr(obj.data, "show_safe_areas"):
+            obj.data.show_safe_areas = bool(params["show_safe_areas"])
         if bool(params.get("set_active", False)):
             self._scene().camera = obj
         self.revision += 1
@@ -6595,6 +6963,7 @@ class BlenderMeshEngine:
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
 
+
     def _op_bridge_edge_loops(self, object_id: str, params: dict[str, Any]) -> OpResult:
         """Bridge two selected edge loops (or boundary loops) with optional interpolation cuts."""
         obj = self._find_object(object_id)
@@ -6639,6 +7008,7 @@ class BlenderMeshEngine:
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
 
+
     def _op_relax_edge_loops(self, object_id: str, params: dict[str, Any]) -> OpResult:
         """Blender 5.3 Built-in LoopTools Relax Edge Loops (with deterministic BMesh curve fallback)."""
         obj = self._find_object(object_id)
@@ -6680,6 +7050,7 @@ class BlenderMeshEngine:
             [],
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
+
 
     def _op_curve_edge_loops(self, object_id: str, params: dict[str, Any]) -> OpResult:
         """Blender 5.3 Built-in Curve Edge Loops smoothing/evening along selected loop."""
@@ -6743,6 +7114,7 @@ class BlenderMeshEngine:
             [],
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
+
 
     def _op_space_edge_loops(self, object_id: str, params: dict[str, Any]) -> OpResult:
         """Blender 5.3 Built-in Space Edge Loops Evenly (uniform arc-length redistribution)."""
@@ -6841,6 +7213,7 @@ class BlenderMeshEngine:
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
 
+
     def _op_flatten_elements(self, object_id: str, params: dict[str, Any]) -> OpResult:
         """Blender 5.3 Built-in Flatten (`bpy.ops.mesh.flatten` parity: BEST_FIT/NORMAL + axis lock)."""
         obj = self._find_object(object_id)
@@ -6934,6 +7307,7 @@ class BlenderMeshEngine:
             [],
             topology_objects=[obj.name] if obj.name in self._edit_mode_objects else [],
         )
+
 
     def _op_clone_pull(self, object_id: str, params: dict[str, Any]) -> OpResult:
         """Spatial Clone-Pull: X + Dominant Grip pulls a Shift+D duplicate or Alt+D linked instance."""

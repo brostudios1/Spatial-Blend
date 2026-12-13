@@ -16,6 +16,7 @@ extends Node3D
 
 signal command_requested(op: String, object_id: String, params: Dictionary)
 signal texture_updated(object_id: String, texture: ImageTexture)
+signal target_auto_selected(object_id: String)
 
 const SBTX_HEADER_SIZE: int = 32
 const SBTX_FLAG_FULL_TEXTURE: int = 0x01
@@ -176,17 +177,41 @@ func _process(delta: float) -> void:
 # ---------------------------------------------------------------------------
 
 func _on_primary_stroke_started(origin: Vector3, dir: Vector3, pressure: float, mode_name: String) -> void:
-	if mode_name != active_mode or target_object_id.is_empty():
+	if mode_name != active_mode:
 		return
+	if target_object_id.is_empty():
+		if not _auto_bind_target_from_ray(origin, dir):
+			return
 	_stroke_counter += 1
 	_active_stroke_id = "st_%d" % _stroke_counter
 	_process_stroke_ray(origin, dir, pressure, mode_name)
 
 
 func _on_primary_stroke_moved(origin: Vector3, dir: Vector3, pressure: float, mode_name: String) -> void:
-	if mode_name != active_mode or target_object_id.is_empty():
+	if mode_name != active_mode:
 		return
+	if target_object_id.is_empty():
+		if not _auto_bind_target_from_ray(origin, dir):
+			return
 	_process_stroke_ray(origin, dir, pressure, mode_name)
+
+
+func _auto_bind_target_from_ray(origin: Vector3, dir: Vector3) -> bool:
+	if active_mode != "texture_paint":
+		return false
+	var hit: Dictionary = _raycast_target_mesh(origin, dir)
+	if hit.is_empty():
+		return false
+	var col: Object = hit.get("collider", null)
+	if col == null or not col.has_meta(&"sb_object_id"):
+		return false
+	var oid: String = str(col.get_meta(&"sb_object_id"))
+	if oid.is_empty():
+		return false
+	target_object_id = oid
+	_ensure_local_canvas(oid, 1024, 1024)
+	target_auto_selected.emit(oid)
+	return true
 
 
 func _on_primary_stroke_ended(mode_name: String) -> void:
@@ -294,7 +319,15 @@ func _process_stroke_ray(origin: Vector3, dir: Vector3, pressure: float, mode_na
 	if mode_name == "texture_paint":
 		var uv_res: Dictionary = _mesh_builder.sample_uv_at_world_point(target_object_id, hit_w, norm_w)
 		if uv_res.is_empty():
-			return
+			var col_fb: Object = hit.get("collider", null)
+			if col_fb != null and col_fb.has_meta(&"sb_object_id"):
+				var fb_oid: String = str(col_fb.get_meta(&"sb_object_id"))
+				if not fb_oid.is_empty() and fb_oid != target_object_id:
+					target_object_id = fb_oid
+					target_auto_selected.emit(fb_oid)
+					uv_res = _mesh_builder.sample_uv_at_world_point(target_object_id, hit_w, norm_w)
+			if uv_res.is_empty():
+				return
 		var uv: Vector2 = uv_res["uv"]
 		# Zero-latency optimistic local dab stamp!
 		_stamp_local_dab(target_object_id, uv, brush_radius_uv, brush_color, eff_strength, brush_hardness, paint_blend_mode)

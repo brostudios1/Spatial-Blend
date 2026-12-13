@@ -365,11 +365,11 @@ func _refresh_light_camera_inspector(obj_meta: Dictionary) -> void:
 		var type_row := HBoxContainer.new()
 		type_row.add_theme_constant_override(&"separation", 4)
 		_light_cam_box.add_child(type_row)
-		for lt in ["POINT", "AREA", "SPOT", "SUN"]:
-			var lt_str: String = str(lt)
+		for lt in [["POINT", "light_point"], ["AREA", "light_area"], ["SPOT", "light_data"], ["SUN", "light_sun"]]:
+			var lt_str: String = str(lt[0])
 			_add_mini(type_row, lt_str, func() -> void:
 				command_requested.emit("set_light_props", _selected_id, {"light_type": lt_str})
-			)
+			, str(lt[1]))
 
 		var erow := HBoxContainer.new()
 		_light_cam_box.add_child(erow)
@@ -437,10 +437,10 @@ func _refresh_light_camera_inspector(obj_meta: Dictionary) -> void:
 		_light_cam_box.add_child(cam_btns)
 		_add_mini(cam_btns, "Set Active Camera", func() -> void:
 			command_requested.emit("set_camera_props", _selected_id, {"set_active": true})
-		)
+		, "camera_data")
 		_add_mini(cam_btns, "Live Viewfinder", func() -> void:
 			command_requested.emit("camera_preview", _selected_id, {})
-		)
+		, "view_camera")
 
 
 func _refresh_modifiers(obj_meta: Dictionary) -> void:
@@ -464,6 +464,15 @@ func _refresh_modifiers(obj_meta: Dictionary) -> void:
 		mrow.add_theme_constant_override(&"separation", 3)
 		mcard.add_child(mrow)
 
+		var mod_icon: String = _modifier_icon_name(mtype)
+		var m_ico_tex: Texture2D = BlenderIcons.get_icon(mod_icon, 14)
+		if m_ico_tex != null:
+			var m_ico := TextureRect.new()
+			m_ico.texture = m_ico_tex
+			m_ico.custom_minimum_size = Vector2(14, 14)
+			m_ico.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+			mrow.add_child(m_ico)
+
 		var mlbl := Label.new()
 		mlbl.text = "%s [%s]" % [mname, mtype]
 		mlbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -472,9 +481,9 @@ func _refresh_modifiers(obj_meta: Dictionary) -> void:
 
 		_add_mini(mrow, "^", func() -> void: command_requested.emit("move_modifier", _selected_id, {"modifier_name": mname, "direction": "up"}))
 		_add_mini(mrow, "v", func() -> void: command_requested.emit("move_modifier", _selected_id, {"modifier_name": mname, "direction": "down"}))
-		_add_mini(mrow, "Eye", func() -> void: command_requested.emit("toggle_modifier", _selected_id, {"modifier_name": mname}))
-		_add_mini(mrow, "Apply", func() -> void: command_requested.emit("apply_modifier", _selected_id, {"modifier_name": mname}))
-		_add_mini(mrow, "Del", func() -> void: command_requested.emit("remove_modifier", _selected_id, {"modifier_name": mname}))
+		_add_mini(mrow, "Eye", func() -> void: command_requested.emit("toggle_modifier", _selected_id, {"modifier_name": mname}), "hide_off")
+		_add_mini(mrow, "Apply", func() -> void: command_requested.emit("apply_modifier", _selected_id, {"modifier_name": mname}), "file_tick")
+		_add_mini(mrow, "Del", func() -> void: command_requested.emit("remove_modifier", _selected_id, {"modifier_name": mname}), "trash")
 
 		var props: Array = m.get("props", []) if m.get("props") is Array else []
 		if mtype == "BOOLEAN":
@@ -528,6 +537,7 @@ func _refresh_modifiers(obj_meta: Dictionary) -> void:
 						})
 				)
 				orow.add_child(oopt)
+				_style_option_popup(oopt)
 			elif kind == "FLOAT" or kind == "INT":
 				var prow := HBoxContainer.new()
 				mcard.add_child(prow)
@@ -598,6 +608,7 @@ func _refresh_modifiers(obj_meta: Dictionary) -> void:
 						})
 				)
 				erow.add_child(opt)
+				_style_option_popup(opt)
 
 
 func _refresh_shape_keys_and_vgroups(obj_meta: Dictionary) -> void:
@@ -632,9 +643,9 @@ func _refresh_shape_keys_and_vgroups(obj_meta: Dictionary) -> void:
 					command_requested.emit("shapekey_set_value", _selected_id, {"name": kname, "value": v})
 				)
 				srow.add_child(sl)
-				_add_mini(srow, "Puppet", func() -> void: shape_key_pinned_to_puppet.emit(_selected_id, kname))
-				_add_mini(srow, "Key", func() -> void: command_requested.emit("shapekey_keyframe", _selected_id, {"name": kname}))
-				_add_mini(srow, "X", func() -> void: command_requested.emit("shapekey_remove", _selected_id, {"name": kname}))
+				_add_mini(srow, "Puppet", func() -> void: shape_key_pinned_to_puppet.emit(_selected_id, kname), "armature_data")
+				_add_mini(srow, "Key", func() -> void: command_requested.emit("shapekey_keyframe", _selected_id, {"name": kname}), "keyframe_hlt")
+				_add_mini(srow, "X", func() -> void: command_requested.emit("shapekey_remove", _selected_id, {"name": kname}), "trash")
 
 	if _vgroup_box != null:
 		for ch in _vgroup_box.get_children():
@@ -680,10 +691,10 @@ func _refresh_constraints(obj_meta: Dictionary) -> void:
 		lbl.add_theme_font_size_override(&"font_size", 9)
 		r1.add_child(lbl)
 
-		_add_mini(r1, "Slot", func() -> void: _active_slot_constraint = {"owner_type": otype, "bone_name": bname, "name": cname})
+		_add_mini(r1, "Slot", func() -> void: _active_slot_constraint = {"owner_type": otype, "bone_name": bname, "name": cname}, "eyedropper")
 		_add_mini(r1, "^", func() -> void: command_requested.emit("constraint_reorder", _selected_id, {"owner_type": otype, "bone_name": bname, "name": cname, "direction": "up"}))
 		_add_mini(r1, "v", func() -> void: command_requested.emit("constraint_reorder", _selected_id, {"owner_type": otype, "bone_name": bname, "name": cname, "direction": "down"}))
-		_add_mini(r1, "Del", func() -> void: command_requested.emit("constraint_remove", _selected_id, {"owner_type": otype, "bone_name": bname, "name": cname}))
+		_add_mini(r1, "Del", func() -> void: command_requested.emit("constraint_remove", _selected_id, {"owner_type": otype, "bone_name": bname, "name": cname}), "trash")
 
 		var sl := HSlider.new()
 		sl.min_value = 0.0
@@ -942,12 +953,12 @@ func _build_ui(root: Control) -> void:
 	var add_mod_row := HBoxContainer.new()
 	add_mod_row.add_theme_constant_override(&"separation", 3)
 	tab_mod.add_child(add_mod_row)
-	for mt in [["SUBSURF", "+Sub"], ["BEVEL", "+Bev"], ["MIRROR", "+Mir"], ["SOLIDIFY", "+Sol"], ["BOOLEAN", "+Bool"], ["ARRAY", "+Arr"]]:
+	for mt in [["SUBSURF", "+Sub", "mod_subsurf"], ["BEVEL", "+Bev", "mod_bevel"], ["MIRROR", "+Mir", "mod_mirror"], ["SOLIDIFY", "+Sol", "mod_solidify"], ["BOOLEAN", "+Bool", "mod_boolean"], ["ARRAY", "+Arr", "mod_array"]]:
 		var mtype: String = str(mt[0])
 		_add_mini(add_mod_row, str(mt[1]), func() -> void:
 			if not _selected_id.is_empty():
 				command_requested.emit("add_modifier", _selected_id, {"mod_type": mtype})
-		)
+		, str(mt[2]))
 
 	var add_mod_row2 := HBoxContainer.new()
 	add_mod_row2.add_theme_constant_override(&"separation", 3)
@@ -957,16 +968,17 @@ func _build_ui(root: Control) -> void:
 	bool_cut_btn.text = "+Bool Cutter"
 	bool_cut_btn.tooltip_text = "Spawn wireframe cutting cylinder & wire live Boolean Difference on selected mesh"
 	bool_cut_btn.add_theme_font_size_override(&"font_size", 9)
+	BlenderIcons.apply_button_icon(bool_cut_btn, "mod_boolean", 13)
 	bool_cut_btn.pressed.connect(func() -> void:
 		command_requested.emit("add_boolean_cutter", _selected_id, {"primitive": "cylinder", "operation": "DIFFERENCE"})
 	)
 	add_mod_row2.add_child(bool_cut_btn)
-	for mt2 in [["SHRINKWRAP", "+Shrinkwrap"], ["DECIMATE", "+Decimate"], ["NODES", "+GeoNodes"], ["REMESH", "+Remesh"]]:
+	for mt2 in [["SHRINKWRAP", "+Shrinkwrap", "mod_shrinkwrap"], ["DECIMATE", "+Decimate", "modifier"], ["NODES", "+GeoNodes", "geometry_nodes"], ["REMESH", "+Remesh", "mod_remesh"]]:
 		var mtype2: String = str(mt2[0])
 		_add_mini(add_mod_row2, str(mt2[1]), func() -> void:
 			if not _selected_id.is_empty():
 				command_requested.emit("add_modifier", _selected_id, {"mod_type": mtype2})
-		)
+		, str(mt2[2]))
 
 	var sw_row := HBoxContainer.new()
 	sw_row.add_theme_constant_override(&"separation", 3)
@@ -995,15 +1007,15 @@ func _build_ui(root: Control) -> void:
 	_add_mini(sk_bar, "+ Shape Key", func() -> void:
 		if not _selected_id.is_empty():
 			command_requested.emit("shapekey_add", _selected_id, {"from_mix": false})
-	)
+	, "add")
 	_add_mini(sk_bar, "+ From Mix", func() -> void:
 		if not _selected_id.is_empty():
 			command_requested.emit("shapekey_add", _selected_id, {"from_mix": true})
-	)
+	, "mesh_data")
 	_add_mini(sk_bar, "+ Weight Group", func() -> void:
 		if not _selected_id.is_empty():
 			command_requested.emit("weight_set_active_group", _selected_id, {"group_name": "PinGroup"})
-	)
+	, "group_vertex")
 
 	var wmode_bar := HFlowContainer.new()
 	wmode_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -1133,6 +1145,7 @@ func _build_ui(root: Control) -> void:
 	_cloth_pin_opt = OptionButton.new()
 	_cloth_pin_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_cloth_pin_opt.add_item("(No Pin Group)")
+	_style_option_popup(_cloth_pin_opt)
 	pin_row.add_child(_cloth_pin_opt)
 
 	var bake_row := HBoxContainer.new()
@@ -1151,6 +1164,33 @@ func _build_ui(root: Control) -> void:
 	_physics_bar.max_value = 100.0
 	_physics_bar.value = 0.0
 	tab_phys.add_child(_physics_bar)
+
+	_apply_tab_icons()
+
+
+func _apply_tab_icons() -> void:
+	if _tabs == null:
+		return
+	var tab_icons: Array[String] = ["material", "modifier", "mesh_data", "constraint", "physics"]
+	for i in range(mini(_tabs.get_tab_count(), tab_icons.size())):
+		var tex: Texture2D = BlenderIcons.get_icon(tab_icons[i], 14)
+		if tex != null:
+			_tabs.set_tab_icon(i, tex)
+
+
+func _modifier_icon_name(mtype: String) -> String:
+	match mtype.to_upper():
+		"SUBSURF": return "mod_subsurf"
+		"BEVEL": return "mod_bevel"
+		"MIRROR": return "mod_mirror"
+		"SOLIDIFY": return "mod_solidify"
+		"BOOLEAN": return "mod_boolean"
+		"ARRAY": return "mod_array"
+		"SHRINKWRAP": return "mod_shrinkwrap"
+		"NODES": return "geometry_nodes"
+		"REMESH": return "mod_remesh"
+		"ARMATURE": return "armature_data"
+		_: return "modifier"
 
 
 func _emit_phys(op: String, params: Dictionary) -> void:
@@ -1178,14 +1218,47 @@ func _add_mat_slider(parent: Control, lbl_txt: String, min_v: float, max_v: floa
 	return sl
 
 
-func _add_mini(parent: Control, txt: String, cb: Callable) -> void:
+func _style_option_popup(opt: OptionButton) -> void:
+	if opt == null:
+		return
+	var popup: PopupMenu = opt.get_popup()
+	if popup == null:
+		return
+	var panel_sb := StyleBoxFlat.new()
+	panel_sb.bg_color = Color(0.06, 0.10, 0.17, 0.98)
+	panel_sb.border_color = Color(0.32, 0.82, 1.0, 0.92)
+	panel_sb.set_border_width_all(2)
+	panel_sb.set_corner_radius_all(6)
+	panel_sb.content_margin_left = 6.0
+	panel_sb.content_margin_right = 6.0
+	panel_sb.content_margin_top = 4.0
+	panel_sb.content_margin_bottom = 4.0
+
+	var hover_sb := StyleBoxFlat.new()
+	hover_sb.bg_color = Color(0.14, 0.44, 0.68, 0.98)
+	hover_sb.border_color = Color(0.45, 0.96, 1.0, 1.0)
+	hover_sb.set_border_width_all(2)
+	hover_sb.set_corner_radius_all(4)
+
+	popup.add_theme_stylebox_override(&"panel", panel_sb)
+	popup.add_theme_stylebox_override(&"hover", hover_sb)
+	popup.add_theme_color_override(&"font_color", Color(0.84, 0.92, 1.0))
+	popup.add_theme_color_override(&"font_hover_color", Color(1.0, 1.0, 1.0))
+	popup.add_theme_font_size_override(&"font_size", 13)
+	popup.add_theme_constant_override(&"v_separation", 6)
+
+
+func _add_mini(parent: Control, txt: String, cb: Callable, icon_name: String = "") -> Button:
 	var b := Button.new()
 	b.text = txt
 	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	b.clip_text = true
 	b.add_theme_font_size_override(&"font_size", 9)
+	if not icon_name.is_empty():
+		BlenderIcons.apply_button_icon(b, icon_name, 13)
 	b.pressed.connect(cb)
 	parent.add_child(b)
+	return b
 
 
 func _mini_toggle(txt: String, is_on: bool, cb: Callable) -> Button:

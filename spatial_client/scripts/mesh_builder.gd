@@ -90,6 +90,7 @@ var _face_immediate: ImmediateMesh
 var _prop_sphere: MeshInstance3D
 
 # Scene pipeline visualizers (Blender cameras, lights, humanoid rigs)
+var _weight_paint_visual_mode: bool = false
 var _cameras_root: Node3D
 var _lights_root: Node3D
 var _armatures_root: Node3D
@@ -3035,6 +3036,14 @@ func _update_entry_role_badge(entry: MeshEntry, is_primary_sel: bool, is_seconda
 	entry.role_badge.position = Vector3(0.0, top_y, 0.0)
 
 
+func set_weight_paint_visual_mode(enabled: bool) -> void:
+	if _weight_paint_visual_mode == enabled:
+		return
+	_weight_paint_visual_mode = enabled
+	for oid in _entries.keys():
+		_update_entry_visual_state(_entries[oid])
+
+
 func _update_entry_visual_state(entry: MeshEntry) -> void:
 	var is_primary_sel: bool = (entry.object_id == _selected_id)
 	var is_secondary_sel: bool = (not is_primary_sel) and (entry.object_id in _selected_ids)
@@ -3057,7 +3066,7 @@ func _update_entry_visual_state(entry: MeshEntry) -> void:
 	_update_entry_role_badge(entry, is_primary_sel, is_secondary_sel, has_remote_lease)
 	# Apply unmistakable high-contrast Fresnel rim overlay in Object Mode (X-ray depth_test_disabled if nested inside another shape!):
 	# Primary Active = Bright Blender Orange (#FF9900), Secondary Multi-Selected = Electric Cyan (#26E8FF)!
-	if _selection_mode == "object" and not entry.is_cutter and not has_remote_lease and _v2_shading_mode != "wireframe":
+	if _selection_mode == "object" and not entry.is_cutter and not has_remote_lease and _v2_shading_mode != "wireframe" and not _weight_paint_visual_mode:
 		if is_primary_sel:
 			entry.mesh_instance.material_overlay = _primary_sel_xray_overlay_mat if is_nested_sel else _primary_sel_overlay_mat
 		elif is_secondary_sel:

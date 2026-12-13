@@ -23,6 +23,7 @@ signal context_radial_action(action_id: String)
 signal context_radial_flick_confirmed(action_id: String)
 signal radial_slice_hovered(slice_index: int)
 signal dock_slider_changed(slider_id: String, value: float)
+signal paint_color_selected(col: Color)
 signal settings_changed(setting_key: String, value: Variant)
 signal button_hovered()
 
@@ -67,6 +68,7 @@ var _bottom_status_bar: PanelContainer = null
 var _bottom_status_hbox: HBoxContainer = null
 var _status_sep_label: Label = null
 var _bottom_status_label: Label = null
+var _scene_budget_label: Label = null
 var _windows_btn: Button = null
 var _has_bound_armature: bool = false
 var _enter_pose_prompt_active: bool = false
@@ -82,6 +84,13 @@ var _weight_brush_mode: String = "MIX"
 var _weight_val: float = 1.0
 var _weight_rad: float = 0.25
 var _weight_str: float = 0.85
+var _sculpt_rad: float = 0.18
+var _sculpt_str: float = 0.50
+var _ui_sfx_enabled: bool = true
+var _haptics_enabled: bool = true
+var _ui_sfx_player: AudioStreamPlayer = null
+var _ui_sfx_click: AudioStreamWAV = null
+var _ui_sfx_hover: AudioStreamWAV = null
 var _anim_frame_val: int = 1
 var _anim_frame_max: int = 120
 var _anim_auto_key: bool = false
@@ -169,6 +178,12 @@ func _refresh_bottom_status_line() -> void:
 	if _bottom_status_label != null:
 		_bottom_status_label.visible = has_status
 		_bottom_status_label.text = _status_text_cache
+
+
+func set_scene_budget_text(budget_txt: String) -> void:
+	if _scene_budget_label != null:
+		_scene_budget_label.text = budget_txt
+		_scene_budget_label.visible = not budget_txt.is_empty()
 
 
 func set_last_op_meta(op_name: String, param_name: String, cur_val: float, min_v: float, max_v: float) -> void:
@@ -829,6 +844,15 @@ func _build_palette_ui(root: Control) -> void:
 	_bottom_status_label.add_theme_color_override(&"font_color", Color(0.76, 0.90, 1.0))
 	_bottom_status_hbox.add_child(_bottom_status_label)
 
+	_scene_budget_label = Label.new()
+	_scene_budget_label.name = "SceneBudgetLabel"
+	_scene_budget_label.text = ""
+	_scene_budget_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_scene_budget_label.visible = false
+	_scene_budget_label.add_theme_font_size_override(&"font_size", 9)
+	_scene_budget_label.add_theme_color_override(&"font_color", Color(0.42, 0.88, 0.78))
+	_bottom_status_hbox.add_child(_scene_budget_label)
+
 	# In-Panel VR Workspace Dropdown Overlay (ordinary Controls below VRCursorLayer -> 100% hover + visible cursor!)
 	var overlay_layer := Control.new()
 	overlay_layer.name = "DropdownOverlayLayer"
@@ -884,7 +908,7 @@ func _build_palette_ui(root: Control) -> void:
 ## Dynamically rebind Band 2 Context Dock and ContextRadialMenu metadata to Blender's active mode & selection.
 func set_blender_context_mode(context_mode: String, selection_type: String = "MESH", edit_comp: String = "vertex") -> void:
 	var m: String = context_mode.to_lower().strip_edges()
-	if not (m in ["object", "edit", "pose", "sculpt", "gp3_draw", "weight_paint", "animation", "nodes"]):
+	if not (m in ["object", "edit", "pose", "sculpt", "gp3_draw", "texture_paint", "weight_paint", "animation", "nodes"]):
 		m = "object"
 	_active_context_mode = m
 	if not selection_type.is_empty():
@@ -1021,7 +1045,7 @@ func _rebuild_mode_context_dock() -> void:
 					var act_c: String = str(ci[0])
 					cb.pressed.connect(func() -> void: action_requested.emit(act_c))
 					_mode_dock_hbox.add_child(cb)
-				for lti in [["flatten_elements", "Flatten"], ["space_edge_loops", "Space"]]:
+				for lti in [["flatten_elements", "Flatten"], ["space_edge_loops", "Space"], ["separate_selected", "Sep [P]"], ["rip_selected", "Rip [V]"]]:
 					var ltb := _make_animated_button(str(lti[1]), false)
 					ltb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 					ltb.clip_text = true
@@ -1115,26 +1139,32 @@ func _rebuild_mode_context_dock() -> void:
 			for si in [
 				["sculpt_brush:draw", "Draw"],
 				["sculpt_brush:clay_strips", "Clay"],
-				["sculpt_brush:grab", "Grab"],
-				["sculpt_brush:smooth", "Smooth"],
-				["sculpt_brush:inflate", "Inflate"],
-				["toggle_sym_x", "Sym X"],
-				["voxel_remesh", "Remesh"],
-				["mode:object", "Object"],
+				["sculpt_brush:inflate", "Infl"],
+				["sculpt_brush:smooth", "Smth"],
+				["sculpt_brush:pinch", "Pnch"],
+				["sculpt_brush:mask", "Mask"],
+				["sculpt_mask_clear", "ClrMsk"],
+				["toggle_dyntopo", "DynT"],
+				["toggle_sym_x", "SymX"],
+				["mode:object", "Obj"],
 			]:
 				var sb := _make_animated_button(str(si[1]), false)
-				sb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				sb.clip_text = true
+				sb.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+				sb.custom_minimum_size = Vector2(36, 24)
+				sb.add_theme_font_size_override(&"font_size", 10)
 				var sact: String = str(si[0])
 				sb.pressed.connect(func() -> void: action_requested.emit(sact))
 				_mode_dock_hbox.add_child(sb)
+			_add_dock_slider("sculpt_radius", "R", 0.04, 0.75, 0.01, _sculpt_rad)
+			_add_dock_slider("sculpt_strength", "S", 0.05, 1.0, 0.05, _sculpt_str)
 		"gp3_draw":
 			_mode_dock_badge.text = "GP3 DRAW ▸"
 			for gi in [
 				["open_materials", "Ink Color"],
+				["gp3_add_layer", "+Layer"],
+				["gp3_toggle_onion", "Onion"],
 				["toggle_sym_x", "Sym X"],
 				["undo", "Undo"],
-				["redo", "Redo"],
 				["mode:object", "Object"],
 			]:
 				var gb := _make_animated_button(str(gi[1]), false)
@@ -1143,6 +1173,46 @@ func _rebuild_mode_context_dock() -> void:
 				var gact: String = str(gi[0])
 				gb.pressed.connect(func() -> void: action_requested.emit(gact))
 				_mode_dock_hbox.add_child(gb)
+		"texture_paint":
+			_mode_dock_badge.text = "PAINT ▸"
+			var tp_swatches: Array[Array] = [
+				[Color(0.20, 0.92, 0.98), "Cyan"],
+				[Color(0.98, 0.42, 0.32), "Coral"],
+				[Color(0.98, 0.82, 0.24), "Gold"],
+				[Color(0.96, 0.96, 0.96), "White"],
+				[Color(0.24, 0.92, 0.52), "Emerald"],
+				[Color(0.18, 0.20, 0.25), "Dark"],
+			]
+			for sw in tp_swatches:
+				var sw_col: Color = sw[0]
+				var sw_btn := Button.new()
+				sw_btn.name = "PaintSwatch_%s" % str(sw[1])
+				sw_btn.custom_minimum_size = Vector2(20, 22)
+				sw_btn.tooltip_text = "Paint Color: %s" % str(sw[1])
+				sw_btn.focus_mode = Control.FOCUS_NONE
+				var sw_st := StyleBoxFlat.new()
+				sw_st.bg_color = sw_col
+				sw_st.set_corner_radius_all(4)
+				sw_st.set_border_width_all(2)
+				sw_st.border_color = Color(0.08, 0.12, 0.18, 0.95)
+				sw_btn.add_theme_stylebox_override(&"normal", sw_st)
+				sw_btn.add_theme_stylebox_override(&"hover", sw_st)
+				sw_btn.add_theme_stylebox_override(&"pressed", sw_st)
+				sw_btn.pressed.connect(func() -> void:
+					paint_color_selected.emit(sw_col)
+					action_requested.emit("paint_color:%s" % sw_col.to_html(false))
+				)
+				_mode_dock_hbox.add_child(sw_btn)
+			for tpi in [["paint_blend_toggle", "Mix"], ["paint_flood_fill", "Fill"], ["paint_new_texture", "New"], ["mode:object", "Obj"]]:
+				var tpb := _make_animated_button(str(tpi[1]), false)
+				tpb.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+				tpb.custom_minimum_size = Vector2(36, 24)
+				tpb.add_theme_font_size_override(&"font_size", 10)
+				var tp_act: String = str(tpi[0])
+				tpb.pressed.connect(func() -> void: action_requested.emit(tp_act))
+				_mode_dock_hbox.add_child(tpb)
+			_add_dock_slider("paint_radius", "R", 0.01, 0.15, 0.005, 0.035)
+			_add_dock_slider("paint_strength", "S", 0.05, 1.0, 0.05, 0.85)
 		"nodes":
 			_mode_dock_badge.text = "NODES ▸"
 			for ni in [
@@ -1479,6 +1549,82 @@ func _rebuild_settings_controls() -> void:
 	)
 	_settings_box.add_child(lap_cb)
 
+	# 2b. UI Sound Effects & Controller Vibration (Haptics) Toggles
+	var feedback_row := HBoxContainer.new()
+	feedback_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	feedback_row.add_theme_constant_override(&"separation", 12)
+	_settings_box.add_child(feedback_row)
+
+	var sfx_cb := CheckButton.new()
+	sfx_cb.name = "SettingsUiSfxToggle"
+	sfx_cb.text = "UI Sound Effects"
+	sfx_cb.button_pressed = _ui_sfx_enabled
+	sfx_cb.add_theme_font_size_override(&"font_size", 12)
+	sfx_cb.add_theme_color_override(&"font_color", Color(0.92, 0.96, 1.0))
+	sfx_cb.toggled.connect(func(on: bool) -> void:
+		_ui_sfx_enabled = on
+		settings_changed.emit("ui_sfx_enabled", on)
+	)
+	feedback_row.add_child(sfx_cb)
+
+	var hap_cb := CheckButton.new()
+	hap_cb.name = "SettingsHapticsToggle"
+	hap_cb.text = "Controller Vibration (Haptics)"
+	hap_cb.button_pressed = _haptics_enabled
+	hap_cb.add_theme_font_size_override(&"font_size", 12)
+	hap_cb.add_theme_color_override(&"font_color", Color(0.92, 0.96, 1.0))
+	hap_cb.toggled.connect(func(on: bool) -> void:
+		_haptics_enabled = on
+		settings_changed.emit("haptics_enabled", on)
+	)
+	feedback_row.add_child(hap_cb)
+
+	# Spatial Studio Comfort & Precision Shortcuts (Viewpoints, Puppeteer, Eyedropper, Turntable, Symmetry, Curves)
+	var qol_hdr := Label.new()
+	qol_hdr.text = "VR STUDIO COMFORT & PRECISION TOOLS"
+	qol_hdr.add_theme_font_size_override(&"font_size", 11)
+	qol_hdr.add_theme_color_override(&"font_color", Color(0.36, 0.92, 1.0))
+	_settings_box.add_child(qol_hdr)
+
+	var qol_grid := GridContainer.new()
+	qol_grid.name = "SettingsQoLGrid"
+	qol_grid.columns = 5
+	qol_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	qol_grid.add_theme_constant_override(&"h_separation", 4)
+	qol_grid.add_theme_constant_override(&"v_separation", 4)
+	_settings_box.add_child(qol_grid)
+
+	var qol_actions: Array[Array] = [
+		["qol_view_1", "View 1", "view_camera"],
+		["qol_save_view_1", "Save V1", "file_tick"],
+		["qol_view_2", "View 2", "view_camera"],
+		["qol_save_view_2", "Save V2", "file_tick"],
+		["qol_scale_1to1", "1:1 Scale", "view_ortho"],
+		["qol_recenter_eye", "Eye Recenter", "pivot_median"],
+		["qol_cycle_snap_turn", "Snap-Turn", "snap_on"],
+		["qol_toggle_puppeteer", "Puppeteer", "rec"],
+		["qol_toggle_gp3_loop", "GP3 Loop", "loop_forwards"],
+		["qol_eyedropper", "Pick Color", "eyedropper"],
+		["qol_toggle_turntable", "Turntable", "play"],
+		["qol_mirror_plane", "Mirror+Clip", "mod_mirror"],
+		["qol_stamp_copy", "Stamp Copy", "duplicate"],
+		["qol_curve_spin", "Curve Spin", "curve_data"],
+		["qol_curve_loft", "Curve Loft", "curve_data"],
+		["qol_snap_floor", "Snap Floor", "snap_on"],
+		["qol_lock_ref_board", "Lock Ref", "locked"],
+	]
+	for qa in qol_actions:
+		var qbtn := _make_animated_button(str(qa[1]), false)
+		qbtn.name = "QoLBtn_" + str(qa[0])
+		qbtn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		qbtn.custom_minimum_size = Vector2(0, 28)
+		qbtn.clip_text = true
+		qbtn.add_theme_font_size_override(&"font_size", 10)
+		BlenderIcons.apply_button_icon(qbtn, str(qa[2]), 13)
+		var qact: String = str(qa[0])
+		qbtn.pressed.connect(func() -> void: action_requested.emit(qact))
+		qol_grid.add_child(qbtn)
+
 	# 3. Lap-Rest Pitch & Height Sliders
 	var sl_row := HBoxContainer.new()
 	sl_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -1544,6 +1690,61 @@ func _rebuild_settings_controls() -> void:
 		extra_row.add_child(eb)
 
 
+func _icon_for_tile(cmd_key: String) -> String:
+	var k: String = cmd_key.to_lower().strip_edges()
+	if k == "page:add_primitives": return "add"
+	if k == "page:settings": return "preferences"
+	if k.begins_with("prim:"):
+		match k.substr(5):
+			"cube": return "mesh_cube"
+			"sphere", "uv_sphere", "quad_sphere": return "mesh_uvsphere"
+			"cylinder": return "mesh_cylinder"
+			"plane": return "mesh_plane"
+			"cone": return "mesh_cone"
+			"torus": return "mesh_torus"
+			"armature": return "armature_data"
+			"camera": return "camera_data"
+			"light": return "light_point"
+			"curve": return "curve_data"
+			_: return "mesh_cube"
+	if k.begins_with("tool:"):
+		var t: String = k.substr(5)
+		if t.begins_with("sculpt"): return "sculptmode_hlt"
+		if t == "gp3_draw": return "greasepencil"
+		if t == "tex_paint": return "tpaint_hlt"
+		if t == "weight_paint": return "wpaint_hlt"
+		if t in ["move", "rotate", "scale"]: return "gizmo"
+		if t == "select": return "object_datamode"
+		if t == "curve_draw": return "curve_data"
+		return "tool_settings"
+	if k.begins_with("swatch:"):
+		return "material"
+	if k.begins_with("act:"):
+		var a: String = k.substr(4)
+		if a in ["extrude", "inset", "bevel", "subdivide", "loop_cut", "knife_bisect", "bridge_loops", "relax_loops", "curve_loops"]: return "editmode_hlt"
+		if a == "voxel_remesh": return "mod_remesh"
+		if a == "add_boolean_cutter": return "mod_boolean"
+		if a in ["unpack_geonodes", "toggle_nodes_view"]: return "geometry_nodes"
+		if a == "unpack_shader": return "node_material"
+		if a in ["insert_keyframe", "toggle_timeline", "play_pause"]: return "time"
+		if a in ["open_uv_editor", "uv_smart_unwrap", "uv_checker_toggle"]: return "uv"
+		if a == "toggle_tex_paint": return "tpaint_hlt"
+		if a == "toggle_weight_paint": return "wpaint_hlt"
+		if a == "open_files": return "file_folder"
+		if a == "open_properties": return "properties"
+		if a == "open_outliner": return "outliner_collection"
+		if a == "open_lookdev": return "render_still"
+		if a == "toggle_camera_monitor": return "view_camera"
+		if a == "snap_to_grid" or a == "toggle_grid_snap": return "snap_on"
+		if a == "duplicate": return "duplicate"
+		if a == "delete": return "trash"
+		if a == "mode:pose": return "pose_hlt"
+		if a == "mode:sculpt": return "sculptmode_hlt"
+		if a == "mode:edit": return "editmode_hlt"
+		if a == "mode:object": return "object_datamode"
+	return ""
+
+
 func _populate_tile_grid(tiles: Array[Array]) -> void:
 	for entry in tiles:
 		var cmd_key: String = str(entry[0])
@@ -1551,6 +1752,9 @@ func _populate_tile_grid(tiles: Array[Array]) -> void:
 		var label_txt: String = "%s\n%s" % [title_txt, str(entry[2])]
 		var is_tool: bool = cmd_key.begins_with("tool:")
 		var btn := _make_animated_button(label_txt, is_tool)
+		var tile_ico: String = _icon_for_tile(cmd_key)
+		if not tile_ico.is_empty():
+			BlenderIcons.apply_button_icon(btn, tile_ico, 14)
 		btn.tooltip_text = "%s (%s)" % [title_txt, str(entry[2])]
 		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		btn.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -1631,10 +1835,55 @@ func _make_animated_button(text: String, is_toggle: bool) -> Button:
 		btn.pivot_offset = btn.size * 0.5
 		var tw: Tween = btn.create_tween()
 		tw.tween_property(btn, "scale", Vector2(HOVER_SCALE_FACTOR, HOVER_SCALE_FACTOR), 0.07)
+		play_ui_sfx(false)
 		button_hovered.emit()
 	)
 	btn.mouse_exited.connect(func() -> void:
 		var tw: Tween = btn.create_tween()
 		tw.tween_property(btn, "scale", Vector2.ONE, 0.07)
 	)
+	btn.pressed.connect(func() -> void:
+		play_ui_sfx(true)
+	)
 	return btn
+
+
+func _ensure_ui_sfx() -> void:
+	if _ui_sfx_player != null or DisplayServer.get_name() == "headless":
+		return
+	_ui_sfx_player = AudioStreamPlayer.new()
+	_ui_sfx_player.name = "UISfxPlayer"
+	add_child(_ui_sfx_player)
+	_ui_sfx_click = _synth_ui_tone(880.0, 0.040, 0.30, 0.001)
+	_ui_sfx_hover = _synth_ui_tone(1320.0, 0.022, 0.14, 0.001)
+
+
+func _synth_ui_tone(freq: float, dur: float, amp: float, attack: float) -> AudioStreamWAV:
+	var sr: int = 22050
+	var n: int = maxi(1, int(sr * dur))
+	var data := PackedByteArray()
+	data.resize(n * 2)
+	for i in range(n):
+		var t: float = float(i) / float(sr)
+		var env: float = clampf(t / maxf(attack, 1e-5) if t < attack else 1.0 - (t - attack) / maxf(dur - attack, 1e-5), 0.0, 1.0)
+		var v: int = int(clampf(sin(TAU * freq * t) * amp * env, -1.0, 1.0) * 32767.0)
+		data[i * 2] = v & 0xFF
+		data[i * 2 + 1] = (v >> 8) & 0xFF
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = sr
+	wav.stereo = false
+	wav.data = data
+	return wav
+
+
+func play_ui_sfx(is_click: bool) -> void:
+	if not _ui_sfx_enabled or DisplayServer.get_name() == "headless":
+		return
+	_ensure_ui_sfx()
+	if _ui_sfx_player == null:
+		return
+	var stream: AudioStreamWAV = _ui_sfx_click if is_click else _ui_sfx_hover
+	if stream != null:
+		_ui_sfx_player.stream = stream
+		_ui_sfx_player.play()

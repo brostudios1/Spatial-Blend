@@ -8,7 +8,7 @@ extends Node
 ##   - OpenXR haptic pulses (`trigger_haptic_pulse`) + Left-Handed Swap toggle
 ##   - Capacitive Touch Tooltips (`ax_touch`, `by_touch`, `trigger_touch`, `primary_touch`)
 ##   - Two-Hand World Grab / Orbit / Pinch-Scale (haptic tick at 1:1)
-##   - Dominant B Tap: Workspace Palette Toggle | Dominant B Hold: F9 Adjust Last Op Radial Puppet
+##   - Dominant B/Y Tap: Deselect (Clear Selection) | Dominant B/Y Hold: F9 Adjust Last Op Radial Puppet
 ##   - Support Y/B Tap: Workspace Palette Toggle | Support Y/B Hold or Stick Click: 8-Way Shading Radial
 ##   - Support X Tap: Isolate Scope In / Out | Support X Hold: Universal Modifier (Clone-Pull / Multi-Select)
 ##   - Support Stick L/R: Instant Undo/Redo (or Walk Locomotion in 1:1 Architectural Walk Mode)
@@ -22,6 +22,7 @@ extends Node
 ##   - Strict Pointer Priority: Radial / Two-Hand Nav > Direct Touch (<0.16m) > UI Panel > 3D Gizmo > Quasimodal Grip / Laser
 
 signal palette_toggle_requested()
+signal clear_selection_requested()
 signal deep_options_opened(anchor_xform: Transform3D)
 signal deep_options_scrubbed(stick: Vector2)
 signal deep_options_closed(is_flick: bool, stick: Vector2)
@@ -77,6 +78,7 @@ var left_handed: bool = false
 var capacitive_tooltips_enabled: bool = true
 var walk_mode_enabled: bool = false
 var radial_tap_toggle_mode: bool = false
+var haptics_enabled: bool = true
 
 # Phase 5 Mode Registry & Semantic Stroke State
 var active_interaction_mode: String = "object" # object | edit | texture_paint | weight_paint | sculpt | uv_seam
@@ -84,6 +86,9 @@ var _mode_handlers: Dictionary = {}
 var _stroke_active: bool = false
 var _ui_pointer_blocked: bool = false
 var _puppet_param_override: String = ""
+var dominant_aim_override_active: bool = false
+var dominant_aim_origin: Vector3 = Vector3.ZERO
+var dominant_aim_dir: Vector3 = Vector3.FORWARD
 
 # Tap/Hold state machines
 var _dom_by_pressed: bool = false
@@ -226,6 +231,16 @@ func set_puppet_param_override(param_name: String) -> void:
 	_puppet_param_override = param_name
 
 
+func set_dominant_aim_ray(origin: Vector3, dir: Vector3) -> void:
+	dominant_aim_override_active = true
+	dominant_aim_origin = origin
+	dominant_aim_dir = dir.normalized() if dir.length_squared() > 1e-8 else Vector3.FORWARD
+
+
+func clear_dominant_aim_ray() -> void:
+	dominant_aim_override_active = false
+
+
 func emit_drag_to_slot(object_id: String, subtarget_bone: String, world_pos: Vector3) -> void:
 	trigger_haptic(true, 260.0, 0.55, 0.04)
 	drag_to_slot_dropped.emit(object_id, subtarget_bone, world_pos)
@@ -290,6 +305,8 @@ func get_support_stick() -> Vector2:
 
 
 func trigger_haptic(is_dominant: bool, freq: float = 160.0, amplitude: float = 0.35, duration: float = 0.03) -> void:
+	if not haptics_enabled:
+		return
 	var ctrl: XRController3D = get_dominant_ctrl() if is_dominant else get_support_ctrl()
 	if ctrl == null:
 		return
@@ -346,7 +363,7 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 
 	_summon_cooldown = maxf(0.0, _summon_cooldown - delta)
 
-	# 1a. Dominant B/Y button: Tap (<0.25s) = Workspace Palette Toggle, Hold (>=0.25s) = F9 Radial Puppet
+	# 1a. Dominant B/Y button: Tap (<0.25s) = Deselect (Clear Selection), Hold (>=0.25s) = F9 Radial Puppet
 	var dom_by_now: bool = dom.is_button_pressed(&"by_button")
 	if dom_by_now and not _dom_by_pressed:
 		_dom_by_pressed = true
@@ -378,7 +395,7 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 			deep_options_closed.emit(hold_dur <= FLICK_MAX_DURATION, _dom_by_stick_peak)
 		else:
 			trigger_haptic(false, 150.0, 0.25, 0.02)
-			palette_toggle_requested.emit()
+			clear_selection_requested.emit()
 		_dom_by_hold_fired = false
 
 	# 1b. Support B/Y Hold OR Support Stick Click (`primary_click`):
@@ -492,8 +509,8 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 	# 3b. Phase 5 Semantic Primary Stroke Routing (Texture Paint / Weight Paint — analog trigger pressure)
 	if active_interaction_mode in ["texture_paint", "weight_paint"]:
 		var pressure: float = get_dominant_trigger_pressure()
-		var ray_orig: Vector3 = dom.global_position
-		var ray_dir: Vector3 = (-dom.global_transform.basis.z).normalized()
+		var ray_orig: Vector3 = dominant_aim_origin if dominant_aim_override_active else dom.global_position
+		var ray_dir: Vector3 = dominant_aim_dir if dominant_aim_override_active else (-dom.global_transform.basis.z).normalized()
 		if pressure > 0.12 and not _ui_pointer_blocked and not is_both_grips_held():
 			if not _stroke_active:
 				_stroke_active = true

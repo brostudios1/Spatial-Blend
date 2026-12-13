@@ -35,6 +35,7 @@ var _context_slice_bgs: Array[MeshInstance3D] = []
 var _context_slice_rims: Array[MeshInstance3D] = []
 var _context_slice_areas: Array[Area3D] = []
 var _context_icon_labels: Array[Label3D] = []
+var _context_icon_sprites: Array[Sprite3D] = []
 var _context_labels: Array[Label3D] = []
 var _context_hotkey_labels: Array[Label3D] = []
 var _context_slice_mats: Array[StandardMaterial3D] = []
@@ -591,6 +592,16 @@ func _build_radial_3d() -> void:
 		snode.add_child(icon_lbl)
 		_context_icon_labels.append(icon_lbl)
 
+		var icon_spr := Sprite3D.new()
+		icon_spr.name = "SliceBlenderIcon_%d" % i
+		icon_spr.pixel_size = 0.00105
+		icon_spr.position = Vector3(-0.068, 0.002, 0.005)
+		icon_spr.no_depth_test = true
+		icon_spr.render_priority = 124
+		icon_spr.visible = false
+		snode.add_child(icon_spr)
+		_context_icon_sprites.append(icon_spr)
+
 		var lbl := Label3D.new()
 		lbl.pixel_size = 0.00086
 		lbl.font_size = 22
@@ -668,8 +679,20 @@ func _refresh_labels() -> void:
 		var hovered: bool = (i == _context_highlight_idx)
 
 		var icon_lbl: Label3D = _context_icon_labels[i]
-		icon_lbl.text = str(item.get("icon", "•"))
-		icon_lbl.modulate = Color(0.04, 0.06, 0.10) if hovered else accent
+		var ico_name: String = _icon_for_slice(act_id)
+		var ico_tex: Texture2D = BlenderIcons.get_icon(ico_name, 28) if not ico_name.is_empty() else null
+		if i < _context_icon_sprites.size() and ico_tex != null:
+			var ispr: Sprite3D = _context_icon_sprites[i]
+			ispr.texture = ico_tex
+			ispr.modulate = Color(0.04, 0.06, 0.10, 1.0) if hovered else accent
+			ispr.visible = true
+			icon_lbl.visible = false
+		else:
+			if i < _context_icon_sprites.size():
+				_context_icon_sprites[i].visible = false
+			icon_lbl.visible = true
+			icon_lbl.text = str(item.get("icon", "•"))
+			icon_lbl.modulate = Color(0.04, 0.06, 0.10) if hovered else accent
 
 		var lbl: Label3D = _context_labels[i]
 		lbl.text = str(item.get("label", ""))
@@ -690,3 +713,38 @@ func _refresh_labels() -> void:
 			smat.albedo_color = Color(0.22, 0.08, 0.10, 0.94) if is_del else Color(0.07, 0.11, 0.19, 0.94)
 			rmat.albedo_color = Color(accent.r, accent.g, accent.b, 0.58)
 			snode.scale = Vector3.ONE
+
+
+func _icon_for_slice(slice_id: String) -> String:
+	var sid: String = slice_id.to_lower().strip_edges()
+	if sid in ["delete", "delete_bone", "delete_keyframe", "remove_node"]: return "trash"
+	if sid == "clear_selection": return "x"
+	if sid == "duplicate" or sid == "linked_duplicate" or sid == "duplicate_elements": return "duplicate"
+	if sid == "mode:object": return "object_datamode"
+	if sid == "mode:edit" or sid == "mode_edit": return "editmode_hlt"
+	if sid == "mode:pose": return "pose_hlt"
+	if sid.begins_with("sculpt_brush:"): return "sculptmode_hlt"
+	if sid == "voxel_remesh": return "mod_remesh"
+	if sid.begins_with("weight_"): return "wpaint_hlt"
+	if sid.begins_with("paint_"): return "tpaint_hlt"
+	if sid.begins_with("uv_"): return "uv"
+	if sid in ["insert_keyframe", "cycle_interp", "play_pause", "step_frame_next", "step_frame_prev"]: return "time"
+	if sid in ["copy_pose", "paste_pose", "paste_pose_mirror", "reset_pose"]: return "pose_hlt"
+	if sid in ["extrude_bone", "add_bone", "subdivide_bone", "symmetrize_armature", "parent_bone_edit", "clear_bone_parent"]: return "bone_data"
+	if sid.begins_with("node_") or sid in ["add_node_browser", "pack_nodes", "toggle_nodes_view"]: return "geometry_nodes"
+	if sid == "shade:wireframe" or sid == "shade:solid_wire": return "shading_wire"
+	if sid == "shade:solid": return "shading_solid"
+	if sid == "shade:material": return "shading_texture"
+	if sid == "shade:xray" or sid == "toggle_xray": return "xray"
+	if sid == "add_cube": return "mesh_cube"
+	if sid == "add_quad_sphere": return "mesh_uvsphere"
+	if sid == "open_files": return "file_folder"
+	if sid == "render_eevee": return "render_still"
+	if sid == "frame_selected": return "view_camera"
+	if sid == "snap_to_grid": return "snap_on"
+	if sid == "open_network": return "outliner_collection"
+	if sid in ["extrude", "inset", "bevel", "loop_cut", "subdivide", "merge_verts", "fill_face", "bridge_edge_loops", "select_edge_loop", "dissolve_elements", "flatten_elements"]:
+		return "editmode_hlt"
+	if sid in ["join_or_parent", "origin_to_geometry", "apply_transforms", "shade_toggle"]:
+		return "object_datamode"
+	return ""

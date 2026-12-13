@@ -21,13 +21,14 @@ const MIN_ZOOM: float = 0.5
 const MAX_ZOOM: float = 6.0
 
 const SIZE_PRESETS: Dictionary = {
-	"S": {"size_m": Vector2(0.68, 0.27), "vp_px": Vector2i(1160, 460)},
-	"M": {"size_m": Vector2(0.88, 0.34), "vp_px": Vector2i(1440, 560)},
-	"L": {"size_m": Vector2(1.16, 0.44), "vp_px": Vector2i(1840, 720)},
+	"S": {"size_m": Vector2(0.70, 0.30), "vp_px": Vector2i(1180, 520)},
+	"M": {"size_m": Vector2(0.92, 0.38), "vp_px": Vector2i(1480, 640)},
+	"L": {"size_m": Vector2(1.18, 0.48), "vp_px": Vector2i(1880, 800)},
 }
 
 class TimelineGridCanvas extends Control:
 	signal frame_scrubbed(frame: int)
+	signal keyframe_move_requested(object_id: String, from_frame: int, to_frame: int)
 
 	const RULER_H: float = 24.0
 	const ROW_H: float = 26.0
@@ -38,6 +39,11 @@ class TimelineGridCanvas extends Control:
 	var cell_px: float = 14.0
 	var tracks: Array = []
 	var _scrubbing: bool = false
+	var _sel_oid: String = ""
+	var _sel_frame: int = -1
+	var _drag_kf: bool = false
+	var _drag_from_frame: int = -1
+	var _drag_preview_frame: int = -1
 
 	func refresh_canvas(f_start: int, f_end: int, f_cur: int, cell_w: float, tracks_in: Array) -> void:
 		frame_start = f_start
@@ -57,25 +63,73 @@ class TimelineGridCanvas extends Control:
 	func _frame_to_px(fr: int) -> float:
 		return float(fr - frame_start) * cell_px
 
+	func _hit_test_keyframe(local_pos: Vector2) -> Array:
+		if local_pos.y < RULER_H:
+			return []
+		var row_idx: int = int(floor((local_pos.y - RULER_H) / ROW_H))
+		if row_idx < 0 or row_idx >= tracks.size():
+			return []
+		var tr: Variant = tracks[row_idx]
+		if not (tr is Dictionary):
+			return []
+		var oid: String = str((tr as Dictionary).get("object_id", ""))
+		var kfs_raw: Array = (tr as Dictionary).get("keyframes", []) if (tr as Dictionary).get("keyframes") is Array else []
+		for kf in kfs_raw:
+			if not (kf is Dictionary):
+				continue
+			var fr: int = clampi(int((kf as Dictionary).get("frame", 1)), frame_start, frame_end)
+			var cx: float = _frame_to_px(fr) + cell_px * 0.5
+			var cy: float = RULER_H + float(row_idx) * ROW_H + ROW_H * 0.5
+			if Vector2(cx, cy).distance_to(local_pos) <= maxf(7.5, cell_px * 0.48):
+				return [oid, fr]
+		return []
+
 	func _gui_input(event: InputEvent) -> void:
 		if event is InputEventMouseButton:
 			var mb := event as InputEventMouseButton
 			if mb.button_index == MOUSE_BUTTON_LEFT:
-				_scrubbing = mb.pressed
 				if mb.pressed:
+					var hit: Array = _hit_test_keyframe(mb.position)
+					if hit.size() == 2:
+						_sel_oid = str(hit[0])
+						_sel_frame = int(hit[1])
+						_drag_kf = true
+						_drag_from_frame = _sel_frame
+						_drag_preview_frame = _sel_frame
+						_scrubbing = false
+						queue_redraw()
+						accept_event()
+						return
+					_scrubbing = true
 					var fr: int = _x_to_frame(mb.position.x)
 					frame_current = fr
 					queue_redraw()
 					frame_scrubbed.emit(fr)
 					accept_event()
-		elif event is InputEventMouseMotion and _scrubbing:
+				else:
+					if _drag_kf:
+						_drag_kf = false
+						if not _sel_oid.is_empty() and _drag_preview_frame != _drag_from_frame and _drag_preview_frame >= frame_start:
+							keyframe_move_requested.emit(_sel_oid, _drag_from_frame, _drag_preview_frame)
+							_sel_frame = _drag_preview_frame
+						queue_redraw()
+						accept_event()
+					_scrubbing = false
+		elif event is InputEventMouseMotion:
 			var mm := event as InputEventMouseMotion
-			var fr: int = _x_to_frame(mm.position.x)
-			if fr != frame_current:
-				frame_current = fr
-				queue_redraw()
-				frame_scrubbed.emit(fr)
-			accept_event()
+			if _drag_kf:
+				var nf: int = _x_to_frame(mm.position.x)
+				if nf != _drag_preview_frame:
+					_drag_preview_frame = nf
+					queue_redraw()
+				accept_event()
+			elif _scrubbing:
+				var fr: int = _x_to_frame(mm.position.x)
+				if fr != frame_current:
+					frame_current = fr
+					queue_redraw()
+					frame_scrubbed.emit(fr)
+				accept_event()
 
 	func _draw() -> void:
 		var font: Font = ThemeDB.fallback_font
@@ -171,11 +225,66 @@ class TimelineGridCanvas extends Control:
 							Vector2(cx - r, cy),
 						])
 						draw_colored_polygon(pts, Color(0.06, 0.08, 0.12, 0.95))
+						var tr_oid: String = str((tr as Dictionary).get("object_id", ""))
+						if tr_oid == _sel_oid and fr0 == _sel_frame:
+							draw_polyline(PackedVector2Array([pts[0], pts[1], pts[2], pts[3], pts[0]]), Color(0.45, 0.98, 1.0, 1.0), 2.0, true)
+						var span_w_lbl: float = _frame_to_px(next_fr) - _frame_to_px(fr0)
+						if font != null and span_w_lbl >= 52.0:
+							var interp_short: String = "Step" if interp == "CONSTANT" else ("Lin" if interp == "LINEAR" else "Bez")
+							draw_string(font, Vector2(cx + r + 5.0, cy + 3.5), "%s · %s" % [tr_oid.left(8), interp_short], HORIZONTAL_ALIGNMENT_LEFT, span_w_lbl - r - 8.0, 9, Color(0.95, 0.98, 1.0, 0.88))
 
 		# 6. Playhead Scrubber Head + Vertical Hairline
 		var px: float = _frame_to_px(frame_current) + cell_px * 0.5
 		draw_rect(Rect2(px - 6.0, 1.0, 12.0, RULER_H - 2.0), Color(1.0, 0.30, 0.26, 0.95), true)
 		draw_line(Vector2(px, RULER_H), Vector2(px, grid_h), Color(1.0, 0.34, 0.28, 0.96), 2.0)
+
+
+class CornerResizeHandle extends Control:
+	## Crisp backwards-L bracket resize grip with hover/drag snap glow.
+	const IDLE_COL: Color = Color(0.28, 0.78, 1.0, 0.90)
+	const HOT_COL: Color = Color(0.55, 0.98, 1.0, 1.0)
+	const HALO_COL: Color = Color(0.55, 0.98, 1.0, 0.24)
+
+	var _hovered: bool = false
+	var _dragging: bool = false
+
+	func _init() -> void:
+		custom_minimum_size = Vector2(28, 24)
+		mouse_default_cursor_shape = Control.CURSOR_FDIAGSIZE
+		mouse_filter = Control.MOUSE_FILTER_STOP
+		focus_mode = Control.FOCUS_NONE
+
+	func set_dragging(active: bool) -> void:
+		if _dragging == active:
+			return
+		_dragging = active
+		queue_redraw()
+
+	func _notification(what: int) -> void:
+		if what == NOTIFICATION_MOUSE_ENTER:
+			_hovered = true
+			queue_redraw()
+		elif what == NOTIFICATION_MOUSE_EXIT:
+			_hovered = false
+			queue_redraw()
+
+	func _draw() -> void:
+		var hot: bool = _hovered or _dragging
+		var col: Color = HOT_COL if hot else IDLE_COL
+		var thick: float = 3.5 if hot else 2.2
+		var pad: float = 3.0
+		var x0: float = pad
+		var y1: float = size.y - pad
+		var x1: float = size.x - pad
+		var y0: float = pad
+		if hot:
+			draw_rect(Rect2(0.0, 0.0, size.x, size.y), HALO_COL, true)
+		draw_line(Vector2(x0, y1), Vector2(x1, y1), col, thick, true)
+		draw_line(Vector2(x1, y0), Vector2(x1, y1), col, thick, true)
+		var r: float = thick * 0.5
+		draw_circle(Vector2(x1, y1), r, col)
+		draw_circle(Vector2(x0, y1), r * 0.85, col)
+		draw_circle(Vector2(x1, y0), r * 0.85, col)
 
 
 var frame_current: int = 1
@@ -202,8 +311,10 @@ var _status_lbl: Label = null
 var _zoom_lbl: Label = null
 var _size_btns: Dictionary = {}
 var _track_labels_box: VBoxContainer = null
+var _labels_scroll: ScrollContainer = null
 var _grid_scroll: ScrollContainer = null
 var _grid_canvas: TimelineGridCanvas = null
+var _resize_grip: CornerResizeHandle = null
 var _resizing_drag: bool = false
 var _resize_start_mouse: Vector2 = Vector2.ZERO
 var _resize_start_m: Vector2 = Vector2(0.88, 0.34)
@@ -440,7 +551,8 @@ func _build_ui(root: Control) -> void:
 	top_row.add_theme_constant_override(&"separation", 3)
 	vbox.add_child(top_row)
 
-	var start_b := _make_btn("|<", "Jump to Start Frame")
+	var start_b := _make_btn("", "Jump to Start Frame")
+	BlenderIcons.apply_button_icon(start_b, "rew", 14)
 	start_b.pressed.connect(func() -> void:
 		frame_current = frame_start
 		_refresh_ui()
@@ -448,7 +560,8 @@ func _build_ui(root: Control) -> void:
 	)
 	top_row.add_child(start_b)
 
-	var prev_b := _make_btn("<", "Previous Frame")
+	var prev_b := _make_btn("", "Previous Frame")
+	BlenderIcons.apply_button_icon(prev_b, "prev_keyframe", 14)
 	prev_b.pressed.connect(func() -> void:
 		frame_current = maxi(frame_start, frame_current - 1)
 		_refresh_ui()
@@ -458,10 +571,12 @@ func _build_ui(root: Control) -> void:
 
 	_play_btn = _make_btn("Play", "Play / Pause Animation", true)
 	_play_btn.name = "TimelinePlayBtn"
+	BlenderIcons.apply_button_icon(_play_btn, "play", 14)
 	_play_btn.pressed.connect(func() -> void: toggle_play_pause())
 	top_row.add_child(_play_btn)
 
-	var next_b := _make_btn(">", "Next Frame")
+	var next_b := _make_btn("", "Next Frame")
+	BlenderIcons.apply_button_icon(next_b, "next_keyframe", 14)
 	next_b.pressed.connect(func() -> void:
 		frame_current = mini(frame_end, frame_current + 1)
 		_refresh_ui()
@@ -469,7 +584,8 @@ func _build_ui(root: Control) -> void:
 	)
 	top_row.add_child(next_b)
 
-	var end_b := _make_btn(">|", "Jump to End Frame")
+	var end_b := _make_btn("", "Jump to End Frame")
+	BlenderIcons.apply_button_icon(end_b, "ff", 14)
 	end_b.pressed.connect(func() -> void:
 		frame_current = frame_end
 		_refresh_ui()
@@ -481,6 +597,7 @@ func _build_ui(root: Control) -> void:
 
 	var add_k := _make_btn("+ Key", "Insert Keyframe at current frame")
 	add_k.name = "TimelineAddKeyBtn"
+	BlenderIcons.apply_button_icon(add_k, "keyframe_hlt", 13)
 	add_k.pressed.connect(func() -> void:
 		command_requested.emit("insert_keyframe", "", {"frame": frame_current})
 	)
@@ -488,22 +605,26 @@ func _build_ui(root: Control) -> void:
 
 	var del_k := _make_btn("- Key", "Delete Keyframe at current frame")
 	del_k.name = "TimelineDelKeyBtn"
+	BlenderIcons.apply_button_icon(del_k, "trash", 13)
 	del_k.pressed.connect(func() -> void:
 		command_requested.emit("delete_keyframe", "", {"frame": frame_current})
 	)
 	top_row.add_child(del_k)
 
 	var interp_b := _make_btn("Interp", "Cycle Keyframe Interpolation (Bezier / Linear / Stepped)")
+	BlenderIcons.apply_button_icon(interp_b, "keyframe", 13)
 	interp_b.pressed.connect(func() -> void:
 		command_requested.emit("set_keyframe_interpolation", "", {"frame": frame_current})
 	)
 	top_row.add_child(interp_b)
 
 	_autokey_btn = _make_btn("Auto-Key", "Automatically insert keyframes when transforming objects", true)
+	BlenderIcons.apply_button_icon(_autokey_btn, "rec", 13)
 	_autokey_btn.pressed.connect(func() -> void: toggle_auto_key())
 	top_row.add_child(_autokey_btn)
 
 	_onion_btn = _make_btn("Onion", "Toggle Onion Skin +/-1 Frame Ghosts", true)
+	BlenderIcons.apply_button_icon(_onion_btn, "onionskin_on", 13)
 	_onion_btn.pressed.connect(func() -> void: toggle_onion_skin(""))
 	top_row.add_child(_onion_btn)
 
@@ -523,8 +644,11 @@ func _build_ui(root: Control) -> void:
 
 	# 2. Main Split Area: Fixed Track Labels (Left) + Scrollable Frame Grid (Right)
 	var body_row := HBoxContainer.new()
+	body_row.name = "TimelineBodyRow"
 	body_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	body_row.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	body_row.custom_minimum_size = Vector2(0, 72)
+	body_row.clip_contents = true
 	body_row.add_theme_constant_override(&"separation", 4)
 	vbox.add_child(body_row)
 
@@ -542,11 +666,21 @@ func _build_ui(root: Control) -> void:
 	gutter_hdr.add_theme_color_override(&"font_color", Color(0.62, 0.78, 0.94))
 	gutter_col.add_child(gutter_hdr)
 
+	_labels_scroll = ScrollContainer.new()
+	_labels_scroll.name = "TimelineLabelsScroll"
+	_labels_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_labels_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_labels_scroll.custom_minimum_size = Vector2(108, 48)
+	_labels_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_labels_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_SHOW_NEVER
+	gutter_col.add_child(_labels_scroll)
+
 	_track_labels_box = VBoxContainer.new()
 	_track_labels_box.name = "TimelineTrackLabels"
+	_track_labels_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_track_labels_box.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_track_labels_box.add_theme_constant_override(&"separation", 0)
-	gutter_col.add_child(_track_labels_box)
+	_labels_scroll.add_child(_track_labels_box)
 
 	_grid_scroll = ScrollContainer.new()
 	_grid_scroll.name = "TimelineGridScroll"
@@ -563,7 +697,21 @@ func _build_ui(root: Control) -> void:
 		_refresh_header_and_buttons()
 		command_requested.emit("set_frame", "", {"frame": frame_current})
 	)
+	_grid_canvas.keyframe_move_requested.connect(func(oid: String, from_fr: int, to_fr: int) -> void:
+		command_requested.emit("move_keyframe", oid, {"from_frame": from_fr, "to_frame": to_fr})
+	)
 	_grid_scroll.add_child(_grid_canvas)
+
+	var grid_vbar: VScrollBar = _grid_scroll.get_v_scroll_bar()
+	grid_vbar.value_changed.connect(func(v: float) -> void:
+		if _labels_scroll != null and _labels_scroll.scroll_vertical != int(v):
+			_labels_scroll.scroll_vertical = int(v)
+	)
+	var labels_vbar: VScrollBar = _labels_scroll.get_v_scroll_bar()
+	labels_vbar.value_changed.connect(func(v: float) -> void:
+		if _grid_scroll != null and _grid_scroll.scroll_vertical != int(v):
+			_grid_scroll.scroll_vertical = int(v)
+	)
 
 	# 3. Bottom Zoom, Pan & Window Resize Bar
 	var bot_row := HBoxContainer.new()
@@ -571,8 +719,9 @@ func _build_ui(root: Control) -> void:
 	bot_row.add_theme_constant_override(&"separation", 4)
 	vbox.add_child(bot_row)
 
-	var zoom_out := _make_btn("Zoom -", "Zoom out timeline frame cells")
+	var zoom_out := _make_btn("Zoom", "Zoom out timeline frame cells")
 	zoom_out.name = "TimelineZoomOutBtn"
+	BlenderIcons.apply_button_icon(zoom_out, "zoom_out", 13)
 	zoom_out.pressed.connect(func() -> void: set_zoom(zoom_factor / 1.35))
 	bot_row.add_child(zoom_out)
 
@@ -584,12 +733,14 @@ func _build_ui(root: Control) -> void:
 	_zoom_lbl.add_theme_color_override(&"font_color", Color(0.84, 0.92, 1.0))
 	bot_row.add_child(_zoom_lbl)
 
-	var zoom_in := _make_btn("Zoom +", "Zoom in timeline frame cells")
+	var zoom_in := _make_btn("Zoom", "Zoom in timeline frame cells")
 	zoom_in.name = "TimelineZoomInBtn"
+	BlenderIcons.apply_button_icon(zoom_in, "zoom_in", 13)
 	zoom_in.pressed.connect(func() -> void: set_zoom(zoom_factor * 1.35))
 	bot_row.add_child(zoom_in)
 
 	var fit_b := _make_btn("Fit", "Fit full frame range in view")
+	BlenderIcons.apply_button_icon(fit_b, "view_zoom", 13)
 	fit_b.pressed.connect(func() -> void: fit_range())
 	bot_row.add_child(fit_b)
 
@@ -630,14 +781,11 @@ func _build_ui(root: Control) -> void:
 		bot_row.add_child(sb)
 		_size_btns[pkey] = sb
 
-	var resize_grip := Button.new()
-	resize_grip.name = "TimelineResizeGrip"
-	resize_grip.text = "⤢"
-	resize_grip.tooltip_text = "Drag to resize Timeline window"
-	resize_grip.custom_minimum_size = Vector2(26, 20)
-	resize_grip.add_theme_font_size_override(&"font_size", 11)
-	resize_grip.gui_input.connect(_on_resize_grip_input)
-	bot_row.add_child(resize_grip)
+	_resize_grip = CornerResizeHandle.new()
+	_resize_grip.name = "TimelineResizeGrip"
+	_resize_grip.tooltip_text = "Drag corner L-bracket to resize Timeline window"
+	_resize_grip.gui_input.connect(_on_resize_grip_input)
+	bot_row.add_child(_resize_grip)
 
 	_refresh_ui()
 
@@ -652,6 +800,8 @@ func _on_resize_grip_input(event: InputEvent) -> void:
 		var mb := event as InputEventMouseButton
 		if mb.button_index == MOUSE_BUTTON_LEFT:
 			_resizing_drag = mb.pressed
+			if _resize_grip != null:
+				_resize_grip.set_dragging(_resizing_drag)
 			if mb.pressed:
 				_resize_start_mouse = mb.global_position
 				_resize_start_m = p.size_m
@@ -675,6 +825,7 @@ func _refresh_header_and_buttons() -> void:
 		_status_lbl.text = "F %d/%d • %dfps" % [frame_current, frame_end, fps]
 	if _play_btn != null:
 		_play_btn.text = "Pause" if is_playing else "Play"
+		BlenderIcons.apply_button_icon(_play_btn, "pause" if is_playing else "play", 14)
 		_play_btn.set_pressed_no_signal(is_playing)
 	if _autokey_btn != null:
 		_autokey_btn.set_pressed_no_signal(auto_key)
@@ -732,6 +883,8 @@ func _refresh_ui() -> void:
 				lbl.add_theme_color_override(&"font_color", Color(0.86, 0.92, 0.98))
 				row.add_child(lbl)
 				_track_labels_box.add_child(row)
+		if _labels_scroll != null and _grid_scroll != null:
+			_labels_scroll.scroll_vertical = _grid_scroll.scroll_vertical
 
 	if _grid_canvas != null:
 		_grid_canvas.refresh_canvas(frame_start, frame_end, frame_current, get_cell_width_px(), _tracks_data)

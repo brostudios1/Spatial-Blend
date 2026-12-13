@@ -664,6 +664,9 @@ class UVPaintOpsHandler:
 
         enabled = bool(params.get("enabled", True))
         res = max(256, min(2048, int(params.get("resolution", 512))))
+        grid_type = str(params.get("grid_type", "COLOR_GRID")).upper()
+        if grid_type not in ("UV_GRID", "COLOR_GRID"):
+            grid_type = "COLOR_GRID"
         mat = self.engine._ensure_material(obj)
         tex_node = self._ensure_image_texture_node(mat)
         old_name = tex_node.image.name if tex_node.image is not None else ""
@@ -692,14 +695,109 @@ class UVPaintOpsHandler:
             if prev_backed is not None and prev_backed != tex_node.image:
                 self._purge_if_orphan_image(prev_backed.name, keep_name=tex_node.image.name)
 
-        chk_name = f"SB_UVChecker_{res}"
+        chk_name = f"SB_UVChecker_{grid_type}_{res}"
         chk_img = bpy.data.images.get(chk_name)
         if chk_img is None:
             chk_img = bpy.data.images.new(name=chk_name, width=res, height=res, alpha=True)
-            chk_img.generated_type = "COLOR_GRID"
+        chk_img.generated_type = grid_type
         tex_node.image = chk_img
         self._purge_if_orphan_image(old_name, keep_name=chk_img.name)
-        return self._emit_full_texture_result("uv_checker_toggle", obj, chk_img, f"Enabled {res}px Color-Grid UV Checker")
+        label = "UV-Grid" if grid_type == "UV_GRID" else "Color-Grid"
+        res_out = self._emit_full_texture_result("uv_checker_toggle", obj, chk_img, f"Enabled {res}px {label} UV Checker")
+        res_out.extra_events.append(self._build_uv_layout_event(obj))
+        return res_out
+
+    def op_uv_set_image_props(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Update UV Editor N-panel Image properties (type, size, float buffer, color space, view as render)."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "uv_set_image_props", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+
+        mat = self.engine._ensure_material(obj)
+        tex_node = self._ensure_image_texture_node(mat)
+        cur_img = tex_node.image
+
+        gen_type_raw = params.get("generated_type")
+        gen_type = str(gen_type_raw).upper() if gen_type_raw is not None else (str(getattr(cur_img, "generated_type", "BLANK")) if cur_img is not None else "BLANK")
+        if gen_type not in ("BLANK", "UV_GRID", "COLOR_GRID"):
+            gen_type = "BLANK"
+
+        try:
+            cur_w = int(cur_img.size[0]) if cur_img is not None and int(cur_img.size[0]) > 0 else 1024
+            cur_h = int(cur_img.size[1]) if cur_img is not None and int(cur_img.size[1]) > 0 else 1024
+            width = max(256, min(2048, int(params.get("width", cur_w))))
+            height = max(256, min(2048, int(params.get("height", cur_h))))
+        except (TypeError, ValueError):
+            return OpResult(False, "uv_set_image_props", object_id, "Invalid image width/height", self.engine.revision, [], [])
+
+        use_float = bool(params.get("use_generated_float", getattr(cur_img, "use_generated_float", False) if cur_img is not None else False))
+        old_name = cur_img.name if cur_img is not None else ""
+
+        need_new = (
+            cur_img is None
+            or int(cur_img.size[0]) != width
+            or int(cur_img.size[1]) != height
+            or bool(getattr(cur_img, "is_float", False)) != use_float
+            or (gen_type in ("UV_GRID", "COLOR_GRID") and str(getattr(cur_img, "generated_type", "")) != gen_type)
+            or (gen_type == "BLANK" and cur_img.name.startswith("SB_UVChecker_"))
+        )
+
+        img = cur_img
+        if need_new:
+            if gen_type in ("UV_GRID", "COLOR_GRID"):
+                iname = f"SB_UVChecker_{gen_type}_{width}x{height}"
+                img = bpy.data.images.get(iname)
+                if img is None:
+                    img = bpy.data.images.new(name=iname, width=width, height=height, alpha=True, float_buffer=use_float)
+                img.generated_type = gen_type
+                canvas = PaintCanvasBuffer(int(img.size[0]), int(img.size[1]))
+                canvas.load_from_blender_image(img)
+                self._canvases[img.name] = canvas
+            else:
+                iname = f"Paint_{obj.name}_{width}x{height}"
+                existing = bpy.data.images.get(iname)
+                if existing is not None and (int(existing.size[0]) != width or int(existing.size[1]) != height):
+                    if tex_node.image == existing:
+                        tex_node.image = None
+                    if getattr(existing, "users", 1) == 0:
+                        self._canvases.pop(iname, None)
+                        bpy.data.images.remove(existing)
+                    existing = None
+                img = existing or bpy.data.images.new(name=iname, width=width, height=height, alpha=True, float_buffer=use_float)
+                if img.name not in self._canvases:
+                    canvas = PaintCanvasBuffer(width, height, fill_rgba=(0.78, 0.80, 0.84, 1.0))
+                    canvas.write_to_blender_image(img)
+                    self._canvases[img.name] = canvas
+            tex_node.image = img
+            self._purge_if_orphan_image(old_name, keep_name=img.name)
+
+        if img is not None:
+            if "color_space" in params and params["color_space"]:
+                try:
+                    img.colorspace_settings.name = str(params["color_space"])
+                except Exception:
+                    pass
+            if "use_view_as_render" in params:
+                try:
+                    img.use_view_as_render = bool(params["use_view_as_render"])
+                except Exception:
+                    pass
+            if gen_type in ("UV_GRID", "COLOR_GRID"):
+                try:
+                    img.generated_type = gen_type
+                except Exception:
+                    pass
+
+        res_out = self._emit_full_texture_result(
+            "uv_set_image_props",
+            obj,
+            img,
+            f"Updated UV Image '{img.name}' ({width}x{height}, {gen_type})",
+        )
+        res_out.extra_events.append(self._build_uv_layout_event(obj))
+        return res_out
 
     def _purge_if_orphan_image(self, img_name: str, keep_name: str = "") -> None:
         """Remove displaced paint/checker images once their Blender user count reaches 0."""
@@ -1336,10 +1434,14 @@ class UVPaintOpsHandler:
 
     @staticmethod
     def _build_uv_layout_event(obj: Any) -> dict[str, Any]:
-        """Extract flattened 2D UV wireframe edges (capped at 4096 edges for 90Hz UI speed)."""
+        """Extract flattened 2D UV wireframe edges + Blender Image N-panel metadata."""
         edges_uv: list[list[float]] = []
         me = obj.data
         uv_layer = me.uv_layers.active
+        uv_map_name = str(uv_layer.name) if uv_layer is not None else "UVMap"
+        sum_u = 0.0
+        sum_v = 0.0
+        n_pts = 0
         if uv_layer is not None:
             uv_data = uv_layer.data
             for poly in me.polygons:
@@ -1350,15 +1452,59 @@ class UVPaintOpsHandler:
                         break
                     a = uv_data[loops[i]].uv
                     b = uv_data[loops[(i + 1) % n]].uv
-                    edges_uv.append([round(float(a.x), 4), round(1.0 - float(a.y), 4), round(float(b.x), 4), round(1.0 - float(b.y), 4)])
+                    ax, ay = float(a.x), float(a.y)
+                    bx, by = float(b.x), float(b.y)
+                    edges_uv.append([round(ax, 4), round(1.0 - ay, 4), round(bx, 4), round(1.0 - by, 4)])
+                    sum_u += ax + bx
+                    sum_v += ay + by
+                    n_pts += 2
                 if len(edges_uv) >= 4096:
                     break
+        uv_centroid = [round(sum_u / float(n_pts), 4), round(sum_v / float(n_pts), 4)] if n_pts > 0 else [0.5, 0.5]
+        image_props: dict[str, Any] = {
+            "name": "Untitled",
+            "source": "GENERATED",
+            "width": 1024,
+            "height": 1024,
+            "generated_type": "UV_GRID",
+            "use_generated_float": False,
+            "color_space": "sRGB",
+            "use_view_as_render": False,
+            "channels": 4,
+        }
+        try:
+            mat = getattr(obj, "active_material", None)
+            nt = getattr(mat, "node_tree", None) if mat is not None else None
+            tex_node = next((n for n in nt.nodes if getattr(n, "type", "") == "TEX_IMAGE" and n.image is not None), None) if nt is not None else None
+            img = tex_node.image if tex_node is not None else None
+            if img is not None:
+                cs_name = "sRGB"
+                try:
+                    cs_name = str(img.colorspace_settings.name)
+                except Exception:
+                    cs_name = "sRGB"
+                image_props = {
+                    "name": str(img.name),
+                    "source": str(getattr(img, "source", "GENERATED")),
+                    "width": int(img.size[0]) if int(img.size[0]) > 0 else int(getattr(img, "generated_width", 1024)),
+                    "height": int(img.size[1]) if int(img.size[1]) > 0 else int(getattr(img, "generated_height", 1024)),
+                    "generated_type": str(getattr(img, "generated_type", "BLANK")),
+                    "use_generated_float": bool(getattr(img, "use_generated_float", getattr(img, "is_float", False))),
+                    "color_space": cs_name,
+                    "use_view_as_render": bool(getattr(img, "use_view_as_render", False)),
+                    "channels": int(getattr(img, "channels", 4)),
+                }
+        except Exception:
+            pass
         ahash = compute_asset_hash(obj.name)
         return {
             "type": "uv_layout_result",
             "object_id": obj.name,
             "asset_hash": ahash,
             "asset_hash_hex": f"{ahash:016x}",
+            "uv_map_name": uv_map_name,
+            "uv_centroid": uv_centroid,
+            "image_props": image_props,
             "edge_count": len(edges_uv),
             "edges": edges_uv,
         }

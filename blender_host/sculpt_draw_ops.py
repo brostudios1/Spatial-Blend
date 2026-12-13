@@ -93,6 +93,7 @@ class SculptDrawHandler:
         sign = -1.0 if invert else 1.0
         automask_boundary = bool(params.get("automask_boundary", False))
         automask_topology = bool(params.get("automask_topology", False))
+        dyntopo = bool(params.get("dyntopo", False))
 
         # Support X/Y/Z mirror symmetry flags (plus legacy symmetry_x bool)
         sym_x = bool(params.get("symmetry_x", False))
@@ -136,6 +137,15 @@ class SculptDrawHandler:
             bm.normal_update()
 
             local_pts = [inv_mw @ Vector(godot_vec_to_blender(p)) for p in points_g]
+            if dyntopo and brush != "mask":
+                self._apply_dyntopo(bm, local_pts, local_radius, mirror_combos)
+                bm.normal_update()
+            mask_attr = obj.data.attributes.get(".sculpt_mask")
+            mask_weights: list[float] = [0.0] * len(bm.verts)
+            if mask_attr is not None and len(mask_attr.data) == len(bm.verts):
+                for mi in range(len(bm.verts)):
+                    mask_weights[mi] = max(0.0, min(1.0, float(mask_attr.data[mi].value)))
+            mask_dirty = False
             local_norms = []
             for idx, _ in enumerate(local_pts):
                 if idx < len(normals_g) and len(normals_g[idx]) == 3:
@@ -190,8 +200,10 @@ class SculptDrawHandler:
                         if d2 < rad_sq:
                             t = 1.0 - (math.sqrt(d2) / local_radius)
                             w = t * t * (3.0 - 2.0 * t)
-                            v.co += gd * w
+                            v.co += gd * w * (1.0 - mask_weights[v.index])
                     continue
+
+                step_scale = 1.0 / max(1.0, math.sqrt(float(len(local_pts))))
 
                 for pt_idx, lp in enumerate(local_pts):
                     center = Vector((lp.x * sx, lp.y * sy, lp.z * sz))
@@ -206,7 +218,8 @@ class SculptDrawHandler:
                             d2 = (v.co - center).length_squared
                             if d2 < rad_sq and v.link_edges:
                                 t = 1.0 - (math.sqrt(d2) / local_radius)
-                                w = (t * t * (3.0 - 2.0 * t)) * min(0.75, strength * 2.2)
+                                falloff = t * t * (3.0 - 2.0 * t)
+                                w = falloff * min(0.55, strength * 0.75 * step_scale) * (1.0 - mask_weights[v.index])
                                 avg = sum((e.other_vert(v).co for e in v.link_edges), Vector((0.0, 0.0, 0.0))) / len(v.link_edges)
                                 moves.append((v, v.co.lerp(avg, w)))
                         for v, nco in moves:
@@ -224,25 +237,39 @@ class SculptDrawHandler:
                         t = 1.0 - (dist / local_radius)
                         falloff = t * t * (3.0 - 2.0 * t)
 
+                        if brush == "mask":
+                            delta_m = sign * strength * falloff * step_scale * 0.85
+                            mask_weights[v.index] = max(0.0, min(1.0, mask_weights[v.index] + delta_m))
+                            mask_dirty = True
+                            continue
+                        mw = 1.0 - mask_weights[v.index]
+                        if mw <= 1e-4:
+                            continue
                         if brush == "draw":
-                            v.co += sn_m * (sign * strength * 0.45 * falloff)
+                            v.co += sn_m * (sign * local_radius * 0.14 * strength * falloff * step_scale * mw)
                         elif brush in ("clay_strips", "clay"):
-                            # Flat-topped clay plateau push along stroke plane normal
-                            plateau = min(1.0, falloff * 1.45)
-                            v.co += sn_m * (sign * strength * 0.36 * plateau)
+                            # Blender-calibrated plane-clamped clay plateau relative to stroke plane
+                            h = diff.dot(sn_m)
+                            target_h = sign * local_radius * 0.10 * strength
+                            delta_h = (target_h - h) * min(0.55, 0.35 * strength * step_scale) * min(1.0, falloff * 1.35) * mw
+                            if sign > 0:
+                                delta_h = max(0.0, delta_h)
+                            elif sign < 0:
+                                delta_h = min(0.0, delta_h)
+                            v.co += sn_m * delta_h
                         elif brush == "inflate":
                             vn = v.normal if v.normal.length > 1e-6 else sn_m
-                            v.co += vn * (sign * strength * 0.42 * falloff)
+                            v.co += vn * (sign * local_radius * 0.11 * strength * falloff * step_scale * mw)
                         elif brush == "crease":
-                            # Pinches inward toward center while pushing sharp ridge/valley
-                            pinch_pull = (center - v.co) * (0.28 * falloff * min(1.0, strength * 2.0))
-                            v.co += pinch_pull - sn_m * (sign * strength * 0.40 * falloff * falloff)
+                            pinch_pull = (center - v.co) * (0.14 * falloff * min(1.0, strength) * step_scale * mw)
+                            v.co += pinch_pull - sn_m * (sign * local_radius * 0.12 * strength * falloff * falloff * step_scale * mw)
                         elif brush == "pinch":
-                            # Pulls vertices tightly toward brush center (or magnifies if inverted)
-                            v.co += (center - v.co) * (sign * min(0.65, strength * 1.8) * falloff)
+                            v.co += (center - v.co) * (sign * min(0.38, strength * 0.42 * step_scale) * falloff * mw)
                         else:
-                            v.co += sn_m * (sign * strength * 0.40 * falloff)
+                            v.co += sn_m * (sign * local_radius * 0.14 * strength * falloff * step_scale * mw)
 
+            if brush == "inflate" or len(local_pts) > 1:
+                bm.normal_update()
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
             # Phase 5.3A: If a non-Basis Shape Key is active, write deformed coordinates directly into it!
             active_sk = getattr(obj, "active_shape_key", None)
@@ -253,6 +280,11 @@ class SculptDrawHandler:
                 obj.data.update()
             else:
                 bm.to_mesh(obj.data)
+                if mask_dirty:
+                    attr = self._get_or_create_sculpt_mask_attr(obj.data)
+                    if len(attr.data) == len(mask_weights):
+                        for mi, mv in enumerate(mask_weights):
+                            attr.data[mi].value = mv
                 obj.data.update()
         finally:
             bm.free()
@@ -613,3 +645,137 @@ class SculptDrawHandler:
                 "strokes": strokes_payload,
             })
         return out
+
+    MAX_SCULPT_VERTS = 120000
+
+    @staticmethod
+    def _get_or_create_sculpt_mask_attr(mesh: Any) -> Any:
+        attr = mesh.attributes.get(".sculpt_mask")
+        if attr is None:
+            attr = mesh.attributes.new(name=".sculpt_mask", type="FLOAT", domain="POINT")
+        return attr
+
+    def _apply_dyntopo(
+        self,
+        bm: Any,
+        local_pts: list[Any],
+        local_radius: float,
+        mirror_combos: list[tuple[float, float, float]],
+    ) -> None:
+        if bmesh is None or not local_pts:
+            return
+        vert_count = len(bm.verts)
+        if vert_count >= self.MAX_SCULPT_VERTS:
+            return
+        max_len = max(0.012, local_radius * 0.14)
+        rad_sq = (local_radius * 1.15) ** 2
+        centers = [
+            Vector((lp.x * sx, lp.y * sy, lp.z * sz))
+            for sx, sy, sz in mirror_combos
+            for lp in local_pts
+        ]
+        long_edges = []
+        for e in bm.edges:
+            v0, v1 = e.verts
+            if (v0.co - v1.co).length <= max_len:
+                continue
+            mid = (v0.co + v1.co) * 0.5
+            if any((mid - c).length_squared <= rad_sq for c in centers):
+                long_edges.append(e)
+        if not long_edges:
+            return
+        budget = max(0, (self.MAX_SCULPT_VERTS - vert_count) // 2)
+        if len(long_edges) > budget:
+            long_edges = long_edges[:budget]
+        if not long_edges:
+            return
+        bmesh.ops.subdivide_edges(bm, edges=long_edges, cuts=1, use_grid_fill=True)
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+
+    def op_sculpt_mask_clear(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Clear or invert the Blender 5.3 '.sculpt_mask' vertex attribute on a mesh."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "sculpt_mask_clear", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        action = str(params.get("action", "clear")).lower()
+        if action not in ("clear", "invert"):
+            return OpResult(False, "sculpt_mask_clear", object_id, f"Invalid mask action '{action}'", self.engine.revision, [], [])
+        self.engine._record_drag_undo("sculpt_mask_clear", obj.name, bool(params.get("record_undo", True)))
+        attr = self._get_or_create_sculpt_mask_attr(obj.data)
+        for i in range(len(obj.data.vertices)):
+            attr.data[i].value = (1.0 - float(attr.data[i].value)) if action == "invert" else 0.0
+        obj.data.update()
+        self.engine.revision += 1
+        return OpResult(True, "sculpt_mask_clear", obj.name, f"{'Inverted' if action == 'invert' else 'Cleared'} sculpt mask on '{obj.name}'", self.engine.revision, [obj.name], [])
+
+    def op_gp3_layer_op(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Manage Blender 5.3 Grease Pencil 3 layers (add / set_active / toggle_hide / toggle_onion_skin / list)."""
+        from mesh_ops import OpResult
+
+        action = str(params.get("action", "list")).lower()
+        if action not in ("add", "set_active", "toggle_hide", "toggle_onion_skin", "list"):
+            return OpResult(False, "gp3_layer_op", object_id, f"Invalid GP3 layer action '{action}'", self.engine.revision, [], [])
+        scene = self.engine._scene()
+        gp_obj = bpy.data.objects.get(object_id) if object_id else None
+        if gp_obj is None or gp_obj.type != "GREASEPENCIL":
+            gp_candidates = [o for o in scene.objects if o.type == "GREASEPENCIL"]
+            if gp_candidates:
+                gp_obj = gp_candidates[0]
+            elif action == "add":
+                gp_name = str(params.get("name", "GP3_Canvas"))
+                gp_data = bpy.data.grease_pencils.new(gp_name)
+                gp_obj = bpy.data.objects.new(gp_name, gp_data)
+                scene.collection.objects.link(gp_obj)
+                gp_obj.rotation_mode = "QUATERNION"
+            else:
+                return OpResult(False, "gp3_layer_op", object_id, "No Grease Pencil 3 object in scene", self.engine.revision, [], [])
+
+        gp_data = gp_obj.data
+        layer_name = str(params.get("layer", "Layer_2"))
+        self.engine._record_drag_undo("gp3_layer_op", gp_obj.name, bool(params.get("record_undo", True)))
+
+        if action == "add":
+            existing = gp_data.layers.get(layer_name)
+            layer = existing if existing is not None else gp_data.layers.new(layer_name)
+            gp_data.layers.active = layer
+        elif action == "set_active":
+            layer = gp_data.layers.get(layer_name)
+            if layer is None:
+                return OpResult(False, "gp3_layer_op", gp_obj.name, f"Layer '{layer_name}' not found", self.engine.revision, [], [])
+            gp_data.layers.active = layer
+        elif action == "toggle_hide":
+            layer = gp_data.layers.get(layer_name) if params.get("layer") else gp_data.layers.active
+            if layer is None:
+                return OpResult(False, "gp3_layer_op", gp_obj.name, "No active GP3 layer", self.engine.revision, [], [])
+            layer.hide = not bool(layer.hide)
+        elif action == "toggle_onion_skin":
+            layer = gp_data.layers.get(layer_name) if params.get("layer") else gp_data.layers.active
+            if layer is None:
+                return OpResult(False, "gp3_layer_op", gp_obj.name, "No active GP3 layer", self.engine.revision, [], [])
+            layer.use_onion_skinning = not bool(layer.use_onion_skinning)
+
+        active_layer = gp_data.layers.active
+        layers_summary = [
+            {
+                "name": lyr.name,
+                "hide": bool(getattr(lyr, "hide", False)),
+                "use_onion_skinning": bool(getattr(lyr, "use_onion_skinning", False)),
+                "active": lyr == active_layer,
+            }
+            for lyr in gp_data.layers
+        ]
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "gp3_layer_op",
+            gp_obj.name,
+            f"GP3 layer '{action}' on '{gp_obj.name}' ({len(layers_summary)} layers)",
+            self.engine.revision,
+            [],
+            [],
+            extra_events=[{"type": "gp3_layers_state", "object_id": gp_obj.name, "layers": layers_summary}],
+        )

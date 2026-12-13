@@ -398,20 +398,40 @@ class SceneTreeHandler:
             return OpResult(False, "set_modifier_target", object_id, f"Cannot bind '{obj.name}' as its own modifier target", self.engine.revision, [], [])
 
         self.engine._push_undo()
+        prev_target = getattr(mod, prop_name, None) if mod.type == "BOOLEAN" else None
         try:
             setattr(mod, prop_name, target_obj)
         except Exception as exc:
             return OpResult(False, "set_modifier_target", object_id, f"Cannot bind '{target_id}': {exc}", self.engine.revision, [], [])
 
         dirty = [obj.name]
-        if mod.type == "BOOLEAN" and target_obj is not None:
-            if hasattr(mod, "solver"):
-                mod.solver = "FLOAT"
-            target_obj["sb_is_cutter"] = True
-            target_obj.display_type = "WIRE"
-            target_obj.hide_render = True
-            if target_obj.name not in dirty:
-                dirty.append(target_obj.name)
+        if mod.type == "BOOLEAN":
+            if prev_target is not None and prev_target != target_obj:
+                still_referenced = False
+                for other_obj in bpy.data.objects:
+                    for other_mod in getattr(other_obj, "modifiers", []):
+                        if other_mod is mod or other_mod.type != "BOOLEAN":
+                            continue
+                        if getattr(other_mod, "object", None) == prev_target:
+                            still_referenced = True
+                            break
+                    if still_referenced:
+                        break
+                if not still_referenced:
+                    prev_target.display_type = "TEXTURED"
+                    prev_target.hide_render = False
+                    if "sb_is_cutter" in prev_target:
+                        del prev_target["sb_is_cutter"]
+                    if prev_target.name not in dirty:
+                        dirty.append(prev_target.name)
+            if target_obj is not None:
+                if hasattr(mod, "solver"):
+                    mod.solver = "FLOAT"
+                target_obj["sb_is_cutter"] = True
+                target_obj.display_type = "WIRE"
+                target_obj.hide_render = True
+                if target_obj.name not in dirty:
+                    dirty.append(target_obj.name)
 
         self.engine.revision += 1
         return OpResult(

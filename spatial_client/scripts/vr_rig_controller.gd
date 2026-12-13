@@ -34,6 +34,7 @@ signal bone_pose_transform_requested(armature_name: String, bone_name: String, d
 signal bone_selected(armature_id: String, bone_name: String, part: String, additive: bool)
 signal bone_joint_moved(armature_id: String, bone_name: String, part: String, delta_world_root: Vector3, record_undo: bool)
 signal proportional_radius_changed(radius: float)
+signal stamp_duplicate_requested(object_id: String)
 signal object_lease_requested(object_id: String)
 signal object_lease_released(object_id: String)
 signal peer_frustum_clicked(peer_id: String)
@@ -104,7 +105,10 @@ var _gizmo_drag_accum_rot: Quaternion = Quaternion.IDENTITY
 var _gizmo_drag_accum_scale_vec: Vector3 = Vector3.ONE
 var _gizmo_drag_stream_accum: float = 0.0
 var _sculpt_radius: float = 0.18
-var _sculpt_strength: float = 0.48
+var _sculpt_strength: float = 0.50
+var _ui_smooth_panel_id: String = ""
+var _ui_smooth_hit: Vector3 = Vector3.ZERO
+var _laser_beam: MeshInstance3D = null
 var _measuring: bool = false
 var _measure_start_world: Vector3 = Vector3.ZERO
 var _drag_sphere_radius: float = 0.14
@@ -156,6 +160,7 @@ var _grab_start_midpoint: Vector3 = Vector3.ZERO
 var _grab_start_dist: float = 0.3
 var _grab_start_yaw: float = 0.0
 var _grab_start_world_xform: Transform3D = Transform3D.IDENTITY
+var _prev_two_hand_scale: float = 1.0
 
 # Single-hand Object grab (with multi-object support, reel-in snap-to-hand wrist twisting + thumbstick L/R scale)
 var _grabbed_object_id: String = ""
@@ -190,6 +195,11 @@ var _pose_bone_name: String = ""
 var _pose_last_hand_pos: Vector3 = Vector3.ZERO
 var _pose_last_hand_rot: Quaternion = Quaternion.IDENTITY
 var _pose_accum_pos: Vector3 = Vector3.ZERO
+var _qol_tools: VRQoLTools = null
+
+
+func bind_qol_tools(qol: VRQoLTools) -> void:
+	_qol_tools = qol
 var _pose_accum_rot: Quaternion = Quaternion.IDENTITY
 var _pose_stream_accum: float = 0.0
 
@@ -600,11 +610,22 @@ func align_rig_to_camera_transform(target_world_xform: Transform3D) -> void:
 	var yaw_basis := Basis(Vector3.UP, target_yaw - head_yaw)
 	var rotated_head_xz: Vector3 = yaw_basis * Vector3(head_local.origin.x, 0.0, head_local.origin.z)
 	xr_origin.global_basis = yaw_basis
+	var measured_eye_h: float = clampf(head_local.origin.y, 0.0, 2.2)
 	xr_origin.global_position = Vector3(
 		target_world_xform.origin.x - rotated_head_xz.x,
-		maxf(0.0, target_world_xform.origin.y - maxf(head_local.origin.y, 1.55)),
+		clampf(target_world_xform.origin.y - measured_eye_h, -0.5, 3.0),
 		target_world_xform.origin.z - rotated_head_xz.z
 	)
+
+
+func reset_to_studio_spawn() -> void:
+	if xr_origin == null:
+		return
+	var eye_local_y: float = clampf(xr_camera.transform.origin.y, 0.0, 2.2) if xr_camera != null else 0.0
+	var target_eye_y: float = 1.38
+	var origin_y: float = clampf(target_eye_y - eye_local_y, 0.0, 1.45)
+	xr_origin.global_basis = Basis.IDENTITY
+	xr_origin.global_position = Vector3(0.0, origin_y, 2.35)
 
 
 func set_avatar_scale(new_scale: float) -> float:
@@ -703,6 +724,9 @@ func _process(delta: float) -> void:
 		input_router.set_left_handed(_palette_on_right)
 		var near_arm: bool = (not _grabbed_object_id.is_empty()) and (_armature_mgr != null and _armature_mgr.is_prop_near_bone())
 		var holding_cam: bool = (not _grabbed_object_id.is_empty()) and ("cam" in _grabbed_object_id.to_lower())
+		var router_aim: Dictionary = get_effective_dominant_aim(dom_ctrl)
+		if router_aim.has("origin") and router_aim.has("dir"):
+			input_router.set_dominant_aim_ray(router_aim["origin"], router_aim["dir"])
 		input_router.process_frame(delta, near_arm, holding_cam)
 		if _v2_palette != null:
 			if _v2_palette.is_context_radial_open():
@@ -865,13 +889,24 @@ func _process(delta: float) -> void:
 			_prev_dom_trigger = dom_trigger
 			return
 
-		var ui_hit: Dictionary = _cast_volumetric_layer_hit(ray_origin, ray_dir, 6.0, 16, 0.035, 4.5)
+		# Layer 5 (mask 16) UI Panel hit: EXACT raycast FIRST (eliminates erratic volumetric cone snapping!),
+		# with a tiny 1.5cm edge fallback and smooth per-panel hit interpolation.
+		var ui_hit: Dictionary = {}
+		var ui_space: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state
+		if ui_space != null:
+			var uq := PhysicsRayQueryParameters3D.create(ray_origin, ray_origin + ray_dir * 6.0, 16)
+			uq.collide_with_areas = true
+			uq.collide_with_bodies = true
+			ui_hit = ui_space.intersect_ray(uq)
+		if ui_hit.is_empty():
+			ui_hit = _cast_volumetric_layer_hit(ray_origin, ray_dir, 6.0, 16, 0.015, 1.5)
 		if not ui_hit.is_empty():
 			if input_router != null:
 				input_router.set_ui_pointer_blocked(true)
 			var ucol: Object = ui_hit.get("collider", null)
 			var uhit_p: Vector3 = ui_hit.get("position", tip_pos)
 			if ucol != null and ucol.has_meta(&"sb_render_hide_btn"):
+				_ui_smooth_panel_id = ""
 				_update_pointer_visuals(ray_origin, uhit_p, true, Color(1.0, 0.42, 0.36))
 				if dom_trig_just_pressed:
 					var rpanel: Object = ucol.get_meta(&"sb_render_hide_btn")
@@ -882,6 +917,7 @@ func _process(delta: float) -> void:
 				_prev_dom_trigger = dom_trigger
 				return
 			if ucol != null and ucol.has_meta(&"sb_ref_board") and ucol is Node3D:
+				_ui_smooth_panel_id = ""
 				_update_pointer_visuals(ray_origin, uhit_p, true, Color(0.32, 0.94, 0.80))
 				if dom_grip:
 					_grabbed_ref_board = ucol as Node3D
@@ -889,6 +925,7 @@ func _process(delta: float) -> void:
 				_prev_dom_trigger = dom_trigger
 				return
 			if ucol != null and ucol.has_meta(&"sb_panel_handle_id") and dom_grip:
+				_ui_smooth_panel_id = ""
 				var hpid: String = str(ucol.get_meta(&"sb_panel_handle_id"))
 				var hp := _win_mgr.get_panel(hpid)
 				if hp != null:
@@ -900,24 +937,33 @@ func _process(delta: float) -> void:
 					return
 			if ucol != null and ucol.has_meta(&"sb_panel_id"):
 				var pid: String = str(ucol.get_meta(&"sb_panel_id"))
+				if pid == _ui_smooth_panel_id and _ui_smooth_hit.distance_to(uhit_p) <= 0.12:
+					_ui_smooth_hit = _ui_smooth_hit.lerp(uhit_p, 0.45)
+				else:
+					_ui_smooth_hit = uhit_p
+				_ui_smooth_panel_id = pid
+				uhit_p = _ui_smooth_hit
 				if dom_trig_just_pressed:
 					_win_mgr.bring_panel_to_front(pid)
 				_win_mgr.forward_pointer_event(pid, uhit_p, dom_trigger, dom_trig_just_pressed, dom_trig_just_released)
-				_in_proximity_mode = tip_pos.distance_to(uhit_p) < PROXIMITY_SWITCH_DIST
+				_in_proximity_mode = false
 				_update_pointer_visuals(ray_origin, uhit_p, true, Color(0.28, 0.88, 1.0))
 				_last_cursor_world = uhit_p
 				_last_cursor_active = true
 				_prev_dom_trigger = dom_trigger
 				return
+		else:
+			_ui_smooth_panel_id = ""
 
 	# 2b. Spatial Node Graph (Layer 128) & Spatial Timeline (Layer 256) Interactions
 	if _process_v2_node_and_timeline(dom_ctrl, ray_origin, ray_dir, tip_pos, dom_grip, dom_trigger, dom_trig_just_pressed, dom_trig_just_released, multi_select_held):
 		_prev_dom_trigger = dom_trigger
 		return
 
-	# 2c. Strict Pointer Priority #3: Unified 3D Transform Gizmo (Move / Rotate / Scale + Free Center + Quasimodal Grip)
+	# 2c. Strict Pointer Priority #3: Unified 3D Transform Gizmo (blocked during Weight Paint so mesh stays locked to armature!)
+	var wp_transform_locked: bool = (_active_tool == "weight_paint") or (_uv_paint != null and _uv_paint.active_mode == "weight_paint")
 	var gizmo_interact: bool = dom_grip if _quasimodal_grip_active else (dom_grip or dom_trigger)
-	if _process_v2_gizmo_handles(dom_ctrl, ray_origin, ray_dir, tip_pos, gizmo_interact, dom_stick, delta):
+	if not wp_transform_locked and _process_v2_gizmo_handles(dom_ctrl, ray_origin, ray_dir, tip_pos, gizmo_interact, dom_stick, delta):
 		_prev_dom_trigger = dom_trigger
 		return
 
@@ -1032,6 +1078,10 @@ func _process(delta: float) -> void:
 				_try_begin_object_grab(dom_ctrl, ray_origin, ray_dir, tip_pos)
 			else:
 				_update_object_grab(dom_ctrl, ray_dir, dom_stick, delta)
+				if dom_trigger and not _prev_dom_trigger:
+					stamp_duplicate_requested.emit(_grabbed_object_id)
+					if input_router != null:
+						input_router.trigger_haptic(true, 220.0, 0.45, 0.03)
 	else:
 		if _posing_bone:
 			_end_bone_pose(multi_select_held)
@@ -1062,6 +1112,8 @@ func _process(delta: float) -> void:
 		_flush_sculpt_stroke(true)
 		_sculpting = false
 		_sculpt_brush_sphere.visible = false
+	if _qol_tools != null:
+		_qol_tools.update_surface_brush_ring(false, Vector3.ZERO, Vector3.UP, 0.1)
 
 	var dist_to_surface: float = tip_pos.distance_to(hit_point) if has_hit else RAY_LENGTH
 	_in_proximity_mode = has_hit and dist_to_surface < PROXIMITY_SWITCH_DIST
@@ -1326,6 +1378,10 @@ func _handle_sculpt_brush(hit: Dictionary, has_hit: bool, hit_point: Vector3, hi
 		if sbmat != null:
 			var base_c: Color = Color(0.28, 0.72, 1.0) if invert else Color(0.96, 0.38, 0.65)
 			sbmat.albedo_color = Color(base_c.r, base_c.g, base_c.b, lerpf(0.14, 0.48, clampf(_sculpt_strength / 1.5, 0.0, 1.0)))
+	if _qol_tools != null:
+		var hit_norm: Vector3 = hit.get("normal", Vector3.UP) as Vector3 if has_hit else Vector3.UP
+		var ring_c: Color = Color(0.28, 0.72, 1.0, 0.90) if invert else Color(0.98, 0.42, 0.72, 0.92)
+		_qol_tools.update_surface_brush_ring(has_hit, hit_point, hit_norm, radius, ring_c)
 
 	if (trigger or pressure > 0.14) and has_hit:
 		var col: Object = hit.get("collider", null)
@@ -1453,7 +1509,7 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 		if absf(stick.y) > 0.22:
 			_proportional_radius = clampf(_proportional_radius + stick.y * 0.9 * delta, 0.08, 2.5)
 			proportional_radius_changed.emit(_proportional_radius)
-		_handle_snap_turn(stick.x)
+		_handle_snap_turn(stick.x, delta)
 		return
 
 	if _active_tool == "move" and not _selected_object_id.is_empty():
@@ -1760,14 +1816,26 @@ func _handle_orb_select(
 		)
 
 
-func _handle_snap_turn(stick_x: float) -> void:
+func _handle_snap_turn(stick_x: float, delta: float = 0.016) -> void:
+	var step_deg: int = _qol_tools.snap_turn_deg if _qol_tools != null else 30
+	if step_deg <= 0:
+		# Smooth comfort turn when Snap-Turn is OFF
+		if absf(stick_x) > 0.20:
+			var smooth_ang: float = -stick_x * 1.45 * delta
+			var head_p: Vector3 = xr_camera.global_position
+			var rb_s := Basis(Vector3.UP, smooth_ang)
+			xr_origin.global_basis = rb_s * xr_origin.global_basis
+			xr_origin.global_position = head_p + rb_s * (xr_origin.global_position - head_p)
+		return
 	if absf(stick_x) > 0.65 and _snap_turn_ready:
 		_snap_turn_ready = false
-		var angle: float = deg_to_rad(-30.0 if stick_x > 0.0 else 30.0)
+		var angle: float = deg_to_rad(-float(step_deg) if stick_x > 0.0 else float(step_deg))
 		var head_pos: Vector3 = xr_camera.global_position
 		var rot_b := Basis(Vector3.UP, angle)
 		xr_origin.global_basis = rot_b * xr_origin.global_basis
 		xr_origin.global_position = head_pos + rot_b * (xr_origin.global_position - head_pos)
+		if input_router != null:
+			input_router.trigger_haptic(true, 180.0, 0.28, 0.025)
 	elif absf(stick_x) < 0.30:
 		_snap_turn_ready = true
 
@@ -1916,11 +1984,28 @@ func _update_object_grab(dom_ctrl: XRController3D, ray_dir: Vector3, dom_stick: 
 			var s_start: Vector3 = rec["start_scale"] as Vector3
 			snode.scale = (s_start * scl_ratio).clamp(Vector3.ONE * 0.05, Vector3.ONE * 15.0)
 
-	# Drag-to-Slot highlight on Properties panel + Drop-to-Snap Bone Proximity
+	# Drag-to-Slot highlight on Properties panel + Drop-to-Snap Bone Proximity + Mid-Grab Axis Guide
 	if _props_panel != null:
 		_props_panel.set_drag_target_highlighted(true, _grabbed_object_id)
 	if _armature_mgr != null:
 		_armature_mgr.update_prop_snap_proximity(_grabbed_node.global_position)
+	if _qol_tools != null:
+		var grab_disp: Vector3 = _grabbed_node.global_position - _grab_obj_global_start.origin
+		if grab_disp.length() > 0.06:
+			var nd: Vector3 = grab_disp.normalized()
+			var ax_x: float = absf(nd.x)
+			var ax_y: float = absf(nd.y)
+			var ax_z: float = absf(nd.z)
+			if ax_x > 0.84:
+				_qol_tools.update_axis_guide(true, _grabbed_node.global_position, 0)
+			elif ax_y > 0.84:
+				_qol_tools.update_axis_guide(true, _grabbed_node.global_position, 1)
+			elif ax_z > 0.84:
+				_qol_tools.update_axis_guide(true, _grabbed_node.global_position, 2)
+			else:
+				_qol_tools.update_axis_guide(false, Vector3.ZERO, 0)
+		else:
+			_qol_tools.update_axis_guide(false, Vector3.ZERO, 0)
 
 	# Optimistic 90-120Hz local preview + 25Hz throttled network sync (0.04s)
 	_grab_stream_accum += delta
@@ -1967,6 +2052,8 @@ func _end_object_grab(commit: bool) -> void:
 	_grab_multi_rel.clear()
 	if _mesh_builder != null:
 		_mesh_builder.set_active_grab_id("")
+	if _qol_tools != null:
+		_qol_tools.update_axis_guide(false, Vector3.ZERO, 0)
 	_grabbed_object_id = ""
 	_grabbed_node = null
 	_grab_hand_locked = false
@@ -1992,6 +2079,14 @@ func _update_two_hand_world_grab() -> void:
 
 	var start_scale: float = _grab_start_world_xform.basis.get_scale().x
 	var clamped_scale: float = clampf(start_scale * (dist / _grab_start_dist), WORLD_MIN_SCALE, WORLD_MAX_SCALE)
+	var scale_snapped: bool = false
+	if _qol_tools != null:
+		var sdet: Dictionary = _qol_tools.evaluate_scale_detent(_prev_two_hand_scale, clamped_scale)
+		clamped_scale = float(sdet.get("scale", clamped_scale))
+		scale_snapped = bool(sdet.get("snapped", false))
+		if bool(sdet.get("haptic", false)) and input_router != null:
+			input_router.trigger_haptic_both(240.0, 0.45, 0.04)
+	_prev_two_hand_scale = clamped_scale
 	var eff_ratio: float = clamped_scale / maxf(start_scale, 0.0001)
 	var delta_basis: Basis = Basis(Vector3.UP, yaw - _grab_start_yaw) * Basis.from_scale(Vector3.ONE * eff_ratio)
 	_world_root.global_transform = Transform3D(delta_basis * _grab_start_world_xform.basis, midpoint + delta_basis * (_grab_start_world_xform.origin - _grab_start_midpoint))
@@ -2002,7 +2097,7 @@ func _update_two_hand_world_grab() -> void:
 	_two_hand_immediate.surface_add_vertex(r_pos)
 	_two_hand_immediate.surface_end()
 	_scale_badge.global_position = midpoint + Vector3(0.0, 0.08, 0.0)
-	_scale_badge.text = "World Scale: %.2fx" % clamped_scale
+	_scale_badge.text = "World Scale: 1.00x [1:1 SNAP]" if scale_snapped else ("World Scale: %.2fx" % clamped_scale)
 	if input_router != null:
 		input_router.check_world_scale_haptic(clamped_scale)
 
@@ -2131,6 +2226,11 @@ func _process_v2_node_and_timeline(
 				if input_router != null:
 					input_router.trigger_haptic(true, 180.0, 0.30, 0.025)
 				return true
+			if ncol != null and ncol.has_meta(&"sb_node_sidebar_btn") and just_pressed:
+				_node_graph.sidebar_toggle_requested.emit()
+				if input_router != null:
+					input_router.trigger_haptic(true, 160.0, 0.22, 0.018)
+				return true
 			if ncol != null and ncol.has_meta(&"sb_node_orb") and just_pressed:
 				_node_graph.toggle_pack()
 				return true
@@ -2146,9 +2246,15 @@ func _process_v2_node_and_timeline(
 						np
 					)
 					return true
-			if ncol != null and ncol.has_meta(&"sb_node_card") and dom_grip:
-				_grabbed_node_card = str(ncol.get_meta(&"sb_node_name"))
-				return true
+			if ncol != null and ncol.has_meta(&"sb_node_card"):
+				var card_nm: String = str(ncol.get_meta(&"sb_node_name"))
+				if just_pressed:
+					_node_graph.select_node(card_nm)
+					return true
+				if dom_grip:
+					_node_graph.select_node(card_nm)
+					_grabbed_node_card = card_nm
+					return true
 			return true
 		elif wire_active and dom_trigger:
 			_node_graph.update_wire_drag(tip_pos)
@@ -2779,21 +2885,35 @@ func _is_trigger_held(ctrl: XRController3D) -> bool:
 	return ctrl.is_button_pressed("trigger_click") or ctrl.get_float("trigger") > TRIGGER_THRESHOLD
 
 
+func set_sculpt_radius(r: float) -> void:
+	_sculpt_radius = clampf(r, 0.04, 0.75)
+
+
+func set_sculpt_strength(s: float) -> void:
+	_sculpt_strength = clampf(s, 0.05, 1.0)
+
+
 func _update_pointer_visuals(ray_origin: Vector3, hit_point: Vector3, has_hit: bool, color: Color) -> void:
-	_proximity_tip.visible = _in_proximity_mode
-	_laser_mesh.visible = not _in_proximity_mode
-	_laser_hit_dot.visible = (not _in_proximity_mode) and has_hit
-	if not _in_proximity_mode:
-		var mat: StandardMaterial3D = _laser_mesh.material_override as StandardMaterial3D
-		if mat != null:
-			mat.albedo_color = Color(color.r, color.g, color.b, 0.85)
-		_laser_immediate.clear_surfaces()
-		_laser_immediate.surface_begin(Mesh.PRIMITIVE_LINES)
-		_laser_immediate.surface_add_vertex(ray_origin)
-		_laser_immediate.surface_add_vertex(hit_point)
-		_laser_immediate.surface_end()
-		if has_hit:
-			_laser_hit_dot.global_position = hit_point
+	var dist: float = ray_origin.distance_to(hit_point)
+	var show_beam: bool = (dist > 0.04) and ((not _in_proximity_mode) or has_hit)
+	_proximity_tip.visible = _in_proximity_mode and (dist <= 0.04)
+	_laser_mesh.visible = false
+	if _laser_beam != null:
+		_laser_beam.visible = show_beam
+		if show_beam:
+			var dir: Vector3 = (hit_point - ray_origin).normalized()
+			if dir.length_squared() < 1e-6:
+				dir = Vector3.FORWARD
+			var up_ref: Vector3 = Vector3.UP if absf(dir.dot(Vector3.UP)) < 0.98 else Vector3.RIGHT
+			var bx: Vector3 = up_ref.cross(dir).normalized()
+			var bz: Vector3 = dir.cross(bx).normalized()
+			_laser_beam.global_transform = Transform3D(Basis(bx, dir, bz), (ray_origin + hit_point) * 0.5)
+			_laser_beam.scale = Vector3(1.0, dist, 1.0)
+			if _laser_beam.material_override is StandardMaterial3D:
+				(_laser_beam.material_override as StandardMaterial3D).albedo_color = Color(color.r, color.g, color.b, 0.88)
+	_laser_hit_dot.visible = has_hit
+	if has_hit:
+		_laser_hit_dot.global_position = hit_point
 
 
 func _build_xr_rig() -> void:
@@ -2843,7 +2963,27 @@ func _build_xr_rig() -> void:
 	laser_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	laser_mat.albedo_color = Color(0.45, 0.88, 1.0, 0.85)
 	_laser_mesh.material_override = laser_mat
+	_laser_mesh.visible = false
 	add_child(_laser_mesh)
+
+	_laser_beam = MeshInstance3D.new()
+	_laser_beam.name = "LaserBeamCylinder"
+	var beam_cyl := CylinderMesh.new()
+	beam_cyl.height = 1.0
+	beam_cyl.top_radius = 0.0018
+	beam_cyl.bottom_radius = 0.0024
+	beam_cyl.radial_segments = 8
+	beam_cyl.rings = 1
+	_laser_beam.mesh = beam_cyl
+	var beam_mat := StandardMaterial3D.new()
+	beam_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	beam_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	beam_mat.albedo_color = Color(0.35, 0.95, 1.0, 0.88)
+	beam_mat.render_priority = 60
+	_laser_beam.material_override = beam_mat
+	_laser_beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_laser_beam.visible = false
+	add_child(_laser_beam)
 
 	_laser_hit_dot = MeshInstance3D.new()
 	var dot_mesh := SphereMesh.new()

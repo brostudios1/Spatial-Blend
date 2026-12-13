@@ -1,0 +1,8 @@
+Blender 5.3 UI Vector Icons
+===========================
+Source: Blender 5.3 (`release/datafiles/icons_svg/`)
+License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+Copyright (C) Blender Foundation & Contributors (https://www.blender.org)
+
+These vector icons are used in SpatialBlend's Blender-compatible UI windows,
+hand palette, and context radial menus to preserve familiar Blender iconography.

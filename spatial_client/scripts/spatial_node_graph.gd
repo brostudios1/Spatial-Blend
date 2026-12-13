@@ -14,22 +14,33 @@ extends Node3D
 
 signal command_requested(op: String, object_id: String, params: Dictionary)
 signal graph_visibility_changed(is_visible: bool)
+signal node_selected(node_name: String)
+signal tree_state_applied(state: Dictionary, active_node: String)
+signal sidebar_toggle_requested()
 
 const NODE_COLLISION_LAYER: int = 128
 
 var owner_object_id: String = ""
 var tree_kind: String = "GEOMETRY"
 var is_packed: bool = true
+var selected_node_name: String = ""
+var show_wire_colors: bool = true
 
 var _graph_root: Node3D = null
 var _orb_node: Area3D = null
 var _orb_label: Label3D = null
 var _hide_btn_area: Area3D = null
+var _sidebar_btn_area: Area3D = null
 var _wires_mesh: MeshInstance3D = null
 var _live_wire_mesh: MeshInstance3D = null
 
 var _node_cards: Dictionary = {} # node_name -> Node3D
+var _card_bg_mats: Dictionary = {} # node_name -> StandardMaterial3D
+var _card_base_colors: Dictionary = {} # node_name -> Color
+var _card_rims: Dictionary = {} # node_name -> MeshInstance3D
 var _socket_positions: Dictionary = {} # "node::in/out::socket_id" -> Node3D marker
+var _max_card_top_y: float = 0.24
+var _nodes_data: Array = []
 var _links_data: Array = []
 var _catalog_data: Array = []
 
@@ -79,6 +90,7 @@ func toggle_graph_visible() -> bool:
 
 func _sync_colliders() -> void:
 	_set_area_subtree_active(_hide_btn_area, visible)
+	_set_area_subtree_active(_sidebar_btn_area, visible and (not is_packed))
 	_set_area_subtree_active(_orb_node, visible and is_packed)
 	_set_area_subtree_active(_graph_root, visible and (not is_packed))
 	_set_area_subtree_active(_browser_root, visible and _browser_root != null and _browser_root.visible)
@@ -100,6 +112,7 @@ func apply_node_tree_state(state: Dictionary, anchor_world_pos: Vector3) -> void
 	owner_object_id = str(state.get("object_id", ""))
 	tree_kind = str(state.get("tree_kind", "GEOMETRY"))
 	is_packed = bool(state.get("packed", false))
+	_nodes_data = state.get("nodes", []) if state.get("nodes") is Array else []
 	_links_data = state.get("links", []) if state.get("links") is Array else []
 	_catalog_data = state.get("catalog", []) if state.get("catalog") is Array else []
 
@@ -111,13 +124,65 @@ func apply_node_tree_state(state: Dictionary, anchor_world_pos: Vector3) -> void
 	_graph_root.visible = not is_packed
 	_wires_mesh.visible = not is_packed
 	if _hide_btn_area != null:
-		_hide_btn_area.position = Vector3(0.0, 0.22, 0.02) if is_packed else Vector3(0.0, 0.34, 0.04)
+		_hide_btn_area.position = Vector3(0.0, 0.22, 0.02) if is_packed else Vector3(-0.14, 0.34, 0.04)
+	if _sidebar_btn_area != null:
+		_sidebar_btn_area.visible = not is_packed
+		_sidebar_btn_area.position = Vector3(0.14, 0.34, 0.04)
 
 	if not is_packed:
-		_rebuild_node_cards(state.get("nodes", []))
+		_rebuild_node_cards(_nodes_data)
+		_resolve_initial_selection()
+		_refresh_card_selection_highlight()
 		_rebuild_bezier_wires()
+		var bar_y: float = maxf(0.34, _max_card_top_y + 0.068)
+		if _hide_btn_area != null:
+			_hide_btn_area.position = Vector3(-0.14, bar_y, 0.04)
+		if _sidebar_btn_area != null:
+			_sidebar_btn_area.position = Vector3(0.14, bar_y, 0.04)
 
 	set_graph_visible(true)
+	tree_state_applied.emit(state, selected_node_name)
+
+
+func select_node(node_name: String) -> void:
+	if node_name.is_empty():
+		return
+	selected_node_name = node_name
+	_refresh_card_selection_highlight()
+	node_selected.emit(node_name)
+
+
+func set_wire_colors_enabled(enabled: bool) -> void:
+	show_wire_colors = enabled
+	if visible and not is_packed:
+		_rebuild_bezier_wires()
+
+
+func _resolve_initial_selection() -> void:
+	if not selected_node_name.is_empty() and _node_cards.has(selected_node_name):
+		return
+	for n_item in _nodes_data:
+		if n_item is Dictionary:
+			var nm: String = str(n_item.get("name", ""))
+			if nm not in ["Group Input", "GroupInput", "Group Output", "GroupOutput", "Material Output"]:
+				selected_node_name = nm
+				return
+	if _nodes_data.size() > 0 and _nodes_data[0] is Dictionary:
+		selected_node_name = str(_nodes_data[0].get("name", ""))
+
+
+func _refresh_card_selection_highlight() -> void:
+	for nm in _card_bg_mats.keys():
+		var mat: StandardMaterial3D = _card_bg_mats[nm]
+		var is_sel: bool = (str(nm) == selected_node_name)
+		if mat != null:
+			var base_c: Color = _card_base_colors.get(nm, Color(0.08, 0.11, 0.17, 0.96))
+			mat.albedo_color = base_c
+			mat.emission_enabled = false
+		if _card_rims.has(nm):
+			var rim: MeshInstance3D = _card_rims[nm]
+			if is_instance_valid(rim):
+				rim.visible = is_sel
 
 
 func toggle_pack() -> void:
@@ -313,6 +378,15 @@ func _build_base_nodes() -> void:
 	_orb_label.position = Vector3(0.0, 0.13, 0.0)
 	_orb_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 	_orb_node.add_child(_orb_label)
+	var orb_ico := Sprite3D.new()
+	orb_ico.name = "NodeOrbBlenderIcon"
+	orb_ico.texture = BlenderIcons.get_icon("nodetree", 32)
+	orb_ico.pixel_size = 0.0014
+	orb_ico.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	orb_ico.no_depth_test = true
+	orb_ico.render_priority = 92
+	orb_ico.position = Vector3(0.0, 0.0, 0.095)
+	_orb_node.add_child(orb_ico)
 	add_child(_orb_node)
 
 	_wires_mesh = MeshInstance3D.new()
@@ -391,12 +465,52 @@ func _build_base_nodes() -> void:
 	_hide_btn_area.add_child(hlbl)
 	add_child(_hide_btn_area)
 
+	# Clickable 3D "[N] SIDEBAR" toggle button right beside "[X] HIDE NODES"
+	_sidebar_btn_area = Area3D.new()
+	_sidebar_btn_area.name = "ToggleNodeSidebarButton"
+	_sidebar_btn_area.collision_layer = NODE_COLLISION_LAYER
+	_sidebar_btn_area.collision_mask = 0
+	_sidebar_btn_area.position = Vector3(0.14, 0.34, 0.04)
+	_sidebar_btn_area.set_meta(&"sb_node_sidebar_btn", true)
+	var sbmesh := MeshInstance3D.new()
+	var sbbm := BoxMesh.new()
+	sbbm.size = Vector3(0.24, 0.056, 0.016)
+	sbmesh.mesh = sbbm
+	var sbmat := StandardMaterial3D.new()
+	sbmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	sbmat.albedo_color = Color(0.16, 0.42, 0.72, 0.94)
+	sbmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	sbmat.no_depth_test = true
+	sbmat.render_priority = 90
+	sbmesh.material_override = sbmat
+	_sidebar_btn_area.add_child(sbmesh)
+	var sbcs := CollisionShape3D.new()
+	var sbbox := BoxShape3D.new()
+	sbbox.size = Vector3(0.26, 0.072, 0.034)
+	sbcs.shape = sbbox
+	_sidebar_btn_area.add_child(sbcs)
+	var sblbl := Label3D.new()
+	sblbl.text = "[N] SIDEBAR"
+	sblbl.pixel_size = 0.00095
+	sblbl.font_size = 22
+	sblbl.outline_size = 4
+	sblbl.position = Vector3(0.0, 0.0, 0.012)
+	sblbl.modulate = Color(0.92, 0.98, 1.0)
+	sblbl.no_depth_test = true
+	sblbl.render_priority = 95
+	_sidebar_btn_area.add_child(sblbl)
+	add_child(_sidebar_btn_area)
+
 
 func _rebuild_node_cards(nodes_arr: Array) -> void:
 	for ch in _graph_root.get_children():
 		ch.queue_free()
 	_node_cards.clear()
+	_card_bg_mats.clear()
+	_card_base_colors.clear()
+	_card_rims.clear()
 	_socket_positions.clear()
+	_max_card_top_y = 0.24
 
 	for n_item in nodes_arr:
 		if not (n_item is Dictionary):
@@ -406,10 +520,14 @@ func _rebuild_node_cards(nodes_arr: Array) -> void:
 		var p3: Array = n_item.get("pos3d", [0.0, 0.0, 0.0]) if n_item.get("pos3d") is Array else [0.0, 0.0, 0.0]
 		var inputs: Array = n_item.get("inputs", []) if n_item.get("inputs") is Array else []
 		var outputs: Array = n_item.get("outputs", []) if n_item.get("outputs") is Array else []
+		var enum_props: Array = n_item.get("enum_props", []) if n_item.get("enum_props") is Array else []
 
-		var rows: int = maxi(1, maxi(inputs.size(), outputs.size()))
-		var card_w: float = 0.28
-		var card_h: float = 0.075 + float(rows) * 0.036
+		var total_rows: int = maxi(1, outputs.size() + enum_props.size() + inputs.size())
+		var compact: bool = (total_rows >= 10)
+		var row_h: float = 0.022 if compact else 0.032
+		var card_w: float = 0.31 if compact else 0.28
+		var hdr_h: float = 0.034
+		var card_h: float = hdr_h + 0.022 + float(total_rows) * row_h
 
 		var card := Area3D.new()
 		card.name = "NodeCard_" + nname
@@ -420,17 +538,60 @@ func _rebuild_node_cards(nodes_arr: Array) -> void:
 		card.set_meta(&"sb_node_name", nname)
 		_graph_root.add_child(card)
 		_node_cards[nname] = card
+		_max_card_top_y = maxf(_max_card_top_y, card.position.y + card_h * 0.5)
 
 		var bg := MeshInstance3D.new()
 		var bm := BoxMesh.new()
 		bm.size = Vector3(card_w, card_h, 0.016)
 		bg.mesh = bm
 		var bg_mat := StandardMaterial3D.new()
-		bg_mat.albedo_color = Color(0.08, 0.11, 0.17, 0.94)
-		bg_mat.roughness = 0.45
+		var is_muted: bool = bool(n_item.get("mute", false))
+		var base_col: Color = Color(0.08, 0.11, 0.17, 0.56 if is_muted else 0.96)
+		if bool(n_item.get("use_custom_color", false)):
+			var cc_v: Variant = n_item.get("color", null)
+			if cc_v is Array and (cc_v as Array).size() >= 3:
+				base_col = Color(float(cc_v[0]), float(cc_v[1]), float(cc_v[2]), 0.56 if is_muted else 0.96)
+		bg_mat.albedo_color = base_col
+		bg_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		bg_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		bg.material_override = bg_mat
 		card.add_child(bg)
+		_card_bg_mats[nname] = bg_mat
+		_card_base_colors[nname] = base_col
+
+		# Crisp Blender-style active-node outline rim (sits cleanly behind card without washing out labels!)
+		var rim := MeshInstance3D.new()
+		var rbm := BoxMesh.new()
+		rbm.size = Vector3(card_w + 0.012, card_h + 0.012, 0.010)
+		rim.mesh = rbm
+		rim.position = Vector3(0.0, 0.0, -0.005)
+		var rmat := StandardMaterial3D.new()
+		rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		rmat.albedo_color = Color(0.32, 0.86, 1.0, 0.95)
+		rim.material_override = rmat
+		rim.visible = false
+		card.add_child(rim)
+		_card_rims[nname] = rim
+
+		# Blender-style colored node header strip
+		var ntype_s: String = str(n_item.get("type", n_item.get("idname", n_item.get("bl_idname", "")))).to_upper()
+		var strip_col: Color = Color(0.14, 0.44, 0.58, 0.96)
+		if ntype_s.contains("OUTPUT"):
+			strip_col = Color(0.56, 0.20, 0.22, 0.96)
+		elif ntype_s.contains("BSDF") or ntype_s.contains("SHADER"):
+			strip_col = Color(0.18, 0.50, 0.30, 0.96)
+		elif ntype_s.contains("INPUT"):
+			strip_col = Color(0.42, 0.26, 0.42, 0.96)
+		var hstrip := MeshInstance3D.new()
+		var hsm := BoxMesh.new()
+		hsm.size = Vector3(card_w - 0.004, hdr_h, 0.004)
+		hstrip.mesh = hsm
+		hstrip.position = Vector3(0.0, card_h * 0.5 - hdr_h * 0.5 - 0.002, 0.009)
+		var hsmat := StandardMaterial3D.new()
+		hsmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		hsmat.albedo_color = strip_col
+		hstrip.material_override = hsmat
+		card.add_child(hstrip)
 
 		var ccs := CollisionShape3D.new()
 		var cbox := BoxShape3D.new()
@@ -440,29 +601,82 @@ func _rebuild_node_cards(nodes_arr: Array) -> void:
 
 		var hdr := Label3D.new()
 		hdr.text = nlabel
-		hdr.pixel_size = 0.00095
+		hdr.pixel_size = 0.00090
 		hdr.font_size = 20
-		hdr.position = Vector3(0.0, card_h * 0.5 - 0.024, 0.011)
-		hdr.modulate = Color(0.42, 0.90, 1.0)
+		hdr.position = Vector3(0.012, card_h * 0.5 - hdr_h * 0.5 - 0.002, 0.013)
+		hdr.modulate = Color(0.94, 0.98, 1.0)
 		card.add_child(hdr)
 
-		# Input sockets (left edge)
-		for i in range(inputs.size()):
-			var s: Dictionary = inputs[i]
-			var sy: float = (card_h * 0.5 - 0.062) - float(i) * 0.034
-			_add_socket_sphere(card, nname, "in", s, Vector3(-card_w * 0.5, sy, 0.008))
+		var n_ico_name: String = "node_material" if (tree_kind.to_upper() == "SHADER" or ntype_s.contains("BSDF") or ntype_s.contains("SHADER")) else ("geometry_nodes" if tree_kind.to_upper() == "GEOMETRY" else "node")
+		var n_ico := Sprite3D.new()
+		n_ico.name = "NodeCardIcon"
+		n_ico.texture = BlenderIcons.get_icon(n_ico_name, 28)
+		n_ico.pixel_size = 0.00085
+		n_ico.no_depth_test = true
+		n_ico.render_priority = 92
+		n_ico.position = Vector3(-card_w * 0.5 + 0.020, card_h * 0.5 - hdr_h * 0.5 - 0.002, 0.014)
+		card.add_child(n_ico)
 
-		# Output sockets (right edge)
-		for i in range(outputs.size()):
-			var s: Dictionary = outputs[i]
-			var sy: float = (card_h * 0.5 - 0.062) - float(i) * 0.034
-			_add_socket_sphere(card, nname, "out", s, Vector3(card_w * 0.5, sy, 0.008))
+		# Blender top-to-bottom layout: (1) Output sockets -> (2) Enum dropdown pills -> (3) Input sockets
+		var cur_y: float = card_h * 0.5 - hdr_h - 0.014
+
+		for o_v in outputs:
+			if o_v is Dictionary:
+				_add_socket_sphere(card, nname, "out", o_v as Dictionary, Vector3(card_w * 0.5, cur_y, 0.008), card_w, compact)
+				cur_y -= row_h
+
+		for ep_v in enum_props:
+			if ep_v is Dictionary:
+				_add_enum_pill(card, ep_v as Dictionary, cur_y, card_w, row_h)
+				cur_y -= row_h
+
+		for in_v in inputs:
+			if in_v is Dictionary:
+				_add_socket_sphere(card, nname, "in", in_v as Dictionary, Vector3(-card_w * 0.5, cur_y, 0.008), card_w, compact)
+				cur_y -= row_h
 
 
-func _add_socket_sphere(card: Node3D, node_name: String, dir_tag: String, sdict: Dictionary, local_pos: Vector3) -> void:
+func _add_enum_pill(card: Node3D, ep: Dictionary, local_y: float, card_w: float, row_h: float) -> void:
+	var pill_w: float = card_w - 0.028
+	var pill_h: float = maxf(0.015, row_h - 0.004)
+	var pmesh := MeshInstance3D.new()
+	var pbm := BoxMesh.new()
+	pbm.size = Vector3(pill_w, pill_h, 0.003)
+	pmesh.mesh = pbm
+	pmesh.position = Vector3(0.0, local_y, 0.010)
+	var pmat := StandardMaterial3D.new()
+	pmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	pmat.albedo_color = Color(0.13, 0.17, 0.25, 0.98)
+	pmesh.material_override = pmat
+	card.add_child(pmesh)
+
+	var lbl := Label3D.new()
+	lbl.text = str(ep.get("value_label", ep.get("value", "")))
+	lbl.pixel_size = 0.00056
+	lbl.font_size = 18
+	lbl.position = Vector3(-pill_w * 0.5 + 0.008, local_y, 0.013)
+	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	lbl.modulate = Color(0.86, 0.93, 1.0)
+	lbl.render_priority = 94
+	card.add_child(lbl)
+
+	var chev := Label3D.new()
+	chev.text = "v"
+	chev.pixel_size = 0.00050
+	chev.font_size = 16
+	chev.position = Vector3(pill_w * 0.5 - 0.010, local_y, 0.013)
+	chev.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	chev.modulate = Color(0.55, 0.78, 0.96)
+	chev.render_priority = 94
+	card.add_child(chev)
+
+
+func _add_socket_sphere(card: Node3D, node_name: String, dir_tag: String, sdict: Dictionary, local_pos: Vector3, card_w: float = 0.28, compact: bool = false) -> void:
 	var sid: String = str(sdict.get("identifier", sdict.get("name", "")))
 	var sname: String = str(sdict.get("name", sid))
-	var stype: String = str(sdict.get("type", "VALUE"))
+	var stype: String = str(sdict.get("type", "VALUE")).to_upper()
+	var is_linked: bool = bool(sdict.get("is_linked", false))
+	var sval: Variant = sdict.get("value", null)
 	var col_arr: Array = sdict.get("color", [0.65, 0.65, 0.65, 1.0]) if sdict.get("color") is Array else [0.65, 0.65, 0.65, 1.0]
 	var scol := Color(float(col_arr[0]), float(col_arr[1]), float(col_arr[2]), 1.0) if col_arr.size() >= 3 else Color.WHITE
 
@@ -475,13 +689,14 @@ func _add_socket_sphere(card: Node3D, node_name: String, dir_tag: String, sdict:
 	area.set_meta(&"sb_socket_dir", dir_tag)
 	area.set_meta(&"sb_socket_id", sid)
 	area.set_meta(&"sb_socket_type", stype)
-	area.set_meta(&"sb_socket_value", sdict.get("value", null))
+	area.set_meta(&"sb_socket_value", sval)
 	card.add_child(area)
 
 	var sm := MeshInstance3D.new()
 	var sph := SphereMesh.new()
-	sph.radius = 0.013
-	sph.height = 0.026
+	var srad: float = 0.0085 if compact else 0.012
+	sph.radius = srad
+	sph.height = srad * 2.0
 	sm.mesh = sph
 	var smat := StandardMaterial3D.new()
 	smat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -491,20 +706,91 @@ func _add_socket_sphere(card: Node3D, node_name: String, dir_tag: String, sdict:
 
 	var scs := CollisionShape3D.new()
 	var ssph := SphereShape3D.new()
-	ssph.radius = 0.022
+	ssph.radius = 0.016 if compact else 0.022
 	scs.shape = ssph
 	area.add_child(scs)
 
+	var inner_w: float = card_w - 0.028
+	var bar_h: float = 0.016 if compact else 0.020
+	var font_px: float = 0.00056 if compact else 0.00070
+
+	# Blender-style visual widgets inside unlinked input rows (Factor blue bar, Color swatch bar, Bool pill)
+	if dir_tag == "in" and (not is_linked) and sval != null:
+		if stype == "VALUE" or stype == "INT":
+			var fval: float = float(sval) if (sval is float or sval is int) else 0.0
+			var smin: float = float(sdict.get("min", 0.0))
+			var smax: float = float(sdict.get("max", 1.0))
+			var frac: float = clampf((fval - smin) / maxf(0.0001, smax - smin), 0.0, 1.0) if (smax > smin and smax <= 2.0 and smin >= 0.0) else 0.0
+
+			var track := MeshInstance3D.new()
+			var tbm := BoxMesh.new()
+			tbm.size = Vector3(inner_w, bar_h, 0.002)
+			track.mesh = tbm
+			track.position = Vector3(card_w * 0.5, 0.0, 0.002)
+			var tmat := StandardMaterial3D.new()
+			tmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			tmat.albedo_color = Color(0.14, 0.18, 0.26, 0.96)
+			track.material_override = tmat
+			area.add_child(track)
+
+			if frac > 0.01:
+				var fill_w: float = inner_w * frac
+				var fill := MeshInstance3D.new()
+				var fbm := BoxMesh.new()
+				fbm.size = Vector3(fill_w, bar_h, 0.0025)
+				fill.mesh = fbm
+				fill.position = Vector3(0.014 + fill_w * 0.5, 0.0, 0.003)
+				var fmat := StandardMaterial3D.new()
+				fmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+				fmat.albedo_color = Color(0.24, 0.50, 0.84, 0.95)
+				fill.material_override = fmat
+				area.add_child(fill)
+
+			var v_lbl := Label3D.new()
+			v_lbl.text = ("%d" % int(roundf(fval))) if stype == "INT" else ("%.3f" % fval)
+			v_lbl.pixel_size = font_px
+			v_lbl.font_size = 18
+			v_lbl.outline_size = 3
+			v_lbl.outline_modulate = Color(0.04, 0.06, 0.10, 0.95)
+			v_lbl.position = Vector3(card_w - 0.018, 0.0, 0.008)
+			v_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+			v_lbl.modulate = Color(0.92, 0.97, 1.0)
+			v_lbl.render_priority = 94
+			area.add_child(v_lbl)
+		elif stype == "RGBA" and sval is Array and (sval as Array).size() >= 3:
+			var sw_w: float = inner_w * 0.44
+			var sw := MeshInstance3D.new()
+			var sbm := BoxMesh.new()
+			sbm.size = Vector3(sw_w, bar_h * 0.86, 0.003)
+			sw.mesh = sbm
+			sw.position = Vector3(card_w - 0.016 - sw_w * 0.5, 0.0, 0.003)
+			var swmat := StandardMaterial3D.new()
+			swmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			swmat.albedo_color = Color(float(sval[0]), float(sval[1]), float(sval[2]), 1.0)
+			sw.material_override = swmat
+			area.add_child(sw)
+		elif stype == "BOOLEAN":
+			var b_on: bool = bool(sval)
+			var b_lbl := Label3D.new()
+			b_lbl.text = "[x]" if b_on else "[ ]"
+			b_lbl.pixel_size = font_px
+			b_lbl.font_size = 18
+			b_lbl.position = Vector3(card_w - 0.018, 0.0, 0.008)
+			b_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+			b_lbl.modulate = Color(0.40, 0.90, 1.0) if b_on else Color(0.60, 0.68, 0.78)
+			b_lbl.render_priority = 94
+			area.add_child(b_lbl)
+
 	var lbl := Label3D.new()
-	var val_str: String = ""
-	if dir_tag == "in" and not bool(sdict.get("is_linked", false)) and sdict.get("value") != null:
-		val_str = ": " + str(sdict.get("value")).left(10)
-	lbl.text = sname + val_str
-	lbl.pixel_size = 0.00072
+	lbl.text = sname
+	lbl.pixel_size = font_px
 	lbl.font_size = 18
-	lbl.position = Vector3(0.024 if dir_tag == "in" else -0.024, 0.0, 0.004)
+	lbl.outline_size = 3
+	lbl.outline_modulate = Color(0.04, 0.06, 0.10, 0.96)
+	lbl.position = Vector3(0.018 if dir_tag == "in" else -0.018, 0.0, 0.008)
 	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT if dir_tag == "in" else HORIZONTAL_ALIGNMENT_RIGHT
-	lbl.modulate = Color(0.88, 0.94, 1.0)
+	lbl.modulate = Color(0.94, 0.98, 1.0)
+	lbl.render_priority = 94
 	area.add_child(lbl)
 
 	_socket_positions["%s::%s::%s" % [node_name, dir_tag, sid]] = area
@@ -537,7 +823,7 @@ func _rebuild_bezier_wires() -> void:
 		var l1: Vector3 = l0 + Vector3(span, 0.0, 0.0)
 		var l2: Vector3 = l3 - Vector3(span, 0.0, 0.0)
 		var c_arr: Array = link.get("color", [0.3, 0.9, 0.8, 1.0]) if link.get("color") is Array else [0.3, 0.9, 0.8, 1.0]
-		var col := Color(float(c_arr[0]), float(c_arr[1]), float(c_arr[2]), 1.0) if c_arr.size() >= 3 else Color.CYAN
+		var col := (Color(float(c_arr[0]), float(c_arr[1]), float(c_arr[2]), 1.0) if c_arr.size() >= 3 else Color.CYAN) if show_wire_colors else Color(0.75, 0.82, 0.90, 1.0)
 
 		var prev: Vector3 = l0
 		for i in range(1, segs + 1):

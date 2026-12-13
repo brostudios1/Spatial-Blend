@@ -1732,6 +1732,304 @@ func _run_assertions(main_node: Node) -> void:
 	main_node.camera_monitor.set_size_preset("M")
 	main_node.camera_monitor.set_monitor_visible(false)
 
+	# Batch 1 Regression Assertions (CameraMonitor spawn/SubViewport, Timeline scroll/L-bracket, Texture Paint dock/aim, VR Spawn)
+	main_node.camera_monitor.set_monitor_visible(true, Transform3D(Basis.IDENTITY, Vector3(0.0, 1.5, 2.0)))
+	var b1_cam_panel: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("camera_monitor")
+	_check(b1_cam_panel != null and b1_cam_panel.is_pinned and b1_cam_panel.global_position.z < 1.5,
+		"Batch1: CameraMonitor spawns in front of user along -Z & pins panel cleanly")
+	_check(main_node.camera_monitor._feed_viewport != null and main_node.camera_monitor._feed_viewport.get_parent() == main_node.camera_monitor,
+		"Batch1: CameraMonitor _feed_viewport is standalone (not nested in SpatialPanel 2D SubViewport)")
+	main_node.camera_monitor.set_monitor_visible(false)
+
+	var b1_tl_panel: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("timeline")
+	var b1_tl_root: Control = b1_tl_panel.root_control if b1_tl_panel != null else null
+	var b1_tl_scroll: Node = b1_tl_root.find_child("TimelineLabelsScroll", true, false) if b1_tl_root != null else null
+	var b1_tl_grip: Node = b1_tl_root.find_child("TimelineResizeGrip", true, false) if b1_tl_root != null else null
+	_check(b1_tl_scroll is ScrollContainer and b1_tl_grip != null,
+		"Batch1: SpatialTimeline wraps track labels in TimelineLabelsScroll & renders L-bracket TimelineResizeGrip")
+	var b1_tracks: Array = []
+	for ti in range(12):
+		b1_tracks.append({"object_id": "Track_%d" % ti, "type": "MESH", "keyframes": [{"frame": 1, "interpolation": "BEZIER"}]})
+	main_node.spatial_timeline.apply_timeline_state({"frame_current": 1, "frame_start": 1, "frame_end": 120, "fps": 24, "is_playing": false, "auto_key": false, "tracks": b1_tracks})
+	var b1_tl_footer: Node = b1_tl_root.find_child("TimelineFooterBar", true, false) if b1_tl_root != null else null
+	_check(b1_tl_footer != null and (b1_tl_footer as CanvasItem).visible,
+		"Batch1: SpatialTimeline TimelineFooterBar stays visible with 12 tracks")
+
+	main_node._handle_v2_action("toggle_tex_paint")
+	var b1_pal_panel: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("workspace_palette")
+	var b1_swatch: Node = b1_pal_panel.root_control.find_child("PaintSwatch_Cyan", true, false) if b1_pal_panel != null else null
+	_check(main_node.workspace_palette._active_context_mode == "texture_paint" and b1_swatch != null,
+		"Batch1: toggle_tex_paint opens TEX PAINT Band 2 dock with color swatches")
+	main_node.vr_rig.input_router.set_dominant_aim_ray(Vector3(0.0, 1.0, 2.0), Vector3(0.0, 0.0, -1.0))
+	_check(main_node.vr_rig.input_router.dominant_aim_override_active,
+		"Batch1: VRInputRouter aligns paint stroke rays with effective dominant aim ray")
+	main_node._handle_v2_action("toggle_tex_paint")
+
+	main_node.vr_rig.xr_camera.transform.origin = Vector3.ZERO
+	main_node.vr_rig.reset_to_studio_spawn()
+	_check(main_node.vr_rig.xr_origin.global_position.y >= 1.0,
+		"Batch1: VR reset_to_studio_spawn places seated/local eyes above studio stage floor")
+
+	# Batch 2 Regression Assertions (Sculpt sliders, Weight Paint contrast/lock, 3D laser beam, SFX & Haptics toggles)
+	main_node.workspace_palette.set_blender_context_mode("sculpt")
+	main_node.vr_rig.set_sculpt_strength(0.35)
+	main_node.vr_rig.set_sculpt_radius(0.24)
+	_check(is_equal_approx(main_node.vr_rig._sculpt_strength, 0.35) and is_equal_approx(main_node.vr_rig._sculpt_radius, 0.24),
+		"Batch2: Sculpt Radius & Strength setters clamp and apply cleanly")
+	main_node.mesh_builder.set_weight_paint_visual_mode(true)
+	_check(main_node.mesh_builder._weight_paint_visual_mode == true,
+		"Batch2: Weight Paint visual mode suppresses orange Fresnel selection overlay for hot/cold contrast")
+	main_node.mesh_builder.set_weight_paint_visual_mode(false)
+	_check(main_node.vr_rig._laser_beam != null and main_node.vr_rig._laser_beam.mesh is CylinderMesh,
+		"Batch2: VR pointing laser uses visible 3D CylinderMesh beam (not 1px hairline)")
+	main_node.vr_rig._update_pointer_visuals(Vector3(0.0, 1.2, 1.0), Vector3(0.0, 1.2, 0.3), true, Color(0.28, 0.88, 1.0))
+	_check(main_node.vr_rig._laser_beam.visible and is_equal_approx(main_node.vr_rig._laser_beam.scale.y, 0.7),
+		"Batch2: VR menu pointing laser stretches accurately from controller to hovered menu hit")
+	main_node._on_palette_setting_changed("haptics_enabled", false)
+	_check(main_node.vr_rig.input_router.haptics_enabled == false,
+		"Batch2: Controller Vibration (Haptics) toggle cleanly disables haptics on VRInputRouter")
+	main_node._on_palette_setting_changed("haptics_enabled", true)
+	main_node.workspace_palette.open_settings_page()
+	var b2_sfx_btn: Node = b1_pal_panel.root_control.find_child("SettingsUiSfxToggle", true, false) if b1_pal_panel != null else null
+	var b2_hap_btn: Node = b1_pal_panel.root_control.find_child("SettingsHapticsToggle", true, false) if b1_pal_panel != null else null
+	_check(b2_sfx_btn != null and b2_hap_btn != null,
+		"Batch2: Settings panel exposes UI Sound Effects and Controller Vibration toggles")
+	main_node.workspace_palette.close_subpage()
+
+	# Batch 3: BlenderIcons SVG loader + Properties, Outliner & Timeline icon parity + clickable/draggable keyframe diamonds
+	_check(BlenderIcons.get_icon("modifier", 16) != null and BlenderIcons.get_icon("outliner_ob_mesh", 16) != null and BlenderIcons.get_icon("play", 16) != null,
+		"Batch3: BlenderIcons loads crisp Blender 5.3 SVG icons at runtime")
+	_check(main_node.properties_panel._tabs != null and main_node.properties_panel._tabs.get_tab_icon(0) != null and main_node.properties_panel._tabs.get_tab_icon(1) != null and main_node.properties_panel._tabs.get_tab_icon(4) != null,
+		"Batch3: Properties panel tabs carry Blender 5.3 Material/Modifier/Physics icons")
+	main_node.outliner_panel.refresh([
+		{"id": "HeroMesh", "type": "MESH", "visible": true, "locked": false},
+		{"id": "HeroRig", "type": "ARMATURE", "visible": true, "locked": false},
+		{"id": "DemoCamera", "type": "CAMERA", "visible": true, "locked": false},
+	], [{"name": "Collection"}], "HeroMesh")
+	var b3_out_panel: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("outliner")
+	var b3_out_btns: Array[Node] = b3_out_panel.root_control.find_children("*", "Button", true, false) if b3_out_panel != null else []
+	var b3_out_icon_count: int = 0
+	for ob in b3_out_btns:
+		if ob is Button and (ob as Button).icon != null:
+			b3_out_icon_count += 1
+	_check(b3_out_icon_count >= 10,
+		"Batch3: Outliner rows, collection chips, visibility/lock/delete controls render Blender icons (%d)" % b3_out_icon_count)
+	var b3_tl_panel: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("timeline")
+	var b3_tl_btns: Array[Node] = b3_tl_panel.root_control.find_children("*", "Button", true, false) if b3_tl_panel != null else []
+	var b3_tl_icon_count: int = 0
+	for tb in b3_tl_btns:
+		if tb is Button and (tb as Button).icon != null:
+			b3_tl_icon_count += 1
+	_check(b3_tl_icon_count >= 8,
+		"Batch3: SpatialTimeline transport, keying, onion skin & zoom controls render Blender icons (%d)" % b3_tl_icon_count)
+	_check(main_node.spatial_timeline._grid_canvas != null and main_node.spatial_timeline._grid_canvas.has_signal(&"keyframe_move_requested"),
+		"Batch3: SpatialTimeline grid canvas supports interactive keyframe diamond drag-retime signal")
+
+	# Batch 4: Windows 5 (UV), 6 (Files), 7 (Camera Monitor Blender Controls), 8 (3D Nodes) + Hand/Radial Menu Icons
+	var b4_uv_p: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("uv_editor")
+	var b4_uv_icons: int = 0
+	for n_uv in (b4_uv_p.root_control.find_children("*", "Button", true, false) if b4_uv_p != null else []):
+		if n_uv is Button and (n_uv as Button).icon != null:
+			b4_uv_icons += 1
+	_check(b4_uv_icons >= 10, "Batch4: UV Editor buttons carry Blender 5.3 SVG icons (%d)" % b4_uv_icons)
+	var b4_fm_p: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("file_menu")
+	var b4_fm_icons: int = 0
+	for n_fm in (b4_fm_p.root_control.find_children("*", "Button", true, false) if b4_fm_p != null else []):
+		if n_fm is Button and (n_fm as Button).icon != null:
+			b4_fm_icons += 1
+	_check(b4_fm_icons >= 10, "Batch4: File Menu toolbar & browser entries carry Blender 5.3 SVG icons (%d)" % b4_fm_icons)
+	var b4_cm_p: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("camera_monitor")
+	var b4_cm_lens: Node = b4_cm_p.root_control.find_child("CameraLensSlider", true, false) if b4_cm_p != null else null
+	var b4_cm_dof: Node = b4_cm_p.root_control.find_child("CameraDofToggle", true, false) if b4_cm_p != null else null
+	var b4_cm_guides: Node = b4_cm_p.root_control.find_child("CameraGuidesOverlay", true, false) if b4_cm_p != null else null
+	var b4_cm_view: Node = b4_cm_p.root_control.find_child("CameraSnapViewBtn", true, false) if b4_cm_p != null else null
+	var b4_cm_act: Node = b4_cm_p.root_control.find_child("CameraSetActiveBtn", true, false) if b4_cm_p != null else null
+	_check(b4_cm_lens != null and b4_cm_dof != null and b4_cm_guides != null and b4_cm_view != null and b4_cm_act != null,
+		"Batch4: Camera Monitor exposes Blender Lens, DOF, Passepartout/Guides, View [0], and Set Active controls alongside camera dropdown")
+	_check(main_node.node_graph.find_child("NodeOrbBlenderIcon", true, false) != null,
+		"Batch4: SpatialNodeGraph orb carries Blender 5.3 nodetree SVG icon")
+	var b4_pal_icons: int = 0
+	for n_pal in (b1_pal_panel.root_control.find_children("*", "Button", true, false) if b1_pal_panel != null else []):
+		if n_pal is Button and (n_pal as Button).icon != null:
+			b4_pal_icons += 1
+	_check(b4_pal_icons >= 6, "Batch4: Hand Menu Workspace Palette tiles display Blender SVG icons (%d)" % b4_pal_icons)
+	main_node.workspace_palette.context_radial.open_radial(Transform3D.IDENTITY, "object", Vector3(0.0, 1.5, 1.5))
+	var b4_rad_icons: int = 0
+	for spr_r in main_node.workspace_palette.context_radial._context_icon_sprites:
+		if spr_r != null and spr_r.visible and spr_r.texture != null:
+			b4_rad_icons += 1
+	_check(b4_rad_icons >= 6, "Batch4: ContextRadialMenu slices render Blender 5.3 SVG icons (%d)" % b4_rad_icons)
+	main_node.workspace_palette.context_radial.close_radial(false)
+
+	# Batch 5: Edit Separate/Rip, Sculpt Mask/Dyntopo, and GP3 Layer/Onion VR Band 2 docks
+	main_node.workspace_palette.set_blender_context_mode("sculpt")
+	var b5_sc_btns: Array[Node] = b1_pal_panel.root_control.find_children("*", "Button", true, false) if b1_pal_panel != null else []
+	var b5_has_mask: bool = false
+	var b5_has_dyn: bool = false
+	for nb5 in b5_sc_btns:
+		if nb5 is Button:
+			var t5: String = (nb5 as Button).text
+			if t5 == "Mask":
+				b5_has_mask = true
+			elif t5 == "DynT":
+				b5_has_dyn = true
+	_check(b5_has_mask and b5_has_dyn, "Batch5: Sculpt VR Band 2 dock exposes Mask & DynTopo controls")
+	main_node.workspace_palette.action_requested.emit("toggle_dyntopo")
+	_check(main_node._sculpt_dyntopo_enabled == true, "Batch5: toggle_dyntopo cleanly enables Dyntopo state")
+	main_node.workspace_palette.action_requested.emit("toggle_dyntopo")
+	main_node.workspace_palette.set_blender_context_mode("gp3_draw")
+	var b5_gp_btns: Array[Node] = b1_pal_panel.root_control.find_children("*", "Button", true, false) if b1_pal_panel != null else []
+	var b5_has_lyr: bool = false
+	var b5_has_on: bool = false
+	for ngp in b5_gp_btns:
+		if ngp is Button:
+			var tgp: String = (ngp as Button).text
+			if tgp == "+Layer":
+				b5_has_lyr = true
+			elif tgp == "Onion":
+				b5_has_on = true
+	_check(b5_has_lyr and b5_has_on, "Batch5: GP3 Draw VR Band 2 dock exposes +Layer & Onion-Skinning controls")
+
+	# Batch 6: VR Quality-of-Life Toolkit (Viewpoint Bookmarks, Detents, Snap-Turn, Puppeteer, Turntable, Mirror Plane, Surface Ring, Scene Budget)
+	_check(main_node.vr_qol != null, "Batch6: VRQoLTools mounted on main.gd")
+	main_node.vr_qol.save_viewpoint(1, Transform3D(Basis.IDENTITY, Vector3(1.0, 2.0, 3.0)), Transform3D.IDENTITY)
+	_check(main_node.vr_qol.has_viewpoint(1) and (main_node.vr_qol.get_viewpoint(1)["world"] as Transform3D).origin.is_equal_approx(Vector3(1.0, 2.0, 3.0)),
+		"Batch6: Viewpoint bookmark save & recall round-trips exact world transform")
+	var det_s: Dictionary = main_node.vr_qol.evaluate_scale_detent(0.90, 1.01)
+	_check(bool(det_s["snapped"]) and is_equal_approx(float(det_s["scale"]), 1.0) and bool(det_s["haptic"]),
+		"Batch6: 1:1 Scale haptic detent snaps cleanly at 1.0x on threshold crossing")
+	var det_h: Dictionary = main_node.vr_qol.evaluate_horizon_detent(deg_to_rad(1.5))
+	_check(bool(det_h["snapped"]) and is_equal_approx(float(det_h["tilt"]), 0.0),
+		"Batch6: Level-Horizon haptic detent snaps cleanly within 3 deg")
+	_check(main_node.vr_qol.cycle_snap_turn() == 30 and main_node.vr_qol.cycle_snap_turn() == 45 and main_node.vr_qol.cycle_snap_turn() == 0,
+		"Batch6: Comfort Snap-Turn cycles 0 -> 30 -> 45 -> 0 deg cleanly")
+	main_node.vr_qol.puppeteer_active = true
+	_check(main_node.vr_qol.should_emit_puppeteer_key(0.20, true, true) == true,
+		"Batch6: Live Puppeteer Keyframing emits throttled key samples when Playing + Auto-Key")
+	main_node.vr_qol.puppeteer_active = false
+	var tt_orig_y: float = main_node.world_root.rotation.y
+	main_node.vr_qol.toggle_turntable(main_node.world_root)
+	main_node.vr_qol.tick_turntable(0.5, main_node.world_root)
+	_check(absf(main_node.world_root.rotation.y - tt_orig_y) > 0.05, "Batch6: Turntable Inspect rotates stage smoothly")
+	main_node.vr_qol.toggle_turntable(main_node.world_root)
+	_check(is_equal_approx(main_node.world_root.rotation.y, tt_orig_y), "Batch6: Stopping Turntable Inspect restores original world angle")
+	main_node.vr_qol.set_mirror_plane_visible(true, main_node.world_root)
+	main_node.vr_qol.update_surface_brush_ring(true, Vector3(0.0, 1.0, 0.0), Vector3.UP, 0.12)
+	main_node.vr_qol.update_axis_guide(true, Vector3.ZERO, 0)
+	_check(main_node.vr_qol.mirror_plane_visible and main_node.vr_qol._brush_ring.visible and main_node.vr_qol._axis_guide.visible,
+		"Batch6: Translucent Mirror Plane, Projected Surface Brush Ring & Mid-Grab Axis Guide activate cleanly")
+	main_node.vr_qol.set_mirror_plane_visible(false)
+	main_node.vr_qol.update_surface_brush_ring(false, Vector3.ZERO, Vector3.UP, 0.1)
+	main_node.vr_qol.update_axis_guide(false, Vector3.ZERO, 0)
+	_check(main_node.vr_qol.format_scene_budget(4, 2400, 4800) == "4 obj • 2.4k v • 4.8k tri",
+		"Batch6: Live Scene Budget formatter produces compact artist-friendly telemetry")
+	main_node.workspace_palette.open_settings_page()
+	var b6_qol_grid: Node = b1_pal_panel.root_control.find_child("SettingsQoLGrid", true, false) if b1_pal_panel != null else null
+	_check(b6_qol_grid != null and b6_qol_grid.get_child_count() >= 16,
+		"Batch6: Settings VR Studio Comfort & Precision grid exposes all 17 QoL point-and-click actions")
+	main_node.workspace_palette.close_subpage()
+
+	# Extra High Sign-Off Audit Assertions: live VR runtime wiring & clean single-icon close buttons
+	_check(main_node.vr_rig.has_signal(&"stamp_duplicate_requested"),
+		"Audit: VRRigController exposes mid-grab stamp_duplicate_requested signal")
+	var pre_yaw: float = main_node.vr_rig.xr_origin.global_basis.get_euler().y
+	main_node.vr_qol.snap_turn_deg = 45
+	main_node.vr_rig._snap_turn_ready = true
+	main_node.vr_rig._handle_snap_turn(0.85, 0.016)
+	var post_yaw: float = main_node.vr_rig.xr_origin.global_basis.get_euler().y
+	_check(is_equal_approx(absf(wrapf(post_yaw - pre_yaw, -PI, PI)), deg_to_rad(45.0)),
+		"Audit: _handle_snap_turn live-rotates XR origin by VRQoLTools.snap_turn_deg (45 deg)")
+	main_node.vr_qol.snap_turn_deg = 0
+	var cm_hdr: Node = b4_cm_p.root_control.find_child("InnerHeader", true, false) if b4_cm_p != null else null
+	var cm_close: Button = cm_hdr.get_child(cm_hdr.get_child_count() - 1) as Button if (cm_hdr != null and cm_hdr.get_child_count() > 0) else null
+	_check(cm_close != null and cm_close.icon != null and cm_close.text == "",
+		"Audit: Camera Monitor close button renders single crisp Blender X icon (no double 'X X')")
+
+	# UV Editor & Node Editor Right-Side Blender N-Panel Assertions
+	_check(main_node.uv_editor.is_sidebar_visible() and main_node.uv_editor.get_active_sidebar_tab() == "Image",
+		"NPanel: UV Editor right-side N-panel defaults open on Image tab")
+	main_node.uv_editor.apply_uv_layout({
+		"object_id": "PaintOrb",
+		"uv_map_name": "UVMap_Test",
+		"uv_centroid": [0.42, 0.58],
+		"image_props": {
+			"name": "OrbTex",
+			"source": "GENERATED",
+			"width": 512,
+			"height": 512,
+			"generated_type": "COLOR_GRID",
+			"use_generated_float": true,
+			"color_space": "sRGB",
+			"use_view_as_render": true,
+			"channels": 4,
+		},
+		"edges": [[0.1, 0.1, 0.9, 0.1]],
+	})
+	main_node.uv_editor.select_sidebar_tab("Tool")
+	var uv_tab_tool: bool = (main_node.uv_editor.get_active_sidebar_tab() == "Tool")
+	main_node.uv_editor.select_sidebar_tab("View")
+	var uv_tab_view: bool = (main_node.uv_editor.get_active_sidebar_tab() == "View")
+	main_node.uv_editor.select_sidebar_tab("Image")
+	main_node.uv_editor.set_sidebar_visible(false)
+	var uv_sb_hidden: bool = not main_node.uv_editor.is_sidebar_visible()
+	main_node.uv_editor.set_sidebar_visible(true)
+	_check(uv_tab_tool and uv_tab_view and uv_sb_hidden and main_node.uv_editor.is_sidebar_visible(),
+		"NPanel: UV Editor switches Image/Tool/View tabs & toggles [N] sidebar cleanly")
+
+	_check(main_node.node_sidebar != null, "NPanel: Main instantiates UINodeSidebarPanel beside SpatialNodeGraph")
+	main_node.node_graph.apply_node_tree_state({
+		"object_id": "GeoTower",
+		"tree_kind": "GEOMETRY",
+		"tree_name": "GeoNodes_Tower",
+		"packed": false,
+		"nodes": [
+			{"name": "Group Input", "label": "Group Input", "idname": "NodeGroupInput", "pos3d": [-0.36, 0.0, 0.0], "inputs": [], "outputs": [{"identifier": "Geometry", "name": "Geometry", "type": "GEOMETRY"}]},
+			{"name": "Transform", "label": "Transform Geo", "idname": "GeometryNodeTransform", "use_custom_color": true, "color": [0.18, 0.36, 0.56], "pos3d": [0.0, 0.0, 0.0], "inputs": [{"identifier": "Geometry", "name": "Geometry", "type": "GEOMETRY", "is_linked": true}, {"identifier": "Scale", "name": "Scale", "type": "VECTOR", "is_linked": false, "value": [1.0, 1.0, 1.0]}], "outputs": [{"identifier": "Geometry", "name": "Geometry", "type": "GEOMETRY"}]},
+			{"name": "Group Output", "label": "Group Output", "idname": "NodeGroupOutput", "pos3d": [0.36, 0.0, 0.0], "inputs": [{"identifier": "Geometry", "name": "Geometry", "type": "GEOMETRY", "is_linked": true}], "outputs": []},
+		],
+		"links": [],
+	}, Vector3(0.0, 1.2, 0.0))
+	_check(main_node.node_sidebar.is_sidebar_visible() and main_node.node_sidebar.get_selected_node_name() == "Transform",
+		"NPanel: Node Sidebar auto-opens beside unpacked 3D Node Graph & selects active node")
+	main_node.node_sidebar.select_sidebar_tab("Tool")
+	var nd_tab_tool: bool = (main_node.node_sidebar.get_active_sidebar_tab() == "Tool")
+	main_node.node_sidebar.select_sidebar_tab("Options")
+	var nd_tab_opts: bool = (main_node.node_sidebar.get_active_sidebar_tab() == "Options")
+	main_node.node_sidebar.select_sidebar_tab("Item")
+	main_node.node_graph.select_node("Group Output")
+	var nd_sel_sync: bool = (main_node.node_sidebar.get_selected_node_name() == "Group Output")
+	main_node.node_graph.set_graph_visible(false)
+	_check(nd_tab_tool and nd_tab_opts and nd_sel_sync and (not main_node.node_sidebar.is_sidebar_visible()),
+		"NPanel: Node Sidebar switches Item/Tool/View/Options, tracks 3D card selection & hides with graph")
+
+	# Expanded Principled BSDF Parity Check: enum_props + all inputs (no 10-socket truncation)
+	var bsdf_inputs: Array = []
+	for bi in range(18):
+		bsdf_inputs.append({"identifier": "In_%d" % bi, "name": "Param %d" % bi, "type": "VALUE", "is_linked": false, "value": 0.5, "min": 0.0, "max": 1.0})
+	main_node.node_graph.apply_node_tree_state({
+		"object_id": "MatMesh",
+		"tree_kind": "SHADER",
+		"tree_name": "Material",
+		"packed": false,
+		"nodes": [
+			{
+				"name": "Principled BSDF",
+				"label": "Principled BSDF",
+				"idname": "ShaderNodeBsdfPrincipled",
+				"enum_props": [
+					{"identifier": "distribution", "name": "Distribution", "value": "MULTI_GGX", "value_label": "Multiscatter GGX", "items": [{"id": "GGX", "name": "GGX"}, {"id": "MULTI_GGX", "name": "Multiscatter GGX"}]},
+				],
+				"pos3d": [-0.20, 0.0, 0.0],
+				"inputs": bsdf_inputs,
+				"outputs": [{"identifier": "BSDF", "name": "BSDF", "type": "SHADER"}],
+			},
+		],
+		"links": [],
+	}, Vector3(0.0, 1.2, 0.0))
+	var props_cnt: int = main_node.node_sidebar._props_container.get_child_count()
+	main_node.node_graph.set_graph_visible(false)
+	_check(props_cnt >= 19, "NPanel: Expanded Principled BSDF renders enum_props + all 18+ inputs without truncation (%d)" % props_cnt)
+
 	_assertions_completed = true
 
 

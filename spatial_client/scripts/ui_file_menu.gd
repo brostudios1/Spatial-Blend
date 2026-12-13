@@ -147,9 +147,10 @@ func _rebuild_directory_list() -> void:
 
 	# 1. Parent Directory (..) shortcut
 	var up_btn := Button.new()
-	up_btn.text = "📁 ..  (Parent Folder)"
+	up_btn.text = "..  (Parent Folder)"
 	up_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	up_btn.add_theme_font_size_override(&"font_size", 10)
+	BlenderIcons.apply_button_icon(up_btn, "file_parent", 14)
 	up_btn.pressed.connect(func() -> void: navigate_parent_directory())
 	_files_list.add_child(up_btn)
 
@@ -175,9 +176,10 @@ func _rebuild_directory_list() -> void:
 		for dname in dirs:
 			var sub_path: String = _current_dir.path_join(dname)
 			var dbtn := Button.new()
-			dbtn.text = "📁 %s/" % dname
+			dbtn.text = "%s/" % dname
 			dbtn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 			dbtn.add_theme_font_size_override(&"font_size", 10)
+			BlenderIcons.apply_button_icon(dbtn, "file_folder", 14)
 			dbtn.pressed.connect(func() -> void: navigate_to_directory(sub_path))
 			_files_list.add_child(dbtn)
 
@@ -191,6 +193,7 @@ func _rebuild_directory_list() -> void:
 				bbtn.text = "Open .blend: %s" % fname
 				bbtn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 				bbtn.add_theme_font_size_override(&"font_size", 10)
+				BlenderIcons.apply_button_icon(bbtn, "file_blend", 14)
 				bbtn.pressed.connect(func() -> void: command_requested.emit("open_blend", "", {"path": full_p}))
 				_files_list.add_child(bbtn)
 			elif ext in ["glb", "gltf", "obj", "fbx", "usd", "usdc", "usda", "stl"]:
@@ -199,6 +202,7 @@ func _rebuild_directory_list() -> void:
 				ibtn.text = "Import Asset: %s" % fname
 				ibtn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 				ibtn.add_theme_font_size_override(&"font_size", 10)
+				BlenderIcons.apply_button_icon(ibtn, "import", 14)
 				ibtn.pressed.connect(func() -> void: command_requested.emit("import_asset", "", {"path": full_p}))
 				_files_list.add_child(ibtn)
 			elif ext in ["png", "jpg", "jpeg"]:
@@ -207,6 +211,7 @@ func _rebuild_directory_list() -> void:
 				rbtn.text = "Pin Ref Image: %s" % fname
 				rbtn.alignment = HORIZONTAL_ALIGNMENT_LEFT
 				rbtn.add_theme_font_size_override(&"font_size", 10)
+				BlenderIcons.apply_button_icon(rbtn, "image", 14)
 				rbtn.pressed.connect(func() -> void: command_requested.emit("load_reference_image", "", {"path": full_p}))
 				_files_list.add_child(rbtn)
 
@@ -253,7 +258,9 @@ func _build_ui(root: Control) -> void:
 
 	var hdr := HBoxContainer.new()
 	hdr.name = "InnerHeader"
+	hdr.add_theme_constant_override(&"separation", 5)
 	vbox.add_child(hdr)
+	hdr.add_child(BlenderIcons.make_icon_rect("file_folder", 16, Color(0.40, 0.88, 1.0, 1.0)))
 	var title := Label.new()
 	title.text = "FILES & I/O (.blend • Directory Browser • Import/Export • Ref Images)"
 	title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -262,7 +269,9 @@ func _build_ui(root: Control) -> void:
 	hdr.add_child(title)
 
 	var close_btn := Button.new()
-	close_btn.text = "X"
+	close_btn.text = ""
+	close_btn.tooltip_text = "Close Files & I/O"
+	BlenderIcons.apply_button_icon(close_btn, "x", 13)
 	close_btn.pressed.connect(func() -> void: _window_mgr.set_panel_visible(_panel_id, false))
 	hdr.add_child(close_btn)
 
@@ -275,20 +284,20 @@ func _build_ui(root: Control) -> void:
 	var row1 := HBoxContainer.new()
 	row1.add_theme_constant_override(&"separation", 4)
 	vbox.add_child(row1)
-	_add_btn(row1, "New", func() -> void: command_requested.emit("new_scene", "", {"add_starter_cube": true}))
-	_add_btn(row1, "Open Latest", func() -> void: command_requested.emit("open_blend", "", {"directory": _current_dir}))
-	_add_btn(row1, "Save [Ctrl+S]", func() -> void: command_requested.emit("save_blend", "", {"directory": _current_dir}))
-	_add_btn(row1, "Save As...", func() -> void: keyboard_requested.emit("save_as", "Save .blend As (filename):", "scene_v1.blend"))
-	_add_btn(row1, "+ Ref Image", func() -> void: command_requested.emit("load_reference_image", "", {"directory": _current_dir}))
+	_add_btn(row1, "New", func() -> void: command_requested.emit("new_scene", "", {"add_starter_cube": true}), "file_new")
+	_add_btn(row1, "Open Latest", func() -> void: command_requested.emit("open_blend", "", {"directory": _current_dir}), "file_blend")
+	_add_btn(row1, "Save [Ctrl+S]", func() -> void: command_requested.emit("save_blend", "", {"directory": _current_dir}), "file_tick")
+	_add_btn(row1, "Save As...", func() -> void: keyboard_requested.emit("save_as", "Save .blend As (filename):", "scene_v1.blend"), "disk_drive")
+	_add_btn(row1, "+ Ref Image", func() -> void: command_requested.emit("load_reference_image", "", {"directory": _current_dir}), "image")
 
 	# Row 2: Import / Export Formats
 	var row2 := HBoxContainer.new()
 	row2.add_theme_constant_override(&"separation", 4)
 	vbox.add_child(row2)
-	_add_btn(row2, "Import Latest", func() -> void: command_requested.emit("import_asset", "", {"directory": _current_dir}))
+	_add_btn(row2, "Import Latest", func() -> void: command_requested.emit("import_asset", "", {"directory": _current_dir}), "import")
 	for fmt in ["glb", "obj", "fbx", "usd", "stl"]:
 		var f: String = str(fmt)
-		_add_btn(row2, "Exp ." + f.to_upper(), func() -> void: command_requested.emit("export_asset", "", {"format": f, "directory": _current_dir}))
+		_add_btn(row2, "Exp ." + f.to_upper(), func() -> void: command_requested.emit("export_asset", "", {"format": f, "directory": _current_dir}), "export")
 
 	# Row 3: Directory Navigation Bar (Up, Home, Path Edit, Go, Set Default)
 	var nav_row := HBoxContainer.new()
@@ -296,14 +305,16 @@ func _build_ui(root: Control) -> void:
 	vbox.add_child(nav_row)
 
 	var up_top := Button.new()
-	up_top.text = "↑ .."
+	up_top.text = ".."
 	up_top.add_theme_font_size_override(&"font_size", 10)
+	BlenderIcons.apply_button_icon(up_top, "file_parent", 13)
 	up_top.pressed.connect(func() -> void: navigate_parent_directory())
 	nav_row.add_child(up_top)
 
 	var home_b := Button.new()
 	home_b.text = "Home"
 	home_b.add_theme_font_size_override(&"font_size", 10)
+	BlenderIcons.apply_button_icon(home_b, "file_folder", 13)
 	home_b.pressed.connect(func() -> void: navigate_to_directory(_default_project_dir))
 	nav_row.add_child(home_b)
 
@@ -354,10 +365,13 @@ func _build_ui(root: Control) -> void:
 	_rebuild_directory_list()
 
 
-func _add_btn(parent: Control, label_txt: String, cb: Callable) -> void:
+func _add_btn(parent: Control, label_txt: String, cb: Callable, icon_name: String = "") -> Button:
 	var btn := Button.new()
 	btn.text = label_txt
 	btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	btn.add_theme_font_size_override(&"font_size", 10)
+	if not icon_name.is_empty():
+		BlenderIcons.apply_button_icon(btn, icon_name, 13)
 	btn.pressed.connect(cb)
 	parent.add_child(btn)
+	return btn
