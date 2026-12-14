@@ -87,6 +87,24 @@ SHADER_NODE_CATALOG: list[dict[str, Any]] = [
     {"idname": "ShaderNodeMix", "label": "Mix", "category": "Converter", "accepts": ["RGBA", "VALUE", "VECTOR"]},
 ]
 
+COMPOSITOR_NODE_CATALOG: list[dict[str, Any]] = [
+    {"idname": "CompositorNodeRLayers", "label": "Render Layers", "category": "Input", "accepts": []},
+    {"idname": "NodeGroupOutput", "label": "Group Output", "category": "Output", "accepts": ["RGBA"]},
+    {"idname": "CompositorNodeViewer", "label": "Viewer", "category": "Output", "accepts": ["RGBA"]},
+    {"idname": "CompositorNodeGlare", "label": "Glare", "category": "Filter", "accepts": ["RGBA", "VALUE"]},
+    {"idname": "CompositorNodeBlur", "label": "Blur", "category": "Filter", "accepts": ["RGBA", "VALUE"]},
+    {"idname": "CompositorNodeDenoise", "label": "Denoise", "category": "Filter", "accepts": ["RGBA"]},
+    {"idname": "CompositorNodeColorBalance", "label": "Color Balance", "category": "Color", "accepts": ["RGBA", "VALUE"]},
+    {"idname": "CompositorNodeHueSat", "label": "Hue/Sat/Value", "category": "Color", "accepts": ["RGBA", "VALUE"]},
+    {"idname": "CompositorNodeColorCorrection", "label": "Color Correction", "category": "Color", "accepts": ["RGBA"]},
+    {"idname": "CompositorNodeAlphaOver", "label": "Alpha Over", "category": "Color", "accepts": ["RGBA", "VALUE"]},
+    {"idname": "CompositorNodeTransform", "label": "Transform", "category": "Distort", "accepts": ["RGBA", "VALUE"]},
+    {"idname": "CompositorNodeLensdist", "label": "Lens Distortion", "category": "Distort", "accepts": ["RGBA", "VALUE"]},
+    {"idname": "CompositorNodeTrackPos", "label": "Track Position", "category": "Input", "accepts": []},
+    {"idname": "CompositorNodePlaneTrackDeform", "label": "Plane Track Deform", "category": "Distort", "accepts": ["RGBA"]},
+    {"idname": "CompositorNodePosterize", "label": "Posterize", "category": "Color", "accepts": ["RGBA", "VALUE"]},
+]
+
 
 def _socket_color(sock: Any) -> list[float]:
     try:
@@ -232,6 +250,21 @@ class NodeOpsHandler:
             if nt is None and create_if_missing:
                 nt = bpy.data.node_groups.new("SpatialCompositor", "CompositorNodeTree")
                 scene.compositing_node_group = nt
+            if nt is not None and create_if_missing and len(nt.nodes) == 0:
+                rl = nt.nodes.new("CompositorNodeRLayers")
+                rl.location = (-260.0, 0.0)
+                out_n = nt.nodes.new("NodeGroupOutput")
+                out_n.location = (220.0, 0.0)
+                if hasattr(nt, "interface"):
+                    try:
+                        if not any(it.in_out == "OUTPUT" for it in nt.interface.items_tree):
+                            nt.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+                    except Exception:
+                        pass
+                src_s = rl.outputs.get("Image") or (rl.outputs[0] if len(rl.outputs) > 0 else None)
+                dst_s = out_n.inputs.get("Image") or (out_n.inputs[0] if len(out_n.inputs) > 0 else None)
+                if src_s is not None and dst_s is not None:
+                    nt.links.new(src_s, dst_s)
             return None, nt, "COMPOSITOR::Scene"
 
         obj = self.engine._find_object(object_id)
@@ -367,7 +400,10 @@ class NodeOpsHandler:
             "packed": packed,
             "nodes": nodes_out,
             "links": links_out,
-            "catalog": GEOMETRY_NODE_CATALOG if str(tree_kind).upper() == "GEOMETRY" else SHADER_NODE_CATALOG,
+            "catalog": (
+                GEOMETRY_NODE_CATALOG if str(tree_kind).upper() == "GEOMETRY"
+                else (COMPOSITOR_NODE_CATALOG if str(tree_kind).upper() == "COMPOSITOR" else SHADER_NODE_CATALOG)
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -693,11 +729,22 @@ class NodeOpsHandler:
 
     def op_get_node_catalog(self, _object_id: str, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
+        from node_registry_ext import build_live_node_catalog
 
         kind = str(params.get("tree_kind", "GEOMETRY")).upper()
         sock_type = str(params.get("socket_type", "")).upper()
-        base = GEOMETRY_NODE_CATALOG if kind == "GEOMETRY" else SHADER_NODE_CATALOG
-        filtered = [n for n in base if not sock_type or sock_type in n.get("accepts", [])] if sock_type else base
+        search_q = str(params.get("query", "")).strip()
+        base = (
+            GEOMETRY_NODE_CATALOG if kind == "GEOMETRY"
+            else (COMPOSITOR_NODE_CATALOG if kind == "COMPOSITOR" else SHADER_NODE_CATALOG)
+        )
+        live_items = build_live_node_catalog(kind.lower(), search_query=search_q)
+        seen_ids = {str(n.get("idname", "")) for n in base}
+        merged = list(base) + [n for n in live_items if str(n.get("idname", "")) not in seen_ids]
+        filtered = [n for n in merged if not sock_type or not n.get("accepts") or sock_type in n.get("accepts", [])] if sock_type else merged
+        if search_q:
+            ql = search_q.lower()
+            filtered = [n for n in filtered if ql in str(n.get("label", "")).lower() or ql in str(n.get("idname", "")).lower()]
         return OpResult(
             True,
             "get_node_catalog",

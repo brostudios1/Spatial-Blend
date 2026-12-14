@@ -510,16 +510,26 @@ class _SceneSnapshot:
 @dataclass
 class OpResult:
     ok: bool
-    op: str
-    object_id: str
-    message: str
-    revision: int
-    dirty_objects: list[str]
-    removed_objects: list[str]
+    op: str = ""
+    object_id: str = ""
+    message: str = ""
+    revision: int = 0
+    dirty_objects: list[str] = field(default_factory=list)
+    removed_objects: list[str] = field(default_factory=list)
     full_sync: bool = False
     extra_events: list[dict[str, Any]] = field(default_factory=list)
     topology_objects: list[str] = field(default_factory=list)
     extra_binary_packets: list[bytes] = field(default_factory=list)
+    data: Any = None
+    error: str = ""
+
+    @classmethod
+    def make_ok(cls, message: str = "OK", *, op: str = "", object_id: str = "", revision: int = 0, dirty: list[str] | None = None, extra_events: list[dict[str, Any]] | None = None) -> "OpResult":
+        return cls(True, op, object_id, message, revision, list(dirty or []), [], extra_events=list(extra_events or []))
+
+    @classmethod
+    def make_err(cls, message: str = "Error", *, op: str = "", object_id: str = "", revision: int = 0) -> "OpResult":
+        return cls(False, op, object_id, message, revision, [], [])
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +546,7 @@ class BlenderMeshEngine:
         from deform_ops import DeformOpsHandler
         from file_ops import FileOpsHandler
         from node_ops import NodeOpsHandler
+        from vse_clip_ops import VSEClipOpsHandler
         from physics_ops import PhysicsOpsHandler
         from render_ops import RenderLookDevHandler
         from rig_ops import RigOpsHandler
@@ -557,16 +568,48 @@ class BlenderMeshEngine:
         self._in_adjust_last_op: bool = False
         self._open_drag_undo: set[tuple[str, str]] = set()
 
+        from modifier_stack_ops import ModifierStackOpsHandler
+        from node_registry_ext import NodeRegistryExtHandler
+        from object_types_ops import ObjectTypesOpsHandler
+        from mesh_extra_ops import MeshExtraOpsHandler
+        from gp3_ext_ops import GP3ExtOpsHandler
+        from sculpt_paint_ext_ops import SculptPaintExtOpsHandler
+        from anim_rig_ext_ops import AnimRigExtOpsHandler
+        from physics_ext_ops import PhysicsExtOpsHandler
+        from render_ext_ops import RenderExtOpsHandler
+        from vse_clip_ext_ops import VSEClipExtOpsHandler
+        from viewport_image_ops import ViewportImageOpsHandler
+        from files_assets_ops import FilesAssetsOpsHandler
+        from outliner_prefs_f3_ops import OutlinerPrefsF3OpsHandler
+        from panel_introspector import PanelIntrospectorHandler
+        from viewport_inspector_ops import ViewportInspectorOpsHandler
+        self._op_history: list[dict[str, Any]] = []
         self.file_ops = FileOpsHandler(self)
         self.scene_tree = SceneTreeHandler(self)
         self.sculpt_draw = SculptDrawHandler(self)
         self.node_ops = NodeOpsHandler(self)
         self.anim_ops = AnimOpsHandler(self)
+        self.vse_clip = VSEClipOpsHandler(self)
         self.rig_ops = RigOpsHandler(self)
         self.uv_paint = UVPaintOpsHandler(self)
         self.deform_ops = DeformOpsHandler(self)
         self.physics_ops = PhysicsOpsHandler(self)
         self.render_ops = RenderLookDevHandler(self)
+        self.modifier_stack_ops = ModifierStackOpsHandler(self)
+        self.node_registry_ext = NodeRegistryExtHandler(self)
+        self.object_types_ops = ObjectTypesOpsHandler(self)
+        self.mesh_extra_ops = MeshExtraOpsHandler(self)
+        self.gp3_ext_ops = GP3ExtOpsHandler(self)
+        self.sculpt_paint_ext_ops = SculptPaintExtOpsHandler(self)
+        self.anim_rig_ext_ops = AnimRigExtOpsHandler(self)
+        self.physics_ext_ops = PhysicsExtOpsHandler(self)
+        self.render_ext_ops = RenderExtOpsHandler(self)
+        self.vse_clip_ext_ops = VSEClipExtOpsHandler(self)
+        self.viewport_image_ops = ViewportImageOpsHandler(self)
+        self.files_assets_ops = FilesAssetsOpsHandler(self)
+        self.outliner_prefs_f3_ops = OutlinerPrefsF3OpsHandler(self)
+        self.panel_introspector = PanelIntrospectorHandler(self)
+        self.viewport_inspector_ops = ViewportInspectorOpsHandler(self)
         self._ensure_studio_hdri_cache()
 
         if not keep_default_scene:
@@ -712,161 +755,22 @@ class BlenderMeshEngine:
     # ------------------------------------------------------------------
 
     def introspect_modifiers_rna(self, obj: Any) -> list[dict[str, Any]]:
-        """Auto-extract live editable RNA schema for every modifier & Geometry Node input."""
+        """Auto-extract full live Blender 5.3 RNA schema (props + collapsible subpanels) for every modifier."""
+        import rna_introspector as ri
         result: list[dict[str, Any]] = []
-        for mod in obj.modifiers:
-            props_out: list[dict[str, Any]] = []
-
-            # Geometry Nodes dynamic socket interface
-            if mod.type == "NODES" and getattr(mod, "node_group", None) is not None:
-                iface = getattr(mod.node_group, "interface", None)
-                items_tree = getattr(iface, "items_tree", []) if iface else []
-                for item in items_tree:
-                    if getattr(item, "item_type", "") != "SOCKET" or getattr(item, "in_out", "") != "INPUT":
-                        continue
-                    sid = getattr(item, "identifier", "")
-                    stype = getattr(item, "socket_type", "")
-                    if not sid:
-                        continue
-                    try:
-                        val = mod[sid]
-                    except (KeyError, TypeError):
-                        continue
-                    if "Float" in stype:
-                        props_out.append({
-                            "prop": f"gn:{sid}",
-                            "label": str(item.name),
-                            "kind": "FLOAT",
-                            "value": float(val),
-                            "min": float(getattr(item, "min_value", -10.0)),
-                            "max": float(getattr(item, "max_value", 10.0)),
-                            "step": 0.05,
-                        })
-                    elif "Int" in stype:
-                        props_out.append({
-                            "prop": f"gn:{sid}",
-                            "label": str(item.name),
-                            "kind": "INT",
-                            "value": int(val),
-                            "min": int(max(-100, getattr(item, "min_value", 0))),
-                            "max": int(min(100, getattr(item, "max_value", 20))),
-                            "step": 1,
-                        })
-                    elif "Bool" in stype:
-                        props_out.append({
-                            "prop": f"gn:{sid}",
-                            "label": str(item.name),
-                            "kind": "BOOL",
-                            "value": bool(val),
-                        })
-
-            # Standard Blender RNA properties on every modifier (prioritize object slots & primary sliders first!)
-            prio_order = {
-                "object": 0, "mirror_object": 0, "target": 0, "offset_object": 0,
-                "levels": 0, "render_levels": 1, "thickness": 0, "offset": 1,
-                "width": 0, "segments": 1, "count": 0, "ratio": 0, "voxel_size": 0,
-                "operation": 1, "solver": 2, "use_axis": 1, "use_clip": 2,
-                "use_mirror_merge": 3, "relative_offset_displace": 1, "use_relative_offset": 2,
-            }
-            ordered_props = sorted(
-                mod.bl_rna.properties,
-                key=lambda pr: (prio_order.get(pr.identifier, 50), pr.identifier),
-            )
-            for prop in ordered_props:
-                pid = prop.identifier
-                if pid in RNA_SKIP_PROPS or pid.startswith("open_") or prop.is_readonly:
-                    continue
-                if len(props_out) >= 12:
-                    break
-                ptype = prop.type
-                arr_len = getattr(prop, "array_length", 0)
-                try:
-                    val = getattr(mod, pid)
-                except Exception:
-                    continue
-
-                if pid == "use_axis" and ptype == "BOOLEAN" and arr_len == 3:
-                    for ax_i, ax_lbl in enumerate(("Axis X", "Axis Y", "Axis Z")):
-                        props_out.append({
-                            "prop": f"use_axis[{ax_i}]",
-                            "label": ax_lbl,
-                            "kind": "BOOL",
-                            "value": bool(val[ax_i]),
-                        })
-                elif pid == "relative_offset_displace" and ptype == "FLOAT" and arr_len == 3:
-                    for ax_i, ax_lbl in enumerate(("Rel Offset X", "Rel Offset Y", "Rel Offset Z")):
-                        props_out.append({
-                            "prop": f"relative_offset_displace[{ax_i}]",
-                            "label": ax_lbl,
-                            "kind": "FLOAT",
-                            "value": float(val[ax_i]),
-                            "min": -5.0,
-                            "max": 5.0,
-                            "step": 0.05,
-                        })
-                elif ptype == "FLOAT" and arr_len == 0:
-                    smin = float(max(-50.0, getattr(prop, "soft_min", -10.0)))
-                    smax = float(min(50.0, getattr(prop, "soft_max", 10.0)))
-                    if smax <= smin:
-                        smin, smax = -10.0, 10.0
-                    props_out.append({
-                        "prop": pid,
-                        "label": str(prop.name or pid),
-                        "kind": "FLOAT",
-                        "value": float(val),
-                        "min": smin,
-                        "max": smax,
-                        "step": max(0.005, (smax - smin) / 100.0),
-                    })
-                elif ptype == "INT" and getattr(prop, "array_length", 0) == 0:
-                    smin = int(max(-64, getattr(prop, "soft_min", 0)))
-                    smax = int(min(64, getattr(prop, "soft_max", 16)))
-                    if smax <= smin:
-                        smin, smax = 0, 16
-                    props_out.append({
-                        "prop": pid,
-                        "label": str(prop.name or pid),
-                        "kind": "INT",
-                        "value": int(val),
-                        "min": smin,
-                        "max": smax,
-                        "step": 1,
-                    })
-                elif ptype == "BOOLEAN" and getattr(prop, "array_length", 0) == 0:
-                    props_out.append({
-                        "prop": pid,
-                        "label": str(prop.name or pid),
-                        "kind": "BOOL",
-                        "value": bool(val),
-                    })
-                elif ptype == "ENUM" and not getattr(prop, "is_enum_flag", False):
-                    enum_items = [e.identifier for e in prop.enum_items][:12]
-                    if enum_items:
-                        props_out.append({
-                            "prop": pid,
-                            "label": str(prop.name or pid),
-                            "kind": "ENUM",
-                            "value": str(val),
-                            "items": enum_items,
-                        })
-                elif ptype == "POINTER":
-                    fixed = getattr(prop, "fixed_type", None)
-                    fixed_id = str(getattr(fixed, "identifier", "")) if fixed is not None else ""
-                    if fixed_id == "Object":
-                        props_out.append({
-                            "prop": pid,
-                            "label": str(prop.name or pid),
-                            "kind": "OBJECT",
-                            "value": str(val.name) if val is not None else "",
-                        })
-
-            result.append({
-                "name": mod.name,
-                "type": mod.type,
-                "show_viewport": bool(mod.show_viewport),
-                "props": props_out,
-            })
+        for mod in getattr(obj, "modifiers", []):
+            card = ri.introspect_modifier_card(obj, mod)
+            # Keep backward-compatible ENUM `items` alias for existing tests
+            for p in card.get("props", []):
+                if p.get("kind") == "ENUM" and "options" in p and "items" not in p:
+                    p["items"] = p["options"]
+            result.append(card)
         return result
+
+    def introspect_shader_fx_rna(self, obj: Any) -> list[dict[str, Any]]:
+        """Auto-extract full live Blender 5.3 RNA schema for Grease Pencil ShaderFx visual effects."""
+        import rna_introspector as ri
+        return [ri.introspect_shader_fx_card(obj, fx) for fx in getattr(obj, "shader_effects", [])]
 
     # ------------------------------------------------------------------
     # Materials & Shader Nodes
@@ -2255,8 +2159,27 @@ class BlenderMeshEngine:
                     uvs = uv_flat.reshape(n_loops, 2)
                     uvs[:, 1] = 1.0 - uvs[:, 1]
 
-                # Stream dark-charcoal vertex mask shading when a Blender Sculpt Mask is painted
+                # Stream Sculpt Face Sets pastel tints + dark-charcoal Sculpt Mask shading via SBMS vertex colors
                 colors_arr = None
+                fs_attr = obj.data.attributes.get(".sculpt_face_set") if hasattr(obj.data, "attributes") else None
+                if fs_attr is not None and len(fs_attr.data) == len(mesh.polygons) and len(mesh.polygons) > 0:
+                    fsv = np.empty(len(mesh.polygons), dtype=np.int32)
+                    fs_attr.data.foreach_get("value", fsv)
+                    if len(np.unique(np.abs(fsv))) > 1:
+                        palette = np.array([
+                            [0.86, 0.88, 0.92, 1.0],
+                            [0.42, 0.78, 0.96, 1.0],
+                            [0.95, 0.56, 0.42, 1.0],
+                            [0.46, 0.88, 0.58, 1.0],
+                            [0.96, 0.82, 0.38, 1.0],
+                            [0.78, 0.54, 0.96, 1.0],
+                            [0.36, 0.90, 0.84, 1.0],
+                            [0.95, 0.52, 0.74, 1.0],
+                        ], dtype=np.float32)
+                        loop_poly_idx = np.empty(n_loops, dtype=np.int32)
+                        for p_i, poly_obj in enumerate(mesh.polygons):
+                            loop_poly_idx[poly_obj.loop_start : poly_obj.loop_start + poly_obj.loop_total] = p_i
+                        colors_arr = palette[np.abs(fsv[loop_poly_idx]) % len(palette)].copy()
                 mask_attr = obj.data.attributes.get(".sculpt_mask") if hasattr(obj.data, "attributes") else None
                 if mask_attr is not None and len(mask_attr.data) == n_verts:
                     mv = np.empty(n_verts, dtype=np.float32)
@@ -2264,7 +2187,10 @@ class BlenderMeshEngine:
                     if float(np.max(mv)) > 0.01:
                         lm = np.clip(mv[loop_vidx], 0.0, 1.0)
                         shade = 1.0 - 0.72 * lm
-                        colors_arr = np.column_stack([shade, shade, shade, np.ones_like(shade)]).astype(np.float32)
+                        if colors_arr is None:
+                            colors_arr = np.column_stack([shade, shade, shade, np.ones_like(shade)]).astype(np.float32)
+                        else:
+                            colors_arr[:, :3] *= shade[:, None]
 
                 tri_loops = np.empty(n_tris * 3, dtype=np.int32)
                 mesh.loop_triangles.foreach_get("loops", tri_loops)
@@ -2519,7 +2445,7 @@ class BlenderMeshEngine:
             is_cutter = bool(obj.get("sb_is_cutter", False)) or obj.display_type == "WIRE"
             is_splat = bool(obj.get("sb_is_splat_proxy", False))
 
-            if obj.type in ("MESH", "CURVE"):
+            if obj.type in ("MESH", "CURVE", "CURVES", "SURFACE", "FONT", "META", "LATTICE", "POINTCLOUD", "VOLUME", "GREASEPENCIL", "EMPTY", "LIGHT_PROBE", "SPEAKER"):
                 mat_meta = self._get_material_meta(obj)
                 shape_keys_out: list[dict[str, Any]] = []
                 if obj.type == "MESH" and getattr(obj.data, "shape_keys", None) is not None:
@@ -2571,6 +2497,7 @@ class BlenderMeshEngine:
                     ],
                     "active_material_index": int(getattr(obj, "active_material_index", 0)),
                     "modifiers_rna": self.introspect_modifiers_rna(obj),
+                    "shader_effects_rna": self.introspect_shader_fx_rna(obj) if obj.type == "GREASEPENCIL" else [],
                     "shape_keys": shape_keys_out,
                     "active_shape_key": (obj.active_shape_key.name if getattr(obj, "active_shape_key", None) else ""),
                     "vertex_groups": [vg.name for vg in obj.vertex_groups] if hasattr(obj, "vertex_groups") else [],
@@ -2784,7 +2711,23 @@ class BlenderMeshEngine:
             "remove_modifier": self._op_remove_modifier,
             "apply_modifier": self._op_apply_modifier,
             "toggle_modifier": self._op_toggle_modifier,
-            "move_modifier": self._op_move_modifier,
+            "move_modifier": lambda oid, p: self.modifier_stack_ops.op_move_modifier_ext(oid, p),
+            "duplicate_modifier": lambda oid, p: self.modifier_stack_ops.op_duplicate_modifier(oid, p),
+            "rename_modifier": lambda oid, p: self.modifier_stack_ops.op_rename_modifier(oid, p),
+            "pin_modifier": lambda oid, p: self.modifier_stack_ops.op_pin_modifier(oid, p),
+            "toggle_modifier_flag": lambda oid, p: self.modifier_stack_ops.op_toggle_modifier_flag(oid, p),
+            "copy_modifier_to_selected": lambda oid, p: self.modifier_stack_ops.op_copy_modifier_to_selected(oid, p),
+            "apply_modifier_as_shapekey": lambda oid, p: self.modifier_stack_ops.op_apply_modifier_as_shapekey(oid, p),
+            "add_shader_fx": lambda oid, p: self.modifier_stack_ops.op_add_shader_fx(oid, p),
+            "remove_shader_fx": lambda oid, p: self.modifier_stack_ops.op_remove_shader_fx(oid, p),
+            "toggle_shader_fx": lambda oid, p: self.modifier_stack_ops.op_toggle_shader_fx(oid, p),
+            "move_shader_fx": lambda oid, p: self.modifier_stack_ops.op_move_shader_fx(oid, p),
+            "rename_shader_fx": lambda oid, p: self.modifier_stack_ops.op_rename_shader_fx(oid, p),
+            "get_modifier_catalog": lambda oid, p: self.modifier_stack_ops.op_get_modifier_catalog(oid, p),
+            "get_shader_fx_catalog": lambda oid, p: self.modifier_stack_ops.op_get_shader_fx_catalog(oid, p),
+            "get_constraint_catalog": lambda oid, p: self.modifier_stack_ops.op_get_constraint_catalog(oid, p),
+            "set_struct_rna_prop": lambda oid, p: self.modifier_stack_ops.op_set_struct_rna_prop(oid, p),
+            "toggle_rna_keyframe": lambda oid, p: self.modifier_stack_ops.op_toggle_rna_keyframe(oid, p),
             "set_modifier_target": lambda oid, p: self.scene_tree.op_set_modifier_target(oid, p),
             "set_rna_prop": self._op_set_rna_prop,
             "set_visibility": self._op_set_visibility,
@@ -2801,6 +2744,7 @@ class BlenderMeshEngine:
             "set_edit_mode": self._op_set_edit_mode,
             "select_objects": self._op_select_objects,
             "select_elements": self._op_select_elements,
+            "select_lasso": self._op_select_lasso,
             "select_all": self._op_select_all,
             "select_linked": self._op_select_linked,
             "hide_elements": self._op_hide_elements,
@@ -2828,8 +2772,12 @@ class BlenderMeshEngine:
             "add_gp3_stroke": lambda oid, p: self.sculpt_draw.op_add_gp3_stroke(oid, p),
             "erase_gp3_stroke": lambda oid, p: self.sculpt_draw.op_erase_gp3_stroke(oid, p),
             "gp3_layer_op": lambda oid, p: self.sculpt_draw.op_gp3_layer_op(oid, p),
+            "gp3_fill_stroke": lambda oid, p: self.sculpt_draw.op_gp3_fill_stroke(oid, p),
+            "gp3_sculpt_stroke": lambda oid, p: self.sculpt_draw.op_gp3_sculpt_stroke(oid, p),
+            "gp3_edit_points": lambda oid, p: self.sculpt_draw.op_gp3_edit_points(oid, p),
             "sculpt_stroke": lambda oid, p: self.sculpt_draw.op_sculpt_stroke(oid, p),
             "sculpt_mask_clear": lambda oid, p: self.sculpt_draw.op_sculpt_mask_clear(oid, p),
+            "sculpt_face_set_op": lambda oid, p: self.sculpt_draw.op_sculpt_face_set_op(oid, p),
             "voxel_remesh": self._op_voxel_remesh,
             # Phase 3: Spatial 3D Node Editor (GeoNodes / Shader / Compositor)
             "unpack_node_tree": lambda oid, p: self.node_ops.op_unpack_node_tree(oid, p),
@@ -2860,6 +2808,12 @@ class BlenderMeshEngine:
             "paste_pose": lambda oid, p: self.anim_ops.op_paste_pose(oid, p),
             "convert_rotation_mode": lambda oid, p: self.anim_ops.op_convert_rotation_mode(oid, p),
             "get_motion_path": lambda oid, p: self.anim_ops.op_get_motion_path(oid, p),
+            "get_fcurves": lambda oid, p: self.anim_ops.op_get_fcurves(oid, p),
+            "set_fcurve_handle": lambda oid, p: self.anim_ops.op_set_fcurve_handle(oid, p),
+            "nla_op": lambda oid, p: self.anim_ops.op_nla_op(oid, p),
+            "driver_op": lambda oid, p: self.anim_ops.op_driver_op(oid, p),
+            "vse_op": lambda oid, p: self.vse_clip.op_vse_op(oid, p),
+            "clip_track_op": lambda oid, p: self.vse_clip.op_clip_track_op(oid, p),
             "slide_clip": lambda oid, p: self.anim_ops.op_slide_clip(oid, p),
             "get_onion_skin": lambda oid, p: self.anim_ops.op_get_onion_skin(oid, p),
             "pose_bone": lambda oid, p: self.rig_ops.op_pose_bone(oid, p),
@@ -2886,6 +2840,9 @@ class BlenderMeshEngine:
             "uv_checker_toggle": lambda oid, p: self.uv_paint.op_uv_checker_toggle(oid, p),
             "uv_set_image_props": lambda oid, p: self.uv_paint.op_uv_set_image_props(oid, p),
             "uv_get_layout": lambda oid, p: self.uv_paint.op_uv_get_layout(oid, p),
+            "uv_transform_islands": lambda oid, p: self.uv_paint.op_uv_transform_islands(oid, p),
+            "uv_pin": lambda oid, p: self.uv_paint.op_uv_pin(oid, p),
+            "uv_stitch": lambda oid, p: self.uv_paint.op_uv_stitch(oid, p),
             "paint_new_texture": lambda oid, p: self.uv_paint.op_paint_new_texture(oid, p),
             "paint_dabs": lambda oid, p: self.uv_paint.op_paint_dabs(oid, p),
             "paint_flood_fill": lambda oid, p: self.uv_paint.op_paint_flood_fill(oid, p),
@@ -2906,11 +2863,17 @@ class BlenderMeshEngine:
             "shapekey_set_active": lambda oid, p: self.deform_ops.op_shapekey_set_active(oid, p),
             "shapekey_set_value": lambda oid, p: self.deform_ops.op_shapekey_set_value(oid, p),
             "shapekey_keyframe": lambda oid, p: self.deform_ops.op_shapekey_keyframe(oid, p),
+            "shapekey_set_props": lambda oid, p: self.deform_ops.op_shapekey_set_props(oid, p),
+            "shapekey_transfer": lambda oid, p: self.deform_ops.op_shapekey_transfer(oid, p),
             "constraint_add": lambda oid, p: self.deform_ops.op_constraint_add(oid, p),
             "constraint_update": lambda oid, p: self.deform_ops.op_constraint_update(oid, p),
             "constraint_remove": lambda oid, p: self.deform_ops.op_constraint_remove(oid, p),
             "constraint_reorder": lambda oid, p: self.deform_ops.op_constraint_reorder(oid, p),
             "constraint_set_target": lambda oid, p: self.deform_ops.op_constraint_set_target(oid, p),
+            "constraint_duplicate": lambda oid, p: self.deform_ops.op_constraint_duplicate(oid, p),
+            "constraint_apply": lambda oid, p: self.deform_ops.op_constraint_apply(oid, p),
+            "constraint_copy_to_selected": lambda oid, p: self.deform_ops.op_constraint_copy_to_selected(oid, p),
+            "constraint_helper_op": lambda oid, p: self.deform_ops.op_constraint_helper_op(oid, p),
             "physics_set_rigidbody": lambda oid, p: self.physics_ops.op_physics_set_rigidbody(oid, p),
             "physics_set_cloth": lambda oid, p: self.physics_ops.op_physics_set_cloth(oid, p),
             "physics_set_softbody": lambda oid, p: self.physics_ops.op_physics_set_softbody(oid, p),
@@ -2940,7 +2903,67 @@ class BlenderMeshEngine:
             "undo": self._op_undo,
             "redo": self._op_redo,
             "sync_all": self._op_sync_all,
+            # Full Blender 5.30 Manual Parity — Batches 5-18 Handlers
+            "get_full_node_catalog": lambda oid, p: self.node_registry_ext.op_get_full_node_catalog(oid, p),
+            "texture_node_tree": lambda oid, p: self.node_registry_ext.op_texture_node_tree(oid, p),
+            "node_group_nav": lambda oid, p: self.node_registry_ext.op_node_group_nav(oid, p),
+            "node_wrangler_op": lambda oid, p: self.node_registry_ext.op_node_wrangler_op(oid, p),
+            "get_spreadsheet_data": lambda oid, p: self.node_registry_ext.op_get_spreadsheet_data(oid, p),
+            "add_blender_object": lambda oid, p: self.object_types_ops.op_add_blender_object(oid, p),
+            "edit_text_object": lambda oid, p: self.object_types_ops.op_edit_text_object(oid, p),
+            "edit_metaball": lambda oid, p: self.object_types_ops.op_edit_metaball(oid, p),
+            "edit_lattice": lambda oid, p: self.object_types_ops.op_edit_lattice(oid, p),
+            "edit_curve_ops": lambda oid, p: self.object_types_ops.op_edit_curve_ops(oid, p),
+            "edit_point_cloud": lambda oid, p: self.object_types_ops.op_edit_point_cloud(oid, p),
+            "mesh_select_ext": lambda oid, p: self.mesh_extra_ops.op_mesh_select_ext(oid, p),
+            "mesh_edit_ext": lambda oid, p: self.mesh_extra_ops.op_mesh_edit_ext(oid, p),
+            "mesh_data_layers": lambda oid, p: self.mesh_extra_ops.op_mesh_data_layers(oid, p),
+            "uv_ext": lambda oid, p: self.mesh_extra_ops.op_uv_ext(oid, p),
+            "gp3_draw_shape": lambda oid, p: self.gp3_ext_ops.op_gp3_draw_shape(oid, p),
+            "gp3_edit_ext": lambda oid, p: self.gp3_ext_ops.op_gp3_edit_ext(oid, p),
+            "gp3_paint": lambda oid, p: self.gp3_ext_ops.op_gp3_paint(oid, p),
+            "sculpt_extended": lambda oid, p: self.sculpt_paint_ext_ops.op_sculpt_extended(oid, p),
+            "curves_sculpt": lambda oid, p: self.sculpt_paint_ext_ops.op_curves_sculpt(oid, p),
+            "paint_ext": lambda oid, p: self.sculpt_paint_ext_ops.op_paint_ext(oid, p),
+            "armature_ext": lambda oid, p: self.anim_rig_ext_ops.op_armature_ext(oid, p),
+            "pose_ext": lambda oid, p: self.anim_rig_ext_ops.op_pose_ext(oid, p),
+            "timeline_markers_keysets": lambda oid, p: self.anim_rig_ext_ops.op_timeline_markers_keysets(oid, p),
+            "fmodifier_op": lambda oid, p: self.anim_rig_ext_ops.op_fmodifier_op(oid, p),
+            "fcurve_channel_op": lambda oid, p: self.anim_rig_ext_ops.op_fcurve_channel_op(oid, p),
+            "driver_variables_op": lambda oid, p: self.anim_rig_ext_ops.op_driver_variables_op(oid, p),
+            "physics_rb_world_and_constraints": lambda oid, p: self.physics_ext_ops.op_physics_rb_world_and_constraints(oid, p),
+            "physics_fluid": lambda oid, p: self.physics_ext_ops.op_physics_fluid(oid, p),
+            "physics_dynamic_paint": lambda oid, p: self.physics_ext_ops.op_physics_dynamic_paint(oid, p),
+            "add_force_field": lambda oid, p: self.physics_ext_ops.op_add_force_field(oid, p),
+            "particle_system_op": lambda oid, p: self.physics_ext_ops.op_particle_system_op(oid, p),
+            "render_engine_props": lambda oid, p: self.render_ext_ops.op_render_engine_props(oid, p),
+            "view_layer_op": lambda oid, p: self.render_ext_ops.op_view_layer_op(oid, p),
+            "light_linking_op": lambda oid, p: self.render_ext_ops.op_light_linking_op(oid, p),
+            "cycles_bake": lambda oid, p: self.render_ext_ops.op_cycles_bake(oid, p),
+            "freestyle_op": lambda oid, p: self.render_ext_ops.op_freestyle_op(oid, p),
+            "vse_ext": lambda oid, p: self.vse_clip_ext_ops.op_vse_ext(oid, p),
+            "clip_ext": lambda oid, p: self.vse_clip_ext_ops.op_clip_ext(oid, p),
+            "mask_op": lambda oid, p: self.vse_clip_ext_ops.op_mask_op(oid, p),
+            "image_editor_op": lambda oid, p: self.viewport_image_ops.op_image_editor_op(oid, p),
+            "scene_object_ext": lambda oid, p: self.viewport_image_ops.op_scene_object_ext(oid, p),
+            "import_export_ext": lambda oid, p: self.files_assets_ops.op_import_export_ext(oid, p),
+            "blend_data_ops": lambda oid, p: self.files_assets_ops.op_blend_data_ops(oid, p),
+            "library_link_append": lambda oid, p: self.files_assets_ops.op_library_link_append(oid, p),
+            "asset_browser_op": lambda oid, p: self.files_assets_ops.op_asset_browser_op(oid, p),
+            "project_settings": lambda oid, p: self.files_assets_ops.op_project_settings(oid, p),
+            "outliner_ext": lambda oid, p: self.outliner_prefs_f3_ops.op_outliner_ext(oid, p),
+            "preferences_and_addons": lambda oid, p: self.outliner_prefs_f3_ops.op_preferences_and_addons(oid, p),
+            "f3_search": lambda oid, p: self.outliner_prefs_f3_ops.op_f3_search(oid, p),
+            "info_and_text_blocks": lambda oid, p: self.outliner_prefs_f3_ops.op_info_and_text_blocks(oid, p),
+            # Universal Blender 5.30 Feature Windows, Popovers, Sidebars & F9 Schema
+            "get_properties_context": lambda oid, p: self.panel_introspector.op_get_properties_context(oid, p),
+            "set_panel_rna_prop": lambda oid, p: self.panel_introspector.op_set_panel_rna_prop(oid, p),
+            "get_viewport_popover": lambda oid, p: self.viewport_inspector_ops.op_get_viewport_popover(oid, p),
+            "get_viewport_sidebar": lambda oid, p: self.viewport_inspector_ops.op_get_viewport_sidebar(oid, p),
+            "get_editor_inspector": lambda oid, p: self.viewport_inspector_ops.op_get_editor_inspector(oid, p),
+            "get_last_op_schema": lambda oid, p: self.viewport_inspector_ops.op_get_last_op_schema(oid, p),
         }
+        self._last_handlers_keys = sorted(handlers.keys())
         handler = handlers.get(op_lower)
         if handler is None:
             return OpResult(False, op, object_id, f"Unknown modeling operation: '{op}'", self.revision, [], [])
@@ -2999,7 +3022,29 @@ class BlenderMeshEngine:
             _gui_edit_obj_name = ""
 
         try:
-            res = handler(object_id, params)
+            raw_res = handler(object_id, params)
+            if isinstance(raw_res, OpResult):
+                res = raw_res
+                if not res.op:
+                    res.op = op_lower
+                if not res.object_id and object_id:
+                    res.object_id = object_id
+                if isinstance(res.dirty_objects, bool):
+                    res.dirty_objects = [res.object_id] if (res.dirty_objects and res.object_id) else []
+            else:
+                ok_v = bool(getattr(raw_res, "ok", False))
+                msg_v = str(getattr(raw_res, "message", getattr(raw_res, "msg", "")))
+                oid_v = str(getattr(raw_res, "object_id", getattr(raw_res, "oid", object_id)))
+                d_v = getattr(raw_res, "dirty_objects", getattr(raw_res, "dirty", []))
+                if isinstance(d_v, bool):
+                    d_v = [oid_v] if (d_v and oid_v) else []
+                elif not isinstance(d_v, list):
+                    d_v = []
+                ev_v = getattr(raw_res, "extra_events", [])
+                res = OpResult(ok_v, op_lower, oid_v, msg_v, self.revision, list(d_v), [], extra_events=list(ev_v or []))
+            self._op_history.append({"op": op_lower, "object_id": res.object_id, "ok": res.ok, "message": res.message})
+            if len(self._op_history) > 200:
+                self._op_history = self._op_history[-200:]
         except Exception as exc:
             return OpResult(False, op, object_id, f"Operation '{op}' failed: {exc}", self.revision, [], [])
         finally:
@@ -5401,10 +5446,10 @@ class BlenderMeshEngine:
     # ------------------------------------------------------------------
 
     def _op_add_modifier(self, object_id: str, params: dict[str, Any]) -> OpResult:
-        obj = self._find_object(object_id, allow_curve=True)
-        if obj is None:
-            return OpResult(False, "add_modifier", object_id, f"Object '{object_id}' not found", self.revision, [], [])
-        mtype = str(params.get("mod_type") or params.get("modifier_type") or "SOLIDIFY").upper()
+        obj = self._find_object(object_id, allow_any=True)
+        if obj is None or not hasattr(obj, "modifiers"):
+            return OpResult(False, "add_modifier", object_id, f"Object '{object_id}' not found or has no modifiers", self.revision, [], [])
+        mtype = str(params.get("mod_type") or params.get("modifier_type") or ("GREASE_PENCIL_ENVELOPE" if obj.type == "GREASEPENCIL" else "SOLIDIFY")).upper()
         if obj.type == "MESH" and obj.data is not None:
             base_p = len(obj.data.polygons)
             if mtype in ("SUBSURF", "BEVEL", "SOLIDIFY", "MIRROR", "ARRAY"):
@@ -5477,12 +5522,26 @@ class BlenderMeshEngine:
                 mod.solver = "FLOAT"
             if params.get("object"):
                 mod.object = bpy.data.objects.get(str(params["object"]))
+        elif mtype == "GREASE_PENCIL_ENVELOPE":
+            mod.mode = str(params.get("mode", "SEGMENTS")).upper()
+            mod.spread = int(params.get("spread", 10))
+            mod.thickness = float(params.get("thickness", 1.0))
+            mod.strength = float(params.get("strength", 1.0))
+            mod.mat_nr = int(params.get("mat_nr", -1))
+            mod.skip = int(params.get("skip", 0))
+        elif mtype == "GREASE_PENCIL_NOISE":
+            mod.factor = float(params.get("factor", 0.5))
+        elif mtype == "GREASE_PENCIL_SUBDIV":
+            mod.level = int(params.get("level", 1))
+        elif mtype == "GREASE_PENCIL_ARRAY":
+            mod.count = int(params.get("count", 3))
         self.revision += 1
-        return OpResult(True, "add_modifier", obj.name, f"Added {mtype} modifier '{mod.name}'", self.revision, [obj.name], [])
+        dirty = [obj.name] if obj.type in ("MESH", "CURVE", "SURFACE", "FONT", "META", "LATTICE") else []
+        return OpResult(True, "add_modifier", obj.name, f"Added {mtype} modifier '{mod.name}'", self.revision, dirty, [])
 
     def _op_remove_modifier(self, object_id: str, params: dict[str, Any]) -> OpResult:
-        obj = self._find_object(object_id, allow_curve=True)
-        if obj is None:
+        obj = self._find_object(object_id, allow_any=True)
+        if obj is None or not hasattr(obj, "modifiers"):
             return OpResult(False, "remove_modifier", object_id, f"Object '{object_id}' not found", self.revision, [], [])
         mod = obj.modifiers.get(str(params.get("modifier_name", "")))
         if mod is None:
@@ -5495,8 +5554,8 @@ class BlenderMeshEngine:
         return OpResult(True, "remove_modifier", obj.name, f"Removed modifier '{mname}'", self.revision, [obj.name], [])
 
     def _op_toggle_modifier(self, object_id: str, params: dict[str, Any]) -> OpResult:
-        obj = self._find_object(object_id, allow_curve=True)
-        if obj is None:
+        obj = self._find_object(object_id, allow_any=True)
+        if obj is None or not hasattr(obj, "modifiers"):
             return OpResult(False, "toggle_modifier", object_id, f"Object '{object_id}' not found", self.revision, [], [])
         mod = obj.modifiers.get(str(params.get("modifier_name", "")))
         if mod is None:
@@ -5504,7 +5563,8 @@ class BlenderMeshEngine:
         self._push_undo()
         mod.show_viewport = not bool(mod.show_viewport)
         self.revision += 1
-        return OpResult(True, "toggle_modifier", obj.name, f"{'Enabled' if mod.show_viewport else 'Muted'} '{mod.name}'", self.revision, [obj.name], [])
+        dirty = [obj.name] if obj.type in ("MESH", "CURVE", "SURFACE", "FONT", "META", "LATTICE") else []
+        return OpResult(True, "toggle_modifier", obj.name, f"{'Enabled' if mod.show_viewport else 'Muted'} '{mod.name}'", self.revision, dirty, [])
 
     def _op_move_modifier(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id, allow_curve=True)
@@ -5522,15 +5582,20 @@ class BlenderMeshEngine:
         return OpResult(True, "move_modifier", obj.name, f"Moved '{mname}' to slot {new_idx}", self.revision, [obj.name], [])
 
     def _op_apply_modifier(self, object_id: str, params: dict[str, Any]) -> OpResult:
-        obj = self._find_object(object_id)
-        if obj is None:
-            return OpResult(False, "apply_modifier", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
+        obj = self._find_object(object_id, allow_any=True)
+        if obj is None or not hasattr(obj, "modifiers"):
+            return OpResult(False, "apply_modifier", object_id, f"Object '{object_id}' not found", self.revision, [], [])
         mname = str(params.get("modifier_name", ""))
         mod = obj.modifiers.get(mname)
         if mod is None:
             return OpResult(False, "apply_modifier", object_id, "Modifier not found", self.revision, [], [])
 
         self._push_undo()
+        if obj.type != "MESH":
+            with self._ctx_override(active_obj=obj, selected_objs=[obj]):
+                bpy.ops.object.modifier_apply(modifier=mname)
+            self.revision += 1
+            return OpResult(True, "apply_modifier", obj.name, f"Applied modifier '{mname}' into '{obj.name}'", self.revision, [], [])
         # Bake evaluated depsgraph mesh directly (works cleanly in headless & timer contexts!)
         saved_states = [(m, m.show_viewport) for m in obj.modifiers]
         for m, _ in saved_states:
@@ -5557,62 +5622,25 @@ class BlenderMeshEngine:
         return OpResult(True, "apply_modifier", obj.name, f"Applied modifier '{mname}' into '{obj.name}'", self.revision, [obj.name], [])
 
     def _op_set_rna_prop(self, object_id: str, params: dict[str, Any]) -> OpResult:
+        target_kind = str(params.get("target", "modifier")).lower()
+        if target_kind != "modifier":
+            return self.modifier_stack_ops.op_set_struct_rna_prop(object_id, params)
         obj = self._find_object(object_id, allow_any=True)
         if obj is None:
             return OpResult(False, "set_rna_prop", object_id, f"Object '{object_id}' not found", self.revision, [], [])
-
-        target_kind = str(params.get("target", "modifier")).lower()
         prop_name = str(params.get("prop", ""))
         raw_val = params.get("value")
-
-        if target_kind == "modifier":
-            mod = obj.modifiers.get(str(params.get("modifier_name", "")))
-            if mod is None:
-                return OpResult(False, "set_rna_prop", object_id, "Modifier not found", self.revision, [], [])
-            self._record_drag_undo("rna", obj.name, bool(params.get("record_undo", True)))
-            if prop_name.startswith("gn:"):
-                sid = prop_name[3:]
-                cur = mod[sid]
-                mod[sid] = bool(raw_val) if isinstance(cur, bool) else (int(raw_val) if isinstance(cur, int) else float(raw_val))
-                obj.update_tag()
-            elif "[" in prop_name and prop_name.endswith("]"):
-                base_prop, idx_s = prop_name[:-1].split("[", 1)
-                arr_idx = int(idx_s)
-                rprop = mod.bl_rna.properties.get(base_prop)
-                if rprop is None or arr_idx < 0 or arr_idx >= getattr(rprop, "array_length", 0):
-                    return OpResult(False, "set_rna_prop", object_id, f"Unknown array property '{prop_name}'", self.revision, [], [])
-                cur_vec = list(getattr(mod, base_prop))
-                cur_vec[arr_idx] = bool(raw_val) if rprop.type == "BOOLEAN" else (int(round(float(raw_val))) if rprop.type == "INT" else float(raw_val))
-                setattr(mod, base_prop, tuple(cur_vec))
-            else:
-                rprop = mod.bl_rna.properties.get(prop_name)
-                if rprop is None:
-                    return OpResult(False, "set_rna_prop", object_id, f"Unknown property '{prop_name}'", self.revision, [], [])
-                if rprop.type == "FLOAT":
-                    setattr(mod, prop_name, float(raw_val))
-                elif rprop.type == "INT":
-                    setattr(mod, prop_name, int(round(float(raw_val))))
-                elif rprop.type == "BOOLEAN":
-                    setattr(mod, prop_name, bool(raw_val))
-                else:
-                    setattr(mod, prop_name, str(raw_val))
-        else:
-            self._record_drag_undo("rna", obj.name, bool(params.get("record_undo", True)))
-            tgt = obj.data if target_kind == "data" else obj
-            rprop = tgt.bl_rna.properties.get(prop_name)
-            if rprop is None:
-                return OpResult(False, "set_rna_prop", object_id, f"Unknown property '{prop_name}'", self.revision, [], [])
-            if rprop.type == "FLOAT":
-                setattr(tgt, prop_name, float(raw_val))
-            elif rprop.type == "INT":
-                setattr(tgt, prop_name, int(round(float(raw_val))))
-            elif rprop.type == "BOOLEAN":
-                setattr(tgt, prop_name, bool(raw_val))
-            else:
-                setattr(tgt, prop_name, str(raw_val))
-
+        mod = obj.modifiers.get(str(params.get("modifier_name", "")))
+        if mod is None:
+            return OpResult(False, "set_rna_prop", object_id, "Modifier not found", self.revision, [], [])
+        self._record_drag_undo("rna", obj.name, bool(params.get("record_undo", True)))
+        import rna_introspector as ri
+        ok, msg = ri.apply_rna_prop_value(mod, prop_name, raw_val)
+        if not ok:
+            return OpResult(False, "set_rna_prop", object_id, msg, self.revision, [], [])
+        obj.update_tag()
         self.revision += 1
-        dirty = [obj.name] if obj.type in ("MESH", "CURVE") else []
+        dirty = [obj.name] if obj.type in ("MESH", "CURVE", "SURFACE", "FONT", "META", "LATTICE") else []
         return OpResult(True, "set_rna_prop", obj.name, f"Set {prop_name} = {raw_val}", self.revision, dirty, [])
 
     def _op_set_visibility(self, object_id: str, params: dict[str, Any]) -> OpResult:
@@ -6528,6 +6556,143 @@ class BlenderMeshEngine:
             "set_edit_mode",
             obj.name,
             f"Entered Edit Mode on '{obj.name}'",
+            self.revision,
+            [],
+            [],
+            topology_objects=[obj.name],
+        )
+
+    @staticmethod
+    def _point_in_poly_2d(px: float, py: float, poly: list[list[float]]) -> bool:
+        inside = False
+        n = len(poly)
+        if n < 3:
+            return False
+        j = n - 1
+        for i in range(n):
+            xi, yi = poly[i][0], poly[i][1]
+            xj, yj = poly[j][0], poly[j][1]
+            if (yi > py) != (yj > py):
+                denom = yj - yi
+                if denom != 0.0 and px < (xj - xi) * (py - yi) / denom + xi:
+                    inside = not inside
+            j = i
+        return inside
+
+    def _op_select_lasso(self, object_id: str, params: dict[str, Any]) -> OpResult:
+        """Headless-safe 2D screen-polygon / 3D camera-projected lasso selection."""
+        obj = self._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return OpResult(False, "select_lasso", object_id, f"Mesh '{object_id}' not found", self.revision, [], [])
+        raw_poly = params.get("polygon") or []
+        if not isinstance(raw_poly, (list, tuple)) or len(raw_poly) < 3:
+            return OpResult(False, "select_lasso", object_id, "Lasso polygon requires >= 3 points", self.revision, [], [])
+        poly: list[list[float]] = []
+        for pt in raw_poly:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                return OpResult(False, "select_lasso", object_id, "Malformed lasso polygon point", self.revision, [], [])
+            poly.append([float(pt[0]), float(pt[1])])
+
+        mode = str(params.get("selection_mode", "vertex")).lower()
+        if mode not in ("vertex", "edge", "face"):
+            mode = "vertex"
+        action = str(params.get("action", "replace")).lower()
+        if action not in ("replace", "add", "subtract"):
+            action = "replace"
+
+        mat = None
+        view_proj = params.get("view_proj")
+        if isinstance(view_proj, (list, tuple)) and len(view_proj) == 16:
+            try:
+                vals = [float(v) for v in view_proj]
+                mat = Matrix((
+                    (vals[0], vals[4], vals[8], vals[12]),
+                    (vals[1], vals[5], vals[9], vals[13]),
+                    (vals[2], vals[6], vals[10], vals[14]),
+                    (vals[3], vals[7], vals[11], vals[15]),
+                ))
+            except Exception:
+                mat = None
+
+        cam_pos = params.get("cam_pos")
+        cam_right = params.get("cam_right")
+        cam_up = params.get("cam_up")
+        cam_forward = params.get("cam_forward")
+        use_cam = mat is None and all(isinstance(v, (list, tuple)) and len(v) == 3 for v in (cam_pos, cam_right, cam_up, cam_forward))
+        if mat is None and not use_cam:
+            return OpResult(False, "select_lasso", object_id, "Missing view_proj or camera basis", self.revision, [], [])
+
+        cam_pos_v = Vector(cam_pos) if use_cam else None
+        cam_right_v = Vector(cam_right).normalized() if use_cam else None
+        cam_up_v = Vector(cam_up).normalized() if use_cam else None
+        cam_fwd_v = Vector(cam_forward).normalized() if use_cam else None
+        fov_y_deg = max(5.0, min(170.0, float(params.get("fov_y_deg", 60.0))))
+        aspect = max(0.2, float(params.get("aspect", 1.777)))
+        tan_half = math.tan(math.radians(fov_y_deg) * 0.5)
+        mw = obj.matrix_world
+
+        def _proj(co_local: Vector) -> tuple[float, float] | None:
+            bw = mw @ co_local
+            gw = Vector((bw.x, bw.z, -bw.y))
+            if mat is not None:
+                v4 = mat @ Vector((gw.x, gw.y, gw.z, 1.0))
+                if abs(v4.w) < 1e-9 or v4.w < 0.0:
+                    return None
+                return (v4.x / v4.w * 0.5 + 0.5, 0.5 - (v4.y / v4.w) * 0.5)
+            rel = gw - cam_pos_v
+            depth = rel.dot(cam_fwd_v)
+            if depth <= 1e-6:
+                return None
+            ndc_x = rel.dot(cam_right_v) / (depth * tan_half * aspect)
+            ndc_y = rel.dot(cam_up_v) / (depth * tan_half)
+            return (ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5)
+
+        store = self._selection_store.setdefault(obj.name, {"verts": set(), "edges": set(), "faces": set()})
+        hit_verts: set[int] = set()
+        hit_edges: set[int] = set()
+        hit_faces: set[int] = set()
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(obj.data)
+            bm.verts.ensure_lookup_table()
+            bm.edges.ensure_lookup_table()
+            bm.faces.ensure_lookup_table()
+            if mode == "vertex":
+                for v in bm.verts:
+                    p = _proj(v.co)
+                    if p is not None and self._point_in_poly_2d(p[0], p[1], poly):
+                        hit_verts.add(v.index)
+            elif mode == "edge":
+                for e in bm.edges:
+                    p = _proj((e.verts[0].co + e.verts[1].co) * 0.5)
+                    if p is not None and self._point_in_poly_2d(p[0], p[1], poly):
+                        hit_edges.add(e.index)
+            else:
+                for f in bm.faces:
+                    p = _proj(f.calc_center_median())
+                    if p is not None and self._point_in_poly_2d(p[0], p[1], poly):
+                        hit_faces.add(f.index)
+        finally:
+            bm.free()
+
+        key = "verts" if mode == "vertex" else ("edges" if mode == "edge" else "faces")
+        hits = hit_verts if mode == "vertex" else (hit_edges if mode == "edge" else hit_faces)
+        if action == "replace":
+            store["verts"].clear()
+            store["edges"].clear()
+            store["faces"].clear()
+            store[key].update(hits)
+        elif action == "add":
+            store[key].update(hits)
+        else:
+            store[key].difference_update(hits)
+
+        self.revision += 1
+        return OpResult(
+            True,
+            "select_lasso",
+            obj.name,
+            f"Lasso selected {len(store[key])} {mode}(s) on '{obj.name}'",
             self.revision,
             [],
             [],

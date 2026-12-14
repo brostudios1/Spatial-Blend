@@ -8,7 +8,7 @@ extends Node
 ##   - OpenXR haptic pulses (`trigger_haptic_pulse`) + Left-Handed Swap toggle
 ##   - Capacitive Touch Tooltips (`ax_touch`, `by_touch`, `trigger_touch`, `primary_touch`)
 ##   - Two-Hand World Grab / Orbit / Pinch-Scale (haptic tick at 1:1)
-##   - Dominant B/Y Tap: Deselect (Clear Selection) | Dominant B/Y Hold: F9 Adjust Last Op Radial Puppet
+##   - Dominant B/Y Tap: Deselect (Clear Selection) | Dominant B/Y Hold: Spawn/Toggle Floating F9 Adjust Window (cancellable)
 ##   - Support Y/B Tap: Workspace Palette Toggle | Support Y/B Hold or Stick Click: 8-Way Shading Radial
 ##   - Support X Tap: Isolate Scope In / Out | Support X Hold: Universal Modifier (Clone-Pull / Multi-Select)
 ##   - Support Stick L/R: Instant Undo/Redo (or Walk Locomotion in 1:1 Architectural Walk Mode)
@@ -363,7 +363,8 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 
 	_summon_cooldown = maxf(0.0, _summon_cooldown - delta)
 
-	# 1a. Dominant B/Y button: Tap (<0.25s) = Deselect (Clear Selection), Hold (>=0.25s) = F9 Radial Puppet
+	# 1a. Dominant B/Y button: Tap (<0.25s) = Deselect (Clear Selection),
+	#     Hold (>=0.25s) = Spawn/Toggle Floating F9 Adjust Last Op Window (explicit Apply / Cancel / Undo; no flick-commit on release)
 	var dom_by_now: bool = dom.is_button_pressed(&"by_button")
 	if dom_by_now and not _dom_by_pressed:
 		_dom_by_pressed = true
@@ -372,28 +373,13 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 		_dom_by_stick_peak = Vector2.ZERO
 	elif dom_by_now and _dom_by_pressed:
 		_dom_by_press_time += delta
-		var dstick: Vector2 = get_dominant_stick()
-		if dstick.length() > _dom_by_stick_peak.length():
-			_dom_by_stick_peak = dstick
 		if not _dom_by_hold_fired and _dom_by_press_time >= HOLD_THRESHOLD:
 			_dom_by_hold_fired = true
 			trigger_haptic(true, 180.0, 0.35, 0.025)
 			deep_options_opened.emit(dom.global_transform)
-		if _dom_by_hold_fired:
-			deep_options_scrubbed.emit(dstick)
-			if dstick.length() >= 0.28:
-				var ang: float = atan2(dstick.x, dstick.y)
-				if ang < 0.0:
-					ang += TAU
-				var norm: float = clampf(ang / TAU, 0.0, 1.0)
-				var pkey: String = _puppet_param_override if not _puppet_param_override.is_empty() else ("weight" if active_interaction_mode == "weight_paint" else "strength")
-				radial_puppet_changed.emit(pkey, norm, active_interaction_mode)
 	elif not dom_by_now and _dom_by_pressed:
 		_dom_by_pressed = false
-		if _dom_by_hold_fired:
-			var hold_dur: float = _dom_by_press_time - HOLD_THRESHOLD
-			deep_options_closed.emit(hold_dur <= FLICK_MAX_DURATION, _dom_by_stick_peak)
-		else:
+		if not _dom_by_hold_fired:
 			trigger_haptic(false, 150.0, 0.25, 0.02)
 			clear_selection_requested.emit()
 		_dom_by_hold_fired = false

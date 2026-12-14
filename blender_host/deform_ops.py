@@ -5,9 +5,10 @@ SpatialBlend v2 — Phase 5 Shape Keys (Blendshapes) & Object/Bone Constraints (
 Features:
   - Complete Shape Key pipeline: `shapekey_add` (`from_mix`), `shapekey_remove`, `shapekey_rename`,
     `shapekey_set_active`, `shapekey_set_value`, `shapekey_keyframe` (Blender 5.3 Slotted Action compatible!)
-  - Object & Armature PoseBone Constraints: `TRACK_TO`, `DAMPED_TRACK`, `COPY_LOCATION`,
-    `COPY_ROTATION`, `COPY_TRANSFORMS`, `CHILD_OF`, `IK` (`chain_count` + `pole_target`), `SHRINKWRAP`, `FLOOR`
+  - Object & Armature PoseBone Constraints: ALL 29 Blender 5.3 constraint types
   - Physical Drag-to-Slot target binding (`constraint_set_target`) binding BOTH Object `target` AND Bone `subtarget`
+  - Enhanced constraint operations: duplicate, apply, copy to selected, helper ops
+  - Shape Key enhancements: set properties, transfer between meshes
 """
 
 from __future__ import annotations
@@ -25,15 +26,39 @@ except ImportError:
 
 
 SUPPORTED_CONSTRAINTS = frozenset({
-    "TRACK_TO",
-    "DAMPED_TRACK",
+    # Motion Tracking
+    "CAMERA_SOLVER",
+    "FOLLOW_TRACK",
+    "OBJECT_SOLVER",
+    # Transform
     "COPY_LOCATION",
     "COPY_ROTATION",
+    "COPY_SCALE",
     "COPY_TRANSFORMS",
-    "CHILD_OF",
+    "LIMIT_DISTANCE",
+    "LIMIT_LOCATION",
+    "LIMIT_ROTATION",
+    "LIMIT_SCALE",
+    "MAINTAIN_VOLUME",
+    "TRANSFORM_CACHE",
+    "TRANSFORM",
+    # Tracking
+    "CLAMP_TO",
+    "DAMPED_TRACK",
     "IK",
-    "SHRINKWRAP",
+    "LOCKED_TRACK",
+    "SPLINE_IK",
+    "STRETCH_TO",
+    "TRACK_TO",
+    # Relationship
+    "ACTION",
+    "ARMATURE",
+    "CHILD_OF",
     "FLOOR",
+    "FOLLOW_PATH",
+    "GEOMETRY_ATTRIBUTE",
+    "PIVOT",
+    "SHRINKWRAP",
 })
 
 
@@ -297,6 +322,7 @@ class DeformOpsHandler:
         con = ccoll.get(cname) if ccoll is not None else None
         if obj is None or con is None:
             return OpResult(False, "constraint_remove", object_id, f"Constraint '{cname}' not found", self.engine.revision, [], [])
+        self.engine._push_undo()
         ccoll.remove(con)
         self.engine._view_layer().update()
         self.engine.revision += 1
@@ -306,25 +332,29 @@ class DeformOpsHandler:
     def op_constraint_reorder(self, object_id: str, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
 
-        obj, ccoll, _ = self._resolve_constraint_owner(object_id, params)
+        obj, ccoll, label = self._resolve_constraint_owner(object_id, params)
         cname = str(params.get("name", ""))
-        if obj is None or ccoll is None:
-            return OpResult(False, "constraint_reorder", object_id, "Constraint owner not found", self.engine.revision, [], [])
-        names = [c.name for c in ccoll]
-        if cname not in names:
-            return OpResult(False, "constraint_reorder", object_id, f"Constraint '{cname}' not found", self.engine.revision, [], [])
-        idx = names.index(cname)
         direction = str(params.get("direction", "up")).lower()
-        new_idx = max(0, idx - 1) if direction == "up" else min(len(names) - 1, idx + 1)
-        if new_idx != idx and hasattr(ccoll, "move"):
-            ccoll.move(idx, new_idx)
+        con = ccoll.get(cname) if ccoll is not None else None
+        if obj is None or con is None:
+            return OpResult(False, "constraint_reorder", object_id, f"Constraint '{cname}' not found", self.engine.revision, [], [])
+        idx = list(ccoll).index(con)
+        if direction == "up" and idx > 0:
+            ccoll.move(idx, idx - 1)
+        elif direction == "down" and idx < len(ccoll) - 1:
+            ccoll.move(idx, idx + 1)
+        elif direction == "first" and idx > 0:
+            ccoll.move(idx, 0)
+        elif direction == "last" and idx < len(ccoll) - 1:
+            ccoll.move(idx, len(ccoll) - 1)
+        else:
+            return OpResult(False, "constraint_reorder", obj.name, f"Invalid reorder direction '{direction}'", self.engine.revision, [], [])
         self.engine._view_layer().update()
         self.engine.revision += 1
         dirty = [obj.name] if obj.type == "MESH" else (self.engine.rig_ops._find_skinned_children(obj) if obj.type == "ARMATURE" else [])
-        return OpResult(True, "constraint_reorder", obj.name, f"Moved constraint '{cname}' {direction}", self.engine.revision, dirty, [])
+        return OpResult(True, "constraint_reorder", obj.name, f"Moved constraint '{con.name}' {direction} on {label}", self.engine.revision, dirty, [])
 
     def op_constraint_set_target(self, object_id: str, params: dict[str, Any]) -> Any:
-        """Physical Drag-to-Slot: binds BOTH target Object AND optional Armature subtarget Bone!"""
         from mesh_ops import OpResult
 
         obj, ccoll, label = self._resolve_constraint_owner(object_id, params)
@@ -332,59 +362,211 @@ class DeformOpsHandler:
         con = ccoll.get(cname) if ccoll is not None else None
         if obj is None or con is None:
             return OpResult(False, "constraint_set_target", object_id, f"Constraint '{cname}' not found", self.engine.revision, [], [])
-
-        slot_kind = str(params.get("slot", "target")).lower()  # "target" | "pole_target"
-        target_name = str(params.get("target_obj", "")).strip()
-        subtarget = str(params.get("subtarget_bone", "")).strip()
-        target_obj = bpy.data.objects.get(target_name) if target_name else None
-
-        if slot_kind == "pole_target" and hasattr(con, "pole_target"):
-            con.pole_target = target_obj
-            if hasattr(con, "pole_subtarget"):
-                con.pole_subtarget = subtarget
-        else:
-            if hasattr(con, "target"):
-                con.target = target_obj
-            if hasattr(con, "subtarget"):
-                con.subtarget = subtarget
-
+        self.engine._push_undo()
+        target_obj = bpy.data.objects.get(str(params.get("target", "")))
+        subtarget = str(params.get("subtarget", ""))
+        pole_target_obj = bpy.data.objects.get(str(params.get("pole_target", "")))
+        pole_subtarget = str(params.get("pole_subtarget", ""))
+        if hasattr(con, "target"):
+            con.target = target_obj
+        if hasattr(con, "subtarget") and subtarget:
+            con.subtarget = subtarget
+        if hasattr(con, "pole_target"):
+            con.pole_target = pole_target_obj
+        if hasattr(con, "pole_subtarget") and pole_subtarget:
+            con.pole_subtarget = pole_subtarget
         self.engine._view_layer().update()
         self.engine.revision += 1
         dirty = [obj.name] if obj.type == "MESH" else (self.engine.rig_ops._find_skinned_children(obj) if obj.type == "ARMATURE" else [])
-        desc = f"{target_obj.name}{':' + subtarget if subtarget else ''}" if target_obj else "None"
-        return OpResult(True, "constraint_set_target", obj.name, f"Bound {label}.{con.name}.{slot_kind} -> {desc}", self.engine.revision, dirty, [])
+        return OpResult(True, "constraint_set_target", obj.name, f"Set target on constraint '{con.name}'", self.engine.revision, dirty, [])
 
-    @staticmethod
-    def serialize_constraints(obj: Any) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for c in obj.constraints:
-            out.append({
-                "owner_type": "OBJECT",
-                "bone_name": "",
-                "name": c.name,
-                "type": c.type,
-                "influence": round(float(c.influence), 3),
-                "mute": bool(c.mute),
-                "target": c.target.name if getattr(c, "target", None) else "",
-                "subtarget": str(getattr(c, "subtarget", "")),
-                "pole_target": c.pole_target.name if getattr(c, "pole_target", None) else "",
-                "pole_subtarget": str(getattr(c, "pole_subtarget", "")),
-                "chain_count": int(getattr(c, "chain_count", 0)),
-            })
-        if obj.type == "ARMATURE" and getattr(obj, "pose", None):
-            for pb in obj.pose.bones:
-                for c in pb.constraints:
-                    out.append({
-                        "owner_type": "BONE",
-                        "bone_name": pb.name,
-                        "name": c.name,
-                        "type": c.type,
-                        "influence": round(float(c.influence), 3),
-                        "mute": bool(c.mute),
-                        "target": c.target.name if getattr(c, "target", None) else "",
-                        "subtarget": str(getattr(c, "subtarget", "")),
-                        "pole_target": c.pole_target.name if getattr(c, "pole_target", None) else "",
-                        "pole_subtarget": str(getattr(c, "pole_subtarget", "")),
-                        "chain_count": int(getattr(c, "chain_count", 0)),
-                    })
-        return out
+    def op_constraint_duplicate(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj, ccoll, label = self._resolve_constraint_owner(object_id, params)
+        cname = str(params.get("name", ""))
+        con = ccoll.get(cname) if ccoll is not None else None
+        if obj is None or con is None:
+            return OpResult(False, "constraint_duplicate", object_id, f"Constraint '{cname}' not found", self.engine.revision, [], [])
+        self.engine._push_undo()
+        new_con = ccoll.copy(con, f"{con.name}.001")
+        self.engine._view_layer().update()
+        self.engine.revision += 1
+        dirty = [obj.name] if obj.type == "MESH" else (self.engine.rig_ops._find_skinned_children(obj) if obj.type == "ARMATURE" else [])
+        return OpResult(True, "constraint_duplicate", obj.name, f"Duplicated constraint '{con.name}' on {label}", self.engine.revision, dirty, [])
+
+    def op_constraint_apply(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj, ccoll, label = self._resolve_constraint_owner(object_id, params)
+        cname = str(params.get("name", ""))
+        con = ccoll.get(cname) if ccoll is not None else None
+        if obj is None or con is None:
+            return OpResult(False, "constraint_apply", object_id, f"Constraint '{cname}' not found", self.engine.revision, [], [])
+        self.engine._push_undo()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        if ccoll == obj.constraints:
+            eval_obj = obj.evaluated_get(depsgraph)
+            obj.matrix_world = eval_obj.matrix_world
+        else:
+            bone_name = str(params.get("bone_name", ""))
+            if obj.type == "ARMATURE" and bone_name:
+                pb = obj.pose.bones.get(bone_name)
+                if pb:
+                    eval_pb = pb.id_data.evaluated_get(depsgraph).pose.bones[bone_name]
+                    pb.matrix = eval_pb.matrix
+        ccoll.remove(con)
+        self.engine._view_layer().update()
+        self.engine.revision += 1
+        dirty = [obj.name] if obj.type == "MESH" else (self.engine.rig_ops._find_skinned_children(obj) if obj.type == "ARMATURE" else [])
+        return OpResult(True, "constraint_apply", obj.name, f"Applied constraint '{con.name}' on {label}", self.engine.revision, dirty, [])
+
+    def op_constraint_copy_to_selected(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj, ccoll, label = self._resolve_constraint_owner(object_id, params)
+        cname = str(params.get("name", ""))
+        con = ccoll.get(cname) if ccoll is not None else None
+        if obj is None or con is None:
+            return OpResult(False, "constraint_copy_to_selected", object_id, f"Constraint '{cname}' not found", self.engine.revision, [], [])
+        self.engine._push_undo()
+        selected = [ob for ob in bpy.context.selected_objects if ob != obj]
+        dirty = []
+        for target_obj in selected:
+            if ccoll == obj.constraints:
+                target_ccoll = target_obj.constraints
+            else:
+                bone_name = str(params.get("bone_name", ""))
+                if target_obj.type == "ARMATURE" and bone_name:
+                    target_pb = target_obj.pose.bones.get(bone_name)
+                    if target_pb:
+                        target_ccoll = target_pb.constraints
+                    else:
+                        continue
+                else:
+                    continue
+            target_ccoll.copy(con)
+            dirty.append(target_obj.name)
+        self.engine._view_layer().update()
+        self.engine.revision += 1
+        return OpResult(True, "constraint_copy_to_selected", obj.name, f"Copied constraint '{con.name}' to {len(dirty)} selected", self.engine.revision, dirty, [])
+
+    def op_constraint_helper_op(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj, ccoll, label = self._resolve_constraint_owner(object_id, params)
+        cname = str(params.get("name", ""))
+        op_type = str(params.get("op_type", ""))
+        con = ccoll.get(cname) if ccoll is not None else None
+        if obj is None or con is None:
+            return OpResult(False, "constraint_helper_op", object_id, f"Constraint '{cname}' not found", self.engine.revision, [], [])
+        self.engine._push_undo()
+        if con.type == "CHILD_OF":
+            if op_type == "set_inverse":
+                con.set_inverse_pending = True
+            elif op_type == "clear_inverse":
+                con.clear_inverse_pending = True
+        elif con.type == "STRETCH_TO" and op_type == "reset_length":
+            if hasattr(con, "rest_length"):
+                con.rest_length = 0.0
+        elif con.type == "FOLLOW_PATH" and op_type == "animate_path":
+            if hasattr(con, "offset_factor"):
+                con.keyframe_insert(data_path="offset_factor", frame=bpy.context.scene.frame_current)
+        self.engine._view_layer().update()
+        self.engine.revision += 1
+        dirty = [obj.name] if obj.type == "MESH" else (self.engine.rig_ops._find_skinned_children(obj) if obj.type == "ARMATURE" else [])
+        return OpResult(True, "constraint_helper_op", obj.name, f"Helper op '{op_type}' on constraint '{con.name}'", self.engine.revision, dirty, [])
+
+    def op_shapekey_set_props(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data.shape_keys is None:
+            return OpResult(False, "shapekey_set_props", object_id, "No shape keys on object", self.engine.revision, [], [])
+        kname = str(params.get("name", ""))
+        kb = obj.data.shape_keys.key_blocks.get(kname)
+        if kb is None:
+            return OpResult(False, "shapekey_set_props", object_id, f"Shape key '{kname}' not found", self.engine.revision, [], [])
+        self.engine._push_undo()
+        if "use_relative" in params:
+            kb.use_relative = bool(params["use_relative"])
+        if "eval_time" in params:
+            try:
+                kb.eval_time = float(params["eval_time"])
+            except (TypeError, ValueError):
+                pass
+        if "vertex_group" in params:
+            kb.vertex_group = str(params["vertex_group"])
+        if "mute" in params:
+            kb.mute = bool(params["mute"])
+        if "slider_min" in params:
+            try:
+                kb.slider_min = float(params["slider_min"])
+            except (TypeError, ValueError):
+                pass
+        if "slider_max" in params:
+            try:
+                kb.slider_max = float(params["slider_max"])
+            except (TypeError, ValueError):
+                pass
+        move = str(params.get("move", "")).lower()
+        if move in ("up", "down"):
+            idx = list(obj.data.shape_keys.key_blocks).index(kb)
+            if move == "up" and idx > 1:
+                obj.active_shape_key_index = idx
+                bpy.ops.object.shape_key_move(type='UP')
+            elif move == "down" and idx < len(obj.data.shape_keys.key_blocks) - 1:
+                obj.active_shape_key_index = idx
+                bpy.ops.object.shape_key_move(type='DOWN')
+        self.engine.revision += 1
+        return OpResult(True, "shapekey_set_props", obj.name, f"Updated properties for '{kb.name}'", self.engine.revision, [obj.name], [])
+
+    def op_shapekey_transfer(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "shapekey_transfer", object_id, "Target mesh not found", self.engine.revision, [], [])
+        source_name = str(params.get("source_object", ""))
+        source_obj = bpy.data.objects.get(source_name)
+        if source_obj is None or source_obj.type != "MESH" or source_obj.data.shape_keys is None:
+            return OpResult(False, "shapekey_transfer", object_id, "Source mesh with shape keys not found", self.engine.revision, [], [])
+        kname = str(params.get("name", ""))
+        source_kb = source_obj.data.shape_keys.key_blocks.get(kname)
+        if source_kb is None:
+            return OpResult(False, "shapekey_transfer", object_id, f"Source shape key '{kname}' not found", self.engine.revision, [], [])
+        if len(obj.data.vertices) != len(source_obj.data.vertices):
+            return OpResult(False, "shapekey_transfer", object_id, "Vertex count mismatch", self.engine.revision, [], [])
+        self.engine._push_undo()
+        if obj.data.shape_keys is None:
+            obj.shape_key_add(name="Basis", from_mix=False)
+        new_kb = obj.shape_key_add(name=kname, from_mix=False)
+        new_kb.data.foreach_set("co", source_kb.data.foreach_get("co"))
+        self.engine.revision += 1
+        return OpResult(True, "shapekey_transfer", obj.name, f"Transferred shape key '{kname}' from {source_name}", self.engine.revision, [obj.name], [])
+
+    def serialize_constraints(self, owner: Any) -> list[dict[str, Any]]:
+        import rna_introspector
+        constraints = []
+        if hasattr(owner, "constraints"):
+            for con in owner.constraints:
+                card = rna_introspector.introspect_constraint_card(owner, con, is_bone=False)
+                serialized = {
+                    "name": con.name,
+                    "type": con.type,
+                    "enabled": con.enabled,
+                    "influence": con.influence,
+                    "target": con.target.name if con.target else "",
+                    "subtarget": con.subtarget if hasattr(con, "subtarget") else "",
+                    "owner_space": con.owner_space if hasattr(con, "owner_space") else "",
+                    "target_space": con.target_space if hasattr(con, "target_space") else "",
+                    "chain_count": con.chain_count if hasattr(con, "chain_count") else 0,
+                    "pole_target": con.pole_target.name if hasattr(con, "pole_target") and con.pole_target else "",
+                    "pole_subtarget": con.pole_subtarget if hasattr(con, "pole_subtarget") else "",
+                    "pole_angle": con.pole_angle if hasattr(con, "pole_angle") else 0.0,
+                    "track_axis": con.track_axis if hasattr(con, "track_axis") else "",
+                    "up_axis": con.up_axis if hasattr(con, "up_axis") else "",
+                }
+                serialized.update(card)
+                constraints.append(serialized)
+        return constraints

@@ -38,17 +38,116 @@ class UVCanvasControl extends Control:
 	var cursor_uv: Vector2 = Vector2(0.12, 0.88)
 	var on_cursor_moved: Callable = Callable()
 
+	# Interactive UV island selection, drag-move, and pinned vertex indicators
+	var islands: Array = [] # Array of {id:int, center:[u,v], edges:[[u0,v0,u1,v1],...]}
+	var pinned_pts: Array = [] # Array of [u, v]
+	var selected_island_ids: Array[int] = []
+	var drag_active: bool = false
+	var drag_start_uv: Vector2 = Vector2.ZERO
+	var drag_delta_uv: Vector2 = Vector2.ZERO
+	var on_island_selected: Callable = Callable()
+	var on_island_drag_committed: Callable = Callable()
+
+	const HIT_RADIUS_UV: float = 0.14
+	const PIN_RING_RADIUS: float = 4.5
+	const SELECT_COLOR: Color = Color(1.0, 0.85, 0.25, 1.0)
+	const PIN_COLOR: Color = Color(0.98, 0.24, 0.24, 0.98)
+	const DRAG_PREVIEW_COLOR: Color = Color(0.28, 0.94, 1.0, 0.95)
+
+	func _uv_from_local(p: Vector2) -> Vector2:
+		if size.x <= 1.0 or size.y <= 1.0:
+			return Vector2.ZERO
+		return Vector2(clampf(p.x / size.x, 0.0, 1.0), clampf(p.y / size.y, 0.0, 1.0))
+
+	func _local_from_uv(uv: Vector2) -> Vector2:
+		return Vector2(uv.x * size.x, uv.y * size.y)
+
+	func _island_center(island: Dictionary) -> Vector2:
+		var c: Variant = island.get("center", null)
+		if c is Vector2:
+			return c as Vector2
+		if c is Array and (c as Array).size() >= 2:
+			return Vector2(float((c as Array)[0]), float((c as Array)[1]))
+		return Vector2.ZERO
+
+	func _island_edges(island: Dictionary) -> Array:
+		var e: Variant = island.get("edges", [])
+		return e if e is Array else []
+
+	func _island_id(island: Dictionary) -> int:
+		return int(island.get("id", -1))
+
+	func hit_test_island(uv: Vector2) -> int:
+		var best_id: int = -1
+		var best_d: float = HIT_RADIUS_UV
+		for island_v in islands:
+			if not (island_v is Dictionary):
+				continue
+			var island: Dictionary = island_v as Dictionary
+			var iid: int = _island_id(island)
+			var d_center: float = uv.distance_to(_island_center(island))
+			if d_center <= best_d:
+				best_d = d_center
+				best_id = iid
+			for e_v in _island_edges(island):
+				if not (e_v is Array) or (e_v as Array).size() != 4:
+					continue
+				var e: Array = e_v as Array
+				var dmin: float = minf(uv.distance_to(Vector2(float(e[0]), float(e[1]))), uv.distance_to(Vector2(float(e[2]), float(e[3]))))
+				if dmin <= best_d:
+					best_d = dmin
+					best_id = iid
+		return best_id
+
+	func _select_island(iid: int, additive: bool) -> void:
+		if iid < 0:
+			if not additive:
+				selected_island_ids.clear()
+			return
+		if additive:
+			if selected_island_ids.has(iid):
+				selected_island_ids.erase(iid)
+			else:
+				selected_island_ids.append(iid)
+		else:
+			selected_island_ids.clear()
+			selected_island_ids.append(iid)
+		if on_island_selected.is_valid():
+			on_island_selected.call(selected_island_ids.duplicate())
+
 	func _gui_input(event: InputEvent) -> void:
 		if event is InputEventMouseButton:
 			var mb: InputEventMouseButton = event as InputEventMouseButton
-			if mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed and size.x > 1.0 and size.y > 1.0:
-				cursor_uv = Vector2(
-					clampf(mb.position.x / size.x, 0.0, 1.0),
-					clampf(mb.position.y / size.y, 0.0, 1.0)
-				)
+			if mb.button_index != MOUSE_BUTTON_LEFT or size.x <= 1.0 or size.y <= 1.0:
+				return
+			var uv: Vector2 = _uv_from_local(mb.position)
+			if mb.pressed:
+				cursor_uv = uv
 				if on_cursor_moved.is_valid():
 					on_cursor_moved.call(cursor_uv.x, 1.0 - cursor_uv.y)
+				var hit: int = hit_test_island(uv)
+				var additive: bool = Input.is_key_pressed(KEY_SHIFT)
+				if hit >= 0:
+					_select_island(hit, additive)
+					drag_active = true
+					drag_start_uv = uv
+					drag_delta_uv = Vector2.ZERO
+				elif not additive:
+					selected_island_ids.clear()
+					if on_island_selected.is_valid():
+						on_island_selected.call(selected_island_ids.duplicate())
 				queue_redraw()
+			elif drag_active:
+				drag_active = false
+				var committed: Vector2 = drag_delta_uv
+				drag_delta_uv = Vector2.ZERO
+				if committed.length() > 0.0005 and on_island_drag_committed.is_valid():
+					on_island_drag_committed.call(selected_island_ids.duplicate(), committed)
+				queue_redraw()
+		elif event is InputEventMouseMotion and drag_active:
+			var mm: InputEventMouseMotion = event as InputEventMouseMotion
+			drag_delta_uv = _uv_from_local(mm.position) - drag_start_uv
+			queue_redraw()
 
 	func _draw() -> void:
 		var rect := Rect2(Vector2.ZERO, size)
@@ -67,9 +166,60 @@ class UVCanvasControl extends Control:
 
 		if show_uv_overlay:
 			_draw_uv_edges()
+			_draw_selected_islands()
+			_draw_drag_preview()
 
+		_draw_pins()
 		_draw_2d_cursor()
 		draw_rect(rect, Color(0.32, 0.76, 0.98, 0.65), false, 1.5)
+
+	func _draw_selected_islands() -> void:
+		if selected_island_ids.is_empty():
+			return
+		var col: Color = Color(SELECT_COLOR.r, SELECT_COLOR.g, SELECT_COLOR.b, uv_opacity)
+		for island_v in islands:
+			if not (island_v is Dictionary):
+				continue
+			var island: Dictionary = island_v as Dictionary
+			if not selected_island_ids.has(_island_id(island)):
+				continue
+			for e_v in _island_edges(island):
+				if not (e_v is Array) or (e_v as Array).size() != 4:
+					continue
+				var e: Array = e_v as Array
+				var p0: Vector2 = _local_from_uv(Vector2(float(e[0]), float(e[1])))
+				var p1: Vector2 = _local_from_uv(Vector2(float(e[2]), float(e[3])))
+				draw_line(p0, p1, Color(0.05, 0.07, 0.11, uv_opacity * 0.85), 3.2, true)
+				draw_line(p0, p1, col, 1.9, true)
+				draw_circle(p0, 2.6, col)
+
+	func _draw_drag_preview() -> void:
+		if not drag_active or drag_delta_uv.length() <= 0.0005:
+			return
+		var col: Color = Color(DRAG_PREVIEW_COLOR.r, DRAG_PREVIEW_COLOR.g, DRAG_PREVIEW_COLOR.b, uv_opacity)
+		for island_v in islands:
+			if not (island_v is Dictionary):
+				continue
+			var island: Dictionary = island_v as Dictionary
+			if not selected_island_ids.has(_island_id(island)):
+				continue
+			for e_v in _island_edges(island):
+				if not (e_v is Array) or (e_v as Array).size() != 4:
+					continue
+				var e: Array = e_v as Array
+				var p0: Vector2 = _local_from_uv(Vector2(float(e[0]), float(e[1])) + drag_delta_uv)
+				var p1: Vector2 = _local_from_uv(Vector2(float(e[2]), float(e[3])) + drag_delta_uv)
+				draw_line(p0, p1, col, 1.6, true)
+				draw_circle(p0, 2.2, col)
+
+	func _draw_pins() -> void:
+		for p_v in pinned_pts:
+			if not (p_v is Array) or (p_v as Array).size() < 2:
+				continue
+			var p: Array = p_v as Array
+			var c: Vector2 = _local_from_uv(Vector2(float(p[0]), float(p[1])))
+			draw_arc(c, PIN_RING_RADIUS, 0.0, TAU, 16, PIN_COLOR, 1.8, true)
+			draw_circle(c, 1.8, Color(1.0, 0.92, 0.92, 0.95))
 
 	func _draw_uv_grid() -> void:
 		var cells: int = 8
@@ -273,6 +423,14 @@ func apply_uv_layout(layout: Dictionary) -> void:
 	_last_edge_count = int(layout.get("edge_count", edges_arr.size()))
 	if _canvas != null:
 		_canvas.uv_edges = edges_arr
+		var isl_v: Variant = layout.get("islands", [])
+		_canvas.islands = isl_v if isl_v is Array else []
+		var pin_v: Variant = layout.get("pinned_pts", [])
+		_canvas.pinned_pts = pin_v if pin_v is Array else []
+		if not _canvas.islands.is_empty() and _canvas.selected_island_ids.is_empty():
+			var first_isl: Variant = _canvas.islands[0]
+			if first_isl is Dictionary:
+				_canvas.selected_island_ids = [int((first_isl as Dictionary).get("id", 0))]
 		_canvas.queue_redraw()
 
 	_syncing_ui = true
@@ -452,6 +610,10 @@ func _build_ui(root: Control) -> void:
 		if _uv_y_spin != null:
 			_uv_y_spin.value = v
 		_syncing_ui = false
+	_canvas.on_island_drag_committed = func(ids: Array, delta: Vector2) -> void:
+		if ids.is_empty():
+			return
+		_emit_uv("uv_transform_islands", {"island_ids": ids, "delta_uv": [delta.x, delta.y], "rot_deg": 0.0, "scale": 1.0})
 	body.add_child(_canvas)
 
 	# 2c. Right-Side Blender N-Panel Sidebar (Content + Vertical Right-Edge Tab Strip)
@@ -665,6 +827,12 @@ func _build_tool_tab() -> VBoxContainer:
 	_add_btn(g1, "Pack", func() -> void: _emit_uv("uv_pack_islands", {"margin": 0.02, "rotate": true}), "facesel")
 	_add_btn(g1, "Mark Seam", func() -> void: _emit_uv("uv_mark_seam", {"clear": false, "use_active_selection": true}), "edgesel")
 	_add_btn(g1, "Clear Seam", func() -> void: _emit_uv("uv_mark_seam", {"clear": true, "use_active_selection": true}), "edgesel")
+	_add_btn(g1, "Pin [P]", func() -> void: _emit_uv("uv_pin", {"island_ids": _get_selected_island_ids(), "clear": false}), "pinned")
+	_add_btn(g1, "Unpin", func() -> void: _emit_uv("uv_pin", {"island_ids": _get_selected_island_ids(), "clear": true}), "unpinned")
+	_add_btn(g1, "Stitch [V]", func() -> void: _emit_uv("uv_stitch", {"island_ids": _get_selected_island_ids(), "limit": 0.12, "midpoint": true}), "uv_sync_select")
+	_add_btn(g1, "Rot +90", func() -> void: _emit_uv("uv_transform_islands", {"island_ids": _get_selected_island_ids(), "delta_uv": [0.0, 0.0], "rot_deg": 90.0}), "orientation_local")
+	_add_btn(g1, "Scale -", func() -> void: _emit_uv("uv_transform_islands", {"island_ids": _get_selected_island_ids(), "delta_uv": [0.0, 0.0], "scale": 0.9}), "zoom_out")
+	_add_btn(g1, "Scale +", func() -> void: _emit_uv("uv_transform_islands", {"island_ids": _get_selected_island_ids(), "delta_uv": [0.0, 0.0], "scale": 1.1}), "zoom_in")
 
 	var paint_sec := _make_section_box(page, "Texture Paint")
 	var g2 := GridContainer.new()
@@ -918,6 +1086,30 @@ func _make_box_style(bg: Color, border: Color, radius: int) -> StyleBoxFlat:
 	st.content_margin_top = 3
 	st.content_margin_bottom = 3
 	return st
+
+
+func _get_selected_island_ids() -> Array:
+	if _canvas == null:
+		return []
+	if _canvas.selected_island_ids.is_empty():
+		return [0] if not _canvas.islands.is_empty() else []
+	var out: Array = []
+	for iid in _canvas.selected_island_ids:
+		out.append(int(iid))
+	return out
+
+
+func select_island(island_id: int) -> void:
+	if _canvas != null:
+		_canvas.selected_island_ids = [island_id]
+		_canvas.queue_redraw()
+
+
+func drag_selected_island(delta_uv: Vector2) -> void:
+	if _canvas == null:
+		return
+	var ids: Array = _get_selected_island_ids()
+	_emit_uv("uv_transform_islands", {"island_ids": ids, "delta_uv": [delta_uv.x, delta_uv.y], "rot_deg": 0.0, "scale": 1.0})
 
 
 func _emit_uv(op: String, params: Dictionary) -> void:

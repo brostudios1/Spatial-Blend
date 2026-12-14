@@ -153,7 +153,30 @@ func resolve_bundle_root() -> String:
 	return exe_dir
 
 
+static func is_standalone_vr_client() -> bool:
+	return OS.get_name() == "Android" or OS.has_feature("standalone_vr") or OS.has_feature("thin_client")
+
+
 func detect_dependencies() -> Dictionary:
+	if is_standalone_vr_client():
+		_last_deps = {
+			"version": APP_VERSION,
+			"bundle_root": "",
+			"relay_script": "",
+			"host_script": "",
+			"scripts_found": false,
+			"blender_path": "",
+			"blender_found": false,
+			"blender_is_flatpak": false,
+			"python_path": "",
+			"python_found": false,
+			"python_source": "",
+			"android_thin_client": OS.get_name() == "Android",
+			"standalone_vr_client": true,
+			"ready": false,
+		}
+		dependencies_updated.emit(_last_deps)
+		return _last_deps
 	var root: String = resolve_bundle_root()
 	var relay_script: String = root.path_join("relay_server").path_join("relay.py")
 	var host_script: String = root.path_join("blender_host").path_join("host_worker.py")
@@ -240,6 +263,8 @@ func start_local_stack(
 	use_tls: bool = true,
 	local_only: bool = false
 ) -> Dictionary:
+	if is_standalone_vr_client():
+		return {"ok": false, "message": "Standalone VR builds are Client-only (join a PC Host)."}
 	var deps: Dictionary = detect_dependencies()
 	if not bool(deps.get("scripts_found", false)):
 		var msg_s: String = "Backend scripts (relay_server/ & blender_host/) not found beside SpatialBlend."
@@ -354,6 +379,8 @@ func start_remote_host_blender(
 	password: String = "",
 	tls_insecure: bool = false
 ) -> Dictionary:
+	if is_standalone_vr_client():
+		return {"ok": false, "message": "Standalone VR builds are Client-only (join a PC Host)."}
 	var deps: Dictionary = detect_dependencies()
 	if not bool(deps.get("scripts_found", false)):
 		var msg_s: String = "Backend scripts (blender_host/) not found beside SpatialBlend."

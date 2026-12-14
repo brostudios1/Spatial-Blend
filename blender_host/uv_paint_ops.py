@@ -831,6 +831,290 @@ class UVPaintOpsHandler:
             extra_events=[self._build_uv_layout_event(obj)],
         )
 
+    @staticmethod
+    def _compute_uv_islands_and_pins(obj: Any) -> tuple[list[dict[str, Any]], list[list[float]], list[list[float]]]:
+        """Group connected UV faces into islands and collect pinned UV vertices (Blender 5.3 pin_ensure API)."""
+        islands: list[dict[str, Any]] = []
+        flat_edges: list[list[float]] = []
+        pinned_pts: list[list[float]] = []
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return islands, flat_edges, pinned_pts
+        mesh = obj.data
+        uv_layer = mesh.uv_layers.active
+        if uv_layer is None:
+            return islands, flat_edges, pinned_pts
+
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(mesh)
+            bm.faces.ensure_lookup_table()
+            bm.verts.ensure_lookup_table()
+            bm_uv = bm.loops.layers.uv.verify()
+
+            vert_uvs: dict[int, list[tuple[int, float, float]]] = {}
+            for f in bm.faces:
+                fi = f.index
+                for loop in f.loops:
+                    uv = loop[bm_uv].uv
+                    vert_uvs.setdefault(loop.vert.index, []).append((fi, float(uv[0]), float(uv[1])))
+
+            face_count = len(bm.faces)
+            parent = list(range(face_count))
+
+            def _find(x: int) -> int:
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            eps = 1e-4
+            for entries in vert_uvs.values():
+                n = len(entries)
+                for i in range(n):
+                    fi_a, ua, va = entries[i]
+                    for j in range(i + 1, n):
+                        fi_b, ub, vb = entries[j]
+                        if fi_a != fi_b and abs(ua - ub) <= eps and abs(va - vb) <= eps:
+                            ra, rb = _find(fi_a), _find(fi_b)
+                            if ra != rb:
+                                parent[rb] = ra
+
+            root_to_id: dict[int, int] = {}
+            island_faces: dict[int, list[int]] = {}
+            island_uv_sum: dict[int, list[float]] = {}
+            island_uv_cnt: dict[int, int] = {}
+            island_edges: dict[int, list[list[float]]] = {}
+            edge_cap = 4096
+
+            for f in bm.faces:
+                r = _find(f.index)
+                if r not in root_to_id:
+                    root_to_id[r] = len(root_to_id)
+                iid = root_to_id[r]
+                island_faces.setdefault(iid, []).append(f.index)
+                acc = island_uv_sum.setdefault(iid, [0.0, 0.0])
+                cnt = island_uv_cnt.get(iid, 0)
+                elist = island_edges.setdefault(iid, [])
+                for loop in f.loops:
+                    uv0 = loop[bm_uv].uv
+                    uv1 = loop.link_loop_next[bm_uv].uv
+                    u0, v0 = float(uv0[0]), float(uv0[1])
+                    u1, v1 = float(uv1[0]), float(uv1[1])
+                    acc[0] += u0
+                    acc[1] += v0
+                    cnt += 1
+                    if len(flat_edges) < edge_cap:
+                        e_row = [round(u0, 4), round(1.0 - v0, 4), round(u1, 4), round(1.0 - v1, 4)]
+                        elist.append(e_row)
+                        flat_edges.append(e_row)
+                island_uv_cnt[iid] = cnt
+
+            for iid in sorted(island_faces.keys()):
+                cnt = max(1, island_uv_cnt.get(iid, 1))
+                acc = island_uv_sum[iid]
+                islands.append({
+                    "id": int(iid),
+                    "face_indices": sorted(island_faces[iid]),
+                    "center": [round(acc[0] / cnt, 4), round(1.0 - (acc[1] / cnt), 4)],
+                    "edges": island_edges.get(iid, []),
+                })
+
+            pin_attr = uv_layer.pin_ensure()
+            pin_data = pin_attr.data if hasattr(pin_attr, "data") else pin_attr
+            seen_pins: set[tuple[int, int]] = set()
+            for poly in mesh.polygons:
+                for li in poly.loop_indices:
+                    if li < len(pin_data) and bool(pin_data[li].value):
+                        uv = uv_layer.uv[li].vector
+                        key = (int(round(float(uv[0]) / eps)), int(round(float(uv[1]) / eps)))
+                        if key not in seen_pins:
+                            seen_pins.add(key)
+                            pinned_pts.append([round(float(uv[0]), 4), round(1.0 - float(uv[1]), 4)])
+        finally:
+            bm.free()
+
+        return islands, flat_edges, pinned_pts
+
+    def op_uv_transform_islands(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Translate, rotate, and/or scale selected UV islands headlessly (respecting pinned UV corners)."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return OpResult(False, "uv_transform_islands", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        raw_ids = params.get("island_ids", [0])
+        try:
+            island_ids = [int(x) for x in raw_ids] if raw_ids else [0]
+        except (TypeError, ValueError):
+            island_ids = [0]
+        delta = params.get("delta_uv", [0.0, 0.0]) or [0.0, 0.0]
+        du = float(delta[0]) if len(delta) >= 1 else 0.0
+        dv_blender = -(float(delta[1]) if len(delta) >= 2 else 0.0)
+        rot_deg = float(params.get("rot_deg", 0.0) or 0.0)
+        scale = float(params.get("scale", 1.0) or 1.0)
+        move_pinned = bool(params.get("move_pinned", False))
+
+        islands, _flat, _pins = self._compute_uv_islands_and_pins(obj)
+        target = {isl["id"]: isl for isl in islands if isl["id"] in island_ids}
+        if not target:
+            return OpResult(False, "uv_transform_islands", object_id, f"Island ids {island_ids} not found", self.engine.revision, [], [])
+
+        uv_layer = obj.data.uv_layers.active
+        pin_attr = uv_layer.pin_ensure()
+        pin_data = pin_attr.data if hasattr(pin_attr, "data") else pin_attr
+        self.engine._record_drag_undo("uv_transform_islands", obj.name, bool(params.get("record_undo", True)))
+
+        rad = math.radians(rot_deg)
+        cos_r, sin_r = math.cos(rad), math.sin(rad)
+        for isl in target.values():
+            cu = float(isl["center"][0])
+            cv = 1.0 - float(isl["center"][1])
+            for fi in isl["face_indices"]:
+                if fi < 0 or fi >= len(obj.data.polygons):
+                    continue
+                for li in obj.data.polygons[fi].loop_indices:
+                    if not move_pinned and li < len(pin_data) and bool(pin_data[li].value):
+                        continue
+                    uv = uv_layer.uv[li].vector
+                    lu = (float(uv[0]) - cu) * scale
+                    lv = (float(uv[1]) - cv) * scale
+                    ru = lu * cos_r - lv * sin_r
+                    rv = lu * sin_r + lv * cos_r
+                    uv_layer.uv[li].vector = (cu + ru + du, cv + rv + dv_blender)
+
+        obj.data.update()
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "uv_transform_islands",
+            obj.name,
+            f"Transformed {len(target)} UV island(s) on '{obj.name}'",
+            self.engine.revision,
+            [obj.name],
+            [],
+            extra_events=[self._build_uv_layout_event(obj)],
+        )
+
+    def op_uv_pin(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Pin, unpin, or invert UV pin state on target UV islands via Blender 5.3 uv_layer.pin_ensure()."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return OpResult(False, "uv_pin", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        uv_layer = obj.data.uv_layers.active
+        if uv_layer is None:
+            uv_layer = obj.data.uv_layers.new(name="UVMap")
+        raw_ids = params.get("island_ids", [])
+        island_ids = [int(x) for x in raw_ids] if raw_ids else []
+        clear = bool(params.get("clear", False))
+        invert = bool(params.get("invert", False))
+
+        target_faces: set[int] | None = None
+        if island_ids:
+            islands, _flat, _pins = self._compute_uv_islands_and_pins(obj)
+            target_faces = set()
+            for isl in islands:
+                if isl["id"] in island_ids:
+                    target_faces.update(isl["face_indices"])
+
+        self.engine._record_drag_undo("uv_pin", obj.name, bool(params.get("record_undo", True)))
+        pin_attr = uv_layer.pin_ensure()
+        pin_data = pin_attr.data if hasattr(pin_attr, "data") else pin_attr
+        updated = 0
+        for fi, poly in enumerate(obj.data.polygons):
+            if target_faces is not None and fi not in target_faces:
+                continue
+            for li in poly.loop_indices:
+                if li < len(pin_data):
+                    if invert:
+                        pin_data[li].value = not bool(pin_data[li].value)
+                    else:
+                        pin_data[li].value = not clear
+                    updated += 1
+        obj.data.update()
+        self.engine.revision += 1
+        verb = "Inverted" if invert else ("Unpinned" if clear else "Pinned")
+        return OpResult(
+            True,
+            "uv_pin",
+            obj.name,
+            f"{verb} {updated} UV loop(s) on '{obj.name}'",
+            self.engine.revision,
+            [obj.name],
+            [],
+            extra_events=[self._build_uv_layout_event(obj)],
+        )
+
+    def op_uv_stitch(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Headless-safe proximity UV stitch across shared mesh vertices."""
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            return OpResult(False, "uv_stitch", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+        uv_layer = obj.data.uv_layers.active
+        if uv_layer is None:
+            return OpResult(False, "uv_stitch", object_id, "No active UV map", self.engine.revision, [], [])
+        raw_ids = params.get("island_ids", [])
+        island_ids = [int(x) for x in raw_ids] if raw_ids else []
+        limit = max(0.001, float(params.get("limit", 0.12) or 0.12))
+        use_limit = bool(params.get("use_limit", True))
+        midpoint = bool(params.get("midpoint", True))
+
+        target_faces: set[int] | None = None
+        if island_ids:
+            islands, _flat, _pins = self._compute_uv_islands_and_pins(obj)
+            target_faces = set()
+            for isl in islands:
+                if isl["id"] in island_ids:
+                    target_faces.update(isl["face_indices"])
+
+        self.engine._record_drag_undo("uv_stitch", obj.name, bool(params.get("record_undo", True)))
+        vert_loops: dict[int, list[tuple[int, int]]] = {}
+        for fi, poly in enumerate(obj.data.polygons):
+            for li in poly.loop_indices:
+                vi = int(obj.data.loops[li].vertex_index)
+                vert_loops.setdefault(vi, []).append((fi, li))
+
+        stitched = 0
+        lim_sq = limit * limit
+        for v_entries in vert_loops.values():
+            if len(v_entries) < 2:
+                continue
+            if target_faces is not None and not any(fi in target_faces for fi, _ in v_entries):
+                continue
+            coords = [(fi, li, float(uv_layer.uv[li].vector[0]), float(uv_layer.uv[li].vector[1])) for fi, li in v_entries]
+            ref_u, ref_v = coords[0][2], coords[0][3]
+            group = [c for c in coords if (not use_limit) or ((c[2] - ref_u) ** 2 + (c[3] - ref_v) ** 2 <= lim_sq)]
+            if len(group) < 2:
+                continue
+            if midpoint:
+                tu = sum(c[2] for c in group) / float(len(group))
+                tv = sum(c[3] for c in group) / float(len(group))
+            else:
+                tu, tv = ref_u, ref_v
+            changed = False
+            for _, li, cu, cv in group:
+                if abs(cu - tu) > 1e-5 or abs(cv - tv) > 1e-5:
+                    uv_layer.uv[li].vector = (tu, tv)
+                    changed = True
+            if changed:
+                stitched += 1
+
+        obj.data.update()
+        self.engine.revision += 1
+        return OpResult(
+            True,
+            "uv_stitch",
+            obj.name,
+            f"Stitched {stitched} shared UV vertex group(s) on '{obj.name}'",
+            self.engine.revision,
+            [obj.name],
+            [],
+            extra_events=[self._build_uv_layout_event(obj)],
+        )
+
     # ------------------------------------------------------------------
     # Section 5.2A: Direct NumPy 3D Texture Paint + SBTX Tile Streaming
     # ------------------------------------------------------------------
@@ -1496,6 +1780,7 @@ class UVPaintOpsHandler:
                 }
         except Exception:
             pass
+        islands, _isl_edges, pinned_pts = UVPaintOpsHandler._compute_uv_islands_and_pins(obj)
         ahash = compute_asset_hash(obj.name)
         return {
             "type": "uv_layout_result",
@@ -1507,6 +1792,8 @@ class UVPaintOpsHandler:
             "image_props": image_props,
             "edge_count": len(edges_uv),
             "edges": edges_uv,
+            "islands": islands,
+            "pinned_pts": pinned_pts,
         }
 
     # ------------------------------------------------------------------

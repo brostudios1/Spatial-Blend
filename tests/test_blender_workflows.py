@@ -2154,6 +2154,359 @@ def test_uv_and_node_npanel_sidebar_ops() -> None:
     _assert(dist_ep is not None and dist_ep.get("value") == "GGX", f"distribution enum not updated: {dist_ep}")
 
 
+def test_gaps_batch1_face_sets_lasso_and_uv_canvas() -> None:
+    eng = _fresh_engine()
+    oid = "Cube"
+
+    # 1. Sculpt Face Sets: init_normals, paint_brush, isolate, show_all, extract, clear
+    r_fs_init = eng.execute_command("sculpt_face_set_op", oid, {"action": "init_normals"})
+    _assert(r_fs_init.ok, f"sculpt_face_set_op init_normals failed: {r_fs_init.message}")
+    fs_attr = bpy.data.objects[oid].data.attributes.get(".sculpt_face_set")
+    _assert(fs_attr is not None and len({int(d.value) for d in fs_attr.data}) >= 2, "Expected >= 2 face sets on Cube by normals")
+    r_fs_paint = eng.execute_command("sculpt_face_set_op", oid, {"action": "paint_brush", "center": [0.0, 1.0, 0.0], "radius": 1.2, "face_set_id": 7})
+    _assert(r_fs_paint.ok, f"paint_brush failed: {r_fs_paint.message}")
+    _assert(any(int(d.value) == 7 for d in bpy.data.objects[oid].data.attributes[".sculpt_face_set"].data), "Face set 7 not painted")
+    r_fs_iso = eng.execute_command("sculpt_face_set_op", oid, {"action": "isolate", "face_set_id": 7})
+    _assert(r_fs_iso.ok and any(p.hide for p in bpy.data.objects[oid].data.polygons), "isolate should hide non-matching faces")
+    r_fs_ext = eng.execute_command("sculpt_face_set_op", oid, {"action": "extract", "face_set_id": 7})
+    _assert(r_fs_ext.ok and f"{oid}_FaceSet" in bpy.data.objects, f"extract failed: {r_fs_ext.message}")
+    _assert(eng.execute_command("sculpt_face_set_op", oid, {"action": "show_all"}).ok, "show_all failed")
+    _assert(not any(p.hide for p in bpy.data.objects[oid].data.polygons), "show_all did not unhide faces")
+    _assert(eng.execute_command("sculpt_face_set_op", oid, {"action": "clear"}).ok, "clear failed")
+    _assert(bpy.data.objects[oid].data.attributes.get(".sculpt_face_set") is None, "clear did not remove .sculpt_face_set")
+
+    # 2. Edit Mode Lasso Select
+    r_lasso = eng.execute_command("select_lasso", oid, {
+        "selection_mode": "vertex",
+        "action": "replace",
+        "polygon": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        "cam_pos": [0.0, 0.0, 5.0],
+        "cam_right": [1.0, 0.0, 0.0],
+        "cam_up": [0.0, 1.0, 0.0],
+        "cam_forward": [0.0, 0.0, -1.0],
+        "fov_y_deg": 60.0,
+        "aspect": 1.6,
+    })
+    _assert(r_lasso.ok and len(eng._selection_store[oid]["verts"]) == 8, f"Expected all 8 Cube verts selected by full-screen lasso, got {len(eng._selection_store[oid]['verts'])}")
+
+    # 3. Interactive UV Islands, Transform, Pin (Blender 5.3 pin_ensure), and Stitch
+    r_unw = eng.execute_command("uv_unwrap", oid, {"method": "SMART", "margin": 0.05})
+    _assert(r_unw.ok, f"uv_unwrap failed: {r_unw.message}")
+    r_lay = eng.execute_command("uv_get_layout", oid, {})
+    uv_ev = next((e for e in r_lay.extra_events if isinstance(e, dict) and e.get("type") == "uv_layout_result"), None)
+    _assert(uv_ev is not None and len(uv_ev.get("islands", [])) >= 1, f"uv_layout_result missing islands: {uv_ev}")
+    isl0_c0 = list(uv_ev["islands"][0]["center"])
+    r_xf = eng.execute_command("uv_transform_islands", oid, {"island_ids": [0], "delta_uv": [0.1, 0.0], "rot_deg": 0.0, "scale": 1.0})
+    _assert(r_xf.ok, f"uv_transform_islands failed: {r_xf.message}")
+    uv_ev2 = next((e for e in r_xf.extra_events if isinstance(e, dict) and e.get("type") == "uv_layout_result"), None)
+    _assert(abs(uv_ev2["islands"][0]["center"][0] - (isl0_c0[0] + 0.1)) < 0.01, "UV island 0 did not translate +0.1 in U")
+    r_pin = eng.execute_command("uv_pin", oid, {"island_ids": [0], "clear": False})
+    _assert(r_pin.ok, f"uv_pin failed: {r_pin.message}")
+    uv_ev3 = next((e for e in r_pin.extra_events if isinstance(e, dict) and e.get("type") == "uv_layout_result"), None)
+    _assert(len(uv_ev3.get("pinned_pts", [])) >= 3, f"Expected pinned_pts after uv_pin, got {len(uv_ev3.get('pinned_pts', []))}")
+    r_st = eng.execute_command("uv_stitch", oid, {"island_ids": [0], "limit": 0.5, "use_limit": False, "midpoint": True})
+    _assert(r_st.ok, f"uv_stitch failed: {r_st.message}")
+
+
+def test_gaps_batch2_gp3_fill_sculpt_and_edit() -> None:
+    eng = _fresh_engine()
+    r_add = eng.execute_command("add_gp3_stroke", "", {
+        "name": "B2GP3",
+        "points": [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.5, 0.5, 0.0], [0.0, 0.5, 0.0]],
+        "radius": 0.02,
+        "color": [1.0, 0.8, 0.2, 1.0],
+    })
+    _assert(r_add.ok and "B2GP3" in bpy.data.objects, f"add_gp3_stroke failed: {r_add.message}")
+    r_fill = eng.execute_command("gp3_fill_stroke", "B2GP3", {"stroke_index": 0, "color": [0.2, 0.8, 1.0, 1.0]})
+    _assert(r_fill.ok, f"gp3_fill_stroke failed: {r_fill.message}")
+    gp_obj = bpy.data.objects["B2GP3"]
+    drw = gp_obj.data.layers[0].frames[0].drawing
+    _assert(bool(drw.strokes[0].cyclic), "gp3_fill_stroke must mark stroke cyclic")
+    r_sc = eng.execute_command("gp3_sculpt_stroke", "B2GP3", {"brush": "thickness", "center": [0.25, 0.25, 0.0], "radius": 1.0, "strength": 0.8})
+    _assert(r_sc.ok, f"gp3_sculpt_stroke failed: {r_sc.message}")
+    r_sub = eng.execute_command("gp3_edit_points", "B2GP3", {"action": "subdivide", "stroke_index": 0})
+    _assert(r_sub.ok and len(drw.strokes[0].points) == 7, f"Expected 7 points after GP3 subdivide, got {len(drw.strokes[0].points)}")
+    r_del = eng.execute_command("gp3_edit_points", "B2GP3", {"action": "delete", "stroke_index": 0, "point_indices": [0, 1]})
+    _assert(r_del.ok and len(drw.strokes[0].points) == 5, f"Expected 5 points after deleting 2 GP3 points, got {len(drw.strokes[0].points)}")
+
+
+def test_gaps_batch3_graph_nla_and_drivers() -> None:
+    eng = _fresh_engine()
+    oid = "Cube"
+    _assert(eng.execute_command("insert_keyframe", oid, {"frame": 1}).ok, "B3: insert keyframe 1")
+    _assert(eng.execute_command("transform", oid, {"pos": [2.0, 0.0, 0.0]}).ok, "B3: transform Cube")
+    _assert(eng.execute_command("insert_keyframe", oid, {"frame": 20}).ok, "B3: insert keyframe 20")
+
+    # 1. Graph Editor F-Curve serialization & Bezier handle update
+    r_fc = eng.execute_command("get_fcurves", oid, {})
+    _assert(r_fc.ok, f"get_fcurves failed: {r_fc.message}")
+    fc_ev = next((e for e in r_fc.extra_events if isinstance(e, dict) and e.get("type") == "fcurve_state"), None)
+    _assert(fc_ev is not None and len(fc_ev.get("curves", [])) >= 3, f"Expected >= 3 location F-curves, got {fc_ev}")
+    r_hdl = eng.execute_command("set_fcurve_handle", oid, {
+        "data_path": "location",
+        "array_index": 0,
+        "key_index": 0,
+        "handle_type": "FREE",
+        "handle_right": [6.0, 1.25],
+    })
+    _assert(r_hdl.ok, f"set_fcurve_handle failed: {r_hdl.message}")
+    fc_ev2 = next((e for e in r_hdl.extra_events if isinstance(e, dict) and e.get("type") == "fcurve_state"), None)
+    loc_x = next((c for c in fc_ev2["curves"] if c["data_path"] == "location" and c["array_index"] == 0), None)
+    _assert(loc_x is not None and abs(loc_x["keyframes"][0]["handle_right"][1] - 1.25) < 0.02, f"Bezier handle_right not updated: {loc_x}")
+
+    # 2. NLA Push Down, Edit Strip & Delete Strip (Blender 5.3 Slotted Action NLA)
+    r_nla_p = eng.execute_command("nla_op", oid, {"action": "push_down", "start_frame": 5})
+    _assert(r_nla_p.ok, f"nla_op push_down failed: {r_nla_p.message}")
+    nla_ev = next((e for e in r_nla_p.extra_events if isinstance(e, dict) and e.get("type") == "nla_state"), None)
+    _assert(nla_ev is not None and len(nla_ev.get("tracks", [])) == 1, f"Expected 1 NLA track, got {nla_ev}")
+    sname = nla_ev["tracks"][0]["strips"][0]["name"]
+    r_nla_e = eng.execute_command("nla_op", oid, {"action": "edit_strip", "strip_name": sname, "blend_type": "ADD", "mute": True})
+    _assert(r_nla_e.ok, f"nla_op edit_strip failed: {r_nla_e.message}")
+    nla_ev2 = next((e for e in r_nla_e.extra_events if isinstance(e, dict) and e.get("type") == "nla_state"), None)
+    _assert(nla_ev2["tracks"][0]["strips"][0]["blend_type"] == "ADD" and nla_ev2["tracks"][0]["strips"][0]["mute"] is True, "NLA strip edit mismatch")
+    r_nla_d = eng.execute_command("nla_op", oid, {"action": "delete_strip", "strip_name": sname})
+    _assert(r_nla_d.ok, f"nla_op delete_strip failed: {r_nla_d.message}")
+
+    # 3. Drivers Add, Evaluate & Remove
+    r_drv = eng.execute_command("driver_op", oid, {"action": "add", "data_path": "location", "array_index": 2, "expression": "frame * 0.25"})
+    _assert(r_drv.ok, f"driver_op add failed: {r_drv.message}")
+    drv_ev = next((e for e in r_drv.extra_events if isinstance(e, dict) and e.get("type") == "driver_state"), None)
+    _assert(drv_ev is not None and len(drv_ev.get("drivers", [])) == 1 and drv_ev["drivers"][0]["expression"] == "frame * 0.25", f"Driver state mismatch: {drv_ev}")
+    r_drv_rm = eng.execute_command("driver_op", oid, {"action": "remove", "data_path": "location", "array_index": 2})
+    _assert(r_drv_rm.ok, f"driver_op remove failed: {r_drv_rm.message}")
+
+
+def test_gaps_batch4_compositor_vse_and_motion_tracking() -> None:
+    eng = _fresh_engine()
+
+    # 1. Full Arbitrary Compositor Node Tree (unpack, catalog, add CompositorNodeBlur, link)
+    r_c_unp = eng.execute_command("unpack_node_tree", "", {"tree_kind": "COMPOSITOR"})
+    _assert(r_c_unp.ok, f"unpack_node_tree COMPOSITOR failed: {r_c_unp.message}")
+    c_ev = next((e for e in r_c_unp.extra_events if isinstance(e, dict) and e.get("type") == "node_tree_state"), None)
+    _assert(c_ev is not None and c_ev.get("tree_kind") == "COMPOSITOR", f"Expected COMPOSITOR node_tree_state: {c_ev}")
+    _assert(any(n.get("idname") == "CompositorNodeBlur" for n in c_ev.get("catalog", [])), "Missing COMPOSITOR_NODE_CATALOG entries")
+    r_c_add = eng.execute_command("add_node", "", {"tree_kind": "COMPOSITOR", "idname": "CompositorNodeBlur"})
+    _assert(r_c_add.ok, f"add_node CompositorNodeBlur failed: {r_c_add.message}")
+
+    # 2. Video Sequence Editor (Blender 5.3 scene.sequence_editor.strips)
+    r_v_add = eng.execute_command("vse_op", "", {"action": "add_strip", "strip_type": "COLOR", "name": "IntroBG", "channel": 1, "frame_start": 1, "length": 40, "color": [0.2, 0.5, 0.9]})
+    _assert(r_v_add.ok, f"vse_op add COLOR failed: {r_v_add.message}")
+    r_v_txt = eng.execute_command("vse_op", "", {"action": "add_strip", "strip_type": "TEXT", "name": "TitleCard", "channel": 2, "frame_start": 5, "length": 30, "text": "SpatialBlend"})
+    _assert(r_v_txt.ok, f"vse_op add TEXT failed: {r_v_txt.message}")
+    r_v_ed = eng.execute_command("vse_op", "", {"action": "edit_strip", "strip_name": "TitleCard", "mute": True, "channel": 3})
+    _assert(r_v_ed.ok, f"vse_op edit_strip failed: {r_v_ed.message}")
+    r_v_sp = eng.execute_command("vse_op", "", {"action": "split_strip", "strip_name": "IntroBG", "frame": 20})
+    _assert(r_v_sp.ok, f"vse_op split_strip failed: {r_v_sp.message}")
+    v_ev = next((e for e in r_v_sp.extra_events if isinstance(e, dict) and e.get("type") == "vse_state"), None)
+    _assert(v_ev is not None and len(v_ev.get("strips", [])) == 3, f"Expected 3 VSE strips after split, got {len(v_ev.get('strips', [])) if v_ev else 0}")
+    r_v_del = eng.execute_command("vse_op", "", {"action": "delete_strip", "strip_name": "TitleCard"})
+    _assert(r_v_del.ok, f"vse_op delete_strip failed: {r_v_del.message}")
+
+    # 3. Movie Clip & Motion Tracking + Bind to CompositorNodeTrackPos
+    r_cl = eng.execute_command("clip_track_op", "", {"action": "load_clip", "synthetic": True})
+    _assert(r_cl.ok, f"clip_track_op load_clip failed: {r_cl.message}")
+    r_tr = eng.execute_command("clip_track_op", "", {"action": "add_track", "track_name": "CornerA", "position": [0.35, 0.65], "frame": 1})
+    _assert(r_tr.ok, f"clip_track_op add_track failed: {r_tr.message}")
+    r_mk = eng.execute_command("clip_track_op", "", {"action": "set_marker", "track_name": "CornerA", "position": [0.42, 0.70], "frame": 10})
+    _assert(r_mk.ok, f"clip_track_op set_marker failed: {r_mk.message}")
+    r_bd = eng.execute_command("clip_track_op", "", {"action": "bind_compositor", "track_name": "CornerA"})
+    _assert(r_bd.ok, f"clip_track_op bind_compositor failed: {r_bd.message}")
+    cng = bpy.context.scene.compositing_node_group
+    _assert(any(n.bl_idname == "CompositorNodeTrackPos" and n.track_name == "CornerA" for n in cng.nodes), "CompositorNodeTrackPos not bound to CornerA")
+    r_td = eng.execute_command("clip_track_op", "", {"action": "delete_track", "track_name": "CornerA"})
+    _assert(r_td.ok, f"clip_track_op delete_track failed: {r_td.message}")
+
+
+def test_full_parity_batches_1_to_5_envelope_modifiers_fx_constraints_nodes() -> None:
+    """Batches 1-5: Blender-faithful RNA, GP3 Envelope + Live Depsgraph Eval, ShaderFX, 56 Mods, 29 Constraints, ~635+ Nodes & Spreadsheet."""
+    eng = _fresh_engine()
+
+    # Batch 1-2: Create GP3 stroke, add GREASE_PENCIL_ENVELOPE modifier, verify exact Blender panel RNA order & LIVE evaluated strokes!
+    pts = [[i * 0.08, (i % 3) * 0.12, 0.0] for i in range(16)]
+    r_gp = eng.execute_command("add_gp3_stroke", "", {"points": pts, "radius": 0.02, "color": [0.2, 0.85, 1.0, 1.0]})
+    _assert(r_gp.ok, f"add_gp3_stroke failed: {r_gp.message}")
+    gp_id = r_gp.object_id
+    raw_snaps = eng.sculpt_draw.build_gp3_snapshot()
+    raw_cnt = sum(len(x.get("strokes", [])) for x in raw_snaps if x.get("id") == gp_id)
+    _assert(raw_cnt >= 1, f"Expected >=1 raw GP3 stroke, got {raw_cnt}")
+
+    r_env = eng.execute_command("add_modifier", gp_id, {"mod_type": "GREASE_PENCIL_ENVELOPE", "mode": "SEGMENTS", "spread": 4, "thickness": 1.0, "strength": 1.0})
+    _assert(r_env.ok, f"add GREASE_PENCIL_ENVELOPE failed: {r_env.message}")
+    eval_snaps = eng.sculpt_draw.build_gp3_snapshot()
+    eval_cnt = sum(len(x.get("strokes", [])) for x in eval_snaps if x.get("id") == gp_id)
+    _assert(eval_cnt > raw_cnt, f"Envelope modifier must stream live evaluated strokes ({eval_cnt} vs raw {raw_cnt})")
+
+    # Verify exact Blender 5.3 Envelope panel RNA fields + FACTOR subtypes + Influence subpanel!
+    state = eng.build_scene_state()
+    gp_meta = next((o for o in state["objects"] if o.get("object_id") == gp_id), None)
+    _assert(gp_meta is not None, "GP3 object missing from objects_meta")
+    env_card = next((m for m in gp_meta.get("modifiers_rna", []) if m.get("type") == "GREASE_PENCIL_ENVELOPE"), None)
+    _assert(env_card is not None, "Envelope modifier card missing from modifiers_rna")
+    prop_ids = [p.get("prop") for p in env_card.get("props", [])]
+    for req_p in ("mode", "spread", "thickness", "strength", "mat_nr", "skip"):
+        _assert(req_p in prop_ids, f"Envelope panel missing '{req_p}': {prop_ids}")
+    thick_p = next(p for p in env_card["props"] if p.get("prop") == "thickness")
+    _assert(thick_p.get("subtype") == "FACTOR", f"Expected thickness FACTOR subtype, got {thick_p}")
+    sub_ids = [sp.get("id") for sp in env_card.get("subpanels", [])]
+    _assert("influence" in sub_ids, f"Envelope panel missing collapsible Influence subpanel: {sub_ids}")
+
+    # Batch 2: GP3 ShaderFX (Visual Effects)
+    r_fx = eng.execute_command("add_shader_fx", gp_id, {"fx_type": "FX_GLOW"})
+    _assert(r_fx.ok, f"add_shader_fx FX_GLOW failed: {r_fx.message}")
+    state2 = eng.build_scene_state()
+    gp_meta2 = next(o for o in state2["objects"] if o.get("object_id") == gp_id)
+    _assert(len(gp_meta2.get("shader_effects_rna", [])) == 1, "Expected 1 ShaderFx in metadata")
+
+    # Batch 3-4: Catalogs (26 GP3, >=50 Mesh, 9 FX, >=27 Constraints) + Duplicate/Rename/Constraint
+    r_cat = eng.execute_command("get_modifier_catalog", gp_id, {"obj_type": "GREASEPENCIL"})
+    cat_ev = next((e for e in r_cat.extra_events if e.get("type") == "catalog_result"), None)
+    _assert(cat_ev is not None and len(cat_ev.get("items", [])) == 26, f"Expected 26 GP3 modifiers, got {cat_ev}")
+    r_con = eng.execute_command("constraint_add", "Cube", {"owner_type": "OBJECT", "ctype": "LIMIT_LOCATION"})
+    _assert(r_con.ok, f"LIMIT_LOCATION constraint failed: {r_con.message}")
+
+    # Batch 5: Live full node catalog (~150+ Geo/Shader/Comp/Tex) + Geometry Spreadsheet
+    r_nc = eng.execute_command("get_full_node_catalog", "Cube", {"tree_kind": "geometry"})
+    nc_ev = next((e for e in r_nc.extra_events if e.get("type") == "node_catalog_result"), None)
+    _assert(nc_ev is not None and len(nc_ev.get("items", [])) >= 100, f"Expected >=100 live Geometry nodes, got {len(nc_ev.get('items', [])) if nc_ev else 0}")
+    r_ss = eng.execute_command("get_spreadsheet_data", "Cube", {"domain": "POINT", "limit": 16})
+    ss_ev = next((e for e in r_ss.extra_events if e.get("type") == "spreadsheet_state"), None)
+    _assert(ss_ev is not None and len(ss_ev.get("rows", [])) == 8, f"Expected 8 Cube vertex rows in Spreadsheet, got {ss_ev}")
+
+
+def test_full_parity_batches_6_to_11_objects_mesh_gp3_sculpt_anim() -> None:
+    """Batches 6-11: Object Types, Mesh/UV Ext, GP3 Draw Shapes, 34 Sculpt/12 Hair Brushes, Bendy Bones & F-Curve Envelope Modifier."""
+    eng = _fresh_engine()
+
+    # Batch 6: Add Blender Object Types (Metaball, 3D Text, Lattice, Hair Curves, PointCloud, Empty)
+    for otype, extra in [
+        ("META", {"subtype": "BALL"}),
+        ("FONT", {"body": "SpatialBlend"}),
+        ("LATTICE", {"points_u": 2, "points_v": 2, "points_w": 2}),
+        ("CURVES", {}),
+        ("POINTCLOUD", {}),
+        ("EMPTY", {"display_type": "ARROWS"}),
+    ]:
+        r = eng.execute_command("add_blender_object", "", {"obj_type": otype, **extra})
+        _assert(r.ok, f"add_blender_object({otype}) failed: {r.message}")
+
+    # Batch 7: Mesh Select Ext, Edit Ext (Clean Up / Poke / Triangulate / Normals), Data Layers & UV Ext
+    _assert(eng.execute_command("mesh_edit_ext", "Cube", {"action": "poke_faces"}).ok, "poke_faces failed")
+    _assert(eng.execute_command("mesh_edit_ext", "Cube", {"action": "normals", "sub": "recalc_outside"}).ok, "normals recalc failed")
+    _assert(eng.execute_command("mesh_data_layers", "Cube", {"layer_kind": "uv_maps", "action": "add", "name": "UVMap2"}).ok, "uv_maps add failed")
+
+    # Batch 8-9: GP3 Draw Shape (Circle/Box) + Sculpt 34 Brush Extended + Mesh Filter
+    r_gpc = eng.execute_command("gp3_draw_shape", "", {"tool": "circle", "center": [0.0, 0.0, 0.0], "radius": 0.4})
+    _assert(r_gpc.ok, f"gp3_draw_shape circle failed: {r_gpc.message}")
+    r_sc = eng.execute_command("sculpt_extended", "Cube", {"action": "mesh_filter", "filter_type": "INFLATE", "strength": 0.1})
+    _assert(r_sc.ok, f"sculpt_extended mesh_filter failed: {r_sc.message}")
+
+    # Batch 10-11: Timeline Marker + Keyframe Cube + Add F-Curve ENVELOPE Modifier!
+    _assert(eng.execute_command("timeline_markers_keysets", "", {"action": "add", "name": "Beat1", "frame": 12}).ok, "marker add failed")
+    _assert(eng.execute_command("insert_keyframe", "Cube", {"frame": 1, "channels": ["location"]}).ok, "insert_keyframe failed")
+    r_fm = eng.execute_command("fmodifier_op", "Cube", {"action": "add", "type": "ENVELOPE", "data_path": "location", "array_index": 0})
+    _assert(r_fm.ok, f"fmodifier_op ENVELOPE failed: {r_fm.message}")
+    r_ep = eng.execute_command("fmodifier_op", "Cube", {"action": "add_envelope_point", "data_path": "location", "array_index": 0, "frame": 10.0, "min": -0.5, "max": 0.5})
+    _assert(r_ep.ok, f"fmodifier_op add_envelope_point failed: {r_ep.message}")
+
+
+def test_full_parity_batches_12_to_18_physics_render_vse_clip_assets_prefs() -> None:
+    """Batches 12-18: Force Fields/Fluid/Particles, Color Mgmt/Freestyle/ViewLayers, VSE Strip Mods/Masks, Image Scopes, Assets & F3/Prefs."""
+    eng = _fresh_engine()
+
+    # Batch 12: Force Field (Wind) + Fluid Flow + Particle System (Hair)
+    _assert(eng.execute_command("add_force_field", "", {"field_type": "WIND", "strength": 2.5}).ok, "add_force_field WIND failed")
+    _assert(eng.execute_command("physics_fluid", "Cube", {"fluid_type": "FLOW", "flow_type": "SMOKE"}).ok, "physics_fluid failed")
+    _assert(eng.execute_command("particle_system_op", "Cube", {"action": "add", "particle_type": "HAIR", "count": 50}).ok, "particle_system_op failed")
+
+    # Batch 13: Render Engine + Color Management (AgX) + View Layer + Freestyle Enable
+    _assert(eng.execute_command("render_engine_props", "", {"engine": "BLENDER_EEVEE", "view_transform": "AgX", "exposure": 0.25}).ok, "render_engine_props failed")
+    _assert(eng.execute_command("freestyle_op", "", {"action": "enable", "enabled": True}).ok, "freestyle enable failed")
+
+    # Batch 14-15: VSE Strip + Strip Modifier + Mask Editor
+    _assert(eng.execute_command("vse_op", "", {"action": "add_strip", "strip_type": "COLOR", "name": "GradeClip", "channel": 1, "frame_start": 1, "frame_end": 30}).ok, "vse add_strip failed")
+    _assert(eng.execute_command("vse_ext", "", {"action": "add_strip_modifier", "strip_name": "GradeClip", "mod_type": "COLOR_BALANCE"}).ok, "vse strip modifier failed")
+    _assert(eng.execute_command("mask_op", "", {"action": "create_mask", "name": "VignetteMask"}).ok, "mask create failed")
+    _assert(eng.execute_command("mask_op", "", {"action": "add_shape", "mask_name": "VignetteMask", "shape": "CIRCLE"}).ok, "mask add_shape failed")
+
+    # Batch 16-18: Image Editor Create/Scopes + Asset Mark + Outliner Mode + Preferences + F3 Search + Info Log/Text Block
+    _assert(eng.execute_command("image_editor_op", "", {"action": "create", "name": "TestTex", "width": 32, "height": 32}).ok, "image create failed")
+    r_sc = eng.execute_command("image_editor_op", "", {"action": "compute_scopes", "image_name": "TestTex"})
+    _assert(r_sc.ok, f"image compute_scopes failed: {r_sc.message}")
+    _assert(eng.execute_command("asset_browser_op", "Cube", {"action": "mark_asset"}).ok, "mark_asset failed")
+    _assert(eng.execute_command("outliner_ext", "", {"action": "list", "mode": "BLENDER_FILE"}).ok, "outliner_ext failed")
+    _assert(eng.execute_command("preferences_and_addons", "", {"action": "get_prefs"}).ok, "preferences get_prefs failed")
+    r_f3 = eng.execute_command("f3_search", "", {"query": "modifier"})
+    f3_ev = next((e for e in r_f3.extra_events if e.get("type") == "f3_search_result"), None)
+    _assert(f3_ev is not None and len(f3_ev.get("items", [])) >= 3, f"f3_search returned too few matches: {f3_ev}")
+    _assert(eng.execute_command("info_and_text_blocks", "", {"action": "text_create", "name": "Notes.txt", "content": "SpatialBlend 5.3"}).ok, "text_create failed")
+    _assert(eng.execute_command("info_and_text_blocks", "", {"action": "get_info_log"}).ok, "get_info_log failed")
+
+
+def test_blender53_all_windows_popovers_sidebars_and_f9_inspector() -> None:
+    """Audit Parity: All 16 Properties contexts, 8 3D Viewport Popovers, N-Panel Sidebar, Secondary Editor Inspectors (F-Curve Envelope / VSE Strip Mods / Clip / Outliner / Prefs) & Dynamic F9 Schema."""
+    eng = _fresh_engine()
+
+    # 1. All 16+ Properties Editor Contexts via get_properties_context
+    eng.execute_command("add_modifier", "Cube", {"modifier_type": "CLOTH"})
+    for ctx in ("tool", "render", "output", "view_layer", "scene", "world", "collection", "object", "modifier", "particle", "physics", "constraint", "data", "material"):
+        r = eng.execute_command("get_properties_context", "Cube", {"context": ctx})
+        _assert(r.ok, f"get_properties_context({ctx}) failed: {r.message}")
+        ev = next((e for e in r.extra_events if e.get("type") == "properties_context_state"), None)
+        _assert(ev is not None and ev.get("context") == ctx, f"Missing properties_context_state for {ctx}")
+        if ctx == "physics":
+            _assert(len(ev.get("header_toggles", [])) == 8, f"Expected 8 Physics toggle buttons, got {len(ev.get('header_toggles', []))}")
+            _assert(any("Cloth" in p.get("label", "") for p in ev.get("panels", [])), "Expected active Cloth panel in Physics context")
+
+    # 2. Safe Allowlisted RNA Writer (set_panel_rna_prop) + traversal guard
+    r_w1 = eng.execute_command("set_panel_rna_prop", "Cube", {"rna_path": "scene.view_settings", "prop": "exposure", "value": 0.75})
+    _assert(r_w1.ok and abs(bpy.context.scene.view_settings.exposure - 0.75) < 1e-4, f"exposure write failed: {r_w1.message}")
+    r_w2 = eng.execute_command("set_panel_rna_prop", "Cube", {"rna_path": "object", "prop": "show_wire", "value": True})
+    _assert(r_w2.ok and bpy.data.objects["Cube"].show_wire is True, f"object.show_wire write failed: {r_w2.message}")
+    r_bad = eng.execute_command("set_panel_rna_prop", "Cube", {"rna_path": "object.__class__", "prop": "name", "value": "pwn"})
+    _assert(not r_bad.ok, "Expected dunder RNA path traversal to be rejected")
+
+    # 3. All 8 3D Viewport Header Popovers
+    for pop in ("orientations", "pivot", "snapping", "proportional", "overlays", "shading", "gizmos", "object_visibility"):
+        rp = eng.execute_command("get_viewport_popover", "", {"popover": pop})
+        _assert(rp.ok, f"get_viewport_popover({pop}) failed: {rp.message}")
+        pev = next((e for e in rp.extra_events if e.get("type") == "viewport_popover_state"), None)
+        _assert(pev is not None and pev.get("popover") == pop, f"Missing viewport_popover_state for {pop}")
+        if pop == "object_visibility":
+            _assert(len(pev.get("header_toggles", [])) == 16, f"Expected 16 object visibility types, got {len(pev.get('header_toggles', []))}")
+
+    # 4. 3D Viewport N-Panel Sidebar (Item / Tool / View)
+    for tab in ("item", "tool", "view"):
+        rs = eng.execute_command("get_viewport_sidebar", "Cube", {"tab": tab})
+        _assert(rs.ok, f"get_viewport_sidebar({tab}) failed: {rs.message}")
+        sev = next((e for e in rs.extra_events if e.get("type") == "viewport_sidebar_state"), None)
+        _assert(sev is not None and len(sev.get("panels", [])) >= 1, f"Expected panels in sidebar tab {tab}")
+
+    # 5. Secondary Editor Inspectors (Graph F-Curve Envelope + VSE Strip Modifier + Outliner + Preferences)
+    _assert(eng.execute_command("insert_keyframe", "Cube", {"frame": 1, "channels": ["location"]}).ok, "keyframe failed")
+    _assert(eng.execute_command("fmodifier_op", "Cube", {"action": "add", "type": "ENVELOPE", "data_path": "location", "array_index": 0}).ok, "fmod add failed")
+    _assert(eng.execute_command("fmodifier_op", "Cube", {"action": "add_envelope_point", "data_path": "location", "array_index": 0, "frame": 12.0, "min": -0.5, "max": 0.5}).ok, "env pt failed")
+    rg = eng.execute_command("get_editor_inspector", "Cube", {"editor": "graph"})
+    gev = next((e for e in rg.extra_events if e.get("type") == "editor_inspector_state"), None)
+    _assert(rg.ok and gev is not None and any("Envelope" in p.get("label", "") and p.get("card_style") == "stack_card" for p in gev.get("panels", [])),
+            f"Expected F-Curve Envelope stack card in Graph inspector, got {gev}")
+
+    _assert(eng.execute_command("vse_op", "", {"action": "add_strip", "strip_type": "COLOR", "name": "IntroGrade", "channel": 1, "frame_start": 1, "frame_end": 25}).ok, "vse strip failed")
+    _assert(eng.execute_command("vse_ext", "", {"action": "add_strip_modifier", "strip_name": "IntroGrade", "mod_type": "COLOR_BALANCE"}).ok, "vse mod failed")
+    rv = eng.execute_command("get_editor_inspector", "", {"editor": "vse", "strip_name": "IntroGrade"})
+    vev = next((e for e in rv.extra_events if e.get("type") == "editor_inspector_state"), None)
+    _assert(rv.ok and vev is not None and any(p.get("card_style") == "stack_card" for p in vev.get("panels", [])),
+            f"Expected VSE strip modifier stack card, got {vev}")
+
+    for ed in ("outliner", "preferences"):
+        re_ = eng.execute_command("get_editor_inspector", "Cube", {"editor": ed})
+        _assert(re_.ok, f"get_editor_inspector({ed}) failed: {re_.message}")
+
+    # 6. Dynamic F9 Adjust Last Operation Schema
+    rf9 = eng.execute_command("get_last_op_schema", "Cube", {"op": "bevel"})
+    f9ev = next((e for e in rf9.extra_events if e.get("type") == "last_op_schema_state"), None)
+    _assert(rf9.ok and f9ev is not None and len(f9ev.get("props", [])) >= 4, f"Expected dynamic F9 schema props, got {f9ev}")
+
+
 def main() -> None:
     runner = TestRunner()
     runner.run("W1: Object & Scene Management", test_w1_object_and_scene_management)
@@ -2198,6 +2551,14 @@ def main() -> None:
     runner.run("Batch4-5: Camera DOF/Guides, Separate/Rip, Sculpt Mask/Dyntopo & GP3 Layers", test_batch4_and_batch5_camera_separate_rip_mask_dyntopo_gp3)
     runner.run("Batch6: VR QoL Mirror Clip, Curve Spin, Curve Loft & Floor Snap", test_batch6_vr_qol_mirror_spin_loft_and_floor_snap)
     runner.run("NPanel: UV Image & Node Sidebar Properties Round-Trip", test_uv_and_node_npanel_sidebar_ops)
+    runner.run("Gaps-B1: Sculpt Face Sets, Edit Lasso & Interactive UV Canvas Ops", test_gaps_batch1_face_sets_lasso_and_uv_canvas)
+    runner.run("Gaps-B2: GP3 Fill Bucket, Stroke Sculpt & Stroke Edit Modes", test_gaps_batch2_gp3_fill_sculpt_and_edit)
+    runner.run("Gaps-B3: Animation Graph Editor, NLA Strips & Drivers", test_gaps_batch3_graph_nla_and_drivers)
+    runner.run("Gaps-B4: Arbitrary Compositor Tree, VSE Strips & Motion Tracking", test_gaps_batch4_compositor_vse_and_motion_tracking)
+    runner.run("Parity-B1-B5: Envelope Modifier Live Eval, ShaderFX, 56 Mods, 29 Constraints, ~635+ Nodes & Spreadsheet", test_full_parity_batches_1_to_5_envelope_modifiers_fx_constraints_nodes)
+    runner.run("Parity-B6-B11: Object Types, Mesh/UV Ext, GP3 Shapes, Sculpt/Hair & F-Curve Envelope", test_full_parity_batches_6_to_11_objects_mesh_gp3_sculpt_anim)
+    runner.run("Parity-B12-B18: Physics/Fluid/Particles, Render/Freestyle, VSE Mods/Masks, Scopes, Assets & F3/Prefs", test_full_parity_batches_12_to_18_physics_render_vse_clip_assets_prefs)
+    runner.run("Windows-Audit: All 16 Properties Contexts, 8 Viewport Popovers, N-Panel, F-Curve Envelope, VSE Mods & F9", test_blender53_all_windows_popovers_sidebars_and_f9_inspector)
     sys.exit(runner.summary())
 
 

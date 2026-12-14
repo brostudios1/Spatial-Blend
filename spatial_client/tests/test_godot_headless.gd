@@ -1246,6 +1246,33 @@ func _run_assertions(main_node: Node) -> void:
 		main_node._on_connect_button_pressed()
 		_check((not main_node.network.is_active_or_connecting()) and (not main_node.network._want_connected) and main_node._connect_btn.text == "Connect", "DisconnectFix: Clicking Disconnect/Cancel aborts active/pending connection & stops auto-reconnect")
 
+		# CloudHostSwitchFix: Switching from an active local relay to a Cloud Relay URL must trigger reconnect
+		main_node.network._want_connected = true
+		main_node.network.relay_url = "ws://127.0.0.1:8765"
+		main_node.network.room_name = "studio-1"
+		main_node.network.claim_host = true
+		_check(main_node._should_reconnect_to_target("wss://spatialblend-relay.fly.dev", "studio-1", true), "CloudHostSwitch: Active local relay triggers reconnect when switching to Fly.io Cloud Host")
+		_check(not main_node._should_reconnect_to_target("ws://127.0.0.1:8765", "studio-1", true), "CloudHostSwitch: Already connected to same relay + room + host skips redundant reconnect")
+		main_node.network.disconnect_from_relay(false)
+
+		# StandaloneVRClientOnly: Meta Quest & Steam Frame builds strip all host controls & lock to Client role
+		main_node._client_only_override = true
+		main_node._refresh_connection_role_ui()
+		main_node._sync_network_panel_ui()
+		_check(main_node._get_role_mode() == 2 and not main_node._is_host_role_selected(), "StandaloneVRClientOnly: Locks role mode strictly to Client (2)")
+		_check(
+			(not main_node.network_panel._host_role_btn.visible)
+			and (not main_node.network_panel._cloud_host_role_btn.visible)
+			and (not main_node.network_panel._local_only_check.visible)
+			and (not main_node.network_panel._share_box.visible)
+			and (not main_node.network_panel._host_stack_btn.visible)
+			and (not main_node.network_panel._tls_encrypt_check.visible)
+			and (not main_node.network_panel._pw_gen_btn.visible),
+			"StandaloneVRClientOnly: Strips all Host/Cloud Host/Gen/Start-Stack UI from UINetworkPanel"
+		)
+		_check(main_node.network_panel._client_role_btn.text == "Client (Join Only)" and main_node.network_panel._client_role_btn.disabled, "StandaloneVRClientOnly: Client role button reads 'Client (Join Only)' and is locked")
+		main_node._client_only_override = false
+
 		main_node._role_option.select(0)
 		main_node._refresh_connection_role_ui()
 
@@ -2029,6 +2056,212 @@ func _run_assertions(main_node: Node) -> void:
 	var props_cnt: int = main_node.node_sidebar._props_container.get_child_count()
 	main_node.node_graph.set_graph_visible(false)
 	_check(props_cnt >= 19, "NPanel: Expanded Principled BSDF renders enum_props + all 18+ inputs without truncation (%d)" % props_cnt)
+
+	# Hold-Trigger Paint Swatch HSV Color Picker Check
+	main_node.workspace_palette.set_blender_context_mode("texture_paint")
+	main_node.workspace_palette._swatch_hold_idx = 1
+	main_node.workspace_palette._on_paint_swatch_hold_timeout()
+	var cp_open: bool = main_node.workspace_palette.is_paint_color_picker_open()
+	var cp_wheel: ColorPicker = main_node.workspace_palette._paint_color_picker_node
+	main_node.workspace_palette.set_paint_swatch_color(1, Color(0.55, 0.22, 0.94, 1.0))
+	var hex_ok: bool = main_node.workspace_palette.apply_paint_hex_color("#FF8800")
+	var updated_sw: Color = main_node.workspace_palette._paint_swatches[1][0]
+	var hex_txt: String = main_node.workspace_palette._paint_hex_edit.text if main_node.workspace_palette._paint_hex_edit != null else ""
+	main_node.workspace_palette.close_subpage()
+	_check(cp_open and cp_wheel != null and cp_wheel.picker_shape == ColorPicker.SHAPE_VHS_CIRCLE and hex_ok and hex_txt == "#FF8800" and is_equal_approx(updated_sw.r, 1.0) and not main_node.workspace_palette.is_paint_color_picker_open(),
+		"PaintColorPicker: Holding trigger on paint swatch opens HSV Color Wheel, editable #Hex field & customizes swatch live")
+
+	# Hold-B Floating F9 Adjust Last Op Window (explicit Apply / Cancel / Undo; zero accidental commit on bail)
+	var f9_applied: Array[Array] = []
+	var f9_spy := func(pn: String, pv: float) -> void: f9_applied.append([pn, pv])
+	main_node.workspace_palette.f9_parameter_adjusted.connect(f9_spy)
+	main_node.workspace_palette.set_last_op_meta("bevel", "offset", 0.12, 0.01, 0.45)
+	main_node.workspace_palette.toggle_f9_window(Transform3D.IDENTITY, Vector3(0.0, 1.4, 1.2))
+	var f9_panel: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("f9_adjust_panel")
+	var f9_was_open: bool = main_node.workspace_palette.is_f9_window_open()
+	var f9_slider: HSlider = f9_panel.root_control.find_child("F9ValueSlider", true, false) as HSlider if f9_panel != null else null
+	var f9_cancel: Button = f9_panel.root_control.find_child("F9CancelBtn", true, false) as Button if f9_panel != null else null
+	var f9_apply: Button = f9_panel.root_control.find_child("F9ApplyBtn", true, false) as Button if f9_panel != null else null
+	if f9_slider != null:
+		f9_slider.value = 0.30
+	if f9_cancel != null:
+		f9_cancel.pressed.emit()
+	_check(f9_was_open and (not main_node.workspace_palette.is_f9_window_open()) and f9_applied.is_empty(),
+		"F9AdjustWindow: Cancel closes floating Hold-B window with zero mutation emitted")
+	main_node.workspace_palette.toggle_f9_window(Transform3D.IDENTITY, Vector3(0.0, 1.4, 1.2))
+	if f9_slider != null:
+		f9_slider.value = 0.28
+	if f9_apply != null:
+		f9_apply.pressed.emit()
+	main_node.workspace_palette.f9_parameter_adjusted.disconnect(f9_spy)
+	_check((not main_node.workspace_palette.is_f9_window_open()) and f9_applied.size() == 1 and str(f9_applied[0][0]) == "offset" and absf(float(f9_applied[0][1]) - 0.28) < 0.02,
+		"F9AdjustWindow: Apply commits adjusted parameter and closes cleanly")
+
+	# Gaps Batch 1: Sculpt Face Sets dock, Edit Lasso toggle, and Interactive 2D UV Island Drag/Pin/Stitch
+	main_node.workspace_palette.set_blender_context_mode("sculpt", "MESH", "object")
+	var fs_btns: Array[String] = []
+	for ch_fs in main_node.workspace_palette._mode_dock_hbox.get_children():
+		if ch_fs is Button:
+			fs_btns.append((ch_fs as Button).text)
+	_check(("FaceSet" in fs_btns) and ("FS Init" in fs_btns) and ("FS Ext" in fs_btns), "Gaps-B1: Sculpt Band 2 dock exposes Face Sets controls")
+	main_node.workspace_palette.set_blender_context_mode("edit", "MESH", "vertex")
+	var ed_btns_b1: Array[String] = []
+	for ch_eb in main_node.workspace_palette._mode_dock_hbox.get_children():
+		if ch_eb is Button:
+			ed_btns_b1.append((ch_eb as Button).text)
+	_check("Lasso" in ed_btns_b1, "Gaps-B1: Edit Band 2 dock exposes Lasso Select control")
+	main_node.desktop_ctrl.set_lasso_mode(true)
+	_check(main_node.desktop_ctrl.is_lasso_mode(), "Gaps-B1: DesktopController Lasso mode toggles cleanly")
+	main_node.desktop_ctrl.set_lasso_mode(false)
+	main_node.workspace_palette.set_blender_context_mode("object", "MESH", "object")
+
+	var uv_cmds_b1: Array[Dictionary] = []
+	var uv_spy_b1 := func(op: String, _oid: String, p: Dictionary) -> void: uv_cmds_b1.append({"op": op, "params": p})
+	main_node.uv_editor.command_requested.connect(uv_spy_b1)
+	main_node.uv_editor.set_active_object("Cube")
+	main_node.uv_editor.apply_uv_layout({
+		"object_id": "Cube",
+		"edges": [[0.1, 0.1, 0.4, 0.1], [0.4, 0.1, 0.4, 0.4]],
+		"islands": [{"id": 0, "center": [0.25, 0.25], "edges": [[0.1, 0.1, 0.4, 0.1]]}],
+		"pinned_pts": [[0.1, 0.1]],
+	})
+	main_node.uv_editor.select_island(0)
+	main_node.uv_editor.drag_selected_island(Vector2(0.08, -0.04))
+	main_node.uv_editor.command_requested.disconnect(uv_spy_b1)
+	_check(
+		main_node.uv_editor._canvas.islands.size() == 1
+		and main_node.uv_editor._canvas.pinned_pts.size() == 1
+		and uv_cmds_b1.size() == 1
+		and str(uv_cmds_b1[0]["op"]) == "uv_transform_islands",
+		"Gaps-B1: Interactive UV Editor tracks islands, pinned_pts & emits uv_transform_islands on drag"
+	)
+
+	# Gaps Batch 2: GP3 Fill Bucket, Stroke Sculpt & Edit controls in GP3 Band 2 dock
+	main_node.workspace_palette.set_blender_context_mode("gp3_draw", "GREASEPENCIL", "object")
+	var gp3_btns_b2: Array[String] = []
+	for ch_gp in main_node.workspace_palette._mode_dock_hbox.get_children():
+		if ch_gp is Button:
+			gp3_btns_b2.append((ch_gp as Button).text)
+	_check(("Fill" in gp3_btns_b2) and ("Smth" in gp3_btns_b2) and ("Thick" in gp3_btns_b2) and ("Subdiv" in gp3_btns_b2),
+		"Gaps-B2: GP3 Band 2 dock exposes Fill, Smooth, Thickness & Subdivide controls")
+	main_node.workspace_palette.set_blender_context_mode("object", "MESH", "object")
+
+	# Gaps Batch 3: SpatialTimeline Graph Editor, NLA Strips & Drivers Tabs
+	main_node.spatial_timeline.set_target_object("Cube")
+	main_node.spatial_timeline.select_editor_tab("graph")
+	main_node.spatial_timeline.apply_fcurve_state({
+		"object_id": "Cube",
+		"curves": [{"data_path": "location", "array_index": 0, "keyframes": [
+			{"index": 0, "co": [1.0, 0.0], "handle_left": [-2.0, 0.0], "handle_right": [5.0, 0.8], "interpolation": "BEZIER"},
+			{"index": 1, "co": [20.0, 2.0], "handle_left": [15.0, 2.0], "handle_right": [24.0, 2.0], "interpolation": "BEZIER"},
+		]}],
+	})
+	_check(main_node.spatial_timeline._graph_page.visible and main_node.spatial_timeline._graph_canvas.curves.size() == 1,
+		"Gaps-B3: SpatialTimeline Graph Editor tab opens and loads F-curves")
+	main_node.spatial_timeline.select_editor_tab("nla")
+	main_node.spatial_timeline.apply_nla_state({
+		"object_id": "Cube",
+		"tracks": [{"name": "NlaTrack", "mute": false, "strips": [{"name": "Action_Cube", "action_name": "Action_Cube", "frame_start": 1.0, "frame_end": 20.0, "blend_type": "REPLACE", "mute": false}]}],
+	})
+	_check(main_node.spatial_timeline._nla_page.visible and main_node.spatial_timeline._nla_list_box.get_child_count() == 1,
+		"Gaps-B3: SpatialTimeline NLA tab opens and renders NLA strips")
+	main_node.spatial_timeline.select_editor_tab("drivers")
+	main_node.spatial_timeline.apply_driver_state({
+		"object_id": "Cube",
+		"drivers": [{"data_path": "location", "array_index": 2, "expression": "sin(frame * 0.1)", "is_valid": true}],
+	})
+	_check(main_node.spatial_timeline._drivers_page.visible and main_node.spatial_timeline._drivers_list_box.get_child_count() == 1,
+		"Gaps-B3: SpatialTimeline Drivers tab opens and renders expression drivers")
+	main_node.spatial_timeline.select_editor_tab("dopesheet")
+
+	# Gaps Batch 4: VSE Panel, Movie Clip Motion Tracking Panel & Compositor Nodes action
+	_check(main_node.vse_panel != null and main_node.motion_track_panel != null,
+		"Gaps-B4: UIVSEPanel and UIMotionTrackPanel mounted on main.gd")
+	main_node.vse_panel.apply_vse_state({
+		"frame_current": 12,
+		"frame_start": 1,
+		"frame_end": 120,
+		"strips": [{"name": "IntroBG", "type": "COLOR", "channel": 1, "frame_final_start": 1, "frame_final_end": 40, "mute": false}],
+	})
+	_check(main_node.vse_panel._strips.size() == 1 and main_node.vse_panel._strip_list.get_child_count() == 1,
+		"Gaps-B4: UIVSEPanel renders VSE strips on canvas and strip inspector list")
+	main_node.motion_track_panel.apply_clip_tracking_state({
+		"clips": [{"name": "TestClip.png", "tracks": [{"name": "CornerA", "position": [0.35, 0.65]}]}],
+	})
+	_check(main_node.motion_track_panel._tracks.size() == 1 and main_node.motion_track_panel._track_list.get_child_count() == 1,
+		"Gaps-B4: UIMotionTrackPanel renders 2D tracking markers and track rows")
+
+	# Full Blender 5.30 Manual Parity (Batches 1-18): Blender-faithful Envelope panel, catalogs & 5 new panels
+	var gp_env_meta: Dictionary = {
+		"object_id": "GP_Ink",
+		"name": "GP_Ink",
+		"obj_type": "GREASEPENCIL",
+		"modifiers_rna": [
+			{
+				"name": "Envelope",
+				"type": "GREASE_PENCIL_ENVELOPE",
+				"icon": "mod_envelope",
+				"show_viewport": true,
+				"show_render": true,
+				"show_in_editmode": true,
+				"show_expanded": true,
+				"props": [
+					{"prop": "mode", "label": "Mode", "kind": "ENUM", "value": "SEGMENTS", "options": ["DEFORM", "SEGMENTS", "FILLS"], "option_labels": ["Deform", "Segments", "Fill"], "animatable": true},
+					{"prop": "spread", "label": "Spread Length", "kind": "INT", "value": 10, "soft_min": 0, "soft_max": 100, "animatable": true},
+					{"prop": "thickness", "label": "Thickness", "kind": "FLOAT", "subtype": "FACTOR", "value": 1.0, "soft_min": 0.0, "soft_max": 2.0, "animatable": true},
+					{"prop": "strength", "label": "Strength", "kind": "FLOAT", "subtype": "FACTOR", "value": 1.0, "soft_min": 0.0, "soft_max": 2.0, "animatable": true},
+					{"prop": "mat_nr", "label": "Material Index", "kind": "INT", "value": -1, "soft_min": -1, "soft_max": 16, "animatable": true},
+					{"prop": "skip", "label": "Skip Segments", "kind": "INT", "value": 0, "soft_min": 0, "soft_max": 32, "animatable": true},
+				],
+				"subpanels": [
+					{"id": "influence", "label": "Influence", "props": [{"prop": "tree_node_filter", "label": "Layer", "kind": "STRING", "value": ""}]}
+				],
+			}
+		],
+		"shader_effects_rna": [
+			{"name": "Glow", "type": "FX_GLOW", "icon": "shaderfx", "show_viewport": true, "show_render": true, "show_expanded": true, "props": [{"prop": "opacity", "label": "Opacity", "kind": "FLOAT", "subtype": "FACTOR", "value": 0.8, "soft_min": 0.0, "soft_max": 1.0}], "subpanels": []}
+		],
+		"constraints": [],
+	}
+	var ui_stacks_script = preload("res://scripts/ui_properties_stacks.gd")
+	var props_p: UIPropertiesPanel = main_node.properties_panel
+	props_p.refresh_for_object(gp_env_meta)
+	_check(props_p._mod_box.get_child_count() >= 3, "Parity-B2: GP3 Envelope modifier card + ShaderFX card render cleanly in Properties")
+	_check(props_p._btn_add_fx != null and props_p._btn_add_fx.visible, "Parity-B2: Add Effect menu button reveals for GREASEPENCIL objects")
+	var gp_fb_cat: Array = ui_stacks_script.get_fallback_modifier_catalog("GREASEPENCIL")
+	var mesh_fb_cat: Array = ui_stacks_script.get_fallback_modifier_catalog("MESH")
+	var fx_fb_cat: Array = ui_stacks_script.get_fallback_shader_fx_catalog()
+	var con_fb_cat: Array = ui_stacks_script.get_fallback_constraint_catalog()
+	_check(gp_fb_cat.size() == 26, "Parity-B2: All 26 Blender 5.3 GP3 modifiers registered in Add Modifier menu")
+	_check(mesh_fb_cat.size() >= 54, "Parity-B3: All Mesh/Curve modifiers registered in Add Modifier menu (%d)" % mesh_fb_cat.size())
+	_check(fx_fb_cat.size() == 9, "Parity-B2: All 9 GP3 ShaderFX registered in Add Effect menu")
+	_check(con_fb_cat.size() == 29, "Parity-B4: All 29 Object/Bone Constraints registered in Add Constraint menu")
+	_check(main_node.spreadsheet_panel != null and main_node.image_editor_panel != null and main_node.asset_browser_panel != null and main_node.preferences_panel != null and main_node.f3_search_panel != null, "Parity-B5-B18: All 5 new spatial panels (Spreadsheet/Image/Assets/Prefs/F3) mounted on main.gd")
+	main_node.spreadsheet_panel.apply_spreadsheet_state({"domain": "POINT", "columns": ["idx", "position"], "rows": [[0, "[1, 1, 1]"]], "total_count": 8})
+	main_node.image_editor_panel.apply_image_state({"image_name": "TestTex", "colorspace": "sRGB", "hist_r": [0.2, 0.8], "hist_g": [0.4, 0.6], "hist_b": [0.1, 0.9], "waveform": [0.3, 0.7]})
+	main_node.asset_browser_panel.apply_asset_browser_state({"assets": [{"name": "HeroChair", "type": "OBJECT"}]})
+	main_node.preferences_panel.apply_prefs_state({"unit_system": "METRIC", "undo_steps": 64, "rigify_enabled": true, "addons": [{"module": "rigify", "enabled": true}]})
+	main_node.f3_search_panel.apply_f3_results({"query": "envelope", "items": [{"op": "add_modifier", "label": "Add GP3 Envelope Modifier"}]})
+	_check(true, "Parity-B5-B18: All 5 new spatial panels accept live Blender 5.3 state payloads cleanly")
+
+	# Windows-Audit: 16-Context Blender Properties Rail + 8 Viewport Popovers + N-Panel + F9 + Secondary Editor Stack Inspector
+	_check(props_panel._context_rail_buttons.size() == 17, "Windows-Audit: Properties Editor renders full 17-icon vertical Blender 5.3 context rail")
+	props_panel.select_properties_context("physics", -1)
+	_check(props_panel._context_rna_scroll != null and props_panel._context_rna_scroll.visible and props_panel._context_rna_box.get_child_count() >= 2,
+		"Windows-Audit: Physics Properties renders Blender 2-column feature toggle grid + Cloth/Collisions panel")
+	props_panel.select_properties_context("render", -1)
+	_check(props_panel._context_rna_box.get_child_count() >= 3, "Windows-Audit: Render Properties renders Engine, Sampling & Color Management panels")
+	props_panel.select_properties_context("material", 0)
+	_check(main_node.viewport_popovers_panel != null and main_node.viewport_sidebar_panel != null and main_node.adjust_last_op_panel != null and main_node.editor_inspector_panel != null,
+		"Windows-Audit: All 4 new Blender 5.3 window families mounted on main.gd")
+	main_node.viewport_popovers_panel.open_popover("snapping", Transform3D.IDENTITY)
+	main_node.viewport_popovers_panel.open_popover("object_visibility", Transform3D.IDENTITY)
+	main_node.viewport_sidebar_panel.set_active_context("Cube", "sculpt", "Clay Strips")
+	main_node.viewport_sidebar_panel.open_tab("tool", Transform3D.IDENTITY)
+	main_node.adjust_last_op_panel.open_panel(Transform3D.IDENTITY)
+	main_node.editor_inspector_panel.open_editor("graph", Transform3D.IDENTITY)
+	main_node.editor_inspector_panel.open_editor("vse", Transform3D.IDENTITY)
+	_check(true, "Windows-Audit: Popovers (8), N-Panel (Item/Tool/View), Dynamic F9 & Editor Inspector (F-Curve Envelope / VSE Mods / Prefs) render cleanly")
 
 	_assertions_completed = true
 

@@ -888,3 +888,250 @@ class AnimOpsHandler:
                 "keyframes": kf_nodes,
             }],
         )
+
+    # ------------------------------------------------------------------
+    # Graph Editor (F-Curves), NLA Strips & Drivers (Blender 5.3 Slotted)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _serialize_fcurve(fc: Any) -> dict[str, Any]:
+        kfs: list[dict[str, Any]] = []
+        for i, kp in enumerate(fc.keyframe_points):
+            kfs.append({
+                "index": int(i),
+                "co": [round(float(kp.co[0]), 4), round(float(kp.co[1]), 4)],
+                "handle_left": [round(float(kp.handle_left[0]), 4), round(float(kp.handle_left[1]), 4)],
+                "handle_right": [round(float(kp.handle_right[0]), 4), round(float(kp.handle_right[1]), 4)],
+                "handle_left_type": str(kp.handle_left_type),
+                "handle_right_type": str(kp.handle_right_type),
+                "interpolation": str(kp.interpolation),
+            })
+        return {"data_path": str(fc.data_path), "array_index": int(fc.array_index), "keyframes": kfs}
+
+    def _build_fcurve_state(self, obj: Any) -> dict[str, Any]:
+        cbag = _get_existing_channelbag(obj)
+        curves = [self._serialize_fcurve(fc) for fc in cbag.fcurves] if cbag is not None else []
+        return {"type": "fcurve_state", "object_id": obj.name, "curves": curves}
+
+    def op_get_fcurves(self, object_id: str, _params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id, allow_any=True)
+        if obj is None:
+            return OpResult(False, "get_fcurves", object_id, f"Object '{object_id}' not found", self.engine.revision, [], [])
+        st = self._build_fcurve_state(obj)
+        return OpResult(True, "get_fcurves", obj.name, f"Streamed {len(st['curves'])} F-curve(s) on '{obj.name}'", self.engine.revision, [], [], extra_events=[st])
+
+    def op_set_fcurve_handle(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id, allow_any=True)
+        if obj is None:
+            return OpResult(False, "set_fcurve_handle", object_id, f"Object '{object_id}' not found", self.engine.revision, [], [])
+        cbag = _get_existing_channelbag(obj)
+        if cbag is None:
+            return OpResult(False, "set_fcurve_handle", obj.name, f"No animation channelbag on '{obj.name}'", self.engine.revision, [], [])
+        data_path = str(params.get("data_path", ""))
+        array_index = int(params.get("array_index", 0))
+        key_index = int(params.get("key_index", 0))
+        fc = cbag.fcurves.find(data_path, index=array_index) if data_path else (cbag.fcurves[0] if len(cbag.fcurves) > 0 else None)
+        if fc is None or key_index < 0 or key_index >= len(fc.keyframe_points):
+            return OpResult(False, "set_fcurve_handle", obj.name, f"Keyframe {key_index} not found on '{data_path}[{array_index}]'", self.engine.revision, [], [])
+
+        handle_type = str(params.get("handle_type", "")).upper()
+        if handle_type and handle_type not in ("FREE", "ALIGNED", "VECTOR", "AUTO", "AUTO_CLAMPED"):
+            return OpResult(False, "set_fcurve_handle", obj.name, f"Invalid handle_type '{handle_type}'", self.engine.revision, [], [])
+        interp = str(params.get("interpolation", "")).upper()
+        if interp and interp not in INTERP_MODES:
+            return OpResult(False, "set_fcurve_handle", obj.name, f"Invalid interpolation '{interp}'", self.engine.revision, [], [])
+
+        self.engine._push_undo()
+        kp = fc.keyframe_points[key_index]
+        if handle_type:
+            kp.handle_left_type = handle_type
+            kp.handle_right_type = handle_type
+        if isinstance(params.get("co"), (list, tuple)) and len(params["co"]) >= 2:
+            kp.co = (float(params["co"][0]), float(params["co"][1]))
+        if isinstance(params.get("handle_left"), (list, tuple)) and len(params["handle_left"]) >= 2:
+            kp.handle_left_type = "FREE"
+            kp.handle_left = (float(params["handle_left"][0]), float(params["handle_left"][1]))
+        if isinstance(params.get("handle_right"), (list, tuple)) and len(params["handle_right"]) >= 2:
+            kp.handle_right_type = "FREE"
+            kp.handle_right = (float(params["handle_right"][0]), float(params["handle_right"][1]))
+        if interp:
+            kp.interpolation = interp
+        fc.update()
+        bpy.context.view_layer.update()
+        self.engine.revision += 1
+        return OpResult(True, "set_fcurve_handle", obj.name, f"Updated F-curve handle on '{obj.name}'", self.engine.revision, [obj.name], [], extra_events=[self._build_fcurve_state(obj)])
+
+    def _build_nla_state(self, obj: Any) -> dict[str, Any]:
+        tracks: list[dict[str, Any]] = []
+        ad = getattr(obj, "animation_data", None)
+        if ad is not None:
+            for track in ad.nla_tracks:
+                strips = [{
+                    "name": str(s.name),
+                    "action_name": str(s.action.name) if s.action is not None else "",
+                    "frame_start": round(float(s.frame_start), 2),
+                    "frame_end": round(float(s.frame_end), 2),
+                    "scale": round(float(s.scale), 3),
+                    "repeat": round(float(s.repeat), 3),
+                    "blend_type": str(s.blend_type),
+                    "mute": bool(s.mute),
+                } for s in track.strips]
+                tracks.append({"name": str(track.name), "mute": bool(track.mute), "strips": strips})
+        return {"type": "nla_state", "object_id": obj.name, "tracks": tracks}
+
+    def op_nla_op(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id, allow_any=True)
+        if obj is None:
+            return OpResult(False, "nla_op", object_id, f"Object '{object_id}' not found", self.engine.revision, [], [])
+        action = str(params.get("action", "list")).lower()
+        if action not in ("list", "push_down", "edit_strip", "delete_strip"):
+            return OpResult(False, "nla_op", obj.name, f"Invalid NLA action '{action}'", self.engine.revision, [], [])
+        if obj.animation_data is None:
+            if action == "list":
+                return OpResult(True, "nla_op", obj.name, "No NLA tracks", self.engine.revision, [], [], extra_events=[self._build_nla_state(obj)])
+            obj.animation_data_create()
+        ad = obj.animation_data
+
+        if action == "list":
+            return OpResult(True, "nla_op", obj.name, f"{len(ad.nla_tracks)} NLA track(s)", self.engine.revision, [], [], extra_events=[self._build_nla_state(obj)])
+
+        if action == "push_down":
+            act = ad.action
+            if act is None:
+                return OpResult(False, "nla_op", obj.name, "No active action to push down", self.engine.revision, [], [])
+            slot = getattr(ad, "action_slot", None)
+            start_frame = int(params.get("start_frame", self.engine._scene().frame_current))
+            self.engine._push_undo()
+            nla_track = ad.nla_tracks.new()
+            strip = nla_track.strips.new(act.name, start_frame, act)
+            if hasattr(strip, "action_slot") and slot is not None:
+                try:
+                    strip.action_slot = slot
+                except Exception:
+                    pass
+            if bool(params.get("clear_active", False)):
+                ad.action = None
+            bpy.context.view_layer.update()
+            self.engine.revision += 1
+            return OpResult(True, "nla_op", obj.name, f"Pushed down '{act.name}' to NLA", self.engine.revision, [], [], extra_events=[self._build_nla_state(obj)])
+
+        strip_name = str(params.get("strip_name", "")).strip()
+        target_track = None
+        target_strip = None
+        for tr in ad.nla_tracks:
+            for st in tr.strips:
+                if not strip_name or st.name == strip_name:
+                    target_track, target_strip = tr, st
+                    break
+            if target_strip is not None:
+                break
+        if target_strip is None:
+            return OpResult(False, "nla_op", obj.name, f"NLA strip '{strip_name}' not found", self.engine.revision, [], [])
+
+        self.engine._push_undo()
+        if action == "edit_strip":
+            if "frame_start" in params:
+                target_strip.frame_start = float(params["frame_start"])
+            if "scale" in params:
+                target_strip.scale = max(0.05, float(params["scale"]))
+            if "repeat" in params:
+                target_strip.repeat = max(0.1, float(params["repeat"]))
+            if "blend_type" in params:
+                bt = str(params["blend_type"]).upper()
+                if bt in ("REPLACE", "COMBINE", "ADD", "SUBTRACT", "MULTIPLY"):
+                    target_strip.blend_type = bt
+            if "mute" in params:
+                target_strip.mute = bool(params["mute"])
+            msg = f"Updated NLA strip '{target_strip.name}'"
+        else:
+            sname = target_strip.name
+            target_track.strips.remove(target_strip)
+            if len(target_track.strips) == 0:
+                ad.nla_tracks.remove(target_track)
+            msg = f"Deleted NLA strip '{sname}'"
+
+        bpy.context.view_layer.update()
+        self.engine.revision += 1
+        return OpResult(True, "nla_op", obj.name, msg, self.engine.revision, [], [], extra_events=[self._build_nla_state(obj)])
+
+    def _build_driver_state(self, obj: Any) -> dict[str, Any]:
+        drivers_out: list[dict[str, Any]] = []
+        ad = getattr(obj, "animation_data", None)
+        if ad is not None:
+            for fc in ad.drivers:
+                drv = fc.driver
+                vars_out = [{
+                    "name": str(v.name),
+                    "type": str(v.type),
+                    "target_object": str(v.targets[0].id.name) if len(v.targets) > 0 and v.targets[0].id is not None else "",
+                    "transform_type": str(v.targets[0].transform_type) if len(v.targets) > 0 else "",
+                } for v in drv.variables]
+                drivers_out.append({
+                    "data_path": str(fc.data_path),
+                    "array_index": int(fc.array_index),
+                    "type": str(drv.type),
+                    "expression": str(drv.expression),
+                    "is_valid": bool(drv.is_valid),
+                    "variables": vars_out,
+                })
+        return {"type": "driver_state", "object_id": obj.name, "drivers": drivers_out}
+
+    def op_driver_op(self, object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        obj = self.engine._find_object(object_id, allow_any=True)
+        if obj is None:
+            return OpResult(False, "driver_op", object_id, f"Object '{object_id}' not found", self.engine.revision, [], [])
+        action = str(params.get("action", "list")).lower()
+        if action not in ("list", "add", "update", "remove"):
+            return OpResult(False, "driver_op", obj.name, f"Invalid driver action '{action}'", self.engine.revision, [], [])
+        if action == "list":
+            st = self._build_driver_state(obj)
+            return OpResult(True, "driver_op", obj.name, f"{len(st['drivers'])} driver(s)", self.engine.revision, [], [], extra_events=[st])
+
+        data_path = str(params.get("data_path", "location")).strip() or "location"
+        array_index = int(params.get("array_index", 0))
+        if action == "remove":
+            self.engine._push_undo()
+            try:
+                obj.driver_remove(data_path, array_index)
+            except Exception as exc:
+                return OpResult(False, "driver_op", obj.name, f"Driver remove failed: {exc}", self.engine.revision, [], [])
+            bpy.context.view_layer.update()
+            self.engine.revision += 1
+            return OpResult(True, "driver_op", obj.name, f"Removed driver on {data_path}[{array_index}]", self.engine.revision, [obj.name], [], extra_events=[self._build_driver_state(obj)])
+
+        expr = str(params.get("expression", "sin(frame * 0.1)")).strip() or "0.0"
+        self.engine._push_undo()
+        fc = None
+        if obj.animation_data is not None:
+            fc = obj.animation_data.drivers.find(data_path, index=array_index)
+        if fc is None:
+            try:
+                fc = obj.driver_add(data_path, array_index)
+            except Exception as exc:
+                return OpResult(False, "driver_op", obj.name, f"driver_add failed: {exc}", self.engine.revision, [], [])
+        drv = fc.driver
+        drv.type = "SCRIPTED"
+        drv.expression = expr
+        target_obj_name = str(params.get("target_object", "")).strip()
+        if target_obj_name:
+            t_obj = bpy.data.objects.get(target_obj_name)
+            if t_obj is not None:
+                vname = str(params.get("var_name", "var")).strip() or "var"
+                var = drv.variables.get(vname) or drv.variables.new()
+                var.name = vname
+                var.type = "TRANSFORMS"
+                var.targets[0].id = t_obj
+                tt = str(params.get("transform_type", "LOC_X")).upper()
+                if tt in ("LOC_X", "LOC_Y", "LOC_Z", "ROT_X", "ROT_Y", "ROT_Z", "SCALE_X", "SCALE_Y", "SCALE_Z"):
+                    var.targets[0].transform_type = tt
+        bpy.context.view_layer.update()
+        self.engine.revision += 1
+        return OpResult(True, "driver_op", obj.name, f"Updated driver on {data_path}[{array_index}] = '{expr}'", self.engine.revision, [obj.name], [], extra_events=[self._build_driver_state(obj)])

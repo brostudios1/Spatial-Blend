@@ -600,13 +600,29 @@ class SculptDrawHandler:
         cur_frame = scene.frame_current
         out: list[dict[str, Any]] = []
 
+        depsgraph = None
+        if any(o.type == "GREASEPENCIL" and not o.hide_viewport and len(getattr(o, "modifiers", [])) > 0 for o in scene.objects):
+            try:
+                depsgraph = bpy.context.evaluated_depsgraph_get()
+                depsgraph.update()
+            except Exception:
+                depsgraph = None
+
         for obj in scene.objects:
             if obj.type != "GREASEPENCIL" or obj.hide_viewport:
                 continue
-            mw = obj.matrix_world
+            eval_obj = obj
+            if depsgraph is not None and len(getattr(obj, "modifiers", [])) > 0:
+                try:
+                    ev = obj.evaluated_get(depsgraph)
+                    if ev is not None and getattr(ev, "data", None) is not None:
+                        eval_obj = ev
+                except Exception:
+                    eval_obj = obj
+            mw = eval_obj.matrix_world
             default_col = list(obj.get("sb_gp_color", [1.0, 0.85, 0.25, 1.0]))
             strokes_payload: list[dict[str, Any]] = []
-            for layer in obj.data.layers:
+            for layer in eval_obj.data.layers:
                 if getattr(layer, "hide", False):
                     continue
                 # Pick latest frame <= current frame (or first frame)
@@ -712,6 +728,186 @@ class SculptDrawHandler:
         self.engine.revision += 1
         return OpResult(True, "sculpt_mask_clear", obj.name, f"{'Inverted' if action == 'invert' else 'Cleared'} sculpt mask on '{obj.name}'", self.engine.revision, [obj.name], [])
 
+    @staticmethod
+    def _get_or_create_sculpt_face_set_attr(mesh: Any) -> Any:
+        attr = mesh.attributes.get(".sculpt_face_set")
+        if attr is None:
+            attr = mesh.attributes.new(name=".sculpt_face_set", type="INT", domain="FACE")
+            for i in range(len(mesh.polygons)):
+                attr.data[i].value = 1
+        return attr
+
+    def op_sculpt_face_set_op(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Blender 5.3 Sculpt Face Sets (paint_brush, init_loose, init_normals, init_seams, isolate, show_all, extract, clear)."""
+        from mesh_ops import OpResult, godot_vec_to_blender
+
+        obj = self.engine._find_object(object_id)
+        if obj is None or obj.type != "MESH":
+            return OpResult(False, "sculpt_face_set_op", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
+
+        action = str(params.get("action", "paint_brush")).lower()
+        mesh = obj.data
+        self.engine._record_drag_undo("sculpt_face_set_op", obj.name, bool(params.get("record_undo", True)))
+
+        if action == "clear":
+            attr = mesh.attributes.get(".sculpt_face_set")
+            if attr is not None:
+                mesh.attributes.remove(attr)
+            for poly in mesh.polygons:
+                poly.hide = False
+            mesh.update()
+            self.engine.revision += 1
+            return OpResult(True, "sculpt_face_set_op", obj.name, f"Cleared face sets on '{obj.name}'", self.engine.revision, [obj.name], [])
+
+        if action == "show_all":
+            attr = self._get_or_create_sculpt_face_set_attr(mesh)
+            for i in range(len(mesh.polygons)):
+                mesh.polygons[i].hide = False
+                attr.data[i].value = max(1, abs(int(attr.data[i].value)))
+            mesh.update()
+            self.engine.revision += 1
+            return OpResult(True, "sculpt_face_set_op", obj.name, f"Showed all face sets on '{obj.name}'", self.engine.revision, [obj.name], [])
+
+        if action == "isolate":
+            try:
+                target_id = int(params.get("face_set_id", 1))
+            except (TypeError, ValueError, OverflowError):
+                return OpResult(False, "sculpt_face_set_op", object_id, "Invalid face_set_id", self.engine.revision, [], [])
+            attr = self._get_or_create_sculpt_face_set_attr(mesh)
+            for i in range(len(mesh.polygons)):
+                val = int(attr.data[i].value)
+                if abs(val) == target_id:
+                    mesh.polygons[i].hide = False
+                    attr.data[i].value = abs(val)
+                else:
+                    mesh.polygons[i].hide = True
+                    attr.data[i].value = -max(1, abs(val))
+            mesh.update()
+            self.engine.revision += 1
+            return OpResult(True, "sculpt_face_set_op", obj.name, f"Isolated face set {target_id} on '{obj.name}'", self.engine.revision, [obj.name], [])
+
+        if action == "extract":
+            try:
+                target_id = int(params.get("face_set_id", 1))
+            except (TypeError, ValueError, OverflowError):
+                return OpResult(False, "sculpt_face_set_op", object_id, "Invalid face_set_id", self.engine.revision, [], [])
+            attr = mesh.attributes.get(".sculpt_face_set")
+            if attr is None:
+                return OpResult(False, "sculpt_face_set_op", object_id, "No face set attribute to extract", self.engine.revision, [], [])
+            src_bm = bmesh.new()
+            try:
+                src_bm.from_mesh(mesh)
+                src_bm.faces.ensure_lookup_table()
+                keep = [f for f in src_bm.faces if abs(int(attr.data[f.index].value)) == target_id]
+                if not keep:
+                    return OpResult(False, "sculpt_face_set_op", object_id, f"Face set {target_id} is empty", self.engine.revision, [], [])
+                new_mesh = bpy.data.meshes.new(f"{obj.name}_FaceSet")
+                out_bm = bmesh.new()
+                vmap: dict[int, Any] = {}
+                for f in keep:
+                    nvs = []
+                    for v in f.verts:
+                        if v.index not in vmap:
+                            vmap[v.index] = out_bm.verts.new(v.co.copy())
+                        nvs.append(vmap[v.index])
+                    try:
+                        out_bm.faces.new(nvs)
+                    except ValueError:
+                        continue
+                out_bm.normal_update()
+                out_bm.to_mesh(new_mesh)
+                out_bm.free()
+                new_mesh.update()
+            finally:
+                src_bm.free()
+            new_obj = bpy.data.objects.new(f"{obj.name}_FaceSet", new_mesh)
+            new_obj.matrix_world = obj.matrix_world.copy()
+            for mat in mesh.materials:
+                new_mesh.materials.append(mat)
+            self.engine._scene().collection.objects.link(new_obj)
+            self.engine.revision += 1
+            return OpResult(True, "sculpt_face_set_op", obj.name, f"Extracted face set {target_id} to '{new_obj.name}'", self.engine.revision, [obj.name, new_obj.name], [])
+
+        if action in ("init_loose", "init_normals", "init_seams"):
+            attr = self._get_or_create_sculpt_face_set_attr(mesh)
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(mesh)
+                bm.faces.ensure_lookup_table()
+                bm.normal_update()
+                face_ids: dict[int, int] = {}
+                next_id = 1
+                cos_thresh = math.cos(math.radians(40.0))
+                visited: set[int] = set()
+                for f in bm.faces:
+                    if f.index in visited:
+                        continue
+                    stack = [f]
+                    visited.add(f.index)
+                    while stack:
+                        cur = stack.pop()
+                        face_ids[cur.index] = next_id
+                        for e in cur.edges:
+                            if action == "init_seams" and e.seam:
+                                continue
+                            for nf in e.link_faces:
+                                if nf.index in visited:
+                                    continue
+                                if action == "init_normals" and cur.normal.dot(nf.normal) < cos_thresh:
+                                    continue
+                                visited.add(nf.index)
+                                stack.append(nf)
+                    next_id += 1
+                for i in range(len(mesh.polygons)):
+                    attr.data[i].value = face_ids.get(i, 1)
+            finally:
+                bm.free()
+            mesh.update()
+            self.engine.revision += 1
+            return OpResult(True, "sculpt_face_set_op", obj.name, f"Initialized {next_id - 1} face set(s) via {action} on '{obj.name}'", self.engine.revision, [obj.name], [])
+
+        if action == "paint_brush":
+            center_g = params.get("center")
+            if self._parse_finite_points([center_g]) is None:
+                return OpResult(False, "sculpt_face_set_op", object_id, "Invalid brush center", self.engine.revision, [], [])
+            raw_rad = self._parse_finite_float(params.get("radius"), 0.25)
+            if raw_rad is None:
+                return OpResult(False, "sculpt_face_set_op", object_id, "Invalid brush radius", self.engine.revision, [], [])
+            radius = max(0.001, min(10.0, raw_rad))
+            symmetry_x = bool(params.get("symmetry_x", False))
+            attr = self._get_or_create_sculpt_face_set_attr(mesh)
+            explicit_id = params.get("face_set_id")
+            if explicit_id is not None:
+                try:
+                    target_id = max(1, int(explicit_id))
+                except (TypeError, ValueError, OverflowError):
+                    return OpResult(False, "sculpt_face_set_op", object_id, "Invalid face_set_id", self.engine.revision, [], [])
+            else:
+                used = {abs(int(attr.data[i].value)) for i in range(len(mesh.polygons))}
+                target_id = 1
+                while target_id in used:
+                    target_id += 1
+            inv_mw = obj.matrix_world.inverted()
+            center_l = inv_mw @ Vector(godot_vec_to_blender(center_g))
+            w_scl = obj.matrix_world.to_scale()
+            avg_scale = max(0.01, (abs(w_scl.x) + abs(w_scl.y) + abs(w_scl.z)) / 3.0)
+            rad_sq = (radius / avg_scale) ** 2
+            centers = [center_l]
+            if symmetry_x:
+                centers.append(Vector((-center_l.x, center_l.y, center_l.z)))
+            painted = 0
+            for i, poly in enumerate(mesh.polygons):
+                pc = poly.center
+                if any((pc - c).length_squared <= rad_sq for c in centers):
+                    attr.data[i].value = target_id
+                    poly.hide = False
+                    painted += 1
+            mesh.update()
+            self.engine.revision += 1
+            return OpResult(True, "sculpt_face_set_op", obj.name, f"Painted face set {target_id} on {painted} face(s) of '{obj.name}'", self.engine.revision, [obj.name], [])
+
+        return OpResult(False, "sculpt_face_set_op", object_id, f"Unknown face set action '{action}'", self.engine.revision, [], [])
+
     def op_gp3_layer_op(self, object_id: str, params: dict[str, Any]) -> Any:
         """Manage Blender 5.3 Grease Pencil 3 layers (add / set_active / toggle_hide / toggle_onion_skin / list)."""
         from mesh_ops import OpResult
@@ -779,3 +975,239 @@ class SculptDrawHandler:
             [],
             extra_events=[{"type": "gp3_layers_state", "object_id": gp_obj.name, "layers": layers_summary}],
         )
+
+    def _resolve_gp3_drawing(self, object_id: str, params: dict[str, Any]) -> tuple[Any, Any, Any, Any] | None:
+        """Resolve (gp_obj, layer, frame, drawing) headlessly for Blender 5.3 Grease Pencil 3 ops."""
+        scene = self.engine._scene()
+        gp_obj = bpy.data.objects.get(object_id) if object_id else None
+        if gp_obj is None or gp_obj.type != "GREASEPENCIL":
+            gp_obj = next((c for c in scene.objects if c.type == "GREASEPENCIL" and not c.hide_viewport), None)
+        if gp_obj is None:
+            return None
+        gp_data = gp_obj.data
+        layer_name = str(params.get("layer", "") or "")
+        layer = gp_data.layers.get(layer_name) if layer_name else None
+        if layer is None:
+            layer = gp_data.layers.active if getattr(gp_data.layers, "active", None) is not None else (gp_data.layers[0] if len(gp_data.layers) > 0 else None)
+        if layer is None:
+            return None
+        try:
+            frame_num = int(params.get("frame", scene.frame_current))
+        except (TypeError, ValueError, OverflowError):
+            frame_num = int(scene.frame_current)
+        frame = next((fr for fr in layer.frames if fr.frame_number == frame_num), None)
+        if frame is None:
+            candidates = [fr for fr in layer.frames if fr.frame_number <= frame_num]
+            frame = max(candidates, key=lambda fr: fr.frame_number) if candidates else (layer.frames[0] if len(layer.frames) > 0 else layer.frames.new(frame_num))
+        drawing = getattr(frame, "drawing", None)
+        if drawing is None:
+            return None
+        return gp_obj, layer, frame, drawing
+
+    def _ensure_gp3_fill_material(self, gp_obj: Any, color: list[float]) -> int:
+        gp_data = gp_obj.data
+        mat_name = "SB_GP3_Fill"
+        mat = bpy.data.materials.get(mat_name)
+        if mat is None:
+            mat = bpy.data.materials.new(mat_name)
+            if hasattr(bpy.data.materials, "create_gpencil_data"):
+                bpy.data.materials.create_gpencil_data(mat)
+        gp_mat = getattr(mat, "grease_pencil", None)
+        if gp_mat is not None:
+            gp_mat.show_fill = True
+            gp_mat.fill_color = tuple(color)
+            gp_mat.show_stroke = True
+            gp_mat.color = tuple(color)
+        for i, existing in enumerate(gp_data.materials):
+            if existing == mat:
+                return i
+        gp_data.materials.append(mat)
+        return len(gp_data.materials) - 1
+
+    def op_gp3_fill_stroke(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Fill an existing GP3 stroke (cyclic + fill material) or create a filled closed stroke."""
+        from mesh_ops import OpResult, godot_vec_to_blender
+
+        resolved = self._resolve_gp3_drawing(object_id, params)
+        if resolved is None:
+            return OpResult(False, "gp3_fill_stroke", object_id, "No Grease Pencil 3 object/layer/frame found", self.engine.revision, [], [])
+        gp_obj, _layer, _frame, drawing = resolved
+        raw_color = params.get("color") or [0.25, 0.85, 1.0, 1.0]
+        try:
+            color = [max(0.0, min(1.0, float(raw_color[ci] if ci < len(raw_color) else 1.0))) for ci in range(4)]
+        except (TypeError, ValueError, OverflowError):
+            return OpResult(False, "gp3_fill_stroke", gp_obj.name, "Invalid fill color", self.engine.revision, [], [])
+        self.engine._push_undo()
+        mat_idx = self._ensure_gp3_fill_material(gp_obj, color)
+        pts_g = self._parse_finite_points(params.get("points"))
+        inv_mw = gp_obj.matrix_world.inverted()
+        created = False
+        if pts_g is not None and len(pts_g) >= 3:
+            drawing.add_strokes([len(pts_g)])
+            stroke = drawing.strokes[-1]
+            for i, p in enumerate(pts_g):
+                lb = inv_mw @ Vector(godot_vec_to_blender(p))
+                stroke.points[i].position = (lb.x, lb.y, lb.z)
+                stroke.points[i].radius = float(params.get("radius", 0.015))
+            stroke.cyclic = True
+            stroke.material_index = mat_idx
+            if hasattr(stroke, "fill_color"):
+                stroke.fill_color = tuple(color)
+            created = True
+        else:
+            n_strokes = len(drawing.strokes)
+            if n_strokes == 0:
+                return OpResult(False, "gp3_fill_stroke", gp_obj.name, "No strokes to fill", self.engine.revision, [], [])
+            stroke_index = int(params.get("stroke_index", -1))
+            if stroke_index < 0:
+                center_g = params.get("center")
+                center_pts = self._parse_finite_points([center_g]) if center_g is not None else None
+                if center_pts is not None:
+                    center_l = inv_mw @ Vector(godot_vec_to_blender(center_pts[0]))
+                    stroke_index = min(
+                        range(n_strokes),
+                        key=lambda si: (sum((Vector(pt.position) - center_l).length_squared for pt in drawing.strokes[si].points) / max(1, len(drawing.strokes[si].points))),
+                    )
+                else:
+                    stroke_index = n_strokes - 1
+            if stroke_index < 0 or stroke_index >= n_strokes:
+                return OpResult(False, "gp3_fill_stroke", gp_obj.name, "Invalid stroke index", self.engine.revision, [], [])
+            stroke = drawing.strokes[stroke_index]
+            stroke.cyclic = True
+            stroke.material_index = mat_idx
+            if hasattr(stroke, "fill_color"):
+                stroke.fill_color = tuple(color)
+
+        if hasattr(drawing, "tag_positions_changed"):
+            drawing.tag_positions_changed()
+        gp_obj["sb_gp_color"] = [float(c) for c in color[:4]]
+        self.engine.revision += 1
+        return OpResult(True, "gp3_fill_stroke", gp_obj.name, f"{'Created filled stroke' if created else 'Filled stroke'} on '{gp_obj.name}'", self.engine.revision, [gp_obj.name], [])
+
+    def op_gp3_sculpt_stroke(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Sculpt GP3 stroke points (smooth, thickness, grab, push, strength) with radial falloff."""
+        from mesh_ops import OpResult, godot_vec_to_blender
+
+        resolved = self._resolve_gp3_drawing(object_id, params)
+        if resolved is None:
+            return OpResult(False, "gp3_sculpt_stroke", object_id, "No Grease Pencil 3 object/layer/frame found", self.engine.revision, [], [])
+        gp_obj, _layer, _frame, drawing = resolved
+        brush = str(params.get("brush", "smooth")).lower()
+        if brush not in ("smooth", "thickness", "grab", "push", "strength"):
+            return OpResult(False, "gp3_sculpt_stroke", gp_obj.name, f"Unsupported GP3 brush '{brush}'", self.engine.revision, [], [])
+        center_pts = self._parse_finite_points([params.get("center")]) if params.get("center") is not None else None
+        if center_pts is None:
+            return OpResult(False, "gp3_sculpt_stroke", gp_obj.name, "Missing or invalid 'center'", self.engine.revision, [], [])
+        radius = max(0.005, min(10.0, float(params.get("radius", 0.35) or 0.35)))
+        strength = max(0.0, min(1.0, float(params.get("strength", 0.5) or 0.5)))
+        invert = bool(params.get("invert", False))
+        inv_mw = gp_obj.matrix_world.inverted()
+        center_l = inv_mw @ Vector(godot_vec_to_blender(center_pts[0]))
+        delta_l = Vector((0.0, 0.0, 0.0))
+        if params.get("delta") is not None:
+            dg = self._parse_finite_points([params.get("delta")])
+            if dg is not None:
+                delta_l = inv_mw.to_3x3() @ Vector(godot_vec_to_blender(dg[0]))
+
+        self.engine._record_drag_undo("gp3_sculpt_stroke", gp_obj.name, bool(params.get("record_undo", True)))
+        r_sq = radius * radius
+        touched = 0
+        for stroke in drawing.strokes:
+            n_pts = len(stroke.points)
+            if n_pts == 0:
+                continue
+            orig = [Vector(stroke.points[i].position) for i in range(n_pts)]
+            for i in range(n_pts):
+                pt = stroke.points[i]
+                p = orig[i]
+                diff = p - center_l
+                d2 = diff.length_squared
+                if d2 >= r_sq:
+                    continue
+                t = 1.0 - (math.sqrt(d2) / radius)
+                w = strength * (t * t)
+                if w <= 1e-6:
+                    continue
+                if brush == "smooth":
+                    prev_p = orig[i - 1] if i > 0 else orig[i]
+                    next_p = orig[i + 1] if i + 1 < n_pts else orig[i]
+                    np_v = p.lerp((prev_p + next_p) * 0.5, min(1.0, w))
+                    pt.position = (np_v.x, np_v.y, np_v.z)
+                elif brush == "thickness":
+                    pt.radius = max(0.002, min(0.5, float(pt.radius) * (1.0 + (-0.4 if invert else 0.6) * w)))
+                elif brush in ("grab", "push"):
+                    shift = delta_l * w if delta_l.length_squared > 1e-10 else (diff.normalized() * (0.05 * w) if diff.length_squared > 1e-10 else Vector((0.0, 0.0, 0.05 * w)))
+                    np_v = p + (-shift if invert else shift)
+                    pt.position = (np_v.x, np_v.y, np_v.z)
+                elif brush == "strength" and hasattr(pt, "opacity"):
+                    pt.opacity = max(0.05, min(1.0, float(pt.opacity) + (-0.4 if invert else 0.4) * w))
+                touched += 1
+        if hasattr(drawing, "tag_positions_changed"):
+            drawing.tag_positions_changed()
+        self.engine.revision += 1
+        return OpResult(True, "gp3_sculpt_stroke", gp_obj.name, f"GP3 sculpt '{brush}' updated {touched} point(s) on '{gp_obj.name}'", self.engine.revision, [gp_obj.name], [])
+
+    def op_gp3_edit_points(self, object_id: str, params: dict[str, Any]) -> Any:
+        """Edit GP3 stroke points (move, subdivide, delete) headlessly."""
+        from mesh_ops import OpResult, godot_vec_to_blender
+
+        resolved = self._resolve_gp3_drawing(object_id, params)
+        if resolved is None:
+            return OpResult(False, "gp3_edit_points", object_id, "No Grease Pencil 3 object/layer/frame found", self.engine.revision, [], [])
+        gp_obj, _layer, _frame, drawing = resolved
+        action = str(params.get("action", "move")).lower()
+        if action not in ("move", "subdivide", "delete"):
+            return OpResult(False, "gp3_edit_points", gp_obj.name, f"Invalid GP3 edit action '{action}'", self.engine.revision, [], [])
+        n_strokes = len(drawing.strokes)
+        if n_strokes == 0:
+            return OpResult(False, "gp3_edit_points", gp_obj.name, "No GP3 strokes to edit", self.engine.revision, [], [])
+        stroke_index = int(params.get("stroke_index", 0))
+        if stroke_index < 0:
+            stroke_index = n_strokes - 1
+        if stroke_index < 0 or stroke_index >= n_strokes:
+            return OpResult(False, "gp3_edit_points", gp_obj.name, "Invalid stroke index", self.engine.revision, [], [])
+
+        self.engine._record_drag_undo("gp3_edit_points", gp_obj.name, bool(params.get("record_undo", True)))
+        stroke = drawing.strokes[stroke_index]
+        raw_pi = params.get("point_indices") or []
+        p_idxs = {int(x) for x in raw_pi if 0 <= int(x) < len(stroke.points)} if raw_pi else set(range(len(stroke.points)))
+
+        if action == "move":
+            dg = self._parse_finite_points([params.get("delta") or [0.0, 0.0, 0.0]])
+            if dg is None:
+                return OpResult(False, "gp3_edit_points", gp_obj.name, "Invalid delta", self.engine.revision, [], [])
+            delta_l = gp_obj.matrix_world.inverted().to_3x3() @ Vector(godot_vec_to_blender(dg[0]))
+            for i in p_idxs:
+                v = Vector(stroke.points[i].position) + delta_l
+                stroke.points[i].position = (v.x, v.y, v.z)
+        else:
+            # Snapshot stroke points, rebuild with subdivide or delete
+            pts_snap = [(Vector(p.position), float(p.radius), float(getattr(p, "opacity", 1.0))) for p in stroke.points]
+            was_cyclic = bool(getattr(stroke, "cyclic", False))
+            mat_i = int(getattr(stroke, "material_index", 0))
+            if action == "subdivide":
+                new_pts = []
+                for i in range(len(pts_snap)):
+                    new_pts.append(pts_snap[i])
+                    if i + 1 < len(pts_snap):
+                        p0, r0, o0 = pts_snap[i]
+                        p1, r1, o1 = pts_snap[i + 1]
+                        new_pts.append(((p0 + p1) * 0.5, (r0 + r1) * 0.5, (o0 + o1) * 0.5))
+            else:  # delete
+                new_pts = [pts_snap[i] for i in range(len(pts_snap)) if i not in p_idxs]
+            drawing.remove_strokes(indices=[stroke_index])
+            if len(new_pts) >= 2:
+                drawing.add_strokes([len(new_pts)])
+                ns = drawing.strokes[-1]
+                ns.cyclic = was_cyclic
+                ns.material_index = mat_i
+                for i, (pos_v, rad_v, op_v) in enumerate(new_pts):
+                    ns.points[i].position = (pos_v.x, pos_v.y, pos_v.z)
+                    ns.points[i].radius = rad_v
+                    if hasattr(ns.points[i], "opacity"):
+                        ns.points[i].opacity = op_v
+
+        if hasattr(drawing, "tag_positions_changed"):
+            drawing.tag_positions_changed()
+        self.engine.revision += 1
+        return OpResult(True, "gp3_edit_points", gp_obj.name, f"GP3 edit '{action}' applied on '{gp_obj.name}'", self.engine.revision, [gp_obj.name], [])

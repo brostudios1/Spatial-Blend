@@ -24,6 +24,7 @@ signal context_radial_flick_confirmed(action_id: String)
 signal radial_slice_hovered(slice_index: int)
 signal dock_slider_changed(slider_id: String, value: float)
 signal paint_color_selected(col: Color)
+signal keyboard_requested(purpose: String, prompt: String, initial_text: String)
 signal settings_changed(setting_key: String, value: Variant)
 signal button_hovered()
 
@@ -120,9 +121,46 @@ var _orb_brush_remove: bool = false
 var _multi_select_active: bool = false
 var _multi_selected_names: Array[String] = []
 
+# Customizable Texture Paint swatches + Hold-Trigger Color Picker state
+var _paint_swatches: Array[Array] = [
+	[Color(0.20, 0.92, 0.98), "Cyan"],
+	[Color(0.98, 0.42, 0.32), "Coral"],
+	[Color(0.98, 0.82, 0.24), "Gold"],
+	[Color(0.96, 0.96, 0.96), "White"],
+	[Color(0.24, 0.92, 0.52), "Emerald"],
+	[Color(0.18, 0.20, 0.25), "Dark"],
+]
+var _active_paint_swatch_idx: int = 0
+var _paint_swatch_btns: Array[Button] = []
+var _swatch_hold_timer: Timer = null
+var _swatch_hold_idx: int = -1
+var _swatch_hold_triggered: bool = false
+var _paint_color_picker_node: ColorPicker = null
+var _paint_hex_edit: LineEdit = null
+var _paint_apply_col_cb: Callable = Callable()
+
+# Floating F9 Adjust Last Op Window (replaces Hold-B flick puppet so user can Apply, Reset, Undo, or Cancel)
+var _f9_panel_id: String = "f9_adjust_panel"
+var _f9_op_name: String = "extrude"
+var _f9_param_name: String = "amount"
+var _f9_initial_val: float = 0.25
+var _f9_current_val: float = 0.25
+var _f9_min_val: float = 0.01
+var _f9_max_val: float = 1.50
+var _f9_title_lbl: Label = null
+var _f9_val_lbl: Label = null
+var _f9_slider: HSlider = null
+var _f9_syncing: bool = false
+
 
 func setup(window_mgr: SpatialWindowManager) -> void:
 	_window_mgr = window_mgr
+	_swatch_hold_timer = Timer.new()
+	_swatch_hold_timer.name = "PaintSwatchHoldTimer"
+	_swatch_hold_timer.one_shot = true
+	_swatch_hold_timer.wait_time = 0.35
+	_swatch_hold_timer.timeout.connect(_on_paint_swatch_hold_timeout)
+	add_child(_swatch_hold_timer)
 	var panel := _window_mgr.create_panel(_panel_id, "SpatialBlend Studio", PANEL_SIZE_M, PANEL_RES_PX, true)
 	_build_palette_ui(panel.root_control)
 
@@ -131,6 +169,7 @@ func setup(window_mgr: SpatialWindowManager) -> void:
 	radial_puppet.parameter_adjusted.connect(func(pname: String, val: float) -> void:
 		f9_parameter_adjusted.emit(pname, val)
 	)
+	_build_f9_adjust_window()
 
 	context_radial = ContextRadialMenu.new()
 	add_child(context_radial)
@@ -187,6 +226,13 @@ func set_scene_budget_text(budget_txt: String) -> void:
 
 
 func set_last_op_meta(op_name: String, param_name: String, cur_val: float, min_v: float, max_v: float) -> void:
+	_f9_op_name = op_name
+	_f9_param_name = param_name
+	_f9_initial_val = cur_val
+	_f9_current_val = cur_val
+	_f9_min_val = min_v
+	_f9_max_val = max_v
+	_sync_f9_window_ui()
 	if radial_puppet != null:
 		radial_puppet.set_last_op_meta(op_name, param_name, cur_val, min_v, max_v)
 
@@ -422,6 +468,79 @@ func open_settings_page() -> void:
 		_rebuild_settings_controls()
 
 
+func open_paint_color_picker(swatch_idx: int = -1) -> void:
+	if swatch_idx >= 0 and swatch_idx < _paint_swatches.size():
+		_active_paint_swatch_idx = swatch_idx
+	_subpage = "paint_color"
+	if _subpage_bar != null:
+		_subpage_bar.visible = true
+	if _subpage_back_btn != null:
+		_subpage_back_btn.text = "← Back to Paint"
+	if _subpage_title != null:
+		_subpage_title.text = "PAINT COLOR PICKER (HSV WHEEL)"
+	if _action_grid != null:
+		_action_grid.visible = false
+	if _settings_box != null:
+		_settings_box.visible = true
+		_rebuild_paint_color_picker()
+
+
+func is_paint_color_picker_open() -> bool:
+	return _subpage == "paint_color" and _settings_box != null and _settings_box.visible
+
+
+func set_paint_swatch_color(swatch_idx: int, col: Color) -> void:
+	if swatch_idx < 0 or swatch_idx >= _paint_swatches.size():
+		return
+	_paint_swatches[swatch_idx][0] = col
+	_refresh_paint_swatch_buttons()
+	paint_color_selected.emit(col)
+	action_requested.emit("paint_color:%s" % col.to_html(false))
+
+
+func apply_paint_hex_color(raw_hex: String) -> bool:
+	var cleaned: String = raw_hex.strip_edges().to_upper()
+	if not cleaned.begins_with("#"):
+		cleaned = "#" + cleaned
+	if not Color.html_is_valid(cleaned):
+		if _paint_hex_edit != null and _active_paint_swatch_idx >= 0 and _active_paint_swatch_idx < _paint_swatches.size():
+			_paint_hex_edit.text = "#" + (_paint_swatches[_active_paint_swatch_idx][0] as Color).to_html(false).to_upper()
+		return false
+	var nc: Color = Color.html(cleaned)
+	nc.a = 1.0
+	if _paint_apply_col_cb.is_valid():
+		_paint_apply_col_cb.call(nc, false)
+	else:
+		set_paint_swatch_color(_active_paint_swatch_idx, nc)
+	if _paint_hex_edit != null:
+		_paint_hex_edit.text = "#" + nc.to_html(false).to_upper()
+	return true
+
+
+func _on_paint_swatch_hold_timeout() -> void:
+	if _swatch_hold_idx < 0 or _swatch_hold_idx >= _paint_swatches.size():
+		return
+	_swatch_hold_triggered = true
+	open_paint_color_picker(_swatch_hold_idx)
+
+
+func _refresh_paint_swatch_buttons() -> void:
+	for i in range(mini(_paint_swatch_btns.size(), _paint_swatches.size())):
+		var btn: Button = _paint_swatch_btns[i]
+		if not is_instance_valid(btn):
+			continue
+		var sw_col: Color = _paint_swatches[i][0]
+		var is_act: bool = (i == _active_paint_swatch_idx)
+		var sw_st := StyleBoxFlat.new()
+		sw_st.bg_color = sw_col
+		sw_st.set_corner_radius_all(4)
+		sw_st.set_border_width_all(2)
+		sw_st.border_color = Color(0.95, 0.98, 1.0, 1.0) if is_act else Color(0.08, 0.12, 0.18, 0.95)
+		btn.add_theme_stylebox_override(&"normal", sw_st)
+		btn.add_theme_stylebox_override(&"hover", sw_st)
+		btn.add_theme_stylebox_override(&"pressed", sw_st)
+
+
 func close_subpage() -> void:
 	if _subpage == "settings":
 		open_windows_page()
@@ -446,8 +565,231 @@ func is_context_radial_open() -> bool:
 	return context_radial != null and context_radial.is_open()
 
 
+func is_f9_window_open() -> bool:
+	return _window_mgr != null and _window_mgr.is_panel_visible(_f9_panel_id)
+
+
+func open_f9_window(anchor: Transform3D, cam_pos: Vector3 = Vector3.ZERO) -> void:
+	if _window_mgr == null:
+		return
+	var p := _window_mgr.get_panel(_f9_panel_id)
+	if p == null:
+		return
+	_f9_current_val = _f9_initial_val
+	_sync_f9_window_ui()
+	if cam_pos != Vector3.ZERO and cam_pos.distance_to(anchor.origin) > 0.05:
+		var look_dir: Vector3 = (anchor.origin - cam_pos).normalized()
+		p.global_position = anchor.origin + look_dir * 0.06 + Vector3(0.0, 0.04, 0.0)
+		p.look_at(cam_pos, Vector3.UP)
+		p.rotate_object_local(Vector3.UP, PI)
+	else:
+		var fwd: Vector3 = -anchor.basis.z
+		fwd.y = 0.0
+		fwd = fwd.normalized() if fwd.length() > 0.01 else Vector3(0.0, 0.0, -1.0)
+		p.global_position = anchor.origin + fwd * 0.65 + Vector3(0.0, 0.04, 0.0)
+		p.look_at(anchor.origin, Vector3.UP)
+		p.rotate_object_local(Vector3.UP, PI)
+	p.is_pinned = true
+	_window_mgr.set_panel_visible(_f9_panel_id, true)
+	_window_mgr.bring_panel_to_front(_f9_panel_id)
+
+
+func close_f9_window() -> void:
+	if _window_mgr != null:
+		_window_mgr.set_panel_visible(_f9_panel_id, false)
+
+
+func toggle_f9_window(anchor: Transform3D, cam_pos: Vector3 = Vector3.ZERO) -> void:
+	if is_f9_window_open():
+		close_f9_window()
+	else:
+		open_f9_window(anchor, cam_pos)
+
+
+func _sync_f9_window_ui() -> void:
+	_f9_syncing = true
+	if _f9_title_lbl != null:
+		_f9_title_lbl.text = "%s — %s" % [_f9_op_name.to_upper(), _f9_param_name]
+	if _f9_slider != null:
+		_f9_slider.min_value = _f9_min_val
+		_f9_slider.max_value = maxf(_f9_max_val, _f9_min_val + 0.001)
+		_f9_slider.step = maxf((_f9_max_val - _f9_min_val) / 200.0, 0.001)
+		_f9_slider.set_value_no_signal(clampf(_f9_current_val, _f9_min_val, _f9_max_val))
+	if _f9_val_lbl != null:
+		_f9_val_lbl.text = "%.3f" % _f9_current_val
+	_f9_syncing = false
+
+
+func _build_f9_adjust_window() -> void:
+	if _window_mgr == null:
+		return
+	var panel := _window_mgr.create_panel(
+		_f9_panel_id,
+		"Adjust Last Op [F9]",
+		Vector2(0.36, 0.22),
+		Vector2i(760, 460),
+		false
+	)
+	_window_mgr.set_panel_visible(_f9_panel_id, false)
+
+	var margin := MarginContainer.new()
+	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	margin.add_theme_constant_override(&"margin_left", 16)
+	margin.add_theme_constant_override(&"margin_right", 16)
+	margin.add_theme_constant_override(&"margin_top", 12)
+	margin.add_theme_constant_override(&"margin_bottom", 14)
+	panel.root_control.add_child(margin)
+
+	var vbox := VBoxContainer.new()
+	vbox.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vbox.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	vbox.add_theme_constant_override(&"separation", 12)
+	margin.add_child(vbox)
+
+	# Header Row
+	var hdr := HBoxContainer.new()
+	hdr.add_theme_constant_override(&"separation", 8)
+	vbox.add_child(hdr)
+
+	_f9_title_lbl = Label.new()
+	_f9_title_lbl.name = "F9TitleLabel"
+	_f9_title_lbl.text = "EXTRUDE — amount"
+	_f9_title_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_f9_title_lbl.add_theme_font_size_override(&"font_size", 20)
+	_f9_title_lbl.add_theme_color_override(&"font_color", Color(0.45, 0.92, 1.0))
+	hdr.add_child(_f9_title_lbl)
+
+	var close_x := Button.new()
+	close_x.name = "F9CloseBtn"
+	close_x.text = "X"
+	close_x.custom_minimum_size = Vector2(44, 40)
+	close_x.add_theme_font_size_override(&"font_size", 18)
+	close_x.pressed.connect(close_f9_window)
+	hdr.add_child(close_x)
+
+	var hint_lbl := Label.new()
+	hint_lbl.text = "Adjust value below, then press Apply — or Cancel to bail with zero changes."
+	hint_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hint_lbl.add_theme_font_size_override(&"font_size", 14)
+	hint_lbl.add_theme_color_override(&"font_color", Color(0.74, 0.84, 0.94))
+	vbox.add_child(hint_lbl)
+
+	# Slider + Step Buttons + Value Readout Row
+	var val_row := HBoxContainer.new()
+	val_row.add_theme_constant_override(&"separation", 8)
+	vbox.add_child(val_row)
+
+	var dec_btn := Button.new()
+	dec_btn.name = "F9DecBtn"
+	dec_btn.text = "-"
+	dec_btn.custom_minimum_size = Vector2(46, 44)
+	dec_btn.add_theme_font_size_override(&"font_size", 20)
+	dec_btn.pressed.connect(func() -> void:
+		var step_v: float = maxf((_f9_max_val - _f9_min_val) * 0.05, 0.01)
+		_f9_current_val = clampf(_f9_current_val - step_v, _f9_min_val, _f9_max_val)
+		_sync_f9_window_ui()
+	)
+	val_row.add_child(dec_btn)
+
+	_f9_slider = HSlider.new()
+	_f9_slider.name = "F9ValueSlider"
+	_f9_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_f9_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_f9_slider.custom_minimum_size = Vector2(0, 40)
+	_f9_slider.value_changed.connect(func(v: float) -> void:
+		if not _f9_syncing:
+			_f9_current_val = v
+			if _f9_val_lbl != null:
+				_f9_val_lbl.text = "%.3f" % _f9_current_val
+	)
+	val_row.add_child(_f9_slider)
+
+	var inc_btn := Button.new()
+	inc_btn.name = "F9IncBtn"
+	inc_btn.text = "+"
+	inc_btn.custom_minimum_size = Vector2(46, 44)
+	inc_btn.add_theme_font_size_override(&"font_size", 20)
+	inc_btn.pressed.connect(func() -> void:
+		var step_v: float = maxf((_f9_max_val - _f9_min_val) * 0.05, 0.01)
+		_f9_current_val = clampf(_f9_current_val + step_v, _f9_min_val, _f9_max_val)
+		_sync_f9_window_ui()
+	)
+	val_row.add_child(inc_btn)
+
+	_f9_val_lbl = Label.new()
+	_f9_val_lbl.name = "F9ValueLabel"
+	_f9_val_lbl.text = "0.250"
+	_f9_val_lbl.custom_minimum_size = Vector2(82, 0)
+	_f9_val_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_f9_val_lbl.add_theme_font_size_override(&"font_size", 18)
+	_f9_val_lbl.add_theme_color_override(&"font_color", Color(0.95, 0.98, 1.0))
+	val_row.add_child(_f9_val_lbl)
+
+	# Action Row: Apply | Reset | Undo | Cancel
+	var act_row := HBoxContainer.new()
+	act_row.add_theme_constant_override(&"separation", 10)
+	vbox.add_child(act_row)
+
+	var apply_btn := Button.new()
+	apply_btn.name = "F9ApplyBtn"
+	apply_btn.text = "Apply"
+	apply_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	apply_btn.custom_minimum_size = Vector2(0, 48)
+	apply_btn.add_theme_font_size_override(&"font_size", 17)
+	var st_apply := StyleBoxFlat.new()
+	st_apply.bg_color = Color(0.10, 0.42, 0.56, 0.98)
+	st_apply.border_color = Color(0.32, 0.94, 1.0, 0.98)
+	st_apply.set_border_width_all(2)
+	st_apply.set_corner_radius_all(8)
+	apply_btn.add_theme_stylebox_override(&"normal", st_apply)
+	apply_btn.pressed.connect(func() -> void:
+		_f9_initial_val = _f9_current_val
+		f9_parameter_adjusted.emit(_f9_param_name, _f9_current_val)
+		close_f9_window()
+	)
+	act_row.add_child(apply_btn)
+
+	var reset_btn := Button.new()
+	reset_btn.name = "F9ResetBtn"
+	reset_btn.text = "Reset"
+	reset_btn.custom_minimum_size = Vector2(104, 48)
+	reset_btn.add_theme_font_size_override(&"font_size", 16)
+	reset_btn.pressed.connect(func() -> void:
+		_f9_current_val = _f9_initial_val
+		_sync_f9_window_ui()
+	)
+	act_row.add_child(reset_btn)
+
+	var undo_btn := Button.new()
+	undo_btn.name = "F9UndoBtn"
+	undo_btn.text = "Undo"
+	undo_btn.custom_minimum_size = Vector2(104, 48)
+	undo_btn.add_theme_font_size_override(&"font_size", 16)
+	undo_btn.pressed.connect(func() -> void:
+		tool_selected.emit("undo")
+		close_f9_window()
+	)
+	act_row.add_child(undo_btn)
+
+	var cancel_btn := Button.new()
+	cancel_btn.name = "F9CancelBtn"
+	cancel_btn.text = "Cancel"
+	cancel_btn.custom_minimum_size = Vector2(110, 48)
+	cancel_btn.add_theme_font_size_override(&"font_size", 16)
+	var st_cancel := StyleBoxFlat.new()
+	st_cancel.bg_color = Color(0.32, 0.12, 0.14, 0.98)
+	st_cancel.border_color = Color(0.92, 0.36, 0.36, 0.95)
+	st_cancel.set_border_width_all(2)
+	st_cancel.set_corner_radius_all(8)
+	cancel_btn.add_theme_stylebox_override(&"normal", st_cancel)
+	cancel_btn.pressed.connect(close_f9_window)
+	act_row.add_child(cancel_btn)
+
+	_sync_f9_window_ui()
+
+
 func is_radial_puppet_open() -> bool:
-	return radial_puppet != null and radial_puppet.is_open()
+	return is_f9_window_open() or (radial_puppet != null and radial_puppet.is_open())
 
 
 func open_radial_puppet(anchor: Transform3D, cam_pos: Vector3 = Vector3.ZERO) -> void:
@@ -1045,7 +1387,7 @@ func _rebuild_mode_context_dock() -> void:
 					var act_c: String = str(ci[0])
 					cb.pressed.connect(func() -> void: action_requested.emit(act_c))
 					_mode_dock_hbox.add_child(cb)
-				for lti in [["flatten_elements", "Flatten"], ["space_edge_loops", "Space"], ["separate_selected", "Sep [P]"], ["rip_selected", "Rip [V]"]]:
+				for lti in [["flatten_elements", "Flatten"], ["space_edge_loops", "Space"], ["separate_selected", "Sep [P]"], ["rip_selected", "Rip [V]"], ["toggle_lasso_select", "Lasso"]]:
 					var ltb := _make_animated_button(str(lti[1]), false)
 					ltb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 					ltb.clip_text = true
@@ -1144,6 +1486,11 @@ func _rebuild_mode_context_dock() -> void:
 				["sculpt_brush:pinch", "Pnch"],
 				["sculpt_brush:mask", "Mask"],
 				["sculpt_mask_clear", "ClrMsk"],
+				["sculpt_brush:face_set", "FaceSet"],
+				["sculpt_face_set:init_normals", "FS Init"],
+				["sculpt_face_set:isolate", "FS Iso"],
+				["sculpt_face_set:extract", "FS Ext"],
+				["sculpt_face_set:clear", "FS Clr"],
 				["toggle_dyntopo", "DynT"],
 				["toggle_sym_x", "SymX"],
 				["mode:object", "Obj"],
@@ -1160,12 +1507,15 @@ func _rebuild_mode_context_dock() -> void:
 		"gp3_draw":
 			_mode_dock_badge.text = "GP3 DRAW ▸"
 			for gi in [
-				["open_materials", "Ink Color"],
+				["open_materials", "Ink"],
+				["gp3_fill_stroke", "Fill"],
+				["gp3_sculpt:smooth", "Smth"],
+				["gp3_sculpt:thickness", "Thick"],
+				["gp3_edit:subdivide", "Subdiv"],
 				["gp3_add_layer", "+Layer"],
 				["gp3_toggle_onion", "Onion"],
 				["toggle_sym_x", "Sym X"],
-				["undo", "Undo"],
-				["mode:object", "Object"],
+				["mode:object", "Obj"],
 			]:
 				var gb := _make_animated_button(str(gi[1]), false)
 				gb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -1175,34 +1525,36 @@ func _rebuild_mode_context_dock() -> void:
 				_mode_dock_hbox.add_child(gb)
 		"texture_paint":
 			_mode_dock_badge.text = "PAINT ▸"
-			var tp_swatches: Array[Array] = [
-				[Color(0.20, 0.92, 0.98), "Cyan"],
-				[Color(0.98, 0.42, 0.32), "Coral"],
-				[Color(0.98, 0.82, 0.24), "Gold"],
-				[Color(0.96, 0.96, 0.96), "White"],
-				[Color(0.24, 0.92, 0.52), "Emerald"],
-				[Color(0.18, 0.20, 0.25), "Dark"],
-			]
-			for sw in tp_swatches:
-				var sw_col: Color = sw[0]
+			_paint_swatch_btns.clear()
+			for si in range(_paint_swatches.size()):
+				var sw: Array = _paint_swatches[si]
+				var sw_name: String = str(sw[1])
 				var sw_btn := Button.new()
-				sw_btn.name = "PaintSwatch_%s" % str(sw[1])
+				sw_btn.name = "PaintSwatch_%s" % sw_name
 				sw_btn.custom_minimum_size = Vector2(20, 22)
-				sw_btn.tooltip_text = "Paint Color: %s" % str(sw[1])
+				sw_btn.tooltip_text = "Tap: Swatch %d | Hold Trigger: Full Color Picker" % (si + 1)
 				sw_btn.focus_mode = Control.FOCUS_NONE
-				var sw_st := StyleBoxFlat.new()
-				sw_st.bg_color = sw_col
-				sw_st.set_corner_radius_all(4)
-				sw_st.set_border_width_all(2)
-				sw_st.border_color = Color(0.08, 0.12, 0.18, 0.95)
-				sw_btn.add_theme_stylebox_override(&"normal", sw_st)
-				sw_btn.add_theme_stylebox_override(&"hover", sw_st)
-				sw_btn.add_theme_stylebox_override(&"pressed", sw_st)
-				sw_btn.pressed.connect(func() -> void:
-					paint_color_selected.emit(sw_col)
-					action_requested.emit("paint_color:%s" % sw_col.to_html(false))
+				var cap_idx: int = si
+				sw_btn.button_down.connect(func() -> void:
+					_swatch_hold_idx = cap_idx
+					_swatch_hold_triggered = false
+					if _swatch_hold_timer != null:
+						_swatch_hold_timer.start(0.35)
+				)
+				sw_btn.button_up.connect(func() -> void:
+					if _swatch_hold_timer != null:
+						_swatch_hold_timer.stop()
+					if not _swatch_hold_triggered:
+						_active_paint_swatch_idx = cap_idx
+						_refresh_paint_swatch_buttons()
+						var cur_c: Color = _paint_swatches[cap_idx][0]
+						paint_color_selected.emit(cur_c)
+						action_requested.emit("paint_color:%s" % cur_c.to_html(false))
+					_swatch_hold_idx = -1
 				)
 				_mode_dock_hbox.add_child(sw_btn)
+				_paint_swatch_btns.append(sw_btn)
+			_refresh_paint_swatch_buttons()
 			for tpi in [["paint_blend_toggle", "Mix"], ["paint_flood_fill", "Fill"], ["paint_new_texture", "New"], ["mode:object", "Obj"]]:
 				var tpb := _make_animated_button(str(tpi[1]), false)
 				tpb.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
@@ -1688,6 +2040,217 @@ func _rebuild_settings_controls() -> void:
 		var eact: String = str(ex[0])
 		eb.pressed.connect(func() -> void: action_requested.emit(eact))
 		extra_row.add_child(eb)
+
+
+func _rebuild_paint_color_picker() -> void:
+	if _settings_box == null:
+		return
+	for ch in _settings_box.get_children():
+		ch.queue_free()
+
+	var idx: int = clampi(_active_paint_swatch_idx, 0, _paint_swatches.size() - 1)
+	var start_col: Color = _paint_swatches[idx][0]
+
+	var layout := HBoxContainer.new()
+	layout.name = "PaintColorPickerLayout"
+	layout.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	layout.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	layout.add_theme_constant_override(&"separation", 14)
+	_settings_box.add_child(layout)
+
+	# Left: Full Blender-style HSV Color Wheel (SHAPE_VHS_CIRCLE)
+	var wheel_box := PanelContainer.new()
+	wheel_box.custom_minimum_size = Vector2(210, 210)
+	wheel_box.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	var wb_st := StyleBoxFlat.new()
+	wb_st.bg_color = Color(0.08, 0.11, 0.17, 0.96)
+	wb_st.border_color = Color(0.28, 0.68, 0.94, 0.65)
+	wb_st.set_border_width_all(1)
+	wb_st.set_corner_radius_all(8)
+	wb_st.set_content_margin_all(6)
+	wheel_box.add_theme_stylebox_override(&"panel", wb_st)
+	layout.add_child(wheel_box)
+
+	var cp := ColorPicker.new()
+	cp.name = "PaintHSVColorWheel"
+	cp.color = start_col
+	cp.picker_shape = ColorPicker.SHAPE_VHS_CIRCLE
+	cp.edit_alpha = false
+	cp.can_add_swatches = false
+	cp.presets_visible = false
+	cp.sliders_visible = false
+	cp.hex_visible = false
+	cp.sampler_visible = false
+	cp.color_modes_visible = false
+	cp.custom_minimum_size = Vector2(190, 190)
+	cp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	cp.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	wheel_box.add_child(cp)
+	_paint_color_picker_node = cp
+
+	# Right: Active Preview + Hex + RGB/HSV Sliders + Swatch Slot Switcher
+	var right_vb := VBoxContainer.new()
+	right_vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	right_vb.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	right_vb.clip_contents = true
+	right_vb.add_theme_constant_override(&"separation", 5)
+	layout.add_child(right_vb)
+
+	var top_prev := HBoxContainer.new()
+	top_prev.add_theme_constant_override(&"separation", 8)
+	right_vb.add_child(top_prev)
+	var preview_rect := ColorRect.new()
+	preview_rect.name = "PaintColorPreview"
+	preview_rect.color = start_col
+	preview_rect.custom_minimum_size = Vector2(54, 30)
+	top_prev.add_child(preview_rect)
+
+	var info_vb := VBoxContainer.new()
+	info_vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	top_prev.add_child(info_vb)
+	var slot_lbl := Label.new()
+	slot_lbl.text = "Swatch %d" % (idx + 1)
+	slot_lbl.clip_text = true
+	slot_lbl.add_theme_font_size_override(&"font_size", 12)
+	slot_lbl.add_theme_color_override(&"font_color", Color(0.50, 0.90, 1.0))
+	info_vb.add_child(slot_lbl)
+	var hex_row := HBoxContainer.new()
+	hex_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hex_row.add_theme_constant_override(&"separation", 4)
+	info_vb.add_child(hex_row)
+
+	var hex_edit := LineEdit.new()
+	hex_edit.name = "PaintHexEdit"
+	hex_edit.text = "#" + start_col.to_html(false).to_upper()
+	hex_edit.placeholder_text = "#RRGGBB"
+	hex_edit.max_length = 7
+	hex_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	hex_edit.custom_minimum_size = Vector2(78, 22)
+	hex_edit.add_theme_font_size_override(&"font_size", 11)
+	hex_row.add_child(hex_edit)
+	_paint_hex_edit = hex_edit
+
+	var kb_btn := _make_animated_button("KB", false)
+	kb_btn.name = "PaintHexKBButton"
+	kb_btn.tooltip_text = "Type Hex Color with VR Virtual Keyboard"
+	kb_btn.custom_minimum_size = Vector2(34, 22)
+	kb_btn.add_theme_font_size_override(&"font_size", 10)
+	kb_btn.pressed.connect(func() -> void:
+		keyboard_requested.emit("paint_hex", "Enter Hex Color (#RRGGBB):", hex_edit.text)
+	)
+	hex_row.add_child(kb_btn)
+
+	var syncing_sliders: Array[bool] = [false]
+	var r_sl := HSlider.new()
+	var g_sl := HSlider.new()
+	var b_sl := HSlider.new()
+	var v_sl := HSlider.new()
+	var r_val := Label.new()
+	var g_val := Label.new()
+	var b_val := Label.new()
+	var v_val := Label.new()
+
+	var apply_col := func(nc: Color, from_wheel: bool) -> void:
+		syncing_sliders[0] = true
+		preview_rect.color = nc
+		if is_instance_valid(hex_edit) and not hex_edit.has_focus():
+			hex_edit.text = "#" + nc.to_html(false).to_upper()
+		if not from_wheel:
+			cp.color = nc
+		r_sl.value = nc.r
+		g_sl.value = nc.g
+		b_sl.value = nc.b
+		v_sl.value = nc.v
+		r_val.text = "%.2f" % nc.r
+		g_val.text = "%.2f" % nc.g
+		b_val.text = "%.2f" % nc.b
+		v_val.text = "%.2f" % nc.v
+		syncing_sliders[0] = false
+		set_paint_swatch_color(_active_paint_swatch_idx, nc)
+	_paint_apply_col_cb = apply_col
+	hex_edit.text_submitted.connect(func(txt: String) -> void: apply_paint_hex_color(txt))
+	hex_edit.focus_exited.connect(func() -> void:
+		if is_instance_valid(hex_edit):
+			apply_paint_hex_color(hex_edit.text)
+	)
+
+	for spec in [
+		["R", r_sl, r_val, Color(1.0, 0.45, 0.45), start_col.r],
+		["G", g_sl, g_val, Color(0.45, 0.95, 0.55), start_col.g],
+		["B", b_sl, b_val, Color(0.45, 0.78, 1.0), start_col.b],
+		["Val", v_sl, v_val, Color(0.92, 0.94, 0.98), start_col.v],
+	]:
+		var row := HBoxContainer.new()
+		row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_theme_constant_override(&"separation", 6)
+		right_vb.add_child(row)
+		var lb := Label.new()
+		lb.text = str(spec[0])
+		lb.custom_minimum_size = Vector2(28, 0)
+		lb.add_theme_font_size_override(&"font_size", 11)
+		lb.add_theme_color_override(&"font_color", spec[3] as Color)
+		row.add_child(lb)
+		var sl: HSlider = spec[1] as HSlider
+		sl.min_value = 0.0
+		sl.max_value = 1.0
+		sl.step = 0.01
+		sl.value = float(spec[4])
+		sl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(sl)
+		var vl: Label = spec[2] as Label
+		vl.text = "%.2f" % float(spec[4])
+		vl.custom_minimum_size = Vector2(36, 0)
+		vl.add_theme_font_size_override(&"font_size", 10)
+		vl.add_theme_color_override(&"font_color", Color(0.84, 0.90, 0.98))
+		row.add_child(vl)
+
+	r_sl.value_changed.connect(func(_v: float) -> void:
+		if not syncing_sliders[0]:
+			apply_col.call(Color(r_sl.value, g_sl.value, b_sl.value, 1.0), false)
+	)
+	g_sl.value_changed.connect(func(_v: float) -> void:
+		if not syncing_sliders[0]:
+			apply_col.call(Color(r_sl.value, g_sl.value, b_sl.value, 1.0), false)
+	)
+	b_sl.value_changed.connect(func(_v: float) -> void:
+		if not syncing_sliders[0]:
+			apply_col.call(Color(r_sl.value, g_sl.value, b_sl.value, 1.0), false)
+	)
+	v_sl.value_changed.connect(func(nv: float) -> void:
+		if not syncing_sliders[0]:
+			var cur: Color = _paint_swatches[_active_paint_swatch_idx][0]
+			apply_col.call(Color.from_hsv(cur.h, cur.s, nv, 1.0), false)
+	)
+	cp.color_changed.connect(func(nc: Color) -> void:
+		if not syncing_sliders[0]:
+			apply_col.call(nc, true)
+	)
+
+	# Bottom Rows: Quick 6-slot switcher + full-width Apply & Close
+	var foot := HBoxContainer.new()
+	foot.add_theme_constant_override(&"separation", 5)
+	right_vb.add_child(foot)
+	for si in range(_paint_swatches.size()):
+		var sb := Button.new()
+		sb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		sb.custom_minimum_size = Vector2(24, 24)
+		sb.tooltip_text = "Edit Swatch %d" % (si + 1)
+		var sst := StyleBoxFlat.new()
+		sst.bg_color = _paint_swatches[si][0]
+		sst.set_corner_radius_all(4)
+		sst.set_border_width_all(2)
+		sst.border_color = Color.WHITE if si == idx else Color(0.12, 0.18, 0.26)
+		sb.add_theme_stylebox_override(&"normal", sst)
+		sb.add_theme_stylebox_override(&"hover", sst)
+		var cap_si: int = si
+		sb.pressed.connect(func() -> void: open_paint_color_picker(cap_si))
+		foot.add_child(sb)
+
+	var done_btn := _make_animated_button("Apply & Close", false)
+	done_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	done_btn.custom_minimum_size = Vector2(0, 28)
+	done_btn.pressed.connect(func() -> void: close_subpage())
+	right_vb.add_child(done_btn)
 
 
 func _icon_for_tile(cmd_key: String) -> String:

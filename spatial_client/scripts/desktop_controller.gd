@@ -35,6 +35,7 @@ signal primitive_requested(primitive_name: String)
 signal quick_action_requested(action_name: String)
 signal modal_hint_changed(hint_text: String)
 signal camera_view_exited()
+signal lasso_select_requested(polygon: Array, action: String, cam_data: Dictionary)
 
 # ---------------------------------------------------------------------------
 # Custom Tab-Hold Radial Pie Menu Overlay
@@ -205,6 +206,46 @@ var _last_mouse_pos: Vector2 = Vector2.ZERO
 var _has_mouse_pos: bool = false
 var _gizmo: SpatialTransformGizmo = null
 var _last_pose_scale_local: bool = false
+var _lasso_mode: bool = false
+var _lasso_dragging: bool = false
+var _lasso_action: String = "replace"
+var _lasso_points: PackedVector2Array = PackedVector2Array()
+
+
+func set_lasso_mode(on: bool) -> void:
+	_lasso_mode = on
+	if not on:
+		_lasso_dragging = false
+		_lasso_points.clear()
+
+
+func is_lasso_mode() -> bool:
+	return _lasso_mode
+
+
+func _commit_lasso_drag() -> void:
+	_lasso_dragging = false
+	if _lasso_points.size() < 3 or camera == null:
+		_lasso_points.clear()
+		return
+	var vp_sz: Vector2 = get_viewport().get_visible_rect().size
+	if vp_sz.x <= 1.0 or vp_sz.y <= 1.0:
+		_lasso_points.clear()
+		return
+	var poly: Array = []
+	for pt in _lasso_points:
+		poly.append([clampf(pt.x / vp_sz.x, 0.0, 1.0), clampf(pt.y / vp_sz.y, 0.0, 1.0)])
+	var cxf: Transform3D = camera.global_transform
+	var cam_data: Dictionary = {
+		"cam_pos": [cxf.origin.x, cxf.origin.y, cxf.origin.z],
+		"cam_right": [cxf.basis.x.x, cxf.basis.x.y, cxf.basis.x.z],
+		"cam_up": [cxf.basis.y.x, cxf.basis.y.y, cxf.basis.y.z],
+		"cam_forward": [-cxf.basis.z.x, -cxf.basis.z.y, -cxf.basis.z.z],
+		"fov_y_deg": camera.fov,
+		"aspect": vp_sz.x / maxf(vp_sz.y, 1.0),
+	}
+	lasso_select_requested.emit(poly, _lasso_action, cam_data)
+	_lasso_points.clear()
 
 # 3D Gizmo interactive handle dragging (Desktop mouse on Move / Rotate / Scale / Free handles)
 var _gizmo_dragging: bool = false
@@ -555,6 +596,12 @@ func _unhandled_input(event: InputEvent) -> void:
 			_apply_orbit_transform()
 			return
 
+		if _lasso_dragging:
+			if _lasso_points.is_empty() or _lasso_points[_lasso_points.size() - 1].distance_to(mev.position) >= 6.0:
+				_lasso_points.append(mev.position)
+			get_viewport().set_input_as_handled()
+			return
+
 	if event is InputEventMouseButton:
 		var bev: InputEventMouseButton = event
 		if _pie_menu != null and _pie_menu.is_open:
@@ -587,6 +634,18 @@ func _unhandled_input(event: InputEvent) -> void:
 			return
 
 		# Blender navigation: MMB (or Alt+LMB) orbit, Shift+MMB pan, Wheel zoom.
+		if bev.button_index == MOUSE_BUTTON_LEFT and (bev.ctrl_pressed or _lasso_mode) and not bev.alt_pressed:
+			if bev.pressed:
+				_lasso_dragging = true
+				_lasso_action = "subtract" if (bev.ctrl_pressed and bev.shift_pressed) else ("add" if bev.shift_pressed else "replace")
+				_lasso_points = PackedVector2Array([bev.position])
+				get_viewport().set_input_as_handled()
+				return
+			elif _lasso_dragging:
+				_commit_lasso_drag()
+				get_viewport().set_input_as_handled()
+				return
+
 		if bev.button_index == MOUSE_BUTTON_MIDDLE or (bev.button_index == MOUSE_BUTTON_LEFT and bev.alt_pressed):
 			if bev.pressed:
 				_exit_camera_view()

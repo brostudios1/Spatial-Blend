@@ -29,6 +29,8 @@ def build_release_body(tag: str, changelog_path: Path) -> str:
         f"2. Download and extract the package for your OS below:\n"
         f"   - **Windows (x64):** `SpatialBlend-{tag}-windows-x64.zip` → double-click **`SpatialBlend.exe`**\n"
         f"   - **Linux (x64):** `SpatialBlend-{tag}-linux-x64.tar.gz` → run **`./SpatialBlend.sh`**\n"
+        f"   - **Meta Quest (Standalone VR — Client-Only):** `SpatialBlend-{tag}-quest-arm64.apk` → sideload with `adb install -r SpatialBlend-{tag}-quest-arm64.apk` and launch from **App Library → Unknown Sources → SpatialBlend** *(joins a PC Cloud Host or LAN Host; host controls stripped)*\n"
+        f"   - **Steam Frame (Linux ARM64 — Untested, Client-Only):** `SpatialBlend-{tag}-steam-frame-arm64-untested.tar.gz` → extract and run `./SpatialBlend.sh` *(untested on hardware; joins a PC Cloud Host or LAN Host; host controls stripped)*\n"
         f"   - **macOS:** A macOS release will be done on request since this project is still small and early "
         f"*(macOS users can also run from source — see [`README.md`](https://github.com/brostudios1/Spatial-Blend/blob/main/README.md))*.\n"
         f"3. SpatialBlend automatically starts the local WebSocket Relay and Blender Host in the background and connects. "

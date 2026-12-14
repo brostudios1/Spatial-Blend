@@ -52,6 +52,7 @@ var _room_edit: LineEdit = null
 var _name_edit: LineEdit = null
 var _password_edit: LineEdit = null
 var _pw_show_btn: Button = null
+var _pw_gen_btn: Button = null
 var _tls_encrypt_check: CheckBox = null
 var _tls_self_signed_check: CheckBox = null
 var _sec_status_lbl: Label = null
@@ -71,6 +72,7 @@ var _last_users_sig: String = ""
 var _kick_confirm_deadline: Dictionary = {} # peer_id -> msec deadline
 
 var _syncing: bool = false
+var _client_only: bool = false
 var _role_mode: int = 0 # 0=Host Local, 1=Host via Cloud Relay, 2=Client
 var _is_host: bool = true
 var _local_session_host: bool = false
@@ -125,9 +127,10 @@ func set_panel_visible(vis: bool) -> void:
 
 func sync_state(state: Dictionary) -> void:
 	_syncing = true
-	_role_mode = int(state.get("role_mode", 0 if bool(state.get("is_host", true)) else 2))
-	_is_host = (_role_mode != 2)
-	var is_cloud_host: bool = (_role_mode == 1)
+	_client_only = bool(state.get("client_only", false))
+	_role_mode = 2 if _client_only else int(state.get("role_mode", 0 if bool(state.get("is_host", true)) else 2))
+	_is_host = (not _client_only) and (_role_mode != 2)
+	var is_cloud_host: bool = (not _client_only) and (_role_mode == 1)
 	_local_session_host = bool(state.get("is_session_host", false))
 	_is_vr_mode = bool(state.get("is_vr_mode", false))
 	var local_only: bool = bool(state.get("local_only", true))
@@ -155,16 +158,20 @@ func sync_state(state: Dictionary) -> void:
 	if _vr_toggle_btn != null:
 		_vr_toggle_btn.text = "Exit VR -> Desktop [F9]" if _is_vr_mode else "Enter VR (OpenXR) [F9]"
 	if _host_role_btn != null:
-		_host_role_btn.set_pressed_no_signal(_role_mode == 0)
+		_host_role_btn.visible = not _client_only
+		_host_role_btn.set_pressed_no_signal((not _client_only) and _role_mode == 0)
 	if _cloud_host_role_btn != null:
-		_cloud_host_role_btn.set_pressed_no_signal(_role_mode == 1)
+		_cloud_host_role_btn.visible = not _client_only
+		_cloud_host_role_btn.set_pressed_no_signal((not _client_only) and _role_mode == 1)
 	if _client_role_btn != null:
-		_client_role_btn.set_pressed_no_signal(_role_mode == 2)
+		_client_role_btn.text = "Client (Join Only)" if _client_only else "Client"
+		_client_role_btn.disabled = _client_only
+		_client_role_btn.set_pressed_no_signal(_client_only or _role_mode == 2)
 	if _local_only_check != null:
-		_local_only_check.visible = (_role_mode == 0)
+		_local_only_check.visible = (not _client_only) and (_role_mode == 0)
 		_local_only_check.set_pressed_no_signal(local_only)
 	if _share_box != null:
-		_share_box.visible = _is_host
+		_share_box.visible = (not _client_only) and _is_host
 	if _share_url_lbl != null:
 		if is_cloud_host:
 			_share_url_lbl.text = "Cloud Invite: %s • Room: %s" % [share_url, room_name]
@@ -190,19 +197,21 @@ func sync_state(state: Dictionary) -> void:
 		if _password_edit.text != password:
 			_password_edit.text = password
 		_password_edit.placeholder_text = "Room Password (recommended for Cloud)" if _is_host else "Enter Host's Room Password"
+	if _pw_gen_btn != null:
+		_pw_gen_btn.visible = not _client_only
 	if _tls_encrypt_check != null:
-		_tls_encrypt_check.visible = (_role_mode == 0)
+		_tls_encrypt_check.visible = (not _client_only) and (_role_mode == 0)
 		_tls_encrypt_check.set_pressed_no_signal(tls_encrypt)
 	var is_local_url: bool = LocalStackManager.is_local_relay_url(relay_url)
 	if _tls_self_signed_check != null:
 		_tls_self_signed_check.visible = is_local_url or tls_self_signed
 		_tls_self_signed_check.set_pressed_no_signal(tls_self_signed)
 	if _paste_invite_btn != null:
-		_paste_invite_btn.visible = (_role_mode == 2)
+		_paste_invite_btn.visible = _client_only or (_role_mode == 2)
 	if _sec_status_lbl != null:
 		_sec_status_lbl.text = str(state.get("security_status", ""))
 	if _host_stack_btn != null:
-		_host_stack_btn.visible = _is_host and stack_available
+		_host_stack_btn.visible = (not _client_only) and _is_host and stack_available
 		_host_stack_btn.disabled = (not stack_ready) and (not stack_running)
 		if stack_running:
 			_host_stack_btn.text = "Stop Cloud Host" if is_cloud_host else "Stop Host Studio"
@@ -353,7 +362,7 @@ func _build_ui(root: Control) -> void:
 	_host_role_btn.custom_minimum_size = Vector2(90, 30)
 	_host_role_btn.add_theme_font_size_override(&"font_size", 12)
 	_host_role_btn.pressed.connect(func() -> void:
-		if not _syncing:
+		if not _syncing and not _client_only:
 			host_mode_changed.emit(0)
 			role_changed.emit(true)
 	)
@@ -366,7 +375,7 @@ func _build_ui(root: Control) -> void:
 	_cloud_host_role_btn.custom_minimum_size = Vector2(96, 30)
 	_cloud_host_role_btn.add_theme_font_size_override(&"font_size", 12)
 	_cloud_host_role_btn.pressed.connect(func() -> void:
-		if not _syncing:
+		if not _syncing and not _client_only:
 			host_mode_changed.emit(1)
 			role_changed.emit(true)
 	)
@@ -560,18 +569,20 @@ func _build_ui(root: Control) -> void:
 	)
 	pw_row.add_child(_pw_show_btn)
 
-	var pw_gen_btn := Button.new()
-	pw_gen_btn.text = "Gen"
-	pw_gen_btn.tooltip_text = "Generate random host password"
-	pw_gen_btn.custom_minimum_size = Vector2(48, 30)
-	pw_gen_btn.add_theme_font_size_override(&"font_size", 11)
-	pw_gen_btn.pressed.connect(func() -> void:
+	_pw_gen_btn = Button.new()
+	_pw_gen_btn.text = "Gen"
+	_pw_gen_btn.tooltip_text = "Generate random host password"
+	_pw_gen_btn.custom_minimum_size = Vector2(48, 30)
+	_pw_gen_btn.add_theme_font_size_override(&"font_size", 11)
+	_pw_gen_btn.pressed.connect(func() -> void:
+		if _client_only:
+			return
 		_password_edit.secret = false
 		_pw_show_btn.set_pressed_no_signal(true)
 		_pw_show_btn.text = "Hide"
 		generate_password_requested.emit()
 	)
-	pw_row.add_child(pw_gen_btn)
+	pw_row.add_child(_pw_gen_btn)
 
 	var pw_copy_btn := Button.new()
 	pw_copy_btn.text = "Copy"

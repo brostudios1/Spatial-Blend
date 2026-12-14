@@ -40,6 +40,30 @@ signal physics_progress_received(progress: Dictionary)
 signal render_progress_received(progress: Dictionary)
 signal world_state_received(world_data: Dictionary)
 signal compositor_state_received(comp_data: Dictionary)
+signal fcurve_state_received(state: Dictionary)
+signal nla_state_received(state: Dictionary)
+signal driver_state_received(state: Dictionary)
+signal vse_state_received(state: Dictionary)
+signal clip_tracking_state_received(state: Dictionary)
+signal catalog_result_received(data: Dictionary)
+signal spreadsheet_state_received(data: Dictionary)
+signal vse_preview_received(data: Dictionary)
+signal clip_preview_received(data: Dictionary)
+signal image_state_received(data: Dictionary)
+signal asset_browser_state_received(data: Dictionary)
+signal outliner_data_received(data: Dictionary)
+signal prefs_state_received(data: Dictionary)
+signal f3_search_result_received(data: Dictionary)
+signal info_log_state_received(data: Dictionary)
+signal text_blocks_state_received(data: Dictionary)
+signal fmodifier_state_received(data: Dictionary)
+signal freestyle_state_received(data: Dictionary)
+signal compositor_preview_received(data: Dictionary)
+signal properties_context_state_received(data: Dictionary)
+signal viewport_popover_state_received(data: Dictionary)
+signal viewport_sidebar_state_received(data: Dictionary)
+signal editor_inspector_state_received(data: Dictionary)
+signal last_op_schema_state_received(data: Dictionary)
 signal error_received(code: String, message: String)
 
 const PROTOCOL_VERSION: int = 1
@@ -424,6 +448,78 @@ func _handle_text_packet(raw_text: String) -> void:
 
 		"compositor_state":
 			compositor_state_received.emit(msg)
+
+		"fcurve_state":
+			fcurve_state_received.emit(msg)
+
+		"nla_state":
+			nla_state_received.emit(msg)
+
+		"driver_state":
+			driver_state_received.emit(msg)
+
+		"vse_state":
+			vse_state_received.emit(msg)
+
+		"clip_tracking_state":
+			clip_tracking_state_received.emit(msg)
+
+		"catalog_result":
+			catalog_result_received.emit(msg)
+
+		"spreadsheet_state":
+			spreadsheet_state_received.emit(msg)
+
+		"vse_preview":
+			vse_preview_received.emit(msg)
+
+		"clip_preview":
+			clip_preview_received.emit(msg)
+
+		"image_state":
+			image_state_received.emit(msg)
+
+		"asset_browser_state":
+			asset_browser_state_received.emit(msg)
+
+		"outliner_data":
+			outliner_data_received.emit(msg)
+
+		"prefs_state":
+			prefs_state_received.emit(msg)
+
+		"f3_search_result":
+			f3_search_result_received.emit(msg)
+
+		"info_log_state":
+			info_log_state_received.emit(msg)
+
+		"text_blocks_state":
+			text_blocks_state_received.emit(msg)
+
+		"fmodifier_state":
+			fmodifier_state_received.emit(msg)
+
+		"freestyle_state":
+			freestyle_state_received.emit(msg)
+
+		"compositor_preview":
+			compositor_preview_received.emit(msg)
+
+		"properties_context_state":
+			properties_context_state_received.emit(msg)
+
+		"viewport_popover_state":
+			viewport_popover_state_received.emit(msg)
+
+		"viewport_sidebar_state":
+			viewport_sidebar_state_received.emit(msg)
+
+		"editor_inspector_state":
+			editor_inspector_state_received.emit(msg)
+
+		"last_op_schema_state":
+			last_op_schema_state_received.emit(msg)
 
 		"error":
 			var ecode: String = str(msg.get("code", "error"))

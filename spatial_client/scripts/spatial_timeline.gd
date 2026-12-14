@@ -320,6 +320,198 @@ var _resize_start_mouse: Vector2 = Vector2.ZERO
 var _resize_start_m: Vector2 = Vector2(0.88, 0.34)
 var _resize_start_px: Vector2i = Vector2i(1440, 560)
 
+# Sub-Editors: Graph Editor (F-Curves), NLA Strips & Drivers
+var _active_editor_tab: String = "dopesheet"
+var _active_target_object: String = ""
+var _editor_tab_btns: Dictionary = {}
+var _dopesheet_body: Control = null
+var _graph_page: Control = null
+var _graph_canvas: GraphCurveCanvas = null
+var _nla_page: Control = null
+var _nla_list_box: VBoxContainer = null
+var _drivers_page: Control = null
+var _driver_path_opt: OptionButton = null
+var _driver_axis_opt: OptionButton = null
+var _driver_expr_edit: LineEdit = null
+var _drivers_list_box: VBoxContainer = null
+var _last_fcurves: Array = []
+var _last_nla_tracks: Array = []
+var _last_drivers: Array = []
+
+
+class GraphCurveCanvas extends Control:
+	signal handle_edited(data_path: String, array_index: int, key_index: int, co: Vector2, hl: Vector2, hr: Vector2)
+
+	const PAD_L: float = 34.0
+	const PAD_R: float = 12.0
+	const PAD_T: float = 10.0
+	const PAD_B: float = 18.0
+	const HIT_R: float = 8.0
+
+	var curves: Array = []
+	var frame_start: int = 1
+	var frame_end: int = 120
+	var frame_current: int = 1
+	var value_min: float = -1.0
+	var value_max: float = 1.0
+	var _drag_kind: int = 0
+	var _drag_ci: int = -1
+	var _drag_ki: int = -1
+
+	func _init() -> void:
+		mouse_filter = Control.MOUSE_FILTER_STOP
+		focus_mode = Control.FOCUS_NONE
+		custom_minimum_size = Vector2(300.0, 120.0)
+
+	func refresh_curves(f_start: int, f_end: int, f_cur: int, curves_in: Array) -> void:
+		frame_start = f_start
+		frame_end = maxi(f_start + 1, f_end)
+		frame_current = clampi(f_cur, frame_start, frame_end)
+		curves = curves_in if curves_in is Array else []
+		var lo: float = INF
+		var hi: float = -INF
+		for c in curves:
+			if c is Dictionary:
+				for kf in (c as Dictionary).get("keyframes", []):
+					if kf is Dictionary:
+						var co: Array = (kf as Dictionary).get("co", [0.0, 0.0])
+						if co.size() >= 2:
+							lo = minf(lo, float(co[1]))
+							hi = maxf(hi, float(co[1]))
+		if not is_finite(lo) or not is_finite(hi):
+			lo = -1.0
+			hi = 1.0
+		if is_equal_approx(lo, hi):
+			lo -= 1.0
+			hi += 1.0
+		var pad: float = (hi - lo) * 0.14
+		value_min = lo - pad
+		value_max = hi + pad
+		queue_redraw()
+
+	func _fx(fr: float) -> float:
+		return PAD_L + ((fr - float(frame_start)) / float(maxi(1, frame_end - frame_start))) * maxf(1.0, size.x - PAD_L - PAD_R)
+
+	func _xf(x: float) -> float:
+		return lerpf(float(frame_start), float(frame_end), clampf((x - PAD_L) / maxf(1.0, size.x - PAD_L - PAD_R), 0.0, 1.0))
+
+	func _vy(v: float) -> float:
+		return size.y - PAD_B - ((v - value_min) / maxf(0.0001, value_max - value_min)) * maxf(1.0, size.y - PAD_T - PAD_B)
+
+	func _yv(y: float) -> float:
+		return lerpf(value_min, value_max, clampf((size.y - PAD_B - y) / maxf(1.0, size.y - PAD_T - PAD_B), 0.0, 1.0))
+
+	func _curve_col(idx: int) -> Color:
+		if idx == 0:
+			return Color(0.96, 0.36, 0.38)
+		if idx == 1:
+			return Color(0.36, 0.92, 0.48)
+		if idx == 2:
+			return Color(0.38, 0.64, 1.0)
+		return Color(0.32, 0.92, 0.96)
+
+	func _bezier(p0: Vector2, p1: Vector2, p2: Vector2, p3: Vector2, t: float) -> Vector2:
+		var u: float = 1.0 - t
+		return p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t)
+
+	func _gui_input(event: InputEvent) -> void:
+		if event is InputEventMouseButton:
+			var mb := event as InputEventMouseButton
+			if mb.button_index != MOUSE_BUTTON_LEFT:
+				return
+			if mb.pressed:
+				_drag_kind = 0
+				for ci in range(curves.size()):
+					var c: Dictionary = curves[ci] as Dictionary
+					var kfs: Array = c.get("keyframes", [])
+					for ki in range(kfs.size()):
+						var kf: Dictionary = kfs[ki] as Dictionary
+						var co: Array = kf.get("co", [0.0, 0.0])
+						var hl: Array = kf.get("handle_left", co)
+						var hr: Array = kf.get("handle_right", co)
+						if Vector2(_fx(float(co[0])), _vy(float(co[1]))).distance_to(mb.position) <= HIT_R:
+							_drag_kind = 1; _drag_ci = ci; _drag_ki = ki; accept_event(); return
+						if Vector2(_fx(float(hl[0])), _vy(float(hl[1]))).distance_to(mb.position) <= HIT_R:
+							_drag_kind = 2; _drag_ci = ci; _drag_ki = ki; accept_event(); return
+						if Vector2(_fx(float(hr[0])), _vy(float(hr[1]))).distance_to(mb.position) <= HIT_R:
+							_drag_kind = 3; _drag_ci = ci; _drag_ki = ki; accept_event(); return
+			else:
+				_drag_kind = 0
+		elif event is InputEventMouseMotion and _drag_kind != 0:
+			if _drag_ci < 0 or _drag_ci >= curves.size():
+				_drag_kind = 0
+				return
+			var mm := event as InputEventMouseMotion
+			var c: Dictionary = curves[_drag_ci] as Dictionary
+			var kfs_arr: Array = c.get("keyframes", [])
+			if _drag_ki < 0 or _drag_ki >= kfs_arr.size():
+				_drag_kind = 0
+				return
+			var kf: Dictionary = kfs_arr[_drag_ki] as Dictionary
+			var nf: float = _xf(mm.position.x)
+			var nv: float = _yv(mm.position.y)
+			var co: Array = kf.get("co", [0.0, 0.0])
+			var hl: Array = kf.get("handle_left", co)
+			var hr: Array = kf.get("handle_right", co)
+			if _drag_kind == 1:
+				var df: float = nf - float(co[0])
+				var dv: float = nv - float(co[1])
+				co = [nf, nv]
+				hl = [float(hl[0]) + df, float(hl[1]) + dv]
+				hr = [float(hr[0]) + df, float(hr[1]) + dv]
+			elif _drag_kind == 2:
+				hl = [nf, nv]
+			else:
+				hr = [nf, nv]
+			kf["co"] = co; kf["handle_left"] = hl; kf["handle_right"] = hr
+			queue_redraw()
+			handle_edited.emit(str(c.get("data_path", "")), int(c.get("array_index", 0)), _drag_ki, Vector2(float(co[0]), float(co[1])), Vector2(float(hl[0]), float(hl[1])), Vector2(float(hr[0]), float(hr[1])))
+			accept_event()
+
+	func _draw() -> void:
+		draw_rect(Rect2(Vector2.ZERO, size), Color(0.055, 0.075, 0.115, 0.98), true)
+		var zero_y: float = _vy(0.0)
+		if zero_y >= PAD_T and zero_y <= size.y - PAD_B:
+			draw_line(Vector2(PAD_L, zero_y), Vector2(size.x - PAD_R, zero_y), Color(0.28, 0.36, 0.48, 0.55), 1.0)
+		var px: float = _fx(float(frame_current))
+		draw_line(Vector2(px, PAD_T), Vector2(px, size.y - PAD_B), Color(0.32, 0.88, 1.0, 0.85), 1.4)
+		for c_v in curves:
+			if not (c_v is Dictionary):
+				continue
+			var c: Dictionary = c_v as Dictionary
+			var col: Color = _curve_col(int(c.get("array_index", 0)))
+			var kfs: Array = c.get("keyframes", [])
+			for i in range(kfs.size() - 1):
+				var k0: Dictionary = kfs[i] as Dictionary
+				var k1: Dictionary = kfs[i + 1] as Dictionary
+				var p0 := Vector2(_fx(float(k0["co"][0])), _vy(float(k0["co"][1])))
+				var p3 := Vector2(_fx(float(k1["co"][0])), _vy(float(k1["co"][1])))
+				var interp: String = str(k0.get("interpolation", "BEZIER"))
+				if interp == "CONSTANT":
+					draw_line(p0, Vector2(p3.x, p0.y), col, 1.8, true)
+					draw_line(Vector2(p3.x, p0.y), p3, col, 1.8, true)
+				elif interp == "LINEAR":
+					draw_line(p0, p3, col, 1.8, true)
+				else:
+					var p1 := Vector2(_fx(float(k0["handle_right"][0])), _vy(float(k0["handle_right"][1])))
+					var p2 := Vector2(_fx(float(k1["handle_left"][0])), _vy(float(k1["handle_left"][1])))
+					var prev: Vector2 = p0
+					for s in range(1, 13):
+						var nxt: Vector2 = _bezier(p0, p1, p2, p3, float(s) / 12.0)
+						draw_line(prev, nxt, col, 1.8, true)
+						prev = nxt
+			for kf_v in kfs:
+				var kf: Dictionary = kf_v as Dictionary
+				var cp := Vector2(_fx(float(kf["co"][0])), _vy(float(kf["co"][1])))
+				var hl := Vector2(_fx(float(kf["handle_left"][0])), _vy(float(kf["handle_left"][1])))
+				var hr := Vector2(_fx(float(kf["handle_right"][0])), _vy(float(kf["handle_right"][1])))
+				draw_line(hl, cp, Color(0.85, 0.85, 0.90, 0.45), 1.0, true)
+				draw_line(cp, hr, Color(0.85, 0.85, 0.90, 0.45), 1.0, true)
+				draw_circle(hl, 3.0, Color(0.95, 0.72, 0.25, 0.90))
+				draw_circle(hr, 3.0, Color(0.95, 0.72, 0.25, 0.90))
+				draw_circle(cp, 4.2, col)
+		draw_rect(Rect2(Vector2.ZERO, size), Color(0.24, 0.52, 0.78, 0.65), false, 1.2)
+
 
 func _ready() -> void:
 	_onion_root = Node3D.new()
@@ -642,8 +834,23 @@ func _build_ui(root: Control) -> void:
 	close_b.pressed.connect(func() -> void: set_board_visible(false))
 	top_row.add_child(close_b)
 
+	# 1b. Animation Sub-Editor Tabs (Dope Sheet | Graph Editor | NLA | Drivers)
+	var tab_row := HBoxContainer.new()
+	tab_row.name = "TimelineEditorTabs"
+	tab_row.add_theme_constant_override(&"separation", 4)
+	vbox.add_child(tab_row)
+	for td in [["dopesheet", "Dope Sheet"], ["graph", "Graph Editor"], ["nla", "NLA Strips"], ["drivers", "Drivers"]]:
+		var tk: String = str(td[0])
+		var tb := _make_btn(str(td[1]), "Switch Animation Editor: %s" % str(td[1]), true)
+		tb.name = "AnimTab_" + tk
+		tb.button_pressed = (tk == "dopesheet")
+		tb.pressed.connect(func() -> void: select_editor_tab(tk))
+		tab_row.add_child(tb)
+		_editor_tab_btns[tk] = tb
+
 	# 2. Main Split Area: Fixed Track Labels (Left) + Scrollable Frame Grid (Right)
 	var body_row := HBoxContainer.new()
+	_dopesheet_body = body_row
 	body_row.name = "TimelineBodyRow"
 	body_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	body_row.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -712,6 +919,117 @@ func _build_ui(root: Control) -> void:
 		if _grid_scroll != null and _grid_scroll.scroll_vertical != int(v):
 			_grid_scroll.scroll_vertical = int(v)
 	)
+
+	# 2b. Graph Editor Page (F-Curves & Bezier Tangent Handles)
+	_graph_page = VBoxContainer.new()
+	_graph_page.name = "GraphEditorPage"
+	_graph_page.visible = false
+	_graph_page.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_graph_page.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_graph_page.add_theme_constant_override(&"separation", 4)
+	vbox.add_child(_graph_page)
+
+	var g_bar := HBoxContainer.new()
+	g_bar.add_theme_constant_override(&"separation", 4)
+	_graph_page.add_child(g_bar)
+	var g_ref := _make_btn("Refresh F-Curves", "Fetch Blender 5.3 Slotted F-Curves")
+	g_ref.pressed.connect(func() -> void: command_requested.emit("get_fcurves", _active_target_object, {}))
+	g_bar.add_child(g_ref)
+	for ht in [["AUTO_CLAMPED", "Auto"], ["FREE", "Free"], ["VECTOR", "Vector"], ["ALIGNED", "Aligned"]]:
+		var htk: String = str(ht[0])
+		var htb := _make_btn(str(ht[1]), "Set F-Curve handle type: %s" % htk)
+		htb.pressed.connect(func() -> void:
+			var dp: String = str(_last_fcurves[0].get("data_path", "location")) if not _last_fcurves.is_empty() and _last_fcurves[0] is Dictionary else "location"
+			command_requested.emit("set_fcurve_handle", _active_target_object, {"data_path": dp, "array_index": 0, "key_index": 0, "handle_type": htk})
+		)
+		g_bar.add_child(htb)
+
+	_graph_canvas = GraphCurveCanvas.new()
+	_graph_canvas.name = "GraphCurveCanvas"
+	_graph_canvas.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_graph_canvas.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_graph_canvas.handle_edited.connect(func(dp: String, ai: int, ki: int, co: Vector2, hl: Vector2, hr: Vector2) -> void:
+		command_requested.emit("set_fcurve_handle", _active_target_object, {
+			"data_path": dp, "array_index": ai, "key_index": ki,
+			"co": [co.x, co.y], "handle_left": [hl.x, hl.y], "handle_right": [hr.x, hr.y],
+		})
+	)
+	_graph_page.add_child(_graph_canvas)
+
+	# 2c. NLA Strips Page
+	_nla_page = VBoxContainer.new()
+	_nla_page.name = "NLAEditorPage"
+	_nla_page.visible = false
+	_nla_page.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_nla_page.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_nla_page.add_theme_constant_override(&"separation", 4)
+	vbox.add_child(_nla_page)
+
+	var nla_bar := HBoxContainer.new()
+	nla_bar.add_theme_constant_override(&"separation", 4)
+	_nla_page.add_child(nla_bar)
+	var nla_push := _make_btn("Push Down Action", "Push active Slotted Action down to NLA strip")
+	nla_push.name = "NLAPushDownBtn"
+	nla_push.pressed.connect(func() -> void: command_requested.emit("nla_op", _active_target_object, {"action": "push_down", "start_frame": frame_current}))
+	nla_bar.add_child(nla_push)
+	var nla_ref := _make_btn("Refresh NLA", "Refresh NLA tracks")
+	nla_ref.pressed.connect(func() -> void: command_requested.emit("nla_op", _active_target_object, {"action": "list"}))
+	nla_bar.add_child(nla_ref)
+
+	var nla_scroll := ScrollContainer.new()
+	nla_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	nla_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_nla_page.add_child(nla_scroll)
+	_nla_list_box = VBoxContainer.new()
+	_nla_list_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_nla_list_box.add_theme_constant_override(&"separation", 3)
+	nla_scroll.add_child(_nla_list_box)
+
+	# 2d. Drivers Editor Page
+	_drivers_page = VBoxContainer.new()
+	_drivers_page.name = "DriversEditorPage"
+	_drivers_page.visible = false
+	_drivers_page.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_drivers_page.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_drivers_page.add_theme_constant_override(&"separation", 4)
+	vbox.add_child(_drivers_page)
+
+	var drv_bar := HBoxContainer.new()
+	drv_bar.add_theme_constant_override(&"separation", 4)
+	_drivers_page.add_child(drv_bar)
+	_driver_path_opt = OptionButton.new()
+	_driver_path_opt.add_item("location")
+	_driver_path_opt.add_item("rotation_euler")
+	_driver_path_opt.add_item("scale")
+	drv_bar.add_child(_driver_path_opt)
+	_driver_axis_opt = OptionButton.new()
+	_driver_axis_opt.add_item("X (0)")
+	_driver_axis_opt.add_item("Y (1)")
+	_driver_axis_opt.add_item("Z (2)")
+	drv_bar.add_child(_driver_axis_opt)
+	_driver_expr_edit = LineEdit.new()
+	_driver_expr_edit.name = "DriverExprEdit"
+	_driver_expr_edit.text = "sin(frame * 0.1)"
+	_driver_expr_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	drv_bar.add_child(_driver_expr_edit)
+	var drv_add := _make_btn("Apply Driver", "Add or update scripted Python driver")
+	drv_add.name = "DriverApplyBtn"
+	drv_add.pressed.connect(func() -> void:
+		var dp: String = _driver_path_opt.get_item_text(_driver_path_opt.selected) if _driver_path_opt != null else "location"
+		var ai: int = _driver_axis_opt.selected if _driver_axis_opt != null else 0
+		var ex: String = _driver_expr_edit.text.strip_edges() if _driver_expr_edit != null else "sin(frame * 0.1)"
+		command_requested.emit("driver_op", _active_target_object, {"action": "add", "data_path": dp, "array_index": ai, "expression": ex})
+	)
+	drv_bar.add_child(drv_add)
+
+	var drv_scroll := ScrollContainer.new()
+	drv_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	drv_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_drivers_page.add_child(drv_scroll)
+	_drivers_list_box = VBoxContainer.new()
+	_drivers_list_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_drivers_list_box.add_theme_constant_override(&"separation", 3)
+	drv_scroll.add_child(_drivers_list_box)
 
 	# 3. Bottom Zoom, Pan & Window Resize Bar
 	var bot_row := HBoxContainer.new()
@@ -984,3 +1302,102 @@ func clear_motion_path() -> void:
 		return
 	for ch in _motion_path_root.get_children():
 		ch.queue_free()
+
+
+func set_target_object(object_id: String) -> void:
+	_active_target_object = object_id
+
+
+func select_editor_tab(tab_name: String) -> void:
+	_active_editor_tab = tab_name.to_lower()
+	for tk in _editor_tab_btns.keys():
+		(_editor_tab_btns[tk] as Button).set_pressed_no_signal(str(tk) == _active_editor_tab)
+	if _dopesheet_body != null:
+		_dopesheet_body.visible = (_active_editor_tab == "dopesheet")
+	if _graph_page != null:
+		_graph_page.visible = (_active_editor_tab == "graph")
+	if _nla_page != null:
+		_nla_page.visible = (_active_editor_tab == "nla")
+	if _drivers_page != null:
+		_drivers_page.visible = (_active_editor_tab == "drivers")
+	if _active_editor_tab == "graph":
+		command_requested.emit("get_fcurves", _active_target_object, {})
+	elif _active_editor_tab == "nla":
+		command_requested.emit("nla_op", _active_target_object, {"action": "list"})
+	elif _active_editor_tab == "drivers":
+		command_requested.emit("driver_op", _active_target_object, {"action": "list"})
+
+
+func apply_fcurve_state(state: Dictionary) -> void:
+	var oid: String = str(state.get("object_id", ""))
+	if not oid.is_empty():
+		_active_target_object = oid
+	var cv: Variant = state.get("curves", [])
+	_last_fcurves = cv if cv is Array else []
+	if _graph_canvas != null:
+		_graph_canvas.refresh_curves(frame_start, frame_end, frame_current, _last_fcurves)
+
+
+func apply_nla_state(state: Dictionary) -> void:
+	var oid: String = str(state.get("object_id", ""))
+	if not oid.is_empty():
+		_active_target_object = oid
+	var tv: Variant = state.get("tracks", [])
+	_last_nla_tracks = tv if tv is Array else []
+	if _nla_list_box == null:
+		return
+	for ch in _nla_list_box.get_children():
+		ch.queue_free()
+	for tr_v in _last_nla_tracks:
+		if not (tr_v is Dictionary):
+			continue
+		var tr: Dictionary = tr_v as Dictionary
+		for st_v in tr.get("strips", []):
+			if not (st_v is Dictionary):
+				continue
+			var st: Dictionary = st_v as Dictionary
+			var sname: String = str(st.get("name", "Strip"))
+			var row := HBoxContainer.new()
+			row.add_theme_constant_override(&"separation", 6)
+			var lbl := Label.new()
+			lbl.text = "%s [%s] %.0f-%.0f (%s)" % [sname, str(st.get("action_name", "")), float(st.get("frame_start", 1.0)), float(st.get("frame_end", 20.0)), str(st.get("blend_type", "REPLACE"))]
+			lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			lbl.add_theme_font_size_override(&"font_size", 11)
+			row.add_child(lbl)
+			var mute_b := _make_btn("Unmute" if bool(st.get("mute", false)) else "Mute", "Toggle strip mute")
+			var cap_muted: bool = bool(st.get("mute", false))
+			mute_b.pressed.connect(func() -> void: command_requested.emit("nla_op", _active_target_object, {"action": "edit_strip", "strip_name": sname, "mute": not cap_muted}))
+			row.add_child(mute_b)
+			var del_b := _make_btn("Del", "Delete NLA strip")
+			del_b.pressed.connect(func() -> void: command_requested.emit("nla_op", _active_target_object, {"action": "delete_strip", "strip_name": sname}))
+			row.add_child(del_b)
+			_nla_list_box.add_child(row)
+
+
+func apply_driver_state(state: Dictionary) -> void:
+	var oid: String = str(state.get("object_id", ""))
+	if not oid.is_empty():
+		_active_target_object = oid
+	var dv: Variant = state.get("drivers", [])
+	_last_drivers = dv if dv is Array else []
+	if _drivers_list_box == null:
+		return
+	for ch in _drivers_list_box.get_children():
+		ch.queue_free()
+	for d_v in _last_drivers:
+		if not (d_v is Dictionary):
+			continue
+		var d: Dictionary = d_v as Dictionary
+		var dp: String = str(d.get("data_path", "location"))
+		var ai: int = int(d.get("array_index", 0))
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override(&"separation", 6)
+		var lbl := Label.new()
+		lbl.text = "%s[%d] = %s" % [dp, ai, str(d.get("expression", ""))]
+		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		lbl.add_theme_font_size_override(&"font_size", 11)
+		row.add_child(lbl)
+		var rem_b := _make_btn("Remove", "Remove driver")
+		rem_b.pressed.connect(func() -> void: command_requested.emit("driver_op", _active_target_object, {"action": "remove", "data_path": dp, "array_index": ai}))
+		row.add_child(rem_b)
+		_drivers_list_box.add_child(row)

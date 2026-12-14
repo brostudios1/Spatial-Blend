@@ -16,11 +16,12 @@ permissions:
 
 jobs:
   build-and-release:
-    name: Package Windows & Linux Standalone Releases
+    name: Package Windows, Linux & Meta Quest Releases
     runs-on: ubuntu-latest
     env:
       GODOT_VERSION: "4.7.2-stable"
       GODOT_TEMPLATE_DIR: "4.7.2.stable"
+      OPENXR_VENDORS_VERSION: "5.2.1-stable"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,6 +43,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Setup Java 17 (for Android / Meta Quest APK)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
       - name: Download Godot 4.7.2 Linux binary
         run: |
           mkdir -p /tmp/godot-bin
@@ -60,17 +67,53 @@ jobs:
           mv /tmp/godot-tpl/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/"
           rm -rf /tmp/templates.tpz /tmp/godot-tpl
 
+      - name: Prepare Android SDK, OpenXR Vendors & Gradle build template for Quest APK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.1"
+
+          mkdir -p spatial_client/android/build
+          unzip -qo "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/android_source.zip" -d spatial_client/android/build
+          printf '%s' "${GODOT_TEMPLATE_DIR}" > spatial_client/android/.build_version
+
+          mkdir -p /tmp/openxr-vendors spatial_client/addons
+          curl -fSL -o /tmp/openxr-vendors.zip \
+            "https://github.com/GodotVR/godot_openxr_vendors/releases/download/${OPENXR_VENDORS_VERSION}/godotopenxrvendors.zip"
+          unzip -qo /tmp/openxr-vendors.zip -d /tmp/openxr-vendors
+          cp -r /tmp/openxr-vendors/addons/godotopenxrvendors spatial_client/addons/
+          rm -rf /tmp/openxr-vendors /tmp/openxr-vendors.zip
+
+          mkdir -p /tmp/android-keys "$HOME/.config/godot"
+          keytool -genkeypair -v \
+            -keystore /tmp/android-keys/debug.keystore \
+            -storepass android -keypass android -alias androiddebugkey \
+            -dname "CN=Android Debug,O=Android,C=US" \
+            -keyalg RSA -keysize 2048 -validity 10000
+
+          cat > "$HOME/.config/godot/editor_settings-4.7.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          export/android/android_sdk_path = "${SDK_ROOT}"
+          export/android/debug_keystore = "/tmp/android-keys/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+
       - name: Run Godot headless E2E verification before packaging
         run: |
           GODOT="/tmp/godot-bin/Godot_v${GODOT_VERSION}_linux.x86_64"
           "$GODOT" --headless --path spatial_client --import
           "$GODOT" --headless --xr-mode off --path spatial_client --fixed-fps 60 --script res://tests/test_godot_headless.gd
 
-      - name: Export & package Windows x64 and Linux x64 standalone releases
+      - name: Export & package Windows, Linux, Meta Quest, and Steam Frame releases
         run: |
           GODOT="/tmp/godot-bin/Godot_v${GODOT_VERSION}_linux.x86_64"
           python3 scripts/build_release.py \
-            --targets windows linux \
+            --targets windows linux quest steam_frame \
             --godot "$GODOT" \
             --version "${{ steps.meta.outputs.version }}"
           ls -lh dist/
@@ -93,4 +136,6 @@ jobs:
           files: |
             dist/SpatialBlend-*-windows-x64.zip
             dist/SpatialBlend-*-linux-x64.tar.gz
+            dist/SpatialBlend-*-quest-arm64.apk
+            dist/SpatialBlend-*-steam-frame-arm64-untested.tar.gz
             dist/SHA256SUMS.txt

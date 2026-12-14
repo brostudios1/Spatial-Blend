@@ -1,6 +1,10 @@
 class_name UIPropertiesPanel
 extends Node3D
 
+const UIBlenderWidgets = preload("res://scripts/ui_blender_widgets.gd")
+const UIPropertiesStacks = preload("res://scripts/ui_properties_stacks.gd")
+const UIPropertiesContexts = preload("res://scripts/ui_properties_contexts.gd")
+
 ## SpatialBlend v2 — Phase 5 Properties Inspector:
 ##   - Modifiers Stack (with Spatial Drag-to-Slot target binding) & Material Swatches
 ##   - Shape Keys (Add / From Mix / Active / Value / Keyframe / Pin to RadialPuppet)
@@ -31,6 +35,10 @@ var _slot_highlight_banner: Label = null
 var _tabs: TabContainer = null
 
 var _mod_box: VBoxContainer = null
+var _mod_menu_host: VBoxContainer = null
+var _con_menu_host: VBoxContainer = null
+var _btn_add_fx: Button = null
+var _catalog_cache: Dictionary = {}
 var _light_cam_box: VBoxContainer = null
 var _shape_box: VBoxContainer = null
 var _vgroup_box: VBoxContainer = null
@@ -64,6 +72,11 @@ var _mat_syncing_ui: bool = false
 var _mat_slots_box: HBoxContainer = null
 var _is_dragging_slider: bool = false
 var _pending_refresh_meta: Dictionary = {}
+var _context_rail_buttons: Dictionary = {}
+var _context_rna_scroll: ScrollContainer = null
+var _context_rna_box: VBoxContainer = null
+var _active_context_id: String = "material"
+var _context_host_cache: Dictionary = {}
 
 
 func setup(window_mgr: SpatialWindowManager, router: VRInputRouter = null) -> void:
@@ -194,6 +207,53 @@ func update_physics_progress(prog: Dictionary) -> void:
 		_physics_status_lbl.text = str(prog.get("status", "Idle"))
 	if _physics_bar != null:
 		_physics_bar.value = clampf(float(prog.get("progress", 0.0)) * 100.0, 0.0, 100.0)
+
+
+func select_properties_context(context_id: String, legacy_tab: int = -1) -> void:
+	_active_context_id = context_id.to_lower()
+	for k in _context_rail_buttons.keys():
+		var b: Button = _context_rail_buttons[k] as Button
+		if b != null:
+			b.button_pressed = (str(k) == _active_context_id)
+	if legacy_tab >= 0 and _tabs != null:
+		_tabs.visible = true
+		if _context_rna_scroll != null:
+			_context_rna_scroll.visible = false
+		_tabs.current_tab = legacy_tab
+		return
+	if _tabs != null:
+		_tabs.visible = false
+	if _context_rna_scroll != null:
+		_context_rna_scroll.visible = true
+	_rebuild_context_rna_view()
+	command_requested.emit("get_properties_context", _selected_id, {"context": _active_context_id})
+
+
+func apply_properties_context_state(data: Dictionary) -> void:
+	var ctx: String = str(data.get("context", _active_context_id)).to_lower()
+	_context_host_cache[ctx] = data.duplicate(true)
+	if ctx == _active_context_id and _context_rna_scroll != null and _context_rna_scroll.visible:
+		_rebuild_context_rna_view()
+
+
+func _rebuild_context_rna_view() -> void:
+	if _context_rna_box == null:
+		return
+	var host_data: Dictionary = _context_host_cache.get(_active_context_id, {}) as Dictionary
+	UIPropertiesContexts.render_context_body(
+		_context_rna_box,
+		_active_context_id,
+		host_data,
+		func(rna_path: String, prop_id: String, val: Variant, _rec: bool) -> void:
+			if not rna_path.is_empty():
+				command_requested.emit("set_panel_rna_prop", _selected_id, {"rna_path": rna_path, "prop": prop_id, "value": val}),
+		func(rna_path: String, prop_id: String) -> void:
+			command_requested.emit("toggle_rna_keyframe", _selected_id, {"rna_path": rna_path, "prop": prop_id}),
+		func(act: Dictionary) -> void:
+			var op_name: String = str(act.get("op", ""))
+			if not op_name.is_empty():
+				command_requested.emit(op_name, _selected_id, act.get("params", {}) as Dictionary)
+	)
 
 
 func _bind_drag_guard(sl: HSlider) -> void:
@@ -443,172 +503,47 @@ func _refresh_light_camera_inspector(obj_meta: Dictionary) -> void:
 		, "view_camera")
 
 
+func set_catalog_items(data: Dictionary) -> void:
+	var cat_name: String = str(data.get("catalog", ""))
+	var items: Variant = data.get("items", [])
+	if not cat_name.is_empty() and items is Array:
+		_catalog_cache[cat_name + ":" + str(data.get("obj_type", ""))] = items
+		_catalog_cache[cat_name] = items
+
+
+func _toggle_inline_catalog(host: VBoxContainer, title: String, catalog_items: Array, on_pick: Callable) -> void:
+	if host == null:
+		return
+	if host.get_child_count() > 0:
+		for ch in host.get_children():
+			ch.queue_free()
+		host.visible = false
+		return
+	var close_cb := func() -> void:
+		for ch in host.get_children():
+			ch.queue_free()
+		host.visible = false
+	var pick_cb := func(item: Dictionary) -> void:
+		close_cb.call()
+		if on_pick.is_valid():
+			on_pick.call(item)
+	var menu: PanelContainer = UIBlenderWidgets.build_categorized_search_menu(title, catalog_items, pick_cb, close_cb)
+	host.add_child(menu)
+	host.visible = true
+
+
 func _refresh_modifiers(obj_meta: Dictionary) -> void:
 	_active_slot_modifier = ""
 	if _mod_box == null:
 		return
-	for ch in _mod_box.get_children():
-		ch.queue_free()
-	var mods: Array = obj_meta.get("modifiers_rna", []) if obj_meta.get("modifiers_rna") is Array else []
-	for m in mods:
-		if not (m is Dictionary):
-			continue
-		var mname: String = str(m.get("name", ""))
-		var mtype: String = str(m.get("type", ""))
-		if mtype in ["BOOLEAN", "MIRROR", "ARRAY", "ARMATURE", "SHRINKWRAP", "CURVE"] and _active_slot_modifier.is_empty():
-			_active_slot_modifier = mname
-
-		var mcard := VBoxContainer.new()
-		_mod_box.add_child(mcard)
-		var mrow := HBoxContainer.new()
-		mrow.add_theme_constant_override(&"separation", 3)
-		mcard.add_child(mrow)
-
-		var mod_icon: String = _modifier_icon_name(mtype)
-		var m_ico_tex: Texture2D = BlenderIcons.get_icon(mod_icon, 14)
-		if m_ico_tex != null:
-			var m_ico := TextureRect.new()
-			m_ico.texture = m_ico_tex
-			m_ico.custom_minimum_size = Vector2(14, 14)
-			m_ico.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-			mrow.add_child(m_ico)
-
-		var mlbl := Label.new()
-		mlbl.text = "%s [%s]" % [mname, mtype]
-		mlbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		mlbl.add_theme_font_size_override(&"font_size", 10)
-		mrow.add_child(mlbl)
-
-		_add_mini(mrow, "^", func() -> void: command_requested.emit("move_modifier", _selected_id, {"modifier_name": mname, "direction": "up"}))
-		_add_mini(mrow, "v", func() -> void: command_requested.emit("move_modifier", _selected_id, {"modifier_name": mname, "direction": "down"}))
-		_add_mini(mrow, "Eye", func() -> void: command_requested.emit("toggle_modifier", _selected_id, {"modifier_name": mname}), "hide_off")
-		_add_mini(mrow, "Apply", func() -> void: command_requested.emit("apply_modifier", _selected_id, {"modifier_name": mname}), "file_tick")
-		_add_mini(mrow, "Del", func() -> void: command_requested.emit("remove_modifier", _selected_id, {"modifier_name": mname}), "trash")
-
-		var props: Array = m.get("props", []) if m.get("props") is Array else []
-		if mtype == "BOOLEAN":
-			var bound_cutter: String = ""
-			for pr_b in props:
-				if pr_b is Dictionary and str(pr_b.get("kind", "")) == "OBJECT":
-					bound_cutter = str(pr_b.get("value", "")).strip_edges()
-					break
-			var bstatus := Label.new()
-			bstatus.name = "BoolStatus_" + mname
-			bstatus.text = ("CUTTER: %s (Live Cut Active)" % bound_cutter) if not bound_cutter.is_empty() else "No Cutter Selected — pick below or click +Bool Cutter"
-			bstatus.clip_text = true
-			bstatus.add_theme_font_size_override(&"font_size", 9)
-			bstatus.add_theme_color_override(&"font_color", Color(1.0, 0.78, 0.28) if not bound_cutter.is_empty() else Color(1.0, 0.50, 0.36))
-			mcard.add_child(bstatus)
-		for pr in props.slice(0, 8):
-			if not (pr is Dictionary):
-				continue
-			var kind: String = str(pr.get("kind", ""))
-			var pid: String = str(pr.get("prop", ""))
-			if kind == "OBJECT":
-				var orow := HBoxContainer.new()
-				mcard.add_child(orow)
-				var ol := Label.new()
-				ol.text = "Cutter" if (mtype == "BOOLEAN" and pid == "object") else str(pr.get("label", pid))
-				ol.custom_minimum_size = Vector2(90, 0)
-				ol.add_theme_font_size_override(&"font_size", 9)
-				orow.add_child(ol)
-				var oopt := OptionButton.new()
-				oopt.name = "ModTargetOpt_%s_%s" % [mname, pid]
-				oopt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				oopt.add_theme_font_size_override(&"font_size", 9)
-				var cur_obj: String = str(pr.get("value", "")).strip_edges()
-				var choices: Array[String] = [""]
-				oopt.add_item("(None)", 0)
-				for sname in _scene_object_names:
-					if sname != _selected_id and not (sname in choices):
-						choices.append(sname)
-						oopt.add_item(sname, choices.size() - 1)
-				if not cur_obj.is_empty() and not (cur_obj in choices):
-					choices.append(cur_obj)
-					oopt.add_item(cur_obj, choices.size() - 1)
-				var sel_o: int = choices.find(cur_obj)
-				oopt.select(sel_o if sel_o >= 0 else 0)
-				oopt.item_selected.connect(func(ii: int) -> void:
-					if ii >= 0 and ii < choices.size():
-						command_requested.emit("set_modifier_target", _selected_id, {
-							"modifier_name": mname,
-							"prop": pid,
-							"target_object_id": choices[ii],
-						})
-				)
-				orow.add_child(oopt)
-				_style_option_popup(oopt)
-			elif kind == "FLOAT" or kind == "INT":
-				var prow := HBoxContainer.new()
-				mcard.add_child(prow)
-				var pl := Label.new()
-				pl.text = str(pr.get("label", pid))
-				pl.custom_minimum_size = Vector2(90, 0)
-				pl.add_theme_font_size_override(&"font_size", 9)
-				prow.add_child(pl)
-				var sl := HSlider.new()
-				sl.min_value = float(pr.get("min", 0.0))
-				sl.max_value = float(pr.get("max", 10.0))
-				sl.step = float(pr.get("step", 0.05 if kind == "FLOAT" else 1.0))
-				sl.value = float(pr.get("value", 0.0))
-				sl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				_bind_drag_guard(sl)
-				sl.value_changed.connect(func(v: float) -> void:
-					command_requested.emit("set_rna_prop", _selected_id, {
-						"target": "modifier",
-						"modifier_name": mname,
-						"prop": pid,
-						"value": int(round(v)) if kind == "INT" else v,
-					})
-				)
-				prow.add_child(sl)
-			elif kind == "BOOL":
-				var brow := HBoxContainer.new()
-				mcard.add_child(brow)
-				var cb := CheckButton.new()
-				cb.text = str(pr.get("label", pid))
-				cb.set_pressed_no_signal(bool(pr.get("value", false)))
-				cb.add_theme_font_size_override(&"font_size", 9)
-				cb.toggled.connect(func(on: bool) -> void:
-					command_requested.emit("set_rna_prop", _selected_id, {
-						"target": "modifier",
-						"modifier_name": mname,
-						"prop": pid,
-						"value": on,
-					})
-				)
-				brow.add_child(cb)
-			elif kind == "ENUM":
-				var erow := HBoxContainer.new()
-				mcard.add_child(erow)
-				var el := Label.new()
-				el.text = str(pr.get("label", pid))
-				el.custom_minimum_size = Vector2(90, 0)
-				el.add_theme_font_size_override(&"font_size", 9)
-				erow.add_child(el)
-				var opt := OptionButton.new()
-				opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-				var items: Array = pr.get("items", []) if pr.get("items") is Array else []
-				var cur_v: String = str(pr.get("value", ""))
-				var sel_idx: int = 0
-				for idx_i in range(items.size()):
-					var it: String = str(items[idx_i])
-					opt.add_item(it)
-					if it == cur_v:
-						sel_idx = idx_i
-				if items.size() > 0:
-					opt.select(sel_idx)
-				opt.item_selected.connect(func(ii: int) -> void:
-					if ii >= 0 and ii < items.size():
-						command_requested.emit("set_rna_prop", _selected_id, {
-							"target": "modifier",
-							"modifier_name": mname,
-							"prop": pid,
-							"value": str(items[ii]),
-						})
-				)
-				erow.add_child(opt)
-				_style_option_popup(opt)
+	var otype: String = str(obj_meta.get("obj_type", "MESH")).to_upper()
+	if _btn_add_fx != null:
+		_btn_add_fx.visible = (otype == "GREASEPENCIL")
+	var emit_cb := func(op: String, oid: String, params: Dictionary) -> void:
+		command_requested.emit(op, oid, params)
+	var slot_cb := func(mname: String) -> void:
+		_active_slot_modifier = mname
+	_active_slot_modifier = UIPropertiesStacks.populate_modifiers_and_fx(_mod_box, obj_meta, _selected_id, _scene_object_names, emit_cb, slot_cb)
 
 
 func _refresh_shape_keys_and_vgroups(obj_meta: Dictionary) -> void:
@@ -665,47 +600,11 @@ func _refresh_constraints(obj_meta: Dictionary) -> void:
 	_active_slot_constraint.clear()
 	if _constraint_box == null:
 		return
-	for ch in _constraint_box.get_children():
-		ch.queue_free()
-	var cons: Array = obj_meta.get("constraints", []) if obj_meta.get("constraints") is Array else []
-	for c in cons:
-		if not (c is Dictionary):
-			continue
-		var cname: String = str(c.get("name", ""))
-		var ctype: String = str(c.get("type", ""))
-		var otype: String = str(c.get("owner_type", "OBJECT"))
-		var bname: String = str(c.get("bone_name", ""))
-		var tgt: String = str(c.get("target", ""))
-		var sub: String = str(c.get("subtarget", ""))
-		if _active_slot_constraint.is_empty():
-			_active_slot_constraint = {"owner_type": otype, "bone_name": bname, "name": cname}
-
-		var card := VBoxContainer.new()
-		_constraint_box.add_child(card)
-		var r1 := HBoxContainer.new()
-		r1.add_theme_constant_override(&"separation", 3)
-		card.add_child(r1)
-		var lbl := Label.new()
-		lbl.text = "%s [%s] -> %s%s" % [cname, ctype, tgt if not tgt.is_empty() else "(Drop Target)", (":" + sub if not sub.is_empty() else "")]
-		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		lbl.add_theme_font_size_override(&"font_size", 9)
-		r1.add_child(lbl)
-
-		_add_mini(r1, "Slot", func() -> void: _active_slot_constraint = {"owner_type": otype, "bone_name": bname, "name": cname}, "eyedropper")
-		_add_mini(r1, "^", func() -> void: command_requested.emit("constraint_reorder", _selected_id, {"owner_type": otype, "bone_name": bname, "name": cname, "direction": "up"}))
-		_add_mini(r1, "v", func() -> void: command_requested.emit("constraint_reorder", _selected_id, {"owner_type": otype, "bone_name": bname, "name": cname, "direction": "down"}))
-		_add_mini(r1, "Del", func() -> void: command_requested.emit("constraint_remove", _selected_id, {"owner_type": otype, "bone_name": bname, "name": cname}), "trash")
-
-		var sl := HSlider.new()
-		sl.min_value = 0.0
-		sl.max_value = 1.0
-		sl.step = 0.02
-		_bind_drag_guard(sl)
-		sl.value = float(c.get("influence", 1.0))
-		sl.value_changed.connect(func(v: float) -> void:
-			command_requested.emit("constraint_update", _selected_id, {"owner_type": otype, "bone_name": bname, "name": cname, "params": {"influence": v}})
-		)
-		card.add_child(sl)
+	var emit_cb := func(op: String, oid: String, params: Dictionary) -> void:
+		command_requested.emit(op, oid, params)
+	var slot_cb := func(info: Dictionary) -> void:
+		_active_slot_constraint = info
+	_active_slot_constraint = UIPropertiesStacks.populate_constraints(_constraint_box, obj_meta, _selected_id, _scene_object_names, emit_cb, slot_cb)
 
 
 func _refresh_cloth_pin_dropdown(obj_meta: Dictionary) -> void:
@@ -769,10 +668,43 @@ func _build_ui(root: Control) -> void:
 	_slot_highlight_banner.visible = false
 	vbox.add_child(_slot_highlight_banner)
 
+	var props_split := HBoxContainer.new()
+	props_split.name = "PropertiesContextSplit"
+	props_split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	props_split.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	props_split.add_theme_constant_override(&"separation", 4)
+	vbox.add_child(props_split)
+
+	var rail_res: Dictionary = UIPropertiesContexts.build_context_rail(func(cid: String, legacy_tab: int) -> void:
+		select_properties_context(cid, legacy_tab)
+	)
+	_context_rail_buttons = rail_res["buttons"] as Dictionary
+	props_split.add_child(rail_res["root"] as Control)
+
+	var right_stack := VBoxContainer.new()
+	right_stack.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	right_stack.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	right_stack.add_theme_constant_override(&"separation", 0)
+	props_split.add_child(right_stack)
+
 	_tabs = TabContainer.new()
 	_tabs.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_tabs.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	vbox.add_child(_tabs)
+	right_stack.add_child(_tabs)
+
+	_context_rna_scroll = ScrollContainer.new()
+	_context_rna_scroll.name = "PropertiesContextRNAScroll"
+	_context_rna_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_context_rna_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_context_rna_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_context_rna_scroll.visible = false
+	right_stack.add_child(_context_rna_scroll)
+
+	_context_rna_box = VBoxContainer.new()
+	_context_rna_box.name = "PropertiesContextRNABox"
+	_context_rna_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_context_rna_box.add_theme_constant_override(&"separation", 5)
+	_context_rna_scroll.add_child(_context_rna_box)
 
 	# TAB 0: Full Blender-Style Material, Color & Grease Pencil Ink Palette
 	var tab_mat_scroll := ScrollContainer.new()
@@ -950,6 +882,46 @@ func _build_ui(root: Control) -> void:
 	tab_mod.name = "Mods"
 	_tabs.add_child(tab_mod)
 
+	var mod_top_bar := HBoxContainer.new()
+	mod_top_bar.add_theme_constant_override(&"separation", 4)
+	tab_mod.add_child(mod_top_bar)
+	var add_mod_menu_btn := Button.new()
+	add_mod_menu_btn.name = "PropsAddModifierMenuBtn"
+	add_mod_menu_btn.text = "Add Modifier ▾"
+	add_mod_menu_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	add_mod_menu_btn.add_theme_font_size_override(&"font_size", 10)
+	BlenderIcons.apply_button_icon(add_mod_menu_btn, "modifier", 14)
+	add_mod_menu_btn.pressed.connect(func() -> void:
+		var otype: String = str(_last_meta.get("obj_type", "MESH")).to_upper()
+		if not _selected_id.is_empty():
+			command_requested.emit("get_modifier_catalog", _selected_id, {"obj_type": otype})
+		var items: Array = _catalog_cache.get("modifier:" + otype, UIPropertiesStacks.get_fallback_modifier_catalog(otype))
+		_toggle_inline_catalog(_mod_menu_host, "Add Modifier (%s)" % otype, items, func(it: Dictionary) -> void:
+			if not _selected_id.is_empty():
+				command_requested.emit("add_modifier", _selected_id, {"mod_type": str(it.get("type", "SOLIDIFY"))})
+		)
+	)
+	mod_top_bar.add_child(add_mod_menu_btn)
+
+	_btn_add_fx = Button.new()
+	_btn_add_fx.name = "PropsAddShaderFxMenuBtn"
+	_btn_add_fx.text = "Add Effect ▾"
+	_btn_add_fx.visible = false
+	_btn_add_fx.add_theme_font_size_override(&"font_size", 10)
+	BlenderIcons.apply_button_icon(_btn_add_fx, "shaderfx", 14)
+	_btn_add_fx.pressed.connect(func() -> void:
+		var items: Array = _catalog_cache.get("shader_fx", UIPropertiesStacks.get_fallback_shader_fx_catalog())
+		_toggle_inline_catalog(_mod_menu_host, "Add Visual Effect", items, func(it: Dictionary) -> void:
+			if not _selected_id.is_empty():
+				command_requested.emit("add_shader_fx", _selected_id, {"fx_type": str(it.get("type", "FX_GLOW"))})
+		)
+	)
+	mod_top_bar.add_child(_btn_add_fx)
+
+	_mod_menu_host = VBoxContainer.new()
+	_mod_menu_host.visible = false
+	tab_mod.add_child(_mod_menu_host)
+
 	var add_mod_row := HBoxContainer.new()
 	add_mod_row.add_theme_constant_override(&"separation", 3)
 	tab_mod.add_child(add_mod_row)
@@ -1065,6 +1037,24 @@ func _build_ui(root: Control) -> void:
 			if not _selected_id.is_empty():
 				command_requested.emit("constraint_add", _selected_id, {"owner_type": "OBJECT", "ctype": ctype})
 		)
+	var con_menu_btn := Button.new()
+	con_menu_btn.name = "PropsAddConstraintMenuBtn"
+	con_menu_btn.text = "Add Object Constraint ▾"
+	con_menu_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	con_menu_btn.add_theme_font_size_override(&"font_size", 10)
+	BlenderIcons.apply_button_icon(con_menu_btn, "constraint", 14)
+	con_menu_btn.pressed.connect(func() -> void:
+		var items: Array = _catalog_cache.get("constraint", UIPropertiesStacks.get_fallback_constraint_catalog())
+		_toggle_inline_catalog(_con_menu_host, "Add Constraint (All 29)", items, func(it: Dictionary) -> void:
+			if not _selected_id.is_empty():
+				command_requested.emit("constraint_add", _selected_id, {"owner_type": "OBJECT", "ctype": str(it.get("type", "TRACK_TO"))})
+		)
+	)
+	tab_con.add_child(con_menu_btn)
+	_con_menu_host = VBoxContainer.new()
+	_con_menu_host.visible = false
+	tab_con.add_child(_con_menu_host)
+
 	var c_row2 := HBoxContainer.new()
 	tab_con.add_child(c_row2)
 	for ct in [["CHILD_OF", "+ChildOf"], ["SHRINKWRAP", "+Shrink"], ["FLOOR", "+Floor"]]:

@@ -43,7 +43,29 @@ var properties_panel: UIPropertiesPanel = null
 var topo_overlay: EditTopologyOverlay = null
 var node_graph: SpatialNodeGraph = null
 const UINodeSidebarScript = preload("res://scripts/ui_node_sidebar.gd")
+const UIVSEScript = preload("res://scripts/ui_vse_editor.gd")
+const UIMotionTrackScript = preload("res://scripts/ui_motion_track.gd")
+const UISpreadsheetScript = preload("res://scripts/ui_spreadsheet.gd")
+const UIImageEditorScript = preload("res://scripts/ui_image_editor.gd")
+const UIAssetBrowserScript = preload("res://scripts/ui_asset_browser.gd")
+const UIPreferencesScript = preload("res://scripts/ui_preferences.gd")
+const UIF3SearchScript = preload("res://scripts/ui_f3_search.gd")
+const UIViewportPopoversScript = preload("res://scripts/ui_viewport_popovers.gd")
+const UIViewportSidebarScript = preload("res://scripts/ui_viewport_sidebar.gd")
+const UIAdjustLastOpScript = preload("res://scripts/ui_adjust_last_op.gd")
+const UIEditorInspectorScript = preload("res://scripts/ui_editor_inspector.gd")
 var node_sidebar: Node3D = null
+var vse_panel: Node3D = null
+var motion_track_panel: Node3D = null
+var spreadsheet_panel: Node3D = null
+var image_editor_panel: Node3D = null
+var asset_browser_panel: Node3D = null
+var preferences_panel: Node3D = null
+var f3_search_panel: Node3D = null
+var viewport_popovers_panel: Node3D = null
+var viewport_sidebar_panel: Node3D = null
+var adjust_last_op_panel: Node3D = null
+var editor_inspector_panel: Node3D = null
 var spatial_timeline: SpatialTimeline = null
 var armature_mgr: SpatialArmatureManager = null
 # Phase 5 Spatial Subsystems (UV, 3D Texture/Weight Paint, Look-Dev & Async Render Queue)
@@ -105,6 +127,7 @@ var _share_url_row: HBoxContainer
 var _share_url_lbl: Label
 var _copy_url_btn: Button = null
 var _prev_role_mode: int = 0
+var _client_only_override: bool = false
 var _url_edit: LineEdit
 var _room_edit: LineEdit
 var _name_edit: LineEdit
@@ -212,6 +235,20 @@ func _ready() -> void:
 		var h_err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", h_pw, _active_tls_cert_path, h_allow_ss, _is_host_role_selected(), _active_host_token)
 		if h_err == OK:
 			_connect_btn.text = "Disconnect"
+		return
+
+	# Standalone VR Thin Client (Meta Quest / Steam Frame): strip all host functions, Client join only
+	if _is_client_only_build():
+		if _role_option != null and _role_option.item_count >= 3:
+			_role_option.select(2) # Client role
+			_role_option.disabled = true
+		if _url_edit != null and env_url.is_empty():
+			_url_edit.text = "wss://spatialblend-relay.fly.dev"
+		_refresh_connection_role_ui()
+		_sync_network_panel_ui()
+		if xr_ready and network_panel != null:
+			network_panel.toggle_visible(vr_rig.get_camera_world_transform())
+		_show_toast("Standalone VR Client Ready — Join a PC Cloud Host or LAN Host", Color(0.36, 0.90, 1.0))
 		return
 
 	# Standalone release auto-boot: if launched from a packaged binary without a custom remote URL,
@@ -1100,6 +1137,61 @@ func _build_network_and_controllers() -> void:
 	add_child(node_sidebar)
 	node_sidebar.setup(window_mgr)
 
+	vse_panel = UIVSEScript.new()
+	vse_panel.name = "UIVSEPanel"
+	add_child(vse_panel)
+	vse_panel.setup(window_mgr)
+
+	motion_track_panel = UIMotionTrackScript.new()
+	motion_track_panel.name = "UIMotionTrackPanel"
+	add_child(motion_track_panel)
+	motion_track_panel.setup(window_mgr)
+
+	spreadsheet_panel = UISpreadsheetScript.new()
+	spreadsheet_panel.name = "UISpreadsheetPanel"
+	add_child(spreadsheet_panel)
+	spreadsheet_panel.setup(window_mgr, vr_rig.input_router)
+
+	image_editor_panel = UIImageEditorScript.new()
+	image_editor_panel.name = "UIImageEditorPanel"
+	add_child(image_editor_panel)
+	image_editor_panel.setup(window_mgr, vr_rig.input_router)
+
+	asset_browser_panel = UIAssetBrowserScript.new()
+	asset_browser_panel.name = "UIAssetBrowserPanel"
+	add_child(asset_browser_panel)
+	asset_browser_panel.setup(window_mgr, vr_rig.input_router)
+
+	preferences_panel = UIPreferencesScript.new()
+	preferences_panel.name = "UIPreferencesPanel"
+	add_child(preferences_panel)
+	preferences_panel.setup(window_mgr, vr_rig.input_router)
+
+	f3_search_panel = UIF3SearchScript.new()
+	f3_search_panel.name = "UIF3SearchPanel"
+	add_child(f3_search_panel)
+	f3_search_panel.setup(window_mgr, vr_rig.input_router)
+
+	viewport_popovers_panel = UIViewportPopoversScript.new()
+	viewport_popovers_panel.name = "UIViewportPopovers"
+	add_child(viewport_popovers_panel)
+	viewport_popovers_panel.setup(window_mgr, vr_rig.input_router)
+
+	viewport_sidebar_panel = UIViewportSidebarScript.new()
+	viewport_sidebar_panel.name = "UIViewportSidebar"
+	add_child(viewport_sidebar_panel)
+	viewport_sidebar_panel.setup(window_mgr, vr_rig.input_router)
+
+	adjust_last_op_panel = UIAdjustLastOpScript.new()
+	adjust_last_op_panel.name = "UIAdjustLastOpPanel"
+	add_child(adjust_last_op_panel)
+	adjust_last_op_panel.setup(window_mgr, vr_rig.input_router)
+
+	editor_inspector_panel = UIEditorInspectorScript.new()
+	editor_inspector_panel.name = "UIEditorInspectorPanel"
+	add_child(editor_inspector_panel)
+	editor_inspector_panel.setup(window_mgr, vr_rig.input_router)
+
 	spatial_timeline = SpatialTimeline.new()
 	spatial_timeline.name = "SpatialTimeline"
 	add_child(spatial_timeline)
@@ -1256,7 +1348,19 @@ func _build_hud_overlay() -> void:
 		["open_lookdev", "LookDev & Render"],
 		["toggle_camera_monitor", "Camera Monitor (Live 2D)"],
 		["toggle_nodes_view", "3D Nodes (Geo / Shader)"],
-		["toggle_timeline", "Spatial Timeline"],
+		["open_compositor_nodes", "3D Compositor Nodes"],
+		["toggle_timeline", "Spatial Timeline (Graph / NLA / Drivers)"],
+		["open_vse", "Video Sequence Editor (VSE)"],
+		["open_motion_track", "Movie Clip & Motion Tracking"],
+		["open_spreadsheet", "Geometry Spreadsheet"],
+		["open_image_editor", "Image Editor & Scopes"],
+		["open_asset_browser", "Asset Browser & Formats"],
+		["open_preferences", "Blender Preferences, Add-ons & Rigify"],
+		["open_f3_tools", "Blender 5.3 Full Tool & Operator Search"],
+		["open_viewport_popovers", "3D Viewport Popovers (Snap / Overlay / Shading)"],
+		["open_viewport_sidebar", "3D Viewport Sidebar [N] (Item / Tool / View)"],
+		["open_adjust_last_op", "Adjust Last Operation [F9]"],
+		["open_editor_inspector", "Editor N-Panel & Stack (F-Mods / VSE / Clip / Prefs)"],
 		["open_files", "Files / I/O"],
 		["toggle_toolbar", "Studio Palette [T]"],
 		["arrange_cockpit", "Arrange Cockpit Arc"],
@@ -2137,6 +2241,7 @@ func _wire_signals() -> void:
 		uv_editor.apply_uv_layout(layout)
 	)
 	network.physics_progress_received.connect(properties_panel.update_physics_progress)
+	network.catalog_result_received.connect(properties_panel.set_catalog_items)
 	network.render_progress_received.connect(render_lookdev.apply_render_progress)
 	network.world_state_received.connect(render_lookdev.apply_world_state)
 	network.compositor_state_received.connect(render_lookdev.apply_compositor_state)
@@ -2156,6 +2261,71 @@ func _wire_signals() -> void:
 	)
 	network.timeline_state_received.connect(func(st: Dictionary) -> void:
 		spatial_timeline.apply_timeline_state(st)
+	)
+	network.fcurve_state_received.connect(func(st: Dictionary) -> void:
+		spatial_timeline.apply_fcurve_state(st)
+	)
+	network.nla_state_received.connect(func(st: Dictionary) -> void:
+		spatial_timeline.apply_nla_state(st)
+	)
+	network.driver_state_received.connect(func(st: Dictionary) -> void:
+		spatial_timeline.apply_driver_state(st)
+	)
+	network.vse_state_received.connect(func(st: Dictionary) -> void:
+		if vse_panel != null:
+			vse_panel.apply_vse_state(st)
+	)
+	network.clip_tracking_state_received.connect(func(st: Dictionary) -> void:
+		if motion_track_panel != null:
+			motion_track_panel.apply_clip_tracking_state(st)
+	)
+	network.spreadsheet_state_received.connect(func(st: Dictionary) -> void:
+		if spreadsheet_panel != null:
+			spreadsheet_panel.apply_spreadsheet_state(st)
+	)
+	network.image_state_received.connect(func(st: Dictionary) -> void:
+		if image_editor_panel != null:
+			image_editor_panel.apply_image_state(st)
+	)
+	network.asset_browser_state_received.connect(func(st: Dictionary) -> void:
+		if asset_browser_panel != null:
+			asset_browser_panel.apply_asset_browser_state(st)
+	)
+	network.prefs_state_received.connect(func(st: Dictionary) -> void:
+		if preferences_panel != null:
+			preferences_panel.apply_prefs_state(st)
+	)
+	network.info_log_state_received.connect(func(st: Dictionary) -> void:
+		if preferences_panel != null:
+			preferences_panel.apply_info_log(st)
+	)
+	network.text_blocks_state_received.connect(func(st: Dictionary) -> void:
+		if preferences_panel != null:
+			preferences_panel.apply_text_blocks(st)
+	)
+	network.f3_search_result_received.connect(func(st: Dictionary) -> void:
+		if f3_search_panel != null:
+			f3_search_panel.apply_f3_results(st)
+	)
+	network.properties_context_state_received.connect(func(st: Dictionary) -> void:
+		if properties_panel != null:
+			properties_panel.apply_properties_context_state(st)
+	)
+	network.viewport_popover_state_received.connect(func(st: Dictionary) -> void:
+		if viewport_popovers_panel != null:
+			viewport_popovers_panel.apply_popover_state(st)
+	)
+	network.viewport_sidebar_state_received.connect(func(st: Dictionary) -> void:
+		if viewport_sidebar_panel != null:
+			viewport_sidebar_panel.apply_sidebar_state(st)
+	)
+	network.editor_inspector_state_received.connect(func(st: Dictionary) -> void:
+		if editor_inspector_panel != null:
+			editor_inspector_panel.apply_editor_inspector_state(st)
+	)
+	network.last_op_schema_state_received.connect(func(st: Dictionary) -> void:
+		if adjust_last_op_panel != null:
+			adjust_last_op_panel.apply_last_op_schema(st)
 	)
 	network.onion_skin_received.connect(func(st: Dictionary) -> void:
 		spatial_timeline.apply_onion_skin_state(st, mesh_builder)
@@ -2285,6 +2455,16 @@ func _wire_signals() -> void:
 		var sx: bool = sym_x or (transform_gizmo != null and transform_gizmo.symmetry_x)
 		var sy: bool = transform_gizmo != null and transform_gizmo.symmetry_y
 		var sz: bool = transform_gizmo != null and transform_gizmo.symmetry_z
+		if brush == "face_set":
+			if not pts.is_empty():
+				network.send_command("sculpt_face_set_op", oid, {
+					"action": "paint_brush",
+					"center": pts[pts.size() - 1],
+					"radius": rad,
+					"symmetry_x": sx,
+					"record_undo": rec,
+				})
+			return
 		network.send_command("sculpt_stroke", oid, {
 			"brush": brush,
 			"points": pts,
@@ -2375,6 +2555,15 @@ func _wire_signals() -> void:
 	desktop_ctrl.tool_selected_from_pie.connect(_set_active_tool)
 	desktop_ctrl.primitive_requested.connect(_request_add_primitive)
 	desktop_ctrl.quick_action_requested.connect(_handle_v2_action)
+	desktop_ctrl.lasso_select_requested.connect(func(polygon: Array, action: String, cam_data: Dictionary) -> void:
+		if _selected_object_id.is_empty() or not network.is_connected_and_ready():
+			return
+		var payload: Dictionary = cam_data.duplicate()
+		payload["polygon"] = polygon
+		payload["action"] = action
+		payload["selection_mode"] = _selection_mode if _in_edit_mode else "vertex"
+		network.send_command("select_lasso", _selected_object_id, payload)
+	)
 	desktop_ctrl.camera_view_exited.connect(func() -> void:
 		if mesh_builder != null:
 			mesh_builder.set_camera_proxy_hidden("", false)
@@ -2401,13 +2590,7 @@ func _wire_v2_signals() -> void:
 		)
 		ir.deep_options_opened.connect(func(anchor: Transform3D) -> void:
 			var cam_p: Vector3 = vr_rig.xr_camera.global_position if vr_rig.xr_camera != null else Vector3.ZERO
-			workspace_palette.open_radial_puppet(anchor, cam_p)
-		)
-		ir.deep_options_scrubbed.connect(workspace_palette.scrub_radial_puppet)
-		ir.deep_options_closed.connect(workspace_palette.close_radial_puppet)
-		ir.radial_puppet_changed.connect(func(pname: String, norm_val: float, _mode_name: String) -> void:
-			if pname == "shapekey" and not _pinned_shape_key_obj.is_empty() and not _pinned_shape_key_name.is_empty():
-				network.send_command("shapekey_set_value", _pinned_shape_key_obj, {"name": _pinned_shape_key_name, "value": clampf(norm_val, 0.0, 1.0)})
+			workspace_palette.toggle_f9_window(anchor, cam_p)
 		)
 		ir.scope_toggle_requested.connect(_toggle_isolate_scope)
 		ir.undo_requested.connect(func() -> void:
@@ -2764,6 +2947,10 @@ func _wire_v2_signals() -> void:
 		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
 		virtual_keyboard.open_for(purpose, prompt, init_t, cam_xf)
 	)
+	workspace_palette.keyboard_requested.connect(func(purpose: String, prompt: String, init_t: String) -> void:
+		var cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		virtual_keyboard.open_for(purpose, prompt, init_t, cam_xf)
+	)
 	if camera_monitor != null:
 		camera_monitor.render_requested.connect(func(cam_name: String) -> void:
 			var r_cam_xf: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
@@ -2839,6 +3026,19 @@ func _wire_v2_signals() -> void:
 		node_sidebar.wire_colors_toggled.connect(func(on: bool) -> void:
 			node_graph.set_wire_colors_enabled(on)
 		)
+	if vse_panel != null:
+		vse_panel.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+			network.send_command(op, oid, params)
+		)
+	if motion_track_panel != null:
+		motion_track_panel.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+			network.send_command(op, oid, params)
+		)
+	for ext_p in [spreadsheet_panel, image_editor_panel, asset_browser_panel, preferences_panel, f3_search_panel, viewport_popovers_panel, viewport_sidebar_panel, adjust_last_op_panel, editor_inspector_panel]:
+		if ext_p != null:
+			ext_p.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
+				network.send_command(op, oid if not oid.is_empty() else _selected_object_id, params)
+			)
 	spatial_timeline.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
 		var eff_oid: String = oid if not oid.is_empty() else _get_target_object_id()
 		if op in ["insert_keyframe", "delete_keyframe", "set_keyframe_interpolation"] and eff_oid.is_empty():
@@ -2990,6 +3190,9 @@ func _on_virtual_keyboard_submitted(purpose: String, text: String) -> void:
 			if render_lookdev != null and render_lookdev._hdri_path_edit != null:
 				render_lookdev._hdri_path_edit.text = text.strip_edges()
 				network.send_command("world_set_mode", "", {"mode": "HDRI", "hdri_path": text.strip_edges(), "strength": 1.0})
+		"paint_hex":
+			if workspace_palette != null:
+				workspace_palette.apply_paint_hex_color(text.strip_edges())
 
 
 func _execute_command_search(raw_query: String) -> void:
@@ -3371,6 +3574,50 @@ func _handle_v2_action(action_id: String) -> void:
 			uv_editor.toggle_visible(cam_xf, oid)
 		"open_lookdev":
 			render_lookdev.toggle_visible(cam_xf)
+		"open_compositor_nodes":
+			if node_graph != null:
+				node_graph.set_graph_visible(true)
+				network.send_command("unpack_node_tree", "", {"tree_kind": "COMPOSITOR"})
+				_show_toast("Opened 3D Compositor Node Tree", Color(0.66, 0.56, 1.0))
+		"open_vse":
+			if vse_panel != null:
+				vse_panel.toggle_visible(cam_xf)
+		"open_motion_track":
+			if motion_track_panel != null:
+				motion_track_panel.toggle_visible(cam_xf)
+		"open_spreadsheet":
+			if spreadsheet_panel != null:
+				spreadsheet_panel.set_active_object(oid)
+				spreadsheet_panel.open_panel(cam_xf)
+		"open_image_editor":
+			if image_editor_panel != null:
+				image_editor_panel.set_active_object(oid)
+				image_editor_panel.open_panel(cam_xf)
+		"open_asset_browser":
+			if asset_browser_panel != null:
+				asset_browser_panel.set_active_object(oid)
+				asset_browser_panel.open_panel(cam_xf)
+		"open_preferences":
+			if preferences_panel != null:
+				preferences_panel.open_panel(cam_xf)
+		"open_f3_tools":
+			if f3_search_panel != null:
+				f3_search_panel.set_active_object(oid)
+				f3_search_panel.open_panel(cam_xf)
+		"open_viewport_popovers":
+			if viewport_popovers_panel != null:
+				viewport_popovers_panel.open_popover("snapping", cam_xf)
+		"open_viewport_sidebar":
+			if viewport_sidebar_panel != null:
+				viewport_sidebar_panel.set_active_context(oid, _active_blender_ui_mode, _active_tool)
+				viewport_sidebar_panel.open_tab("tool", cam_xf)
+		"open_adjust_last_op":
+			if adjust_last_op_panel != null:
+				adjust_last_op_panel.open_panel(cam_xf)
+		"open_editor_inspector":
+			if editor_inspector_panel != null:
+				editor_inspector_panel.set_active_object(oid)
+				editor_inspector_panel.open_editor("graph", cam_xf)
 		"toggle_camera_monitor":
 			if camera_monitor != null:
 				camera_monitor.toggle_visible(cam_xf)
@@ -3468,7 +3715,7 @@ func _handle_v2_action(action_id: String) -> void:
 		"open_search":
 			virtual_keyboard.open_for("search", "F3 Universal Search (e.g. extrude, relax_loops, unpack_geonodes):", "", cam_xf)
 		"open_f9":
-			workspace_palette.open_radial_puppet(cam_xf)
+			workspace_palette.toggle_f9_window(cam_xf, cam_xf.origin)
 		"toggle_toolbar":
 			var wp := window_mgr.get_panel("workspace_palette")
 			if wp != null:
@@ -3528,6 +3775,12 @@ func _handle_v2_action(action_id: String) -> void:
 				return
 			network.send_command("sculpt_mask_clear", oid, {"action": "clear"})
 			_show_toast("Sculpt Mask Cleared [Alt+M]", Color(0.36, 0.90, 1.0))
+		"toggle_lasso_select":
+			if _in_edit_mode and desktop_ctrl != null and desktop_ctrl.has_method("set_lasso_mode"):
+				desktop_ctrl.set_lasso_mode(not desktop_ctrl.is_lasso_mode())
+				_show_toast("Edit Lasso Select [Ctrl+LMB]: %s" % ("ON" if desktop_ctrl.is_lasso_mode() else "OFF"), Color(0.36, 0.92, 1.0))
+			else:
+				_show_toast("Enter Edit Mode first to use Lasso Select [Ctrl+LMB]", Color(1.0, 0.72, 0.28))
 		"toggle_dyntopo":
 			_sculpt_dyntopo_enabled = not _sculpt_dyntopo_enabled
 			_show_toast("Dyntopo [Ctrl+D]: %s" % ("ON (Dynamic Subdiv)" if _sculpt_dyntopo_enabled else "OFF"), Color(0.28, 0.96, 0.74) if _sculpt_dyntopo_enabled else Color(0.75, 0.85, 0.95))
@@ -3535,6 +3788,9 @@ func _handle_v2_action(action_id: String) -> void:
 			_gp3_layer_counter += 1
 			network.send_command("gp3_layer_op", oid, {"action": "add", "layer": "Layer_%d" % _gp3_layer_counter})
 			_show_toast("GP3 Added Layer_%d" % _gp3_layer_counter, Color(0.40, 0.92, 1.0))
+		"gp3_fill_stroke":
+			network.send_command("gp3_fill_stroke", oid, {"stroke_index": -1, "color": [0.28, 0.86, 1.0, 1.0]})
+			_show_toast("GP3 Fill Bucket applied to active stroke", Color(0.28, 0.86, 1.0))
 		"gp3_toggle_onion":
 			network.send_command("gp3_layer_op", oid, {"action": "toggle_onion_skin"})
 			_show_toast("GP3 Layer Onion-Skinning Toggled", Color(0.95, 0.78, 0.30))
@@ -3970,6 +4226,25 @@ func _handle_v2_action(action_id: String) -> void:
 				if vr_rig != null:
 					vr_rig.set_sculpt_brush(sb_name)
 				_show_toast("Sculpt Brush: %s" % sb_name.capitalize(), Color(0.98, 0.44, 0.68))
+				return
+			if action_id.begins_with("sculpt_face_set:"):
+				var fs_act: String = action_id.substr(16).to_lower()
+				if oid.is_empty():
+					_show_toast("Select a mesh for Sculpt Face Sets", Color(1.0, 0.72, 0.28))
+					return
+				network.send_command("sculpt_face_set_op", oid, {"action": fs_act, "face_set_id": 1})
+				_show_toast("Sculpt Face Set: %s" % fs_act.replace("_", " ").capitalize(), Color(0.42, 0.88, 0.96))
+				return
+			if action_id.begins_with("gp3_sculpt:"):
+				var g_brush: String = action_id.substr(11).to_lower()
+				var gp_center: Vector3 = vr_rig.get_camera_world_transform().origin if (_is_vr_mode and vr_rig != null) else Vector3.ZERO
+				network.send_command("gp3_sculpt_stroke", oid, {"brush": g_brush, "center": [gp_center.x, gp_center.y, gp_center.z], "radius": 1.2, "strength": 0.5})
+				_show_toast("GP3 Stroke Sculpt: %s" % g_brush.capitalize(), Color(1.0, 0.84, 0.28))
+				return
+			if action_id.begins_with("gp3_edit:"):
+				var g_act: String = action_id.substr(9).to_lower()
+				network.send_command("gp3_edit_points", oid, {"action": g_act, "stroke_index": -1})
+				_show_toast("GP3 Stroke Edit: %s" % g_act.capitalize(), Color(1.0, 0.84, 0.28))
 				return
 			if action_id.begins_with("weight_mode:"):
 				var wm: String = action_id.substr(12).to_upper()
@@ -4934,7 +5209,13 @@ func _refresh_local_stack_ui(deps: Dictionary) -> void:
 	_refresh_connection_role_ui()
 
 
+func _is_client_only_build() -> bool:
+	return _client_only_override or LocalStackManager.is_standalone_vr_client()
+
+
 func _get_role_mode() -> int:
+	if _is_client_only_build():
+		return 2
 	return _role_option.selected if _role_option != null else 0
 
 
@@ -5024,6 +5305,12 @@ func _parse_and_apply_invite_text(raw_text: String) -> bool:
 
 
 func _refresh_connection_role_ui() -> void:
+	var client_only: bool = _is_client_only_build()
+	if client_only and _role_option != null and _role_option.item_count >= 3:
+		_role_option.select(2)
+		_role_option.disabled = true
+	elif _role_option != null:
+		_role_option.disabled = false
 	var mode_idx: int = _get_role_mode()
 	var is_host: bool = (mode_idx != 2)
 	var is_local_host: bool = (mode_idx == 0)
@@ -5089,7 +5376,9 @@ func _sync_network_panel_ui() -> void:
 	var deps: Dictionary = local_stack.get_last_dependencies() if local_stack != null else {}
 	var status_txt: String = _status_pill.text if _status_pill != null else "Offline"
 	var dep_txt: String = _dep_status_lbl.text if _dep_status_lbl != null else ""
+	var client_only: bool = _is_client_only_build()
 	network_panel.sync_state({
+		"client_only": client_only,
 		"role_mode": _get_role_mode(),
 		"is_host": _is_host_role_selected(),
 		"is_session_host": network != null and network.is_session_host,
@@ -5098,9 +5387,9 @@ func _sync_network_panel_ui() -> void:
 		"connected": network != null and network.is_connected_and_ready(),
 		"connecting": network != null and network.is_active_or_connecting() and not network.is_connected_and_ready(),
 		"security_status": _get_security_status_text(),
-		"stack_running": local_stack != null and local_stack.is_stack_running(),
-		"stack_available": bool(deps.get("scripts_found", false)),
-		"stack_ready": bool(deps.get("ready", false)),
+		"stack_running": (not client_only) and local_stack != null and local_stack.is_stack_running(),
+		"stack_available": (not client_only) and bool(deps.get("scripts_found", false)),
+		"stack_ready": (not client_only) and bool(deps.get("ready", false)),
 		"status_text": status_txt,
 		"dep_text": dep_txt,
 		"share_url": _get_share_relay_url(),
@@ -5352,6 +5641,9 @@ func _on_presence_received(presence: Dictionary) -> void:
 
 
 func _on_start_local_studio_pressed() -> void:
+	if _is_client_only_build():
+		_show_toast("Standalone VR builds are Client-only — join a PC Host.", Color(1.0, 0.78, 0.34))
+		return
 	if local_stack == null:
 		return
 	if local_stack.is_stack_running():
@@ -5398,13 +5690,29 @@ func _on_start_local_studio_pressed() -> void:
 	timer.timeout.connect(func() -> void:
 		if launch_seq_id != _local_stack_launch_seq or local_stack == null or not local_stack.is_stack_running():
 			return
-		if not network.is_active_or_connecting():
-			var allow_ss: bool = (_tls_self_signed_check != null and _tls_self_signed_check.button_pressed) and LocalStackManager.is_local_relay_url(_url_edit.text)
-			var cert_arg: String = _active_tls_cert_path if LocalStackManager.is_local_relay_url(_url_edit.text) else ""
-			var err: Error = network.connect_to_room(_url_edit.text, _room_edit.text, _name_edit.text, "", pw, cert_arg, allow_ss, _is_host_role_selected(), _active_host_token)
+		var target_url_now: String = _url_edit.text.strip_edges()
+		var target_room_now: String = _room_edit.text.strip_edges()
+		if _should_reconnect_to_target(target_url_now, target_room_now, _is_host_role_selected()):
+			if peer_presence != null:
+				peer_presence.clear_all()
+			var allow_ss: bool = (_tls_self_signed_check != null and _tls_self_signed_check.button_pressed) and LocalStackManager.is_local_relay_url(target_url_now)
+			var cert_arg: String = _active_tls_cert_path if LocalStackManager.is_local_relay_url(target_url_now) else ""
+			var err: Error = network.connect_to_room(target_url_now, target_room_now, _name_edit.text, "", pw, cert_arg, allow_ss, _is_host_role_selected(), _active_host_token)
 			if err == OK and _connect_btn != null:
 				_connect_btn.text = "Cancel Connect"
 	)
+
+
+func _should_reconnect_to_target(target_url: String, target_room: String, want_host: bool) -> bool:
+	if network == null or not network.is_active_or_connecting():
+		return true
+	var cur_url: String = network.relay_url.strip_edges()
+	var cur_room: String = network.room_name.strip_edges()
+	if cur_url != target_url.strip_edges() or cur_room != target_room.strip_edges():
+		return true
+	if want_host and not network.claim_host:
+		return true
+	return false
 
 
 func _on_connect_button_pressed() -> void:

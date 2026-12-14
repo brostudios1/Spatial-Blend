@@ -75,6 +75,30 @@ EOF
 echo "Installed desktop launcher at ${APP_DIR}/spatialblend.desktop"
 """
 
+STEAM_FRAME_LAUNCHER_SH = """#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN="${SCRIPT_DIR}/SpatialBlend.arm64"
+
+chmod +x "$BIN" 2>/dev/null || true
+exec "$BIN" "$@"
+"""
+
+QUICKSTART_STEAM_FRAME_TXT = """SpatialBlend v{version} — Steam Frame Standalone Client (UNTESTED)
+================================================================
+
+NOTE: This Steam Frame (Linux ARM64) build is UNTESTED on physical hardware
+and is Client-only (no local Blender host functions).
+
+1. Extract this archive on your Steam Frame (SteamOS / Linux ARM64).
+2. Run `./SpatialBlend.sh` (or launch `SpatialBlend.arm64` directly).
+3. On startup, enter your PC Host's Cloud Relay invite (`wss://spatialblend-relay.fly.dev`,
+   Room, Password) or LAN Host URL and tap Connect.
+
+Repository & Bug Reports: https://github.com/brostudios1/Spatial-Blend
+"""
+
 QUICKSTART_TXT = """SpatialBlend v{version} — Quick Start
 ====================================
 
@@ -125,18 +149,19 @@ def copy_backend_bundle(stage_dir: Path, version: str) -> None:
     (stage_dir / "QUICKSTART.txt").write_text(QUICKSTART_TXT.format(version=version), encoding="utf-8")
 
 
-def export_godot(godot_bin: str, preset_name: str, out_binary: Path) -> None:
+def export_godot(godot_bin: str, preset_name: str, out_binary: Path, debug_export: bool = False) -> None:
     out_binary.parent.mkdir(parents=True, exist_ok=True)
+    export_flag = "--export-debug" if debug_export else "--export-release"
     cmd = [
         godot_bin,
         "--headless",
         "--path",
         str(CLIENT_DIR),
-        "--export-release",
+        export_flag,
         preset_name,
         str(out_binary),
     ]
-    print(f"[BUILD] Exporting '{preset_name}' -> {out_binary}", flush=True)
+    print(f"[BUILD] Exporting '{preset_name}' ({export_flag}) -> {out_binary}", flush=True)
     proc = subprocess.run(cmd, cwd=str(ROOT), check=False)
     if proc.returncode != 0 or not out_binary.is_file():
         raise RuntimeError(
@@ -203,6 +228,30 @@ def build_target(target: str, godot_bin: str, version: str) -> Path:
                     exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         archive = DIST_DIR / f"{folder_name}.tar.gz"
         write_targz(stage_dir, archive, folder_name, {"SpatialBlend.x86_64", "SpatialBlend.sh", "install-desktop-entry.sh", "start_host.sh"})
+    elif target == "quest":
+        archive = DIST_DIR / f"SpatialBlend-v{version}-quest-arm64.apk"
+        use_release_apk = os.environ.get("SPATIALBLEND_ANDROID_RELEASE", "").strip() == "1"
+        export_godot(godot_bin, "Meta Quest (Android)", archive, debug_export=not use_release_apk)
+    elif target == "steam_frame":
+        sf_folder = f"SpatialBlend-v{version}-steam-frame-arm64-untested"
+        out_bin = stage_dir / "SpatialBlend.arm64"
+        export_godot(godot_bin, "Steam Frame (Linux ARM64)", out_bin)
+        sh_path = stage_dir / "SpatialBlend.sh"
+        sh_path.write_text(STEAM_FRAME_LAUNCHER_SH, encoding="utf-8", newline="\n")
+        for doc in ("README.md", "LICENSE", "CHANGELOG.md", "VERSION"):
+            src = ROOT / doc
+            if src.is_file():
+                shutil.copy2(src, stage_dir / doc)
+        (stage_dir / "QUICKSTART-STEAM-FRAME.txt").write_text(
+            QUICKSTART_STEAM_FRAME_TXT.format(version=version),
+            encoding="utf-8",
+        )
+        if os.name != "nt":
+            for exe in (out_bin, sh_path):
+                if exe.is_file():
+                    exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        archive = DIST_DIR / f"{sf_folder}.tar.gz"
+        write_targz(stage_dir, archive, sf_folder, {"SpatialBlend.arm64", "SpatialBlend.sh"})
     else:
         raise ValueError(f"Unsupported target: {target}")
 
@@ -212,7 +261,7 @@ def build_target(target: str, godot_bin: str, version: str) -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build standalone SpatialBlend release packages.")
-    parser.add_argument("--targets", nargs="+", choices=["windows", "linux"], default=["windows", "linux"])
+    parser.add_argument("--targets", nargs="+", choices=["windows", "linux", "quest", "steam_frame"], default=["windows", "linux"])
     parser.add_argument("--godot", default="", help="Path to Godot 4.7+ executable")
     parser.add_argument("--version", default="", help="Override release version (defaults to VERSION file)")
     args = parser.parse_args()
