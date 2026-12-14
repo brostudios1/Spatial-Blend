@@ -4,6 +4,30 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.11] — 2026-12-14
+
+> **Platform Note:** Standalone packages are built for **Windows (x64)**, **Linux (x64)**, **Meta Quest (ARM64 Android APK, Client-Only)**, and **Steam Frame (Linux ARM64, Untested, Client-Only)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
+
+### Added
+- **Standalone VR Client Builds (Meta Quest APK & Steam Frame ARM64):** Added automated CI packaging in `.github/workflows/release.yml`, `scripts/build_release.py`, and `spatial_client/export_presets.cfg` for client-only **Meta Quest (Android ARM64 APK)** and **Steam Frame (Linux ARM64, marked untested)** builds with local Host/TLS/Stack controls stripped on standalone VR feature tags.
+- **Full Blender 5.30 Reference Manual Feature Parity (18 Batches):**
+  - **Live RNA Stack Introspection & Native Blender Widget Kit (`rna_introspector.py`, `modifier_stack_ops.py`, `ui_blender_widgets.gd`, `ui_properties_stacks.gd`):** Dynamic Blender 5.30 modifier, Grease Pencil 3 modifier (including Envelope, Noise, Build, Offset, Mirror, Array, Subdivide, Outline, Line Art, Shrinkwrap, and all 23 GP3 modifiers), Shader FX (Blur, Colorize, Flip, Glow, Pixelate, Rim, Shadow, Swirl, Wave), and Object/Bone Constraint (all 29 types) stack cards with Blender-native blue `FACTOR` sliders, `ColorRamp` editors, `CurveMapping` editors, 40%/54%/6% split rows, and collapsible subpanels.
+  - **Full Blender 5.30 Window, Popover, Sidebar & Editor Inspector Suite (`panel_introspector.py`, `viewport_inspector_ops.py`, `ui_properties_contexts.gd`, `ui_viewport_popovers.gd`, `ui_viewport_sidebar.gd`, `ui_adjust_last_op.gd`, `ui_editor_inspector.gd`):**
+    - 17-icon vertical Blender Properties Editor rail covering Tool, Render, Output, View Layer, Scene, World, Collection, Object, Modifiers, Shader FX, Particles, Physics (8-toggle Add Grid + Cloth, Fluid, Rigid Body, Collision, Soft Body, Dynamic Paint, Force Field), Constraints, Bone Constraints, Object Data (all 16 object types), Bone, Material, and Texture contexts.
+    - All 8 3D Viewport Header Popovers (Transform Orientations, Pivot Point, Snapping, Proportional Editing, Viewport Overlays, Viewport Shading, Viewport Gizmos, and Object Type Visibility for all 16 types).
+    - 3D Viewport `N`-Panel Sidebar (`Item`, `Tool`, `View`), dynamic `F9` Adjust Last Operation redo window, and Secondary Editor Inspector (Graph Editor F-Modifiers including F-Curve `Envelope`, NLA Strip/Modifiers, VSE Strip + 20 Strip Modifiers, Movie Clip Camera/Masks, Outliner Filters, Asset/I/O, and 14-category Preferences).
+  - **Expanded Blender Editors & Tools (`ui_spreadsheet.gd`, `ui_image_editor.gd`, `ui_asset_browser.gd`, `ui_preferences.gd`, `ui_f3_search.gd`, `ui_vse_editor.gd`, `ui_motion_track.gd`):** Added Geometry Spreadsheet, Image Editor with RGB Histogram/Waveform scopes, Asset Browser, 14-category Preferences window, `F3` Operator Search, Video Sequence Editor, and Motion Tracking editor, backed by 17 new `blender_host/` modules (`object_types_ops.py`, `mesh_extra_ops.py`, `gp3_ext_ops.py`, `sculpt_paint_ext_ops.py`, `anim_rig_ext_ops.py`, `physics_ext_ops.py`, `render_ext_ops.py`, `vse_clip_ops.py`, `vse_clip_ext_ops.py`, `viewport_image_ops.py`, `files_assets_ops.py`, `outliner_prefs_f3_ops.py`, `node_registry_ext.py`, and allowlisted `set_panel_rna_prop` RNA updates).
+  - **Relay Security & Lease Coverage (`relay_server/relay.py`):** Registered all 66 new mutating operations in `LEASE_GUARDED_OPS` and all 23 new host broadcast events in `HOST_BROADCAST_EVENTS`.
+  - **Expanded Automated Regression Coverage:** Expanded `spatial_client/tests/test_godot_headless.gd` to **407** passing checks (+32) and `tests/test_blender_workflows.py` to **50** passing checks (+8), alongside full `tests/test_relay_auth_tls.py` pass.
+
+### Changed
+- **Safer Dominant-Hand Hold-B VR Action (`vr_input_router.gd`, `ui_adjust_last_op.gd`):** Replaced the non-undoable dominant-hand Hold-B flick gesture with a safe floating `Adjust Last Operation` (`F9`) window with explicit Cancel/Revert and Apply controls.
+- **Generic Paint Swatch Labels (`ui_workspace_palette.gd`):** Renamed paint color swatches to generic labels (`Swatch 1`, `Swatch 2`, ...) so custom HSV Color Wheel / `#Hex` edits never display stale color names.
+
+### Fixed
+- **Cloud Relay Switching from Local Host (`network_client.gd`, `local_stack_manager.gd`, `ui_network_panel.gd`):** Fixed joining a Cloud Relay room (`wss://spatialblend-relay.fly.dev`) so standalone VR and PC clients reliably connect to the PC Host instance without stale local `ws://` session routing.
+- **Blender 5.30 RNA & Headless Stability:** Fixed Blender 5.30 Slotted Actions F-Curve resolution, SequenceEditor `.strips` access, `Brush.sculpt_brush_type` lookup, headless-safe `bmesh` sculpt mesh filtering, evaluated depsgraph Grease Pencil 3 stroke streaming, and added `blender_manual_*/` to `.gitignore`.
+
 ## [0.1.0-alpha.10] — 2026-12-12
 
 > **Platform Note:** Standalone packages are built for **Windows (x64)** and **Linux (x64)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
