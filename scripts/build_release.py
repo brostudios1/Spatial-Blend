@@ -270,6 +270,18 @@ def main() -> int:
     godot_bin = args.godot.strip() or find_godot()
     DIST_DIR.mkdir(parents=True, exist_ok=True)
 
+    # Prevent Godot's resource importer from scanning android/build/res/* and creating
+    # *.import files that break Android's Gradle resource merger (:mergeStandardDebugResources).
+    android_dir = CLIENT_DIR / "android"
+    if android_dir.is_dir():
+        gdignore = android_dir / ".gdignore"
+        if not gdignore.exists():
+            gdignore.write_text("", encoding="utf-8")
+        android_res = android_dir / "build" / "res"
+        if android_res.is_dir():
+            for imp in android_res.rglob("*.import"):
+                imp.unlink(missing_ok=True)
+
     # Ensure Godot project resources are imported before exporting in clean CI environments.
     subprocess.run([godot_bin, "--headless", "--path", str(CLIENT_DIR), "--import"], cwd=str(ROOT), check=False)
 

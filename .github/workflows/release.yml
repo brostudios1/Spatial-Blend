@@ -79,8 +79,10 @@ jobs:
           "$SDKMGR" --sdk_root="$SDK_ROOT" "platforms;android-36" "build-tools;36.1.0"
 
           mkdir -p spatial_client/android/build
+          touch spatial_client/android/.gdignore
           unzip -qo "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/android_source.zip" -d spatial_client/android/build
           chmod +x spatial_client/android/build/gradlew 2>/dev/null || true
+          printf '\norg.gradle.daemon=false\n' >> spatial_client/android/build/gradle.properties
           printf '%s' "${GODOT_TEMPLATE_DIR}" > spatial_client/android/.build_version
 
           mkdir -p /tmp/openxr-vendors spatial_client/addons
