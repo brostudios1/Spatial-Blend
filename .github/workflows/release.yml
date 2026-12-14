@@ -70,19 +70,30 @@ jobs:
       - name: Prepare Android SDK, OpenXR Vendors & Gradle build template for Quest APK
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          SDKMGR="$(find -L "$SDK_ROOT/cmdline-tools" -name sdkmanager \( -type f -o -type l \) 2>/dev/null | head -n 1)"
+          if [[ -z "$SDKMGR" ]]; then
+            echo "ERROR: sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
           yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-          "$SDKMGR" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.1"
+          "$SDKMGR" --sdk_root="$SDK_ROOT" "platforms;android-36" "build-tools;36.1.0"
 
           mkdir -p spatial_client/android/build
           unzip -qo "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/android_source.zip" -d spatial_client/android/build
+          chmod +x spatial_client/android/build/gradlew 2>/dev/null || true
           printf '%s' "${GODOT_TEMPLATE_DIR}" > spatial_client/android/.build_version
 
           mkdir -p /tmp/openxr-vendors spatial_client/addons
           curl -fSL -o /tmp/openxr-vendors.zip \
-            "https://github.com/GodotVR/godot_openxr_vendors/releases/download/${OPENXR_VENDORS_VERSION}/godotopenxrvendors.zip"
+            "https://github.com/GodotVR/godot_openxr_vendors/releases/download/${OPENXR_VENDORS_VERSION}/godotopenxrvendorsaddon.zip"
           unzip -qo /tmp/openxr-vendors.zip -d /tmp/openxr-vendors
-          cp -r /tmp/openxr-vendors/addons/godotopenxrvendors spatial_client/addons/
+          VENDORS_SRC="$(find /tmp/openxr-vendors -type d -name godotopenxrvendors | head -n 1)"
+          if [[ -z "$VENDORS_SRC" ]]; then
+            echo "ERROR: godotopenxrvendors folder not found in openxr-vendors.zip" >&2
+            exit 1
+          fi
+          rm -rf spatial_client/addons/godotopenxrvendors
+          cp -r "$VENDORS_SRC" spatial_client/addons/godotopenxrvendors
           rm -rf /tmp/openxr-vendors /tmp/openxr-vendors.zip
 
           mkdir -p /tmp/android-keys "$HOME/.config/godot"
