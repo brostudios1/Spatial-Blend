@@ -133,7 +133,7 @@ func open_panel(cam_xf: Transform3D) -> void:
 
 
 func apply_f3_results(data: Dictionary) -> void:
-	var rv: Variant = data.get("results", data.get("operators", []))
+	var rv: Variant = data.get("items", data.get("results", data.get("operators", [])))
 	var host: Array = rv if rv is Array else []
 	_rebuild_results(host)
 	_update_status(host.size())
@@ -295,7 +295,10 @@ func _make_row(op: String, label: String, cat: String, params: Dictionary) -> Co
 	b.add_theme_font_size_override(&"font_size", 12)
 	b.tooltip_text = op
 	b.pressed.connect(func() -> void:
-		command_requested.emit(op, _active_object_id, params)
+		if op.contains("."):
+			command_requested.emit("dispatch_f3_op", _active_object_id, {"f3_op": op, "params": params})
+		else:
+			command_requested.emit(op, _active_object_id, params)
 		action_triggered.emit(op)
 	)
 	return b

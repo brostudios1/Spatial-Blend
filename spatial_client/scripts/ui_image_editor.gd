@@ -25,9 +25,11 @@ class ScopeCanvas:
 	var waveform: PackedFloat32Array = PackedFloat32Array()
 
 	func apply(data: Dictionary) -> void:
-		hist_r = _to_f32(data.get("hist_r", []))
-		hist_g = _to_f32(data.get("hist_g", []))
-		hist_b = _to_f32(data.get("hist_b", []))
+		var hist_v: Variant = data.get("histogram", {})
+		var hist_d: Dictionary = hist_v as Dictionary if hist_v is Dictionary else {}
+		hist_r = _to_f32(data.get("hist_r", hist_d.get("r", [])))
+		hist_g = _to_f32(data.get("hist_g", hist_d.get("g", [])))
+		hist_b = _to_f32(data.get("hist_b", hist_d.get("b", [])))
 		waveform = _to_f32(data.get("waveform", []))
 		queue_redraw()
 

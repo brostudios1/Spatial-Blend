@@ -566,7 +566,7 @@ func _input(event: InputEvent) -> void:
 		return
 	if event is InputEventKey:
 		var kev: InputEventKey = event
-		if kev.pressed and not kev.echo and (kev.keycode == KEY_F9 or kev.physical_keycode == KEY_F9) and not kev.shift_pressed and not kev.ctrl_pressed and not kev.alt_pressed:
+		if kev.pressed and not kev.echo and (kev.keycode == KEY_F8 or kev.physical_keycode == KEY_F8) and not kev.shift_pressed and not kev.ctrl_pressed and not kev.alt_pressed:
 			_toggle_vr_mode()
 			get_viewport().set_input_as_handled()
 			return
@@ -2327,6 +2327,36 @@ func _wire_signals() -> void:
 		if adjust_last_op_panel != null:
 			adjust_last_op_panel.apply_last_op_schema(st)
 	)
+	network.outliner_data_received.connect(func(st: Dictionary) -> void:
+		if outliner_panel != null and outliner_panel.has_method(&"apply_outliner_data"):
+			outliner_panel.call(&"apply_outliner_data", st)
+	)
+	network.vse_preview_received.connect(func(st: Dictionary) -> void:
+		if vse_panel != null and vse_panel.has_method(&"apply_vse_preview"):
+			vse_panel.call(&"apply_vse_preview", st)
+	)
+	network.clip_preview_received.connect(func(st: Dictionary) -> void:
+		if motion_track_panel != null and motion_track_panel.has_method(&"apply_clip_preview"):
+			motion_track_panel.call(&"apply_clip_preview", st)
+	)
+	network.fmodifier_state_received.connect(func(st: Dictionary) -> void:
+		if spatial_timeline != null and spatial_timeline.has_method(&"apply_fmodifier_state"):
+			spatial_timeline.call(&"apply_fmodifier_state", st)
+		if editor_inspector_panel != null and editor_inspector_panel.has_method(&"apply_editor_inspector_state"):
+			editor_inspector_panel.call(&"apply_editor_inspector_state", st)
+	)
+	network.freestyle_state_received.connect(func(st: Dictionary) -> void:
+		if properties_panel != null and properties_panel.has_method(&"apply_freestyle_state"):
+			properties_panel.call(&"apply_freestyle_state", st)
+	)
+	network.compositor_preview_received.connect(func(st: Dictionary) -> void:
+		if image_editor_panel != null and image_editor_panel.has_method(&"apply_image_state"):
+			image_editor_panel.call(&"apply_image_state", st)
+	)
+	network.node_catalog_received.connect(func(st: Dictionary) -> void:
+		if node_graph != null and node_graph.has_method(&"apply_node_catalog"):
+			node_graph.call(&"apply_node_catalog", st)
+	)
 	network.onion_skin_received.connect(func(st: Dictionary) -> void:
 		spatial_timeline.apply_onion_skin_state(st, mesh_builder)
 	)
@@ -2613,6 +2643,44 @@ func _wire_v2_signals() -> void:
 			var kind: String = _resolve_active_radial_context_kind()
 			var cam_p: Vector3 = vr_rig.xr_camera.global_position if vr_rig.xr_camera != null else Vector3.ZERO
 			workspace_palette.open_context_radial(anchor, kind, cam_p)
+		)
+		ir.secondary_radial_requested.connect(func(anchor: Transform3D) -> void:
+			var base_kind: String = _resolve_active_radial_context_kind()
+			var sec_map: Dictionary = {
+				"edit": "edit_secondary",
+				"sculpt": "sculpt_secondary",
+				"weight_paint": "weight_secondary",
+				"pose": "pose_secondary",
+				"armature_pose": "pose_secondary",
+				"gp3": "gp3_secondary",
+			}
+			var sec_kind: String = str(sec_map.get(base_kind, "object_secondary"))
+			var cam_p: Vector3 = vr_rig.xr_camera.global_position if vr_rig.xr_camera != null else Vector3.ZERO
+			workspace_palette.open_context_radial(anchor, sec_kind, cam_p)
+		)
+		ir.repeat_last_requested.connect(func() -> void:
+			_handle_quick_action("repeat_last")
+		)
+		ir.quick_favorites_requested.connect(func() -> void:
+			_handle_quick_action("open_quick_favorites")
+		)
+		ir.cursor_snap_requested.connect(func(aim_orig: Vector3, aim_dir: Vector3) -> void:
+			var hit_p: Vector3 = aim_orig + aim_dir.normalized() * 1.2
+			var hit_d: Dictionary = mesh_builder.raycast_meshes(aim_orig, aim_dir, 25.0)
+			if not hit_d.is_empty() and hit_d.has("position"):
+				hit_p = hit_d["position"] as Vector3
+			set_meta(&"cursor_3d_pos", hit_p)
+			network.send_command("scene_object_ext", "", {"action": "set_cursor", "location": [hit_p.x, -hit_p.z, hit_p.y]})
+			_show_toast("3D Cursor snapped to (%.2f, %.2f, %.2f)" % [hit_p.x, hit_p.y, hit_p.z], Color(1.0, 0.72, 0.35))
+		)
+		ir.dom_stick_clicked.connect(func() -> void:
+			if transform_gizmo != null and transform_gizmo.has_method(&"cycle_axis_constraint"):
+				transform_gizmo.call(&"cycle_axis_constraint")
+			else:
+				_handle_quick_action("open_viewport_popovers")
+		)
+		ir.modal_step_delta.connect(func(step_d: int) -> void:
+			set_meta(&"modal_step_count", maxi(1, int(get_meta(&"modal_step_count", 1)) + step_d))
 		)
 		ir.context_radial_flicked.connect(func(open_xf: Transform3D, rel_xf: Transform3D, stick_peak: Vector2) -> void:
 			var kind: String = _resolve_active_radial_context_kind()
@@ -3039,6 +3107,14 @@ func _wire_v2_signals() -> void:
 			ext_p.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
 				network.send_command(op, oid if not oid.is_empty() else _selected_object_id, params)
 			)
+	if viewport_popovers_panel != null and viewport_popovers_panel.has_signal(&"local_viewport_option_changed"):
+		viewport_popovers_panel.connect(&"local_viewport_option_changed", func(popover: String, key: String, val: Variant) -> void:
+			_apply_local_viewport_option(popover, key, val)
+		)
+	if viewport_sidebar_panel != null and viewport_sidebar_panel.has_signal(&"local_view_setting_changed"):
+		viewport_sidebar_panel.connect(&"local_view_setting_changed", func(key: String, val: Variant) -> void:
+			_apply_local_viewport_option("sidebar_view", key, val)
+		)
 	spatial_timeline.command_requested.connect(func(op: String, oid: String, params: Dictionary) -> void:
 		var eff_oid: String = oid if not oid.is_empty() else _get_target_object_id()
 		if op in ["insert_keyframe", "delete_keyframe", "set_keyframe_interpolation"] and eff_oid.is_empty():
@@ -3356,6 +3432,27 @@ func _handle_v2_action(action_id: String) -> void:
 		_show_toast("Mode: %s" % md.to_upper(), Color(0.42, 0.92, 1.0))
 		return
 
+	if action_id.begins_with("snap:"):
+		var snap_act: String = action_id.substr(5)
+		var sp: Dictionary = {"action": snap_act}
+		if snap_act == "selection_to_cursor_offset":
+			sp = {"action": "selection_to_cursor", "keep_offset": true}
+		network.send_command("viewport_action_op", oid, sp)
+		return
+	if action_id.begins_with("orient:"):
+		network.send_command("viewport_action_op", oid, {"action": "set_transform_orientation", "orientation": action_id.substr(7)})
+		return
+	if action_id.begins_with("pivot:"):
+		network.send_command("viewport_action_op", oid, {"action": "set_pivot_point", "pivot": action_id.substr(6)})
+		return
+	if action_id.begins_with("prop_falloff:"):
+		network.send_command("viewport_action_op", oid, {"action": "set_proportional", "enabled": true, "falloff": action_id.substr(13)})
+		return
+	if action_id.begins_with("subsurf_level:"):
+		var lvl: int = int(action_id.substr(14))
+		network.send_command("add_modifier", oid, {"type": "SUBSURF", "levels": lvl})
+		_show_toast("Subdivision Level %d [Ctrl+%d]" % [lvl, lvl], Color(0.45, 0.88, 1.0))
+		return
 	match action_id:
 		"toggle_edit_mode", "mode_edit", "edit_mode":
 			var is_arm_t: bool = _is_selected_object_armature()
@@ -3713,9 +3810,308 @@ func _handle_v2_action(action_id: String) -> void:
 		"open_keyboard":
 			virtual_keyboard.open_for("search", "F3 Universal Command Search:", "", cam_xf)
 		"open_search":
-			virtual_keyboard.open_for("search", "F3 Universal Search (e.g. extrude, relax_loops, unpack_geonodes):", "", cam_xf)
+			if f3_search_panel != null:
+				f3_search_panel.set_active_object(oid)
+				f3_search_panel.open_panel(cam_xf)
+			else:
+				virtual_keyboard.open_for("search", "F3 Universal Search (e.g. extrude, relax_loops, unpack_geonodes):", "", cam_xf)
 		"open_f9":
-			workspace_palette.toggle_f9_window(cam_xf, cam_xf.origin)
+			if adjust_last_op_panel != null:
+				adjust_last_op_panel.open_panel(cam_xf)
+			else:
+				workspace_palette.toggle_f9_window(cam_xf, cam_xf.origin)
+		"repeat_last":
+			network.send_command("repeat_last", oid, {})
+			_show_toast("Repeat Last Operation [Shift+R]", Color(0.45, 0.88, 1.0))
+		"open_file_menu":
+			if file_menu != null:
+				file_menu.open_panel(cam_xf)
+		"open_quick_favorites":
+			if f3_search_panel != null:
+				f3_search_panel.set_active_object(oid)
+				f3_search_panel.open_panel(cam_xf)
+			_show_toast("Quick Favorites [Q]", Color(0.55, 0.90, 1.0))
+		"open_context_menu":
+			if f3_search_panel != null:
+				f3_search_panel.set_active_object(oid)
+				f3_search_panel.open_panel(cam_xf)
+			_show_toast("Context Menu [RMB]", Color(0.55, 0.90, 1.0))
+		"toggle_lock_object_modes":
+			var cur_lock: bool = not bool(get_meta(&"lock_object_modes", true))
+			set_meta(&"lock_object_modes", cur_lock)
+			network.send_command("set_blender_mode", oid, {"lock_object_mode": cur_lock})
+			_show_toast("Lock Object Modes: %s" % ("ON" if cur_lock else "OFF"), Color(0.45, 0.88, 1.0))
+		"clear_location":
+			network.send_command("scene_object_ext", oid, {"action": "clear_location"})
+		"clear_rotation":
+			network.send_command("scene_object_ext", oid, {"action": "clear_rotation"})
+		"clear_scale":
+			network.send_command("scene_object_ext", oid, {"action": "clear_scale"})
+		"clear_transforms":
+			network.send_command("scene_object_ext", oid, {"action": "clear_transforms"})
+		"unparent":
+			network.send_command("scene_object_ext", oid, {"action": "parent_clear", "type": "CLEAR_KEEP_TRANSFORM"})
+		"mirror_x":
+			network.send_command("scene_object_ext", oid, {"action": "mirror", "axis": "X"})
+		"link_data":
+			network.send_command("scene_object_ext", oid, {"action": "link_data", "link_type": "OBDATA"})
+		"delete_global":
+			network.send_command("scene_object_ext", oid, {"action": "delete_global"})
+		"select_invert":
+			network.send_command("scene_object_ext", oid, {"action": "select_invert"})
+		"select_grouped":
+			network.send_command("scene_object_ext", oid, {"action": "select_grouped", "type": "TYPE"})
+		"select_linked_objects":
+			network.send_command("scene_object_ext", oid, {"action": "select_linked", "type": "OBDATA"})
+		"cycle_select_tool":
+			var tools: Array[String] = ["tweak", "box", "circle", "lasso"]
+			var cur_i: int = (int(get_meta(&"select_tool_idx", 0)) + 1) % tools.size()
+			set_meta(&"select_tool_idx", cur_i)
+			_show_toast("Select Tool [W]: %s" % tools[cur_i].capitalize(), Color(0.45, 0.88, 1.0))
+		"toggle_annotations":
+			var ann_on: bool = not bool(get_meta(&"annotations_active", false))
+			set_meta(&"annotations_active", ann_on)
+			if desktop_ctrl != null:
+				desktop_ctrl.set_meta(&"desktop_brush_mode_active", ann_on)
+			_show_toast("3D Annotations [D]: %s" % ("DRAW" if ann_on else "OFF"), Color(0.95, 0.62, 0.85))
+		"open_context_help":
+			if f3_search_panel != null:
+				f3_search_panel.open_panel(cam_xf)
+			_show_toast("Context Help [F1] • VR: Dom A Radial, SupTrig+A Secondary, Dom A x2 Repeat, SupX+Y Favorites", Color(0.55, 0.90, 1.0))
+		"toggle_quad_view":
+			var qv: bool = not bool(get_meta(&"quad_view_active", false))
+			set_meta(&"quad_view_active", qv)
+			_show_toast("Quad View [Ctrl+Alt+Q]: %s" % ("ON" if qv else "OFF"), Color(0.45, 0.88, 1.0))
+		"toggle_clipping_box":
+			var cb: bool = not bool(get_meta(&"clipping_box_active", false))
+			set_meta(&"clipping_box_active", cb)
+			_show_toast("Clipping Region [Alt+B]: %s" % ("ON" if cb else "OFF"), Color(0.45, 0.88, 1.0))
+		"transfer_mode":
+			network.send_command("viewport_action_op", oid, {"action": "transfer_mode", "target_object_id": oid})
+		"align_camera_to_view":
+			if desktop_ctrl != null and desktop_ctrl.camera != null:
+				var cxf: Transform3D = desktop_ctrl.camera.global_transform
+				network.send_command("set_camera_props", oid, {"location": [cxf.origin.x, -cxf.origin.z, cxf.origin.y]})
+				_show_toast("Aligned Camera to View [Ctrl+Alt+0]", Color(0.45, 0.88, 1.0))
+		"vertex_edge_slide":
+			network.send_command("mesh_edit_ext", oid, {"action": "vertex_slide", "factor": 0.2})
+		"shrink_fatten":
+			network.send_command("mesh_edit_ext", oid, {"action": "shrink_fatten", "offset": 0.05})
+		"mesh_clean_up":
+			network.send_command("mesh_edit_ext", oid, {"action": "clean_up"})
+		"recalc_normals":
+			network.send_command("mesh_edit_ext", oid, {"action": "normals", "op": "recalc"})
+		"edge_crease":
+			network.send_command("mesh_edit_ext", oid, {"action": "edge_crease", "value": 1.0})
+		"uv_average_scale":
+			network.send_command("uv_ext", oid, {"action": "average_islands_scale"})
+		"uv_weld_align":
+			network.send_command("uv_ext", oid, {"action": "weld"})
+		"uv_minimize_stretch":
+			network.send_command("uv_ext", oid, {"action": "minimize_stretch"})
+		"uv_sync_sel":
+			network.send_command("uv_ext", oid, {"action": "uv_sync_selection"})
+		"curve_extrude":
+			network.send_command("edit_curve_ops", oid, {"action": "extrude_point"})
+		"curve_subdivide":
+			network.send_command("edit_curve_ops", oid, {"action": "subdivide", "cuts": 1})
+		"curve_handle_auto":
+			network.send_command("edit_curve_ops", oid, {"action": "set_handle_type", "handle_type": "AUTO"})
+		"curve_toggle_cyclic":
+			network.send_command("edit_curve_ops", oid, {"action": "toggle_cyclic"})
+		"curve_switch_dir":
+			network.send_command("edit_curve_ops", oid, {"action": "switch_direction"})
+		"curve_tilt_radius":
+			network.send_command("edit_curve_ops", oid, {"action": "set_tilt_radius", "tilt": 0.25, "radius": 1.2})
+		"curve_convert_mesh":
+			network.send_command("edit_curve_ops", oid, {"action": "convert_to_mesh"})
+		"insert_keyframe_keyingset":
+			network.send_command("insert_keyframe_keyingset", oid, {})
+			_show_toast("Insert Keyframe with Keying Set [K]", Color(1.0, 0.84, 0.25))
+		"open_keying_set_picker":
+			network.send_command("timeline_markers_keysets", oid, {"op": "keyingset_list"})
+			if properties_panel != null:
+				properties_panel.open_at_tab(0, cam_xf)
+			_show_toast("Keying Sets [Shift+K]", Color(1.0, 0.84, 0.25))
+		"clear_keyframes":
+			network.send_command("clear_keyframes", oid, {})
+			_show_toast("Cleared Keyframes [Shift+Alt+I]", Color(1.0, 0.45, 0.35))
+		"jump_keyframe_next":
+			network.send_command("timeline_markers_keysets", oid, {"op": "jump_keyframe", "direction": "next"})
+		"jump_keyframe_prev":
+			network.send_command("timeline_markers_keysets", oid, {"op": "jump_keyframe", "direction": "prev"})
+		"jump_frame_start":
+			network.send_command("set_frame", "", {"frame": 1})
+		"jump_frame_end":
+			network.send_command("set_frame", "", {"frame": 250})
+		"play_reverse":
+			if spatial_timeline != null:
+				spatial_timeline.set_meta(&"play_reverse", true)
+				spatial_timeline.toggle_play_pause()
+			_show_toast("Play Reverse [Shift+Ctrl+Space]", Color(0.45, 0.88, 1.0))
+		"timeline_add_marker":
+			network.send_command("timeline_markers_keysets", oid, {"op": "marker_add", "name": "Marker"})
+		"timeline_preview_range":
+			network.send_command("timeline_markers_keysets", oid, {"op": "preview_range_set", "use_preview_range": true})
+		"pose_breakdowner":
+			network.send_command("pose_ext", oid, {"op": "breakdowner", "factor": 0.5})
+		"pose_push":
+			network.send_command("pose_ext", oid, {"op": "push_pose", "factor": 0.25})
+		"pose_relax":
+			network.send_command("pose_ext", oid, {"op": "relax_pose", "factor": 0.5})
+		"pose_propagate":
+			network.send_command("pose_ext", oid, {"op": "propagate_pose"})
+		"pose_add_ik":
+			network.send_command("pose_ext", oid, {"op": "add_ik_constraint", "chain_count": 2})
+		"graph_add_envelope":
+			network.send_command("fmodifier_op", oid, {"action": "add", "type": "ENVELOPE"})
+		"graph_smooth":
+			network.send_command("fcurve_channel_op", oid, {"op": "smooth"})
+		"graph_bake":
+			network.send_command("fcurve_channel_op", oid, {"op": "bake"})
+		"graph_euler_filter":
+			network.send_command("fcurve_channel_op", oid, {"op": "euler_filter"})
+		"graph_extrap_cyclic":
+			network.send_command("fcurve_channel_op", oid, {"op": "extrapolation", "extrapolation": "MAKE_CYCLIC"})
+		"graph_handle_type":
+			network.send_command("fcurve_channel_op", oid, {"op": "handle_type", "handle_type": "AUTO_CLAMPED"})
+		"image_render_slot":
+			network.send_command("image_editor_op", "", {"action": "render_slot_cycle"})
+		# --- Wave 5: Sculpt, Vertex/Weight/Texture Paint, GP3, Hair Curves & Physics/Particles ---
+		"sculpt_mask_pie":
+			network.send_command("sculpt_extended", oid, {"action": "mask_invert"})
+		"sculpt_mask_expand":
+			network.send_command("sculpt_extended", oid, {"action": "mask_expand", "iterations": 1})
+		"sculpt_face_sets":
+			network.send_command("sculpt_extended", oid, {"action": "face_set_from_visible"})
+		"sculpt_auto_mask":
+			network.send_command("sculpt_extended", oid, {"action": "auto_mask_set", "use_automasking_topology": true})
+		"sculpt_clear_mask":
+			network.send_command("sculpt_extended", oid, {"action": "mask_clear"})
+		"sculpt_mesh_filter":
+			network.send_command("sculpt_extended", oid, {"action": "mesh_filter", "filter_type": "SMOOTH", "strength": 0.25})
+		"sculpt_cloth_filter":
+			network.send_command("sculpt_extended", oid, {"action": "cloth_filter", "cloth_type": "GRAVITY"})
+		"sculpt_voxel_grid":
+			network.send_command("sculpt_extended", oid, {"action": "voxel_size_set", "voxel_size": 0.05})
+		"weight_invert":
+			network.send_command("paint_ext", oid, {"mode": "WEIGHT", "action": "invert"})
+		"weight_smooth":
+			network.send_command("paint_ext", oid, {"mode": "WEIGHT", "action": "smooth", "factor": 0.5})
+		"weight_quantize":
+			network.send_command("paint_ext", oid, {"mode": "WEIGHT", "action": "quantize", "steps": 4})
+		"weight_levels":
+			network.send_command("paint_ext", oid, {"mode": "WEIGHT", "action": "levels", "gain": 1.1, "offset": 0.0})
+		"weight_clean", "weight_limit_total":
+			network.send_command("paint_ext", oid, {"mode": "WEIGHT", "action": "normalize"})
+		"weight_transfer":
+			network.send_command("paint_ext", oid, {"mode": "WEIGHT", "action": "transfer_weights"})
+		"weight_locks_pie":
+			network.send_command("paint_ext", oid, {"mode": "WEIGHT", "action": "lock_group"})
+		"vp_set_color":
+			network.send_command("paint_ext", oid, {"mode": "VERTEX", "action": "set_vertex_colors", "color": [1.0, 0.5, 0.2, 1.0]})
+		"vp_smooth_colors":
+			network.send_command("paint_ext", oid, {"mode": "VERTEX", "action": "smooth_vertex_colors"})
+		"vp_dirty_colors":
+			network.send_command("paint_ext", oid, {"mode": "VERTEX", "action": "dirty_vertex_colors"})
+		"vp_levels":
+			network.send_command("paint_ext", oid, {"mode": "VERTEX", "action": "levels", "gain": 1.1, "offset": 0.0})
+		"vp_invert_colors":
+			network.send_command("paint_ext", oid, {"mode": "VERTEX", "action": "invert_vertex_colors"})
+		"vp_hsv_adjust":
+			network.send_command("paint_ext", oid, {"mode": "VERTEX", "action": "hsv", "h": 0.05, "s": 1.1, "v": 1.0})
+		"vp_mask_toggle":
+			_show_toast("Vertex Paint Masking toggled [M]", Color(0.45, 0.88, 1.0))
+		"gp3_line":
+			network.send_command("gp3_draw_shape", oid, {"shape": "line", "start": [-0.5, 0.0, 0.0], "end": [0.5, 0.0, 0.0]})
+		"gp3_box":
+			network.send_command("gp3_draw_shape", oid, {"shape": "box", "center": [0.0, 0.0, 0.0], "size": [0.5, 0.5, 0.0]})
+		"gp3_circle":
+			network.send_command("gp3_draw_shape", oid, {"shape": "circle", "center": [0.0, 0.0, 0.0], "radius": 0.4})
+		"gp3_arc":
+			network.send_command("gp3_draw_shape", oid, {"shape": "arc", "center": [0.0, 0.0, 0.0], "radius": 0.4})
+		"gp3_erase_stroke":
+			network.send_command("gp3_edit_ext", oid, {"action": "erase_gp3_stroke", "center": [0.0, 0.0, 0.0], "radius": 0.3})
+		"gp3_interpolate":
+			network.send_command("gp3_draw_shape", oid, {"shape": "interpolate", "factor": 0.5})
+		"gp3_outline":
+			network.send_command("gp3_edit_ext", oid, {"action": "outline"})
+		"gp3_fill_bucket":
+			network.send_command("gp3_draw_shape", oid, {"shape": "fill", "center": [0.0, 0.0, 0.0]})
+		"quick_liquid":
+			network.send_command("physics_fluid", oid, {"action": "quick_effect", "effect": "QUICK_LIQUID"})
+		"quick_smoke":
+			network.send_command("physics_fluid", oid, {"action": "quick_effect", "effect": "QUICK_SMOKE"})
+		"quick_fur":
+			network.send_command("physics_fluid", oid, {"action": "quick_effect", "effect": "QUICK_FUR"})
+		"quick_explode":
+			network.send_command("physics_fluid", oid, {"action": "quick_effect", "effect": "QUICK_EXPLODE"})
+		"physics_free_bake":
+			network.send_command("physics_rb_world_and_constraints", oid, {"action": "free_bake"})
+		"physics_add_rigidbody":
+			network.send_command("physics_toggle", oid, {"kind": "RIGID_BODY", "enabled": true})
+		"physics_add_cloth":
+			network.send_command("physics_toggle", oid, {"kind": "CLOTH", "enabled": true})
+		"physics_add_wind":
+			network.send_command("add_force_field", "", {"field_type": "WIND", "strength": 2.0})
+		"hair_comb", "hair_add", "hair_grow", "hair_puff", "hair_delete", "hair_smooth", "hair_pinch", "hair_density":
+			var h_brush: String = "grow_shrink" if action_id == "hair_grow" else action_id.substr(5)
+			network.send_command("curves_sculpt", oid, {"brush_type": h_brush})
+		"particle_comb", "particle_add", "particle_length", "particle_puff", "particle_cut", "particle_smooth", "particle_weight":
+			network.send_command("particle_system_op", oid, {"action": "particle_edit_stroke", "tool": action_id.substr(9).to_upper()})
+		# --- Wave 6: VSE, Movie Clip Tracking & Masking Radials ---
+		"vse_add_color":
+			network.send_command("vse_ext", "", {"action": "add_color_strip", "name": "ColorStrip", "channel": 1, "frame_start": 1, "length": 40})
+		"vse_blade_split":
+			network.send_command("vse_ext", "", {"action": "blade_split"})
+		"vse_crossfade":
+			network.send_command("vse_ext", "", {"action": "add_fade", "duration": 20})
+		"vse_retiming":
+			network.send_command("vse_ext", "", {"action": "retiming_add", "speed": 1.5})
+		"vse_delete_strip":
+			network.send_command("vse_ext", "", {"action": "delete_strip"})
+		"vse_make_meta":
+			network.send_command("vse_ext", "", {"action": "meta_make"})
+		"vse_strip_mod":
+			network.send_command("vse_ext", "", {"action": "add_strip_modifier", "mod_type": "COLOR_BALANCE"})
+		"vse_preview":
+			network.send_command("vse_ext", "", {"action": "render_vse_preview"})
+		"clip_add_marker":
+			network.send_command("clip_ext", "", {"action": "add_marker", "x": 0.5, "y": 0.5})
+		"clip_track_fwd":
+			network.send_command("clip_ext", "", {"action": "track_markers", "forward": true})
+		"clip_track_bwd":
+			network.send_command("clip_ext", "", {"action": "track_markers", "forward": false})
+		"clip_solve_cam":
+			network.send_command("clip_ext", "", {"action": "solve_camera"})
+		"clip_delete_track":
+			network.send_command("clip_ext", "", {"action": "delete_track"})
+		"clip_stabilize_2d":
+			network.send_command("clip_ext", "", {"action": "stabilize_2d", "enabled": true})
+		"clip_plane_track":
+			network.send_command("clip_ext", "", {"action": "plane_track_add"})
+		"clip_mask_mode":
+			if motion_track_panel != null:
+				window_mgr.set_panel_visible("motion_track", true)
+			_show_toast("Clip Mask Mode", Color(0.45, 0.88, 1.0))
+		"clip_track_mode":
+			if motion_track_panel != null:
+				window_mgr.set_panel_visible("motion_track", true)
+			_show_toast("Clip Track Mode", Color(0.45, 0.88, 1.0))
+		"mask_create":
+			network.send_command("mask_op", "", {"action": "create", "name": "SpatialMask"})
+		"mask_add_spline":
+			network.send_command("mask_op", "", {"action": "add_shape", "shape": "CIRCLE"})
+		"mask_handle_type":
+			network.send_command("mask_op", "", {"action": "set_handle_type", "handle_type": "AUTO"})
+		"mask_feather":
+			network.send_command("mask_op", "", {"action": "set_feather", "feather": 0.08})
+		"mask_delete":
+			network.send_command("mask_op", "", {"action": "list_masks"})
+		"mask_toggle_cyclic":
+			network.send_command("mask_op", "", {"action": "toggle_cyclic"})
+		"mask_switch_dir":
+			network.send_command("mask_op", "", {"action": "switch_direction"})
 		"toggle_toolbar":
 			var wp := window_mgr.get_panel("workspace_palette")
 			if wp != null:
@@ -6051,3 +6447,32 @@ func _show_toast(message: String, color: Color) -> void:
 	tween.tween_interval(3.4)
 	tween.tween_property(panel, "modulate:a", 0.0, 0.45)
 	tween.tween_callback(panel.queue_free)
+
+
+func _apply_local_viewport_option(popover: String, key: String, val: Variant) -> void:
+	var cam: Camera3D = desktop_ctrl.camera if (not _is_vr_mode and desktop_ctrl != null) else (vr_rig.xr_camera if vr_rig != null else null)
+	match key:
+		"lens", "focal_length":
+			if cam != null:
+				var fl: float = clampf(float(val), 10.0, 250.0)
+				cam.fov = clampf(rad_to_deg(2.0 * atan(18.0 / fl)), 10.0, 120.0)
+		"clip_start":
+			if cam != null:
+				cam.near = clampf(float(val), 0.001, 10.0)
+		"clip_end":
+			if cam != null:
+				cam.far = clampf(float(val), 10.0, 10000.0)
+		"show_gizmo":
+			if transform_gizmo != null:
+				transform_gizmo.visible = bool(val)
+		"show_floor", "show_grid":
+			if spatial_env != null and spatial_env.has_method(&"set_grid_visible"):
+				spatial_env.call(&"set_grid_visible", bool(val))
+		"xray", "show_xray":
+			if mesh_builder != null and mesh_builder.has_method(&"set_xray_enabled"):
+				mesh_builder.call(&"set_xray_enabled", bool(val))
+		"wireframe":
+			if mesh_builder != null and mesh_builder.has_method(&"set_wireframe_overlay"):
+				mesh_builder.call(&"set_wireframe_overlay", bool(val))
+		"shading_type":
+			_show_toast("Viewport Shading (%s): %s" % [popover, str(val)], Color(0.45, 0.85, 1.0))

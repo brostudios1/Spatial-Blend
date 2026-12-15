@@ -46,6 +46,20 @@ class ObjectTypesOpsHandler:
             return godot_vec_to_blender(raw)
         return Vector((float(raw[0]), float(raw[1]), float(raw[2])))
 
+    def _rev(self, bump: bool = False) -> int:
+        if self.engine is not None:
+            if bump:
+                self.engine.revision += 1
+            return self.engine.revision
+        return 0
+
+    def _ok(self, op: str, object_id: str, msg: str = "OK", dirty: Optional[List[str]] = None, data: Any = None) -> OpResult:
+        rev = self._rev(bump=True)
+        return OpResult(True, op, object_id, msg, rev, dirty_objects=list(dirty) if dirty else ([object_id] if object_id else []), data=data)
+
+    def _err(self, op: str, object_id: str, msg: str) -> OpResult:
+        return OpResult(False, op, object_id, msg, self._rev(bump=False), error=msg)
+
     @staticmethod
     def _find_object(object_id: str) -> Optional[Any]:
         return bpy.data.objects.get(object_id)
@@ -84,21 +98,26 @@ class ObjectTypesOpsHandler:
             elif otype == "SPEAKER":
                 obj = self._make_speaker(name, params)
             else:
-                return OpResult(False, f"unsupported object type: {otype}", {})
+                return self._err("add_blender_object", object_id, f"unsupported object type: {otype}")
 
-            obj.name = object_id
+            if object_id:
+                obj.name = object_id
             obj.location = loc
             obj.rotation_euler = rot
             obj.scale = scale
             self._link(obj, params.get("collection"))
 
-            return OpResult(True, "", {
-                "object_id": obj.name,
-                "type": obj.type,
-                "data_name": obj.data.name if obj.data else "",
-            })
+            return self._ok(
+                "add_blender_object", obj.name, f"Added {obj.type} '{obj.name}'",
+                dirty=[obj.name],
+                data={
+                    "object_id": obj.name,
+                    "type": obj.type,
+                    "data_name": obj.data.name if obj.data else "",
+                },
+            )
         except Exception as exc:  # noqa: BLE001
-            return OpResult(False, f"op_add_blender_object failed: {exc}", {})
+            return self._err("add_blender_object", object_id, f"op_add_blender_object failed: {exc}")
 
     # ---- per-type builders ------------------------------------------- #
     def _make_curve(self, name: str, params: Dict[str, Any]) -> Any:
@@ -299,7 +318,7 @@ class ObjectTypesOpsHandler:
         try:
             obj = self._find_object(object_id)
             if obj is None or obj.type != "FONT":
-                return OpResult(False, f"FONT object not found: {object_id}", {})
+                return self._err("edit_text_object", object_id, f"FONT object not found: {object_id}")
             cu = obj.data
             for key in ("body", "size", "extrude", "bevel_depth", "bevel_resolution",
                         "align_x", "align_y", "space_character", "space_word",
@@ -312,6 +331,16 @@ class ObjectTypesOpsHandler:
                         setattr(cu, key, int(val))
                     else:
                         setattr(cu, key, float(val))
+            if hasattr(cu, "body_format"):
+                for bf in cu.body_format:
+                    if "bold" in params:
+                        bf.use_bold = bool(params["bold"])
+                    if "italic" in params:
+                        bf.use_italic = bool(params["italic"])
+                    if "underline" in params:
+                        bf.use_underline = bool(params["underline"])
+                    if "small_caps" in params:
+                        bf.use_small_caps = bool(params["small_caps"])
 
             if bool(params.get("convert_to_mesh", False)):
                 depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -320,11 +349,11 @@ class ObjectTypesOpsHandler:
                 new_obj = bpy.data.objects.new(obj.name + "_mesh", mesh)
                 new_obj.matrix_world = obj.matrix_world.copy()
                 self._link(new_obj, obj.users_collection[0] if obj.users_collection else None)
-                return OpResult(True, "", {"object_id": new_obj.name, "type": "MESH"})
+                return self._ok("edit_text_object", new_obj.name, f"Converted '{obj.name}' to MESH", dirty=[new_obj.name], data={"object_id": new_obj.name, "type": "MESH"})
 
-            return OpResult(True, "", {"object_id": obj.name, "type": obj.type})
+            return self._ok("edit_text_object", obj.name, f"Updated text '{obj.name}'", dirty=[obj.name], data={"object_id": obj.name, "type": obj.type})
         except Exception as exc:  # noqa: BLE001
-            return OpResult(False, f"op_edit_text_object failed: {exc}", {})
+            return self._err("edit_text_object", object_id, f"op_edit_text_object failed: {exc}")
 
     # ------------------------------------------------------------------ #
     # 3. op_edit_metaball
@@ -333,25 +362,25 @@ class ObjectTypesOpsHandler:
         try:
             obj = self._find_object(object_id)
             if obj is None or obj.type != "META":
-                return OpResult(False, f"META object not found: {object_id}", {})
+                return self._err("edit_metaball", object_id, f"META object not found: {object_id}")
             mb = obj.data
             action = str(params.get("action", "")).lower()
 
             if action == "add_element":
                 subtype = str(params.get("type", "BALL")).upper()
                 if subtype not in _META_SUBTYPES:
-                    return OpResult(False, f"invalid metaball subtype: {subtype}", {})
+                    return self._err("edit_metaball", object_id, f"invalid metaball subtype: {subtype}")
                 el = mb.elements.new(type=subtype)
                 el.co = self._vec3(params, "co", (0.0, 0.0, 0.0))
                 el.radius = float(params.get("radius", 1.0))
                 el.stiffness = float(params.get("stiffness", 2.0))
                 el.use_negative = bool(params.get("use_negative", False))
-                return OpResult(True, "", {"element_index": len(mb.elements) - 1})
+                return self._ok("edit_metaball", obj.name, f"Added metaball element ({subtype})", dirty=[obj.name], data={"element_index": len(mb.elements) - 1})
 
             if action == "set_element":
                 idx = int(params.get("index", 0))
                 if idx < 0 or idx >= len(mb.elements):
-                    return OpResult(False, f"element index out of range: {idx}", {})
+                    return self._err("edit_metaball", object_id, f"element index out of range: {idx}")
                 el = mb.elements[idx]
                 if "co" in params:
                     el.co = self._vec3(params, "co", (0.0, 0.0, 0.0))
@@ -361,14 +390,14 @@ class ObjectTypesOpsHandler:
                     el.stiffness = float(params["stiffness"])
                 if "use_negative" in params:
                     el.use_negative = bool(params["use_negative"])
-                return OpResult(True, "", {"element_index": idx})
+                return self._ok("edit_metaball", obj.name, f"Updated metaball element {idx}", dirty=[obj.name], data={"element_index": idx})
 
             if action == "remove_element":
                 idx = int(params.get("index", 0))
                 if idx < 0 or idx >= len(mb.elements):
-                    return OpResult(False, f"element index out of range: {idx}", {})
+                    return self._err("edit_metaball", object_id, f"element index out of range: {idx}")
                 mb.elements.remove(mb.elements[idx])
-                return OpResult(True, "", {"removed_index": idx})
+                return self._ok("edit_metaball", obj.name, f"Removed metaball element {idx}", dirty=[obj.name], data={"removed_index": idx})
 
             if action == "set_resolution":
                 if "resolution" in params:
@@ -377,11 +406,11 @@ class ObjectTypesOpsHandler:
                     mb.render_resolution = float(params["render_resolution"])
                 if "threshold" in params:
                     mb.threshold = float(params["threshold"])
-                return OpResult(True, "", {"resolution": mb.resolution, "threshold": mb.threshold})
+                return self._ok("edit_metaball", obj.name, "Updated metaball resolution", dirty=[obj.name], data={"resolution": mb.resolution, "threshold": mb.threshold})
 
-            return OpResult(False, f"unknown metaball action: {action}", {})
+            return self._err("edit_metaball", object_id, f"unknown metaball action: {action}")
         except Exception as exc:  # noqa: BLE001
-            return OpResult(False, f"op_edit_metaball failed: {exc}", {})
+            return self._err("edit_metaball", object_id, f"op_edit_metaball failed: {exc}")
 
     # ------------------------------------------------------------------ #
     # 4. op_edit_lattice
@@ -390,7 +419,7 @@ class ObjectTypesOpsHandler:
         try:
             obj = self._find_object(object_id)
             if obj is None or obj.type != "LATTICE":
-                return OpResult(False, f"LATTICE object not found: {object_id}", {})
+                return self._err("edit_lattice", object_id, f"LATTICE object not found: {object_id}")
             lat = obj.data
             action = str(params.get("action", "")).lower()
 
@@ -398,40 +427,36 @@ class ObjectTypesOpsHandler:
                 lat.points_u = int(params.get("points_u", lat.points_u))
                 lat.points_v = int(params.get("points_v", lat.points_v))
                 lat.points_w = int(params.get("points_w", lat.points_w))
-                return OpResult(True, "", {
-                    "points_u": lat.points_u,
-                    "points_v": lat.points_v,
-                    "points_w": lat.points_w,
-                })
+                return self._ok("edit_lattice", obj.name, f"Set lattice resolution {lat.points_u}x{lat.points_v}x{lat.points_w}", dirty=[obj.name], data={"points_u": lat.points_u, "points_v": lat.points_v, "points_w": lat.points_w})
 
             if action == "move_point":
                 idx = int(params.get("index", 0))
                 if idx < 0 or idx >= len(lat.points):
-                    return OpResult(False, f"lattice point index out of range: {idx}", {})
+                    return self._err("edit_lattice", object_id, f"lattice point index out of range: {idx}")
                 lat.points[idx].co_deform = self._vec3(params, "co", (0.0, 0.0, 0.0))
-                return OpResult(True, "", {"index": idx})
+                return self._ok("edit_lattice", obj.name, f"Moved lattice point {idx}", dirty=[obj.name], data={"index": idx})
 
             if action == "set_interpolation":
                 interp = str(params.get("interpolation", "KEY_BSPLINE")).upper()
                 if interp not in _LATTICE_INTERP:
-                    return OpResult(False, f"invalid interpolation: {interp}", {})
+                    return self._err("edit_lattice", object_id, f"invalid interpolation: {interp}")
                 lat.interpolation_type_u = interp
                 lat.interpolation_type_v = interp
                 lat.interpolation_type_w = interp
-                return OpResult(True, "", {"interpolation": interp})
+                return self._ok("edit_lattice", obj.name, f"Set lattice interpolation {interp}", dirty=[obj.name], data={"interpolation": interp})
 
             if action == "bind_to_mesh":
                 target_id = str(params.get("target_mesh", ""))
                 target = self._find_object(target_id)
                 if target is None or target.type != "MESH":
-                    return OpResult(False, f"target mesh not found: {target_id}", {})
+                    return self._err("edit_lattice", object_id, f"target mesh not found: {target_id}")
                 mod = target.modifiers.new(name="Lattice", type="LATTICE")
                 mod.object = obj
-                return OpResult(True, "", {"target_mesh": target.name, "modifier": mod.name})
+                return self._ok("edit_lattice", obj.name, f"Bound lattice to '{target.name}'", dirty=[target.name], data={"target_mesh": target.name, "modifier": mod.name})
 
-            return OpResult(False, f"unknown lattice action: {action}", {})
+            return self._err("edit_lattice", object_id, f"unknown lattice action: {action}")
         except Exception as exc:  # noqa: BLE001
-            return OpResult(False, f"op_edit_lattice failed: {exc}", {})
+            return self._err("edit_lattice", object_id, f"op_edit_lattice failed: {exc}")
 
     # ------------------------------------------------------------------ #
     # 5. op_edit_curve_ops
@@ -440,26 +465,26 @@ class ObjectTypesOpsHandler:
         try:
             obj = self._find_object(object_id)
             if obj is None or obj.type not in ("CURVE", "SURFACE"):
-                return OpResult(False, f"CURVE/SURFACE object not found: {object_id}", {})
+                return self._err("edit_curve_ops", object_id, f"CURVE/SURFACE object not found: {object_id}")
             cu = obj.data
             action = str(params.get("action", "")).lower()
             spline_idx = int(params.get("spline_index", 0))
             if spline_idx < 0 or spline_idx >= len(cu.splines):
-                return OpResult(False, f"spline index out of range: {spline_idx}", {})
+                return self._err("edit_curve_ops", object_id, f"spline index out of range: {spline_idx}")
             sp = cu.splines[spline_idx]
 
             if action == "set_handle_type":
                 htype = str(params.get("handle_type", "AUTO")).upper()
                 if sp.type != "BEZIER":
-                    return OpResult(False, "set_handle_type requires BEZIER spline", {})
+                    return self._err("edit_curve_ops", object_id, "set_handle_type requires BEZIER spline")
                 for bp in sp.bezier_points:
                     bp.handle_left_type = htype
                     bp.handle_right_type = htype
-                return OpResult(True, "", {"handle_type": htype})
+                return self._ok("edit_curve_ops", obj.name, f"Set handle type {htype}", dirty=[obj.name], data={"handle_type": htype})
 
             if action == "toggle_cyclic":
                 sp.use_cyclic_u = not sp.use_cyclic_u
-                return OpResult(True, "", {"use_cyclic_u": sp.use_cyclic_u})
+                return self._ok("edit_curve_ops", obj.name, f"Cyclic={sp.use_cyclic_u}", dirty=[obj.name], data={"use_cyclic_u": sp.use_cyclic_u})
 
             if action == "subdivide":
                 cuts = int(params.get("cuts", 1))
@@ -467,37 +492,34 @@ class ObjectTypesOpsHandler:
                     sp.bezier_points.add(cuts)
                 else:
                     sp.points.add(cuts)
-                return OpResult(True, "", {"cuts": cuts})
+                return self._ok("edit_curve_ops", obj.name, f"Subdivided spline (+{cuts})", dirty=[obj.name], data={"cuts": cuts})
 
             if action == "switch_direction":
                 if sp.type == "BEZIER":
-                    pts = list(sp.bezier_points)
-                    for i, bp in enumerate(pts):
-                        src = pts[len(pts) - 1 - i]
-                        bp.co = src.co.copy()
-                        bp.handle_left = src.handle_right.copy()
-                        bp.handle_right = src.handle_left.copy()
+                    orig = [(bp.co.copy(), bp.handle_left.copy(), bp.handle_right.copy()) for bp in sp.bezier_points]
+                    for i, bp in enumerate(sp.bezier_points):
+                        co, hl, hr = orig[len(orig) - 1 - i]
+                        bp.co = co
+                        bp.handle_left = hr
+                        bp.handle_right = hl
                 else:
-                    pts = list(sp.points)
-                    for i, p in enumerate(pts):
-                        p.co = pts[len(pts) - 1 - i].co.copy()
-                return OpResult(True, "", {})
+                    orig = [p.co.copy() for p in sp.points]
+                    for i, p in enumerate(sp.points):
+                        p.co = orig[len(orig) - 1 - i]
+                return self._ok("edit_curve_ops", obj.name, "Switched spline direction", dirty=[obj.name])
 
             if action == "set_bevel":
                 cu.bevel_depth = float(params.get("bevel_depth", cu.bevel_depth))
                 cu.bevel_resolution = int(params.get("bevel_resolution", cu.bevel_resolution))
                 if "bevel_mode" in params:
                     cu.bevel_mode = str(params["bevel_mode"]).upper()
-                return OpResult(True, "", {
-                    "bevel_depth": cu.bevel_depth,
-                    "bevel_resolution": cu.bevel_resolution,
-                })
+                return self._ok("edit_curve_ops", obj.name, f"Set curve bevel {cu.bevel_depth:.3f}", dirty=[obj.name], data={"bevel_depth": cu.bevel_depth, "bevel_resolution": cu.bevel_resolution})
 
             if action == "set_tilt_radius":
                 idx = int(params.get("point_index", 0))
                 if sp.type == "BEZIER":
                     if idx < 0 or idx >= len(sp.bezier_points):
-                        return OpResult(False, f"point index out of range: {idx}", {})
+                        return self._err("edit_curve_ops", object_id, f"point index out of range: {idx}")
                     bp = sp.bezier_points[idx]
                     if "tilt" in params:
                         bp.tilt = float(params["tilt"])
@@ -505,20 +527,54 @@ class ObjectTypesOpsHandler:
                         bp.radius = float(params["radius"])
                 else:
                     if idx < 0 or idx >= len(sp.points):
-                        return OpResult(False, "edit_curve_ops", object_id, f"Point index out of range: {idx}", self.engine.revision, [], [])
+                        return self._err("edit_curve_ops", object_id, f"Point index out of range: {idx}")
                     pt = sp.points[idx]
                     if "tilt" in params:
                         pt.tilt = float(params["tilt"])
                     if "radius" in params:
                         pt.radius = float(params["radius"])
-                self.engine.revision += 1
-                return OpResult(True, "edit_curve_ops", obj.name, f"Updated tilt/radius on point {idx}", self.engine.revision, [obj.name], [])
+                return self._ok("edit_curve_ops", obj.name, f"Updated tilt/radius on point {idx}", dirty=[obj.name])
 
             if action == "convert_to_mesh":
                 with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
                     bpy.ops.object.convert(target="MESH")
                 self.engine.revision += 1
                 return OpResult(True, "edit_curve_ops", obj.name, f"Converted '{obj.name}' to MESH", self.engine.revision, [obj.name], [])
+
+            if action == "extrude_point":
+                offset = self._vec3(params, "offset", (0.5, 0.0, 0.0))
+                if sp.type == "BEZIER":
+                    last = sp.bezier_points[-1].co.copy()
+                    sp.bezier_points.add(1)
+                    nb = sp.bezier_points[-1]
+                    nb.co = last + offset
+                    nb.handle_left_type = "AUTO"
+                    nb.handle_right_type = "AUTO"
+                else:
+                    last = sp.points[-1].co.copy()
+                    sp.points.add(1)
+                    sp.points[-1].co = (last.x + offset.x, last.y + offset.y, last.z + offset.z, 1.0)
+                return self._ok("edit_curve_ops", obj.name, "Extruded curve point", dirty=[obj.name])
+
+            if action == "draw_curve_stroke":
+                pts = params.get("points", [])
+                if not pts or len(pts) < 2:
+                    return self._err("edit_curve_ops", object_id, "draw_curve_stroke requires >=2 points")
+                nsp = cu.splines.new(type="BEZIER")
+                nsp.bezier_points.add(len(pts) - 1)
+                for i, p in enumerate(pts):
+                    bp = nsp.bezier_points[i]
+                    bp.co = Vector((float(p[0]), float(p[1]), float(p[2])))
+                    bp.handle_left_type = "AUTO"
+                    bp.handle_right_type = "AUTO"
+                return self._ok("edit_curve_ops", obj.name, f"Added drawn Bezier spline ({len(pts)} pts)", dirty=[obj.name])
+
+            if action == "set_spline_type":
+                stype = str(params.get("spline_type", "BEZIER")).upper()
+                if stype not in ("POLY", "BEZIER", "NURBS"):
+                    return self._err("edit_curve_ops", object_id, f"Invalid spline type: {stype}")
+                sp.type = stype
+                return self._ok("edit_curve_ops", obj.name, f"Spline type -> {stype}", dirty=[obj.name])
 
             return OpResult(False, "edit_curve_ops", object_id, f"Unknown curve action '{action}'", self.engine.revision, [], [])
         except Exception as exc:

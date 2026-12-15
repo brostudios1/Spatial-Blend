@@ -30,6 +30,11 @@ class BlenderNumberSlider:
 	extends Control
 
 	signal value_changed(new_val: float, record_undo: bool)
+	signal driver_expression_entered(expr: String)
+
+	static var _scalar_clipboard: float = 0.0
+	static var _scalar_clipboard_valid: bool = false
+	var default_value: float = 0.0
 
 	var value: float = 0.0
 	var soft_min: float = 0.0
@@ -62,6 +67,7 @@ class BlenderNumberSlider:
 
 	func configure(p: Dictionary) -> void:
 		value = float(p.get("value", 0.0))
+		default_value = float(p.get("default", value))
 		soft_min = float(p.get("soft_min", 0.0))
 		soft_max = float(p.get("soft_max", 1.0))
 		hard_min = float(p.get("hard_min", -1.0e9))
@@ -197,8 +203,30 @@ class BlenderNumberSlider:
 					_hover_left = hl
 					_hover_right = hr
 					queue_redraw()
-		elif event is InputEventMouseButton:
-			pass
+		elif event is InputEventKey:
+			var ke := event as InputEventKey
+			if ke.pressed and not ke.echo:
+				if (ke.ctrl_pressed or ke.meta_pressed) and ke.keycode == KEY_C:
+					_scalar_clipboard = value
+					_scalar_clipboard_valid = true
+					accept_event()
+				elif (ke.ctrl_pressed or ke.meta_pressed) and ke.keycode == KEY_V and _scalar_clipboard_valid:
+					value = clampf(_scalar_clipboard, hard_min, hard_max)
+					if is_int:
+						value = float(int(round(value)))
+					queue_redraw()
+					value_changed.emit(value, true)
+					accept_event()
+				elif ke.keycode == KEY_BACKSPACE:
+					value = clampf(default_value, hard_min, hard_max)
+					queue_redraw()
+					value_changed.emit(value, true)
+					accept_event()
+				elif ke.keycode == KEY_MINUS:
+					value = clampf(-value, hard_min, hard_max)
+					queue_redraw()
+					value_changed.emit(value, true)
+					accept_event()
 
 
 	func _step(dir: float) -> void:
@@ -243,6 +271,14 @@ class BlenderNumberSlider:
 		_editing = false
 		var parsed: float = value
 		var cleaned: String = txt.strip_edges()
+		if cleaned.begins_with("#") and cleaned.length() > 1:
+			var expr: String = cleaned.substr(1).strip_edges()
+			if _edit != null:
+				_edit.queue_free()
+				_edit = null
+			driver_expression_entered.emit(expr)
+			queue_redraw()
+			return
 		if cleaned.is_valid_float():
 			parsed = cleaned.to_float()
 		elif cleaned.is_valid_int():

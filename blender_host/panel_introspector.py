@@ -801,10 +801,64 @@ class PanelIntrospectorHandler:
                 return st.modifiers.get(parts[2]) if st else None
         if rna_path.startswith("clip:"):
             return bpy.data.movieclips.get(rna_path.split(":", 1)[1])
+        if rna_path.startswith("mask:"):
+            return bpy.data.masks.get(rna_path.split(":", 1)[1])
+        if rna_path.startswith("fmodifier:"):
+            parts = rna_path.split(":")
+            if len(parts) == 4:
+                owner = bpy.data.actions.get(parts[1]) or bpy.data.objects.get(parts[1])
+                action = owner if (owner is not None and (hasattr(owner, "layers") or hasattr(owner, "fcurves"))) else (owner.animation_data.action if (owner and getattr(owner, "animation_data", None)) else None)
+                if action is not None:
+                    fcurves = []
+                    for layer in getattr(action, "layers", ()) or ():
+                        for strip in getattr(layer, "strips", ()) or ():
+                            for cb in getattr(strip, "channelbags", ()) or ():
+                                fcurves.extend(list(getattr(cb, "fcurves", ()) or ()))
+                    if not fcurves and hasattr(action, "fcurves"):
+                        fcurves = list(action.fcurves)
+                    try:
+                        fc_i, mod_i = int(parts[2]), int(parts[3])
+                        if 0 <= fc_i < len(fcurves) and 0 <= mod_i < len(fcurves[fc_i].modifiers):
+                            return fcurves[fc_i].modifiers[mod_i]
+                    except ValueError:
+                        return None
+            return None
+        if rna_path.startswith("nla_strip:"):
+            parts = rna_path.split(":")
+            if len(parts) == 4:
+                t_obj = bpy.data.objects.get(parts[1]) or obj
+                ad = getattr(t_obj, "animation_data", None)
+                tracks = list(getattr(ad, "nla_tracks", ()) or ()) if ad else []
+                try:
+                    ti, si = int(parts[2]), int(parts[3])
+                    if 0 <= ti < len(tracks) and 0 <= si < len(tracks[ti].strips):
+                        return tracks[ti].strips[si]
+                except ValueError:
+                    return None
+            return None
+        if rna_path == "outliner_filter":
+            return bpy.context.view_layer or (scene.view_layers[0] if len(scene.view_layers) else None)
+        if rna_path.startswith("asset_meta:"):
+            parts = rna_path.split(":", 2)
+            if len(parts) == 3:
+                coll = getattr(bpy.data, parts[1].lower() + "s", None) or getattr(bpy.data, parts[1].lower(), None)
+                blk = coll.get(parts[2]) if coll is not None and hasattr(coll, "get") else None
+                return getattr(blk, "asset_data", None) if blk is not None else None
+            return None
         if rna_path.startswith("prefs."):
-            sub = rna_path.split(".", 1)[1]
-            if sub in ("edit", "filepaths", "inputs", "view", "system"):
-                return getattr(bpy.context.preferences, sub, None)
+            sub = rna_path.split(".", 1)[1].lower()
+            pref_aliases = {
+                "interface": "view", "viewport": "view", "lights": "view", "view": "view",
+                "themes": "themes",
+                "editing": "edit", "animation": "edit", "edit": "edit",
+                "input": "inputs", "navigation": "inputs", "inputs": "inputs",
+                "keymap": "keymap", "system": "system",
+                "save_load": "filepaths", "file_paths": "filepaths", "filepaths": "filepaths",
+                "experimental": "experimental", "extensions": "extensions", "apps": "apps",
+            }
+            attr = pref_aliases.get(sub)
+            if attr:
+                return getattr(bpy.context.preferences, attr, None)
         if rna_path == "orientation_slot":
             slots = getattr(scene, "transform_orientation_slots", None)
             return slots[0] if slots else None

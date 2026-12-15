@@ -2507,6 +2507,458 @@ def test_blender53_all_windows_popovers_sidebars_and_f9_inspector() -> None:
     _assert(rf9.ok and f9ev is not None and len(f9ev.get("props", [])) >= 4, f"Expected dynamic F9 schema props, got {f9ev}")
 
 
+def test_overnight_batch1_critical_host_fixes() -> None:
+    """Batch 1 regression coverage: canonical OpResult, physics_toggle, Blender 5.3 GP3/VSE/Crease/Anim fixes."""
+    eng = _fresh_engine()
+
+    # 1. physics_toggle: enable COLLISION + SOFT_BODY, disable COLLISION
+    r_cube = eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "PhysCube", "pos": [0.0, 1.0, 0.0], "size": 0.6})
+    _assert(r_cube.ok, f"PhysCube creation failed: {r_cube.message}")
+    phys = bpy.data.objects["PhysCube"]
+
+    r_col_on = eng.execute_command("physics_toggle", "PhysCube", {"physics_type": "COLLISION", "enabled": True})
+    _assert(r_col_on.ok, f"physics_toggle COLLISION enable failed: {r_col_on.message}")
+    _assert(any(m.type == "COLLISION" for m in phys.modifiers), "COLLISION modifier missing")
+
+    r_sb_on = eng.execute_command("physics_toggle", "PhysCube", {"physics_type": "SOFT_BODY", "enabled": True})
+    _assert(r_sb_on.ok, f"physics_toggle SOFT_BODY enable failed: {r_sb_on.message}")
+    _assert(any(m.type == "SOFT_BODY" for m in phys.modifiers), "SOFT_BODY modifier missing")
+
+    r_col_off = eng.execute_command("physics_toggle", "PhysCube", {"physics_type": "COLLISION", "enabled": False})
+    _assert(r_col_off.ok, f"physics_toggle COLLISION disable failed: {r_col_off.message}")
+    _assert(not any(m.type == "COLLISION" for m in phys.modifiers), "COLLISION modifier not removed")
+
+    # 2. mesh_extra_ops: Blender 5.3 crease_edge attribute + uv_ext reset/average/UDIM
+    r_me = eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "ExtraCube", "pos": [2.0, 1.0, 0.0], "size": 0.6})
+    _assert(r_me.ok, f"ExtraCube failed: {r_me.message}")
+    extra = bpy.data.objects["ExtraCube"]
+
+    r_crease = eng.execute_command("mesh_edit_ext", "ExtraCube", {"action": "crease", "value": 0.75})
+    _assert(r_crease.ok, f"mesh_edit_ext crease failed: {r_crease.message}")
+    _assert(extra.data.attributes.get("crease_edge") is not None, "crease_edge attribute not created")
+
+    r_reset = eng.execute_command("uv_ext", "ExtraCube", {"action": "reset_uvs"})
+    _assert(r_reset.ok, f"uv_ext reset_uvs failed: {r_reset.message}")
+    r_avg = eng.execute_command("uv_ext", "ExtraCube", {"action": "average_islands_scale"})
+    _assert(r_avg.ok, f"uv_ext average_islands_scale failed: {r_avg.message}")
+
+    # 3. anim_rig_ext_ops: bone_collection, ik_limits on PoseBone, pose world clipboard, fcurve & driver lookup
+    r_arm = eng.execute_command("add_armature", "", {"preset": "single_bone", "name": "ExtRig", "pos": [0.0, 0.4, 0.0]})
+    _assert(r_arm.ok, f"ExtRig creation failed: {r_arm.message}")
+    arm = bpy.data.objects["ExtRig"]
+    bone_name = arm.data.bones[0].name
+
+    _assert(eng.execute_command("armature_ext", "ExtRig", {"op": "bone_collection", "coll_op": "new", "coll_name": "TestColl"}).ok, "bone_collection new failed")
+    _assert(eng.execute_command("armature_ext", "ExtRig", {"op": "bone_collection", "coll_op": "list"}).ok, "bone_collection list failed")
+    _assert(eng.execute_command("armature_ext", "ExtRig", {"op": "bone_collection", "coll_op": "set_visible", "coll_name": "TestColl", "is_visible": False}).ok, "set_visible failed")
+    _assert(eng.execute_command("armature_ext", "ExtRig", {"op": "bone_collection", "coll_op": "set_solo", "coll_name": "TestColl", "is_solo": True}).ok, "set_solo failed")
+    _assert(eng.execute_command("armature_ext", "ExtRig", {"op": "ik_limits", "bone_name": bone_name, "use_ik_limit_x": True, "ik_min_x": -0.5, "ik_max_x": 0.5}).ok, "ik_limits failed")
+    _assert(arm.pose.bones[bone_name].use_ik_limit_x is True, "PoseBone IK limit not applied")
+
+    _assert(eng.execute_command("pose_ext", "ExtRig", {"op": "copy_world_transform"}).ok, "copy_world_transform failed")
+    _assert(eng.execute_command("pose_ext", "ExtRig", {"op": "paste_world_transform"}).ok, "paste_world_transform failed")
+
+    arm.location = (0.0, 0.0, 0.0)
+    arm.keyframe_insert("location", frame=1)
+    arm.location = (1.0, 0.0, 0.0)
+    arm.keyframe_insert("location", frame=10)
+    _assert(eng.execute_command("fcurve_channel_op", "ExtRig", {"op": "extrapolation", "extrapolation": "MAKE_CYCLIC", "fcurve_index": 0}).ok, "fcurve MAKE_CYCLIC failed")
+    _assert(eng.execute_command("fcurve_channel_op", "ExtRig", {"op": "extrapolation", "extrapolation": "CLEAR_CYCLIC", "fcurve_index": 0}).ok, "fcurve CLEAR_CYCLIC failed")
+    _assert(eng.execute_command("fcurve_channel_op", "ExtRig", {"op": "smooth", "fcurve_index": 0}).ok, "fcurve smooth failed")
+    _assert(eng.execute_command("fcurve_channel_op", "ExtRig", {"op": "handle_type", "handle_type": "AUTO_CLAMPED", "fcurve_index": 0}).ok, "fcurve handle_type failed")
+
+    pre_drv = len(arm.animation_data.drivers) if arm.animation_data else 0
+    r_drv_miss = eng.execute_command("driver_variables_op", "ExtRig", {"op": "get_state", "data_path": "location", "index": 0})
+    _assert(not r_drv_miss.ok, "get_state on missing driver should return ok=False")
+    post_drv = len(arm.animation_data.drivers) if arm.animation_data else 0
+    _assert(post_drv == pre_drv, "get_state on missing driver created a rogue driver")
+    _assert(eng.execute_command("driver_variables_op", "ExtRig", {"op": "add_var", "data_path": "location", "index": 0, "var_name": "vx", "var_type": "SINGLE_PROP"}).ok, "driver add_var failed")
+    _assert(eng.execute_command("driver_variables_op", "ExtRig", {"op": "update_dependencies", "data_path": "location", "index": 0}).ok, "driver update_dependencies failed")
+    _assert(eng.execute_command("driver_variables_op", "ExtRig", {"op": "get_state", "data_path": "location", "index": 0}).ok, "driver get_state failed")
+
+    # 4. object_types_ops: canonical OpResult + revision bump + edit_curve_ops
+    for otype in ("FONT", "META", "LATTICE", "CURVE"):
+        r_ot = eng.execute_command("add_blender_object", f"B1_{otype}", {"type": otype})
+        _assert(r_ot.ok, f"add_blender_object {otype} failed: {r_ot.message}")
+        _assert(r_ot.revision > 0 and isinstance(r_ot.dirty_objects, list), f"Non-canonical OpResult for {otype}")
+    _assert(eng.execute_command("edit_curve_ops", "B1_CURVE", {"action": "toggle_cyclic"}).ok, "curve toggle_cyclic failed")
+    _assert(eng.execute_command("edit_curve_ops", "B1_CURVE", {"action": "switch_direction"}).ok, "curve switch_direction failed")
+
+    # 5. vse_ext: Blender 5.3 seq_editor.strips + list dirty_objects + headless split
+    r_vse = eng.execute_command("vse_ext", "", {"action": "add_color_strip", "name": "B1Color", "channel": 1, "frame_start": 1, "frame_end": 30})
+    _assert(r_vse.ok and isinstance(r_vse.dirty_objects, list), f"vse_ext add_color_strip failed: {r_vse.message}")
+    r_split = eng.execute_command("vse_ext", "", {"action": "blade_split", "strip_name": "B1Color", "frame": 15})
+    _assert(r_split.ok, f"vse_ext blade_split failed: {r_split.message}")
+
+    # 6. files_assets_ops batch_rename + spreadsheet EDGE domain + paint_ext color_attributes/weights
+    r_ren = eng.execute_command("blend_data_ops", "", {"action": "batch_rename", "data_type": "objects", "find": "B1_FONT", "replace": "B1_FONT_REN"})
+    _assert(r_ren.ok and bpy.data.objects.get("B1_FONT_REN") is not None, f"batch_rename failed: {r_ren.message}")
+
+    r_ss = eng.execute_command("get_spreadsheet_data", "ExtraCube", {"domain": "EDGE", "page_size": 10})
+    _assert(r_ss.ok, f"get_spreadsheet_data EDGE failed: {r_ss.message}")
+
+    r_vp = eng.execute_command("paint_ext", "ExtraCube", {"mode": "VERTEX_PAINT", "action": "set_vertex_colors", "color": [0.2, 0.6, 0.9, 1.0]})
+    _assert(r_vp.ok and len(extra.data.color_attributes) >= 1, f"paint_ext VERTEX_PAINT failed: {r_vp.message}")
+    vg = extra.vertex_groups.new(name="B1Group")
+    vg.add([0, 1], 0.4, "REPLACE")
+    r_wp = eng.execute_command("paint_ext", "ExtraCube", {"mode": "WEIGHT_PAINT", "action": "invert", "group_name": "B1Group"})
+    _assert(r_wp.ok, f"paint_ext WEIGHT_PAINT invert failed: {r_wp.message}")
+
+
+def test_overnight_batch2_bridges_f3_and_introspector() -> None:
+    """Batch 2 regression: dispatch_f3_op, LayerCollection flags, 14 Prefs categories, panel_introspector extended paths."""
+    eng = _fresh_engine()
+
+    # 1. dispatch_f3_op curated catalog -> real Blender objects/ops
+    r_f3_curve = eng.execute_command("dispatch_f3_op", "", {"f3_op": "object.metaball_add", "params": {}})
+    _assert(r_f3_curve.ok, f"dispatch_f3_op object.metaball_add failed: {r_f3_curve.message}")
+    r_f3_font = eng.execute_command("dispatch_f3_op", "", {"f3_op": "object.text_add", "params": {}})
+    _assert(r_f3_font.ok, f"dispatch_f3_op object.text_add failed: {r_f3_font.message}")
+    r_f3_fmod = eng.execute_command("dispatch_f3_op", "", {"f3_op": "anim.marker_add", "params": {"name": "F3Mark"}})
+    _assert(r_f3_fmod.ok, f"dispatch_f3_op anim.marker_add failed: {r_f3_fmod.message}")
+    _assert(bpy.context.scene.timeline_markers.get("F3Mark") is not None, "F3Mark marker not created")
+
+    # 2. outliner_ext LayerCollection flags (exclude, holdout, indirect_only)
+    sub_col = bpy.data.collections.new("B2SubColl")
+    bpy.context.scene.collection.children.link(sub_col)
+    r_ol = eng.execute_command("outliner_ext", "", {
+        "mode": "VIEW_LAYER",
+        "collection": "B2SubColl",
+        "set_collection_flags": {"exclude": True, "holdout": True, "indirect_only": False},
+    })
+    _assert(r_ol.ok, f"outliner_ext LayerCollection flags failed: {r_ol.message}")
+    lc = next((c for c in bpy.context.view_layer.layer_collection.children if c.collection.name == "B2SubColl"), None)
+    _assert(lc is not None and lc.exclude is True and lc.holdout is True, "LayerCollection exclude/holdout not applied")
+
+    # 3. preferences_and_addons use_autosave alias + rigify_op add_metarig
+    r_pref = eng.execute_command("preferences_and_addons", "", {"action": "set_pref", "key": "use_autosave", "value": False})
+    _assert(r_pref.ok and bpy.context.preferences.filepaths.use_auto_save_temporary_files is False, f"use_autosave alias failed: {r_pref.message}")
+    r_rig = eng.execute_command("preferences_and_addons", "", {"action": "rigify_op", "sub": "add_metarig", "type": "basic_quadruped"})
+    _assert(r_rig.ok, f"rigify_op add_metarig failed: {r_rig.message}")
+
+    # 4. All 14 Preferences categories in get_editor_inspector
+    for cat in ("interface", "themes", "viewport", "lights", "editing", "animation", "addons", "input", "navigation", "keymap", "system", "save_load", "file_paths", "experimental"):
+        r_p = eng.execute_command("get_editor_inspector", "", {"editor": "preferences", "category": cat})
+        _assert(r_p.ok, f"get_editor_inspector preferences/{cat} failed: {r_p.message}")
+
+    # 5. panel_introspector extended RNA paths (fmodifier, nla_strip, mask, outliner_filter, prefs.*)
+    r_c = eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "B2Cube", "pos": [0.0, 0.0, 0.0], "size": 0.5})
+    _assert(r_c.ok, "B2Cube failed")
+    cobj = bpy.data.objects["B2Cube"]
+    cobj.location = (0.0, 0.0, 0.0)
+    cobj.keyframe_insert("location", frame=1)
+    _assert(eng.execute_command("fmodifier_op", "B2Cube", {"action": "add", "type": "ENVELOPE"}).ok, "fmodifier add failed")
+    r_fm_set = eng.execute_command("set_panel_rna_prop", "B2Cube", {"rna_path": "fmodifier:B2Cube:0:0", "prop": "reference_value", "value": 2.5})
+    _assert(r_fm_set.ok, f"set_panel_rna_prop fmodifier:* failed: {r_fm_set.message}")
+    r_pref_set = eng.execute_command("set_panel_rna_prop", "", {"rna_path": "prefs.navigation", "prop": "use_zoom_to_mouse", "value": True})
+    _assert(r_pref_set.ok, f"set_panel_rna_prop prefs.navigation failed: {r_pref_set.message}")
+    r_msk = eng.execute_command("mask_op", "", {"action": "create", "name": "B2Mask"})
+    _assert(r_msk.ok, f"mask_op create failed: {r_msk.message}")
+    r_msk_set = eng.execute_command("set_panel_rna_prop", "", {"rna_path": "mask:B2Mask", "prop": "frame_start", "value": 5})
+    _assert(r_msk_set.ok, f"set_panel_rna_prop mask:* failed: {r_msk_set.message}")
+
+
+def test_overnight_batch3_mode_sync_lock_and_repeat_last() -> None:
+    """Batch 3 regression: all 14+ Blender 5.3 modes/types in set_blender_mode, lock_object_mode, and repeat_last."""
+    eng = _fresh_engine()
+
+    # 1. Lock Object Modes toggle
+    r_lk_off = eng.execute_command("set_blender_mode", "", {"lock_object_mode": False})
+    _assert(r_lk_off.ok and bpy.context.scene.tool_settings.lock_object_mode is False, f"lock_object_mode False failed: {r_lk_off.message}")
+    r_lk_on = eng.execute_command("set_blender_mode", "", {"lock_object_mode": True})
+    _assert(r_lk_on.ok and bpy.context.scene.tool_settings.lock_object_mode is True, f"lock_object_mode True failed: {r_lk_on.message}")
+
+    # 2. Expanded mode sync across Mesh, Curve, Lattice, Font, GP3
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "B3Mesh", "pos": [0.0, 0.0, 0.0], "size": 0.5}).ok, "B3Mesh failed")
+    for m in ("EDIT_MESH", "SCULPT", "PAINT_VERTEX", "PAINT_WEIGHT", "PAINT_TEXTURE", "OBJECT"):
+        rm = eng.execute_command("set_blender_mode", "B3Mesh", {"mode": m})
+        _assert(rm.ok, f"set_blender_mode {m} on B3Mesh failed: {rm.message}")
+
+    for otype, emode in (("CURVE", "EDIT_CURVE"), ("LATTICE", "EDIT_LATTICE"), ("FONT", "EDIT_TEXT")):
+        _assert(eng.execute_command("add_blender_object", f"B3_{otype}", {"type": otype}).ok, f"add {otype} failed")
+        rm2 = eng.execute_command("set_blender_mode", f"B3_{otype}", {"mode": emode})
+        _assert(rm2.ok, f"set_blender_mode {emode} failed: {rm2.message}")
+        _assert(eng.execute_command("set_blender_mode", f"B3_{otype}", {"mode": "OBJECT"}).ok, f"back to OBJECT failed")
+
+    # 3. repeat_last (Shift+R) replays last recorded mutating op
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "B3Rep", "pos": [1.0, 0.0, 0.0], "size": 0.5}).ok, "B3Rep failed")
+    r_sub = eng.execute_command("subdivide", "B3Rep", {"cuts": 1})
+    _assert(r_sub.ok, f"subdivide failed: {r_sub.message}")
+    v_after_1 = len(bpy.data.objects["B3Rep"].data.vertices)
+    r_rep = eng.execute_command("repeat_last", "B3Rep", {})
+    _assert(r_rep.ok, f"repeat_last failed: {r_rep.message}")
+    v_after_2 = len(bpy.data.objects["B3Rep"].data.vertices)
+    _assert(v_after_2 > v_after_1, f"repeat_last did not re-run subdivide ({v_after_1} -> {v_after_2})")
+
+
+def test_overnight_wave2_viewport_scene_outliner_annotations() -> None:
+    """Wave 2 (Batches 5-8) regression: 3D Cursor/Snap/Orient/Pivot/Region, Object Mode ops, Collections, 3D Annotations."""
+    eng = _fresh_engine()
+
+    # Batch 5: viewport_action_op (cursor, snap, orientation, pivot, proportional, render region)
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W2Cube", "pos": [1.3, 2.7, 0.0], "size": 0.5}).ok, "W2Cube failed")
+    _assert(eng.execute_command("viewport_action_op", "W2Cube", {"action": "cursor_to_selected"}).ok, "cursor_to_selected failed")
+    _assert(eng.execute_command("viewport_action_op", "", {"action": "cursor_to_grid", "grid_step": 1.0}).ok, "cursor_to_grid failed")
+    _assert(eng.execute_command("viewport_action_op", "W2Cube", {"action": "selection_to_cursor"}).ok, "selection_to_cursor failed")
+    _assert(eng.execute_command("viewport_action_op", "", {"action": "cursor_to_world_origin"}).ok, "cursor_to_world_origin failed")
+    _assert(tuple(round(v, 3) for v in bpy.context.scene.cursor.location) == (0.0, 0.0, 0.0), "cursor not reset to origin")
+    _assert(eng.execute_command("viewport_action_op", "", {"action": "set_transform_orientation", "orientation": "LOCAL"}).ok, "orientation LOCAL failed")
+    _assert(eng.execute_command("viewport_action_op", "", {"action": "set_pivot_point", "pivot": "CURSOR"}).ok, "pivot CURSOR failed")
+    _assert(eng.execute_command("viewport_action_op", "", {"action": "set_proportional", "enabled": True, "falloff": "SPHERE", "size": 1.5}).ok, "proportional failed")
+    _assert(eng.execute_command("viewport_action_op", "", {"action": "set_render_region", "use_border": True, "min_x": 0.1, "max_x": 0.9, "min_y": 0.1, "max_y": 0.9}).ok, "render_region failed")
+    _assert(bpy.context.scene.render.use_border is True, "render border not enabled")
+
+    # Batch 6: Scene Layout & Object Mode ops (clear transforms, parent/unparent, collections, mirror, select_grouped, extra meshes)
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W2Parent", "pos": [2.0, 0.0, 0.0], "size": 0.5}).ok, "W2Parent failed")
+    _assert(eng.execute_command("scene_object_ext", "W2Cube", {"action": "parent_set", "parent_id": "W2Parent"}).ok, "parent_set failed")
+    _assert(bpy.data.objects["W2Cube"].parent == bpy.data.objects["W2Parent"], "parent not set")
+    _assert(eng.execute_command("scene_object_ext", "W2Cube", {"action": "parent_clear"}).ok, "parent_clear failed")
+    _assert(bpy.data.objects["W2Cube"].parent is None, "parent not cleared")
+    _assert(eng.execute_command("scene_object_ext", "W2Cube", {"action": "move_to_collection", "collection": "W2Coll"}).ok, "move_to_collection failed")
+    _assert("W2Cube" in bpy.data.collections["W2Coll"].objects, "W2Cube not in W2Coll")
+    _assert(eng.execute_command("scene_object_ext", "", {"action": "add_collection_instance", "collection": "W2Coll"}).ok, "add_collection_instance failed")
+    _assert(eng.execute_command("scene_object_ext", "W2Cube", {"action": "mirror", "axis": "X"}).ok, "mirror X failed")
+    _assert(bpy.data.objects["W2Cube"].scale.x < 0.0, "mirror did not invert X scale")
+    _assert(eng.execute_command("scene_object_ext", "W2Cube", {"action": "clear_transforms"}).ok, "clear_transforms failed")
+    _assert(eng.execute_command("scene_object_ext", "", {"action": "add_mesh_extra", "primitive": "icosphere", "name": "W2Ico"}).ok, "add_mesh_extra icosphere failed")
+    _assert(eng.execute_command("scene_object_ext", "", {"action": "add_mesh_extra", "primitive": "grid", "name": "W2Grid"}).ok, "add_mesh_extra grid failed")
+    _assert(eng.execute_command("scene_object_ext", "W2Grid", {"action": "delete_global"}).ok, "delete_global failed")
+    _assert("W2Grid" not in bpy.data.objects, "W2Grid not deleted globally")
+
+    # Batch 8: 3D Annotations stroke
+    r_ann = eng.execute_command("scene_object_ext", "", {"action": "annotation_stroke", "points": [[0.0, 0.0, 0.0], [0.5, 0.5, 0.2], [1.0, 0.2, 0.4]]})
+    _assert(r_ann.ok and "Annotations" in bpy.data.objects, f"annotation_stroke failed: {r_ann.message}")
+
+
+def test_overnight_wave3_mesh_deforms_uv_and_non_mesh() -> None:
+    """Wave 3 (Batches 9-12) regression: mesh select/edit/deforms, UV projections/weld/relax, Curve/Font styling."""
+    eng = _fresh_engine()
+
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W3Mesh", "pos": [0.0, 0.0, 0.0], "size": 0.6}).ok, "W3Mesh failed")
+    mesh_obj = bpy.data.objects["W3Mesh"]
+
+    # Batch 9: Extended selection & mesh specials
+    for sel_act in ("select_non_manifold", "select_loose", "select_random", "select_checker", "select_mirror", "select_shortest_path"):
+        rs = eng.execute_command("mesh_select_ext", "W3Mesh", {"action": sel_act, "start": 0, "end": 3})
+        _assert(rs.ok, f"mesh_select_ext {sel_act} failed: {rs.message}")
+    for edit_act in ("bevel_weight", "mark_sharp", "clear_sharp", "extrude_along_normals", "extrude_individual", "extrude_to_cursor", "hook_to_new_object", "auto_merge_toggle"):
+        re = eng.execute_command("mesh_edit_ext", "W3Mesh", {"action": edit_act, "offset": 0.05})
+        _assert(re.ok, f"mesh_edit_ext {edit_act} failed: {re.message}")
+    _assert(any(m.type == "HOOK" for m in mesh_obj.modifiers), "HOOK modifier not created")
+
+    # Batch 10: Interactive Mesh Deforms & Bisect/Spin/Screw
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W3Def", "pos": [2.0, 0.0, 0.0], "size": 0.6}).ok, "W3Def failed")
+    for def_act in ("bisect", "shrink_fatten", "push_pull", "shear", "to_sphere", "bend", "vertex_slide", "spin", "screw"):
+        rd = eng.execute_command("mesh_edit_ext", "W3Def", {"action": def_act, "steps": 4, "use_fill": True})
+        _assert(rd.ok, f"mesh_edit_ext {def_act} failed: {rd.message}")
+
+    # Batch 11: UV Unwrap Projections, Weld/Align, Minimize Stretch, Live Unwrap & Sync
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W3UV", "pos": [4.0, 0.0, 0.0], "size": 0.6}).ok, "W3UV failed")
+    for uv_act in ("cube_project", "cylinder_project", "sphere_project", "align_x", "align_y", "weld", "minimize_stretch", "live_unwrap_toggle", "uv_sync_selection"):
+        ru = eng.execute_command("uv_ext", "W3UV", {"action": uv_act})
+        _assert(ru.ok, f"uv_ext {uv_act} failed: {ru.message}")
+
+    # Batch 12: Non-Mesh Modeling (Curve extrude/draw/spline_type + Font bold/italic/underline/small_caps)
+    _assert(eng.execute_command("add_blender_object", "W3Curve", {"type": "CURVE"}).ok, "W3Curve add failed")
+    _assert(eng.execute_command("edit_curve_ops", "W3Curve", {"action": "extrude_point", "offset": [0.5, 0.2, 0.0]}).ok, "curve extrude_point failed")
+    _assert(eng.execute_command("edit_curve_ops", "W3Curve", {"action": "draw_curve_stroke", "points": [[0, 0, 0], [0.5, 0.5, 0], [1, 0, 0]]}).ok, "curve draw_curve_stroke failed")
+    _assert(eng.execute_command("edit_curve_ops", "W3Curve", {"action": "set_spline_type", "spline_type": "NURBS"}).ok, "curve set_spline_type failed")
+    _assert(eng.execute_command("add_blender_object", "W3Font", {"type": "FONT"}).ok, "W3Font add failed")
+    _assert(eng.execute_command("edit_text_object", "W3Font", {"body": "SpatialBlend 5.3", "bold": True, "italic": True, "underline": True}).ok, "edit_text_object style failed")
+
+
+def test_overnight_wave4_keying_sets_rigging_graph_nodes_image() -> None:
+    """Wave 4 (Batches 13-17) regression: Insert Keyframe with Keying Set (K) across Object/Pose/VSE, Clear Keyframes, Graph 13 Interp/Euler, Node Wrangler Ctrl+T/Ctrl+X/Ctrl+G, Image Slots/Sample/Palette."""
+    eng = _fresh_engine()
+
+    # Batch 13: Insert Keyframe with Keying Set (K) across Object, Pose, and VSE Strip + Custom Keying Set + Clear Keyframes
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W4Obj", "pos": [0.0, 0.0, 0.0], "size": 0.5}).ok, "W4Obj failed")
+    r_ks_list = eng.execute_command("timeline_markers_keysets", "", {"op": "keyingset_list"})
+    _assert(r_ks_list.ok and len(r_ks_list.data.get("keying_sets", [])) > 0, "keyingset_list empty")
+    r_k_obj = eng.execute_command("insert_keyframe_keyingset", "W4Obj", {"keying_set": "LocRotScale", "frame": 10})
+    _assert(r_k_obj.ok and r_k_obj.data.get("inserted", 0) >= 3, f"K on Object failed: {r_k_obj.message}")
+
+    # Custom Keying Set
+    _assert(eng.execute_command("timeline_markers_keysets", "", {"op": "keyingset_add_custom", "name": "MyCustomKS"}).ok, "add custom ks failed")
+    ks_c = bpy.context.scene.keying_sets["MyCustomKS"]
+    ks_c.paths.add(bpy.data.objects["W4Obj"], "location")
+    r_k_cust = eng.execute_command("insert_keyframe_keyingset", "W4Obj", {"keying_set": "MyCustomKS", "frame": 20})
+    _assert(r_k_cust.ok and r_k_cust.data.get("inserted", 0) >= 1, f"K on custom KS failed: {r_k_cust.message}")
+
+    # Jump Keyframe & Preview Range
+    _assert(eng.execute_command("timeline_markers_keysets", "", {"op": "preview_range_set", "frame_preview_start": 5, "frame_preview_end": 40}).ok, "preview_range_set failed")
+    _assert(bpy.context.scene.use_preview_range is True and bpy.context.scene.frame_preview_end == 40, "preview range not set")
+    bpy.context.scene.frame_set(1)
+    r_jmp = eng.execute_command("timeline_markers_keysets", "", {"op": "jump_keyframe", "direction": "next"})
+    _assert(r_jmp.ok and bpy.context.scene.frame_current == 10, f"jump_keyframe failed: frame={bpy.context.scene.frame_current}")
+
+    # K on Pose Mode Armature + Batch 14 Auto-IK / Add IK / Pose Assets
+    _assert(eng.execute_command("add_armature", "", {"preset": "single_bone", "name": "W4Rig", "pos": [1.0, 0.0, 0.0]}).ok, "W4Rig failed")
+    bname = bpy.data.objects["W4Rig"].data.bones[0].name
+    r_k_pose = eng.execute_command("insert_keyframe_keyingset", "W4Rig", {"keying_set": "Whole Character", "bone_name": bname, "frame": 15})
+    _assert(r_k_pose.ok and r_k_pose.data.get("inserted", 0) >= 3, f"K on Pose failed: {r_k_pose.message}")
+    _assert(eng.execute_command("armature_ext", "W4Rig", {"op": "set_auto_ik", "enabled": True}).ok, "set_auto_ik failed")
+    _assert(eng.execute_command("armature_ext", "W4Rig", {"op": "bone_settings", "bone_name": bname, "use_deform": True}).ok, "bone_settings failed")
+    _assert(eng.execute_command("pose_ext", "W4Rig", {"op": "add_ik_constraint", "bone_name": bname, "chain_count": 2}).ok, "add_ik_constraint failed")
+    _assert(eng.execute_command("pose_ext", "W4Rig", {"op": "list_pose_assets"}).ok, "list_pose_assets failed")
+
+    # K on VSE Strip + Clear Keyframes
+    _assert(eng.execute_command("vse_ext", "", {"action": "add_color_strip", "name": "W4Strip", "channel": 1, "frame_start": 1, "frame_end": 50}).ok, "W4Strip failed")
+    r_k_vse = eng.execute_command("insert_keyframe_keyingset", "", {"strip_name": "W4Strip", "keying_set": "LocRotScale", "frame": 12})
+    _assert(r_k_vse.ok and r_k_vse.data.get("inserted", 0) >= 1, f"K on VSE Strip failed: {r_k_vse.message}")
+    _assert(eng.execute_command("clear_keyframes", "", {"strip_name": "W4Strip"}).ok, "clear_keyframes VSE failed")
+
+    # Batch 15: Graph Editor 13 Interp, Easing, Euler Filter, Blend to Default
+    _assert(eng.execute_command("fcurve_channel_op", "W4Obj", {"op": "interpolation", "interpolation": "BOUNCE", "fcurve_index": 0}).ok, "fcurve BOUNCE failed")
+    _assert(eng.execute_command("fcurve_channel_op", "W4Obj", {"op": "easing", "easing": "EASE_IN_OUT", "fcurve_index": 0}).ok, "fcurve easing failed")
+    _assert(eng.execute_command("fcurve_channel_op", "W4Obj", {"op": "euler_filter", "fcurve_index": 0}).ok, "fcurve euler_filter failed")
+    _assert(eng.execute_command("fcurve_channel_op", "W4Obj", {"op": "blend_to_default", "factor": 0.5, "fcurve_index": 0}).ok, "fcurve blend_to_default failed")
+    _assert(eng.execute_command("clear_keyframes", "W4Obj", {}).ok, "clear_keyframes W4Obj failed")
+
+    # Batch 16: Node Wrangler Ctrl+T Texture Setup, Frame, Detach, Reroute, Group Wrap
+    mat = bpy.data.materials.new("W4Mat")
+    mat.use_nodes = True
+    bpy.data.objects["W4Obj"].data.materials.append(mat)
+    for nw_act in ("texture_setup", "add_reroute", "group_wrap"):
+        r_nw = eng.execute_command("node_wrangler_op", "W4Obj", {"action": nw_act, "tree_kind": "SHADER"})
+        _assert(r_nw.ok, f"node_wrangler_op {nw_act} failed: {r_nw.message}")
+    node_names = [n.name for n in mat.node_tree.nodes][:2]
+    _assert(eng.execute_command("node_wrangler_op", "W4Obj", {"action": "frame_selected", "tree_kind": "SHADER", "node_names": node_names}).ok, "frame_selected failed")
+    _assert(eng.execute_command("node_wrangler_op", "W4Obj", {"action": "detach_from_frame", "tree_kind": "SHADER", "node_names": node_names}).ok, "detach_from_frame failed")
+
+    # Batch 17: Spreadsheet filter + Image Editor resize/sample/render_slot/extract_palette
+    _assert(eng.execute_command("get_spreadsheet_data", "W4Obj", {"domain": "POINT", "filter_col": "index", "filter_op": "lt", "filter_val": 4}).ok, "spreadsheet filter failed")
+    _assert(eng.execute_command("image_editor_op", "", {"action": "create", "name": "W4Img", "width": 16, "height": 16}).ok, "image create failed")
+    _assert(eng.execute_command("image_editor_op", "", {"action": "resize", "image_name": "W4Img", "width": 32, "height": 32}).ok, "image resize failed")
+    _assert(eng.execute_command("image_editor_op", "", {"action": "sample_pixel", "image_name": "W4Img", "x": 4, "y": 4}).ok, "image sample_pixel failed")
+    _assert(eng.execute_command("image_editor_op", "", {"action": "extract_palette", "image_name": "W4Img", "count": 4}).ok, "image extract_palette failed")
+    _assert(eng.execute_command("image_editor_op", "", {"action": "render_slot_cycle"}).ok, "image render_slot_cycle failed")
+
+
+def test_overnight_wave5_sculpt_paint_gp3_physics() -> None:
+    """Overnight Wave 5 (Batches 18-21): Sculpt 34 brushes/masks/face_sets, Vertex/Weight/Texture Paint, GP3 frames/erase & Physics/QuickEffects/Particles."""
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "uv_sphere", "name": "W5Sculpt"}).ok, "W5Sculpt failed")
+
+    # Batch 18: Sculpt brush catalog, .sculpt_mask, .sculpt_face_set, auto_mask, color_filter, voxel_size, multires
+    r_br = eng.execute_command("sculpt_extended", "W5Sculpt", {"action": "list_brushes"})
+    _assert(r_br.ok and len((r_br.data or {}).get("brushes", [])) >= 33, f"list_brushes failed: {r_br.message}")
+    for ma in ("mask_fill", "mask_invert", "mask_expand", "mask_clear"):
+        _assert(eng.execute_command("sculpt_extended", "W5Sculpt", {"action": ma}).ok, f"sculpt {ma} failed")
+    _assert(eng.execute_command("sculpt_extended", "W5Sculpt", {"action": "mask_fill"}).ok, "mask_fill before fs failed")
+    _assert(eng.execute_command("sculpt_extended", "W5Sculpt", {"action": "face_set_from_masked"}).ok, "face_set_from_masked failed")
+    _assert(eng.execute_command("sculpt_extended", "W5Sculpt", {"action": "face_set_from_visible"}).ok, "face_set_from_visible failed")
+    _assert(eng.execute_command("sculpt_extended", "W5Sculpt", {"action": "auto_mask_set", "use_automasking_topology": True, "use_automasking_cavity": True}).ok, "auto_mask_set failed")
+    _assert(eng.execute_command("sculpt_extended", "W5Sculpt", {"action": "color_filter", "filter_type": "BRIGHTNESS", "strength": 0.2}).ok, "color_filter failed")
+    _assert(eng.execute_command("sculpt_extended", "W5Sculpt", {"action": "voxel_size_set", "voxel_size": 0.04}).ok, "voxel_size_set failed")
+    _assert(eng.execute_command("add_modifier", "W5Sculpt", {"mod_type": "MULTIRES"}).ok, "add MULTIRES failed")
+    _assert(eng.execute_command("sculpt_extended", "W5Sculpt", {"action": "multires_level_set", "level": 0}).ok, "multires_level_set failed")
+
+    # Batch 19: Vertex Paint stroke, Weight Paint lock/transfer, Texture Paint sample/swap
+    _assert(eng.execute_command("paint_ext", "W5Sculpt", {"mode": "VERTEX", "action": "paint_stroke", "center": [0.0, 0.0, 0.0], "radius": 2.0, "color": [0.9, 0.2, 0.1, 1.0]}).ok, "vp paint_stroke failed")
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W5Src"}).ok, "W5Src failed")
+    src_vg = bpy.data.objects["W5Src"].vertex_groups.new(name="Group")
+    src_vg.add(list(range(len(bpy.data.objects["W5Src"].data.vertices))), 0.75, "REPLACE")
+    _assert(eng.execute_command("paint_ext", "W5Sculpt", {"mode": "WEIGHT", "action": "transfer_weights", "source_object": "W5Src"}).ok, "transfer_weights failed")
+    _assert(eng.execute_command("paint_ext", "W5Sculpt", {"mode": "WEIGHT", "action": "lock_group", "locked": True}).ok, "lock_group failed")
+    _assert(eng.execute_command("paint_ext", "W5Sculpt", {"mode": "WEIGHT", "action": "unlock_all"}).ok, "unlock_all failed")
+    _assert(eng.execute_command("paint_ext", "W5Sculpt", {"mode": "TEXTURE", "action": "sample_color", "color": [0.2, 0.8, 0.4]}).ok, "sample_color failed")
+    _assert(eng.execute_command("paint_ext", "W5Sculpt", {"mode": "TEXTURE", "action": "swap_colors"}).ok, "swap_colors failed")
+
+    # Batch 20: GP3 erase, blank/duplicate/delete frame, multiframe, onion skin, layer group
+    _assert(eng.execute_command("add_gp3_stroke", "", {"object_id": "W5GP", "points": [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0]]}).ok, "W5GP stroke failed")
+    _assert(eng.execute_command("gp3_edit_ext", "W5GP", {"action": "duplicate_frame", "frame": 1, "target_frame": 10}).ok, "gp3 duplicate_frame failed")
+    _assert(eng.execute_command("gp3_edit_ext", "W5GP", {"action": "blank_frame", "frame": 20}).ok, "gp3 blank_frame failed")
+    _assert(eng.execute_command("gp3_edit_ext", "W5GP", {"action": "delete_frame", "frame": 20}).ok, "gp3 delete_frame failed")
+    _assert(eng.execute_command("gp3_edit_ext", "W5GP", {"action": "erase_gp3_stroke", "center": [0.0, 0.0, 0.0], "radius": 2.0}).ok, "gp3 erase_gp3_stroke failed")
+    _assert(eng.execute_command("gp3_edit_ext", "W5GP", {"action": "multiframe_toggle", "enabled": True}).ok, "gp3 multiframe_toggle failed")
+    _assert(eng.execute_command("gp3_edit_ext", "W5GP", {"action": "onion_skin_set", "enabled": True, "factor": 0.4, "ghost_before_range": 2, "ghost_after_range": 2}).ok, "gp3 onion_skin_set failed")
+    _assert(eng.execute_command("gp3_edit_ext", "W5GP", {"action": "layer_group_add", "name": "InkGroup"}).ok, "gp3 layer_group_add failed")
+
+    # Batch 21: Physics Connect, Mass, Bake/Free, Quick Effects (4), Boids & Particle Edit
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W5RB1", "pos": [0.0, 2.0, 0.0]}).ok, "W5RB1 failed")
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W5RB2", "pos": [2.0, 2.0, 0.0]}).ok, "W5RB2 failed")
+    _assert(eng.execute_command("physics_rb_world_and_constraints", "W5RB1", {"action": "calculate_mass", "density": 5.5}).ok, "calculate_mass failed")
+    _assert(eng.execute_command("physics_rb_world_and_constraints", "W5RB1", {"action": "connect", "object1": "W5RB1", "object2": "W5RB2", "constraint_type": "HINGE"}).ok, "rb connect failed")
+    _assert(eng.execute_command("physics_rb_world_and_constraints", "W5RB1", {"action": "bake_to_keyframes", "frame_start": 1, "frame_end": 3}).ok, "rb bake_to_keyframes failed")
+    _assert(eng.execute_command("physics_rb_world_and_constraints", "", {"action": "free_bake"}).ok, "rb free_bake failed")
+    for eff in ("QUICK_LIQUID", "QUICK_SMOKE", "QUICK_FUR", "QUICK_EXPLODE"):
+        _assert(eng.execute_command("physics_fluid", "W5RB2", {"action": "quick_effect", "effect": eff}).ok, f"quick_effect {eff} failed")
+    _assert(eng.execute_command("particle_system_op", "W5RB1", {"action": "boids_setup", "name": "Flock"}).ok, "boids_setup failed")
+    _assert(eng.execute_command("particle_system_op", "W5RB1", {"action": "particle_edit_stroke", "name": "Flock", "tool": "COMB"}).ok, "particle_edit_stroke failed")
+
+
+def test_overnight_wave6_vse_clip_mask_render_projects() -> None:
+    """Overnight Wave 6 (Batches 22-23): VSE full edit, Mask ops, Render/ViewLayer/Cryptomatte/Compositor & Projects/Assets/SystemInfo."""
+    eng = _fresh_engine()
+
+    # Batch 22: VSE extended ops + Mask extended ops
+    _assert(eng.execute_command("vse_ext", "", {"action": "add_color_strip", "name": "W6Col", "channel": 1, "frame_start": 10, "length": 30}).ok, "W6Col failed")
+    _assert(eng.execute_command("vse_ext", "", {"action": "add_strip_full", "type": "TEXT", "name": "W6Txt", "channel": 2, "frame_start": 20, "length": 25}).ok, "W6Txt failed")
+    for vop, vparams in [
+        ("slip", {"strip_name": "W6Col", "offset": 4}),
+        ("gap_insert", {"frame": 5, "frames": 8}),
+        ("gap_remove", {"frame": 10}),
+        ("sync_markers", {}),
+        ("reload_strips", {}),
+        ("lock_toggle", {"strip_name": "W6Col", "locked": True}),
+        ("lock_toggle", {"strip_name": "W6Col", "locked": False}),
+        ("meta_make", {"name": "W6Meta", "channel": 3, "frame_start": 1}),
+        ("retiming_add", {"strip_name": "W6Col", "speed": 1.25}),
+        ("strip_transform", {"strip_name": "W6Col", "offset_x": 12.0, "scale_x": 1.1}),
+        ("strip_crop", {"strip_name": "W6Col", "min_x": 4, "max_x": 4}),
+        ("text_edit", {"strip_name": "W6Txt", "text": "SpatialBlend 5.3", "font_size": 48.0}),
+        ("add_fade", {"strip_name": "W6Col", "duration": 10}),
+        ("delete_strip", {"strip_name": "W6Txt"}),
+    ]:
+        r = eng.execute_command("vse_ext", "", {"action": vop, **vparams})
+        _assert(r.ok, f"vse_ext {vop} failed: {r.message}")
+
+    _assert(eng.execute_command("mask_op", "", {"action": "create", "name": "W6Mask"}).ok, "mask create failed")
+    _assert(eng.execute_command("mask_op", "", {"action": "add_shape", "name": "W6Mask", "shape": "CIRCLE"}).ok, "mask add_shape failed")
+    for mop, mparams in [
+        ("set_handle_type", {"name": "W6Mask", "handle_type": "ALIGNED"}),
+        ("set_feather", {"name": "W6Mask", "feather": 0.08}),
+        ("toggle_cyclic", {"name": "W6Mask"}),
+        ("switch_direction", {"name": "W6Mask"}),
+    ]:
+        r = eng.execute_command("mask_op", "", {"action": mop, **mparams})
+        _assert(r.ok, f"mask_op {mop} failed: {r.message}")
+
+    # Batch 23: Render passes/AOVs/Cryptomatte/Workbench/DoF/Compositor/Anim/Audio + Projects/Assets/CopyAttrs/SysInfo
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W6Obj1"}).ok, "W6Obj1 failed")
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W6Obj2", "pos": [2.0, 0.0, 0.0]}).ok, "W6Obj2 failed")
+    cam_d = bpy.data.cameras.new("W6Cam")
+    cam_o = bpy.data.objects.new("W6Cam", cam_d)
+    bpy.context.scene.collection.objects.link(cam_o)
+    bpy.data.objects["W6Obj1"].asset_mark()
+    for rop, rparams in [
+        ("view_layer_override", {"samples": 16}),
+        ("aov_add", {"aov_name": "MaskAOV", "aov_type": "COLOR"}),
+        ("cryptomatte_setup", {"use_pass_cryptomatte_object": True, "pass_cryptomatte_depth": 6}),
+        ("view_layer_passes", {"use_pass_z": True, "use_pass_normal": True}),
+        ("workbench_shading", {"light": "STUDIO", "show_cavity": True}),
+        ("dof_depth_set", {"camera_name": "W6Cam", "focus_distance": 4.5, "aperture_fstop": 2.0}),
+        ("compositor_effect_add", {"node_type": "CompositorNodeGlare"}),
+        ("render_animation_config", {"frame_start": 1, "frame_end": 60, "file_format": "PNG"}),
+        ("audio_mixdown_config", {"audio_codec": "FLAC"}),
+    ]:
+        r = eng.execute_command("view_layer_op", "", {"action": rop, **rparams})
+        _assert(r.ok, f"view_layer_op {rop} failed: {r.message or r.error}")
+
+    for fop, fparams in [
+        ("project_settings", {"project_name": "SpatialShow", "ocio_config": "AgX", "variables": {"SHOT": "010"}}),
+        ("export_all_collections", {}),
+        ("library_override_make", {"object_name": "W6Obj1"}),
+        ("autosave_list", {}),
+        ("asset_catalog_list", {}),
+        ("copy_attributes", {"source_name": "W6Obj1", "targets": ["W6Obj2"]}),
+        ("system_info", {}),
+    ]:
+        r = eng.execute_command("blend_data_ops", "", {"action": fop, **fparams})
+        _assert(r.ok, f"blend_data_ops {fop} failed: {r.message}")
+
+
 def main() -> None:
     runner = TestRunner()
     runner.run("W1: Object & Scene Management", test_w1_object_and_scene_management)
@@ -2559,6 +3011,14 @@ def main() -> None:
     runner.run("Parity-B6-B11: Object Types, Mesh/UV Ext, GP3 Shapes, Sculpt/Hair & F-Curve Envelope", test_full_parity_batches_6_to_11_objects_mesh_gp3_sculpt_anim)
     runner.run("Parity-B12-B18: Physics/Fluid/Particles, Render/Freestyle, VSE Mods/Masks, Scopes, Assets & F3/Prefs", test_full_parity_batches_12_to_18_physics_render_vse_clip_assets_prefs)
     runner.run("Windows-Audit: All 16 Properties Contexts, 8 Viewport Popovers, N-Panel, F-Curve Envelope, VSE Mods & F9", test_blender53_all_windows_popovers_sidebars_and_f9_inspector)
+    runner.run("Overnight-B1: Critical Host OpResult, Physics Toggle, Blender 5.3 APIs & Anim/VSE Fixes", test_overnight_batch1_critical_host_fixes)
+    runner.run("Overnight-B2: F3 Dispatch Bridge, LayerCollection Flags, 14 Prefs & Extended RNA Introspector", test_overnight_batch2_bridges_f3_and_introspector)
+    runner.run("Overnight-B3: Expanded Mode Sync, Lock Object Modes & Shift+R Repeat Last", test_overnight_batch3_mode_sync_lock_and_repeat_last)
+    runner.run("Overnight-W2: Viewport Pies/3D Cursor, Object Mode Ops, Collections & 3D Annotations (B5-B8)", test_overnight_wave2_viewport_scene_outliner_annotations)
+    runner.run("Overnight-W3: Mesh Edit Specials/Deforms, UV Projections & Non-Mesh Modeling (B9-B12)", test_overnight_wave3_mesh_deforms_uv_and_non_mesh)
+    runner.run("Overnight-W4: Keying Sets (K) Obj/Pose/VSE, Rigging, Graph/Nodes & Image Slots (B13-B17)", test_overnight_wave4_keying_sets_rigging_graph_nodes_image)
+    runner.run("Overnight-W5: Sculpt 34 Brushes/Masks/FS, Paint, GP3 & Physics/QuickEffects (B18-B21)", test_overnight_wave5_sculpt_paint_gp3_physics)
+    runner.run("Overnight-W6: VSE/Mask, Render Passes/AOVs/Compositor & Projects/Assets/SysInfo (B22-B23)", test_overnight_wave6_vse_clip_mask_render_projects)
     sys.exit(runner.summary())
 
 

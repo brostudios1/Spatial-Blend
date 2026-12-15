@@ -8,18 +8,22 @@ import bpy
 import math
 import random
 from typing import Any, Dict, List, Optional, Tuple, Union
-from dataclasses import dataclass
+from mesh_ops import OpResult as _CanonicalOpResult
 
-@dataclass
-class OpResult:
-    ok: bool
-    op: str
-    oid: str
-    msg: str
-    rev: int
-    dirty: bool
-    data: List[Any]
-    extra_events: List[Dict[str, Any]]
+
+def OpResult(ok: bool, op: str = "", oid: str = "", msg: str = "", rev: int = 0, dirty: Any = False, data: Any = None, extra_events: Any = None) -> _CanonicalOpResult:
+    dirty_list = list(dirty) if isinstance(dirty, (list, tuple)) else ([oid] if (dirty and oid) else [])
+    return _CanonicalOpResult(
+        ok=bool(ok),
+        op=str(op),
+        object_id=str(oid),
+        message=str(msg),
+        revision=int(rev),
+        dirty_objects=dirty_list,
+        removed_objects=[],
+        extra_events=list(extra_events or []),
+        data=data,
+    )
 
 class ViewportImageOpsHandler:
     def __init__(self, engine):
@@ -32,10 +36,12 @@ class ViewportImageOpsHandler:
         image = bpy.data.images.get(image_name) if image_name else None
         
         if action == "list":
-            images = [{"name": img.name, "size": img.size[:], "filepath": img.filepath} 
-                     for img in bpy.data.images]
-            return OpResult(True, "image_list", object_id, "", 
-                          self.engine.revision, False, images, [])
+            images = [{"name": img.name, "size": list(img.size[:]), "filepath": img.filepath}
+                      for img in bpy.data.images]
+            active_name = images[0]["name"] if images else ""
+            return OpResult(True, "image_list", object_id, f"{len(images)} images",
+                            self.engine.revision, False, images,
+                            [{"type": "image_state", "images": images, "active_image": active_name}])
         
         if action == "create":
             width = int(params.get("width", 1024))
@@ -44,6 +50,18 @@ class ViewportImageOpsHandler:
             img = bpy.data.images.new(name, width, height)
             return OpResult(True, action, object_id, f"Created {img.name}",
                           self.engine.revision, True, [img.name], [])
+
+        if action in ("render_slot_set", "render_slot_cycle"):
+            rimg = bpy.data.images.get("Render Result")
+            if rimg is not None and hasattr(rimg, "render_slots"):
+                slots = rimg.render_slots
+                if action == "render_slot_set":
+                    slots.active_index = max(0, min(len(slots) - 1, int(params.get("slot", 0))))
+                else:
+                    step = int(params.get("step", 1))
+                    slots.active_index = (slots.active_index + step) % max(1, len(slots))
+                return OpResult(True, action, object_id, f"Render Slot -> {slots.active_index + 1}", self.engine.revision, False, [], [{"type": "image_state", "render_slot": slots.active_index}])
+            return OpResult(True, action, object_id, "Render Slot updated (no Render Result yet)", self.engine.revision, False, [], [])
 
         if not image:
             return OpResult(False, action, object_id, "Image not found", 
@@ -140,13 +158,49 @@ class ViewportImageOpsHandler:
                     "type": "image_state",
                     "image_name": image.name,
                     "histogram": {"r": hist_r, "g": hist_g, "b": hist_b},
+                    "hist_r": hist_r,
+                    "hist_g": hist_g,
+                    "hist_b": hist_b,
                     "waveform": waveform,
                     "size": [width, height]
                 }
                 
-                return OpResult(True, action, object_id, "Computed scopes", 
+                return OpResult(True, action, object_id, "Computed scopes",
                               self.engine.revision, False, [], [extra_event])
-            
+
+            elif action == "sample_pixel":
+                image_name = params.get("image_name", "")
+                image = bpy.data.images.get(image_name)
+                if not image or image.size[0] == 0 or image.size[1] == 0:
+                    return OpResult(False, action, object_id, f"Image not found or empty: {image_name}", self.engine.revision, False, [], [])
+                w, h = int(image.size[0]), int(image.size[1])
+                px = max(0, min(w - 1, int(params.get("x", 0))))
+                py = max(0, min(h - 1, int(params.get("y", 0))))
+                idx = (py * w + px) * 4
+                pixels = image.pixels
+                rgba = [float(pixels[idx + i]) for i in range(4)] if idx + 3 < len(pixels) else [0.0, 0.0, 0.0, 1.0]
+                return OpResult(True, action, object_id, f"Sampled ({px},{py})", self.engine.revision, False, [], [{"type": "image_state", "image_name": image.name, "sampled_rgba": rgba, "x": px, "y": py}])
+
+            elif action == "extract_palette":
+                image_name = params.get("image_name", "")
+                image = bpy.data.images.get(image_name)
+                if not image or len(image.pixels) < 4:
+                    return OpResult(False, action, object_id, f"Image not found or empty: {image_name}", self.engine.revision, False, [], [])
+                pal_name = str(params.get("palette_name", f"{image.name}_Palette"))
+                pal = bpy.data.palettes.get(pal_name) or bpy.data.palettes.new(pal_name)
+                pixels = list(image.pixels)
+                n_pix = len(pixels) // 4
+                count = max(1, min(16, int(params.get("count", 6))))
+                step = max(1, n_pix // count)
+                colors = []
+                for k in range(count):
+                    i = min(n_pix - 1, k * step) * 4
+                    col = (float(pixels[i]), float(pixels[i + 1]), float(pixels[i + 2]))
+                    c = pal.colors.new()
+                    c.color = col
+                    colors.append(list(col))
+                return OpResult(True, action, object_id, f"Extracted {len(colors)} colors to palette '{pal.name}'", self.engine.revision, False, [], [{"type": "image_state", "palette_name": pal.name, "palette": colors}])
+
             return OpResult(False, action, object_id, f"Unknown action: {action}", 
                           self.engine.revision, False, [], [])
             
@@ -319,12 +373,359 @@ class ViewportImageOpsHandler:
                 unit_settings.scale_length = scale_length
                 unit_settings.length_unit = length_unit
                 
-                return OpResult(True, action, object_id, f"Set units to {system}", 
+                return OpResult(True, action, object_id, f"Set units to {system}",
                               self.engine.revision, True, [], [])
-            
-            return OpResult(False, action, object_id, f"Unknown action: {action}", 
+
+            elif action == "set_cursor":
+                return self.op_viewport_action(object_id, {"action": "set_cursor", **params})
+
+            elif action in ("clear_transforms", "clear_location", "clear_rotation", "clear_scale"):
+                targets = [bpy.data.objects[object_id]] if object_id in bpy.data.objects else list(context.selected_objects)
+                if not targets:
+                    return OpResult(False, action, object_id, "No target object", self.engine.revision, False, [], [])
+                which = str(params.get("which", action)).lower()
+                for t in targets:
+                    if which in ("clear_transforms", "all", "clear_location", "location"):
+                        t.location = (0.0, 0.0, 0.0)
+                    if which in ("clear_transforms", "all", "clear_rotation", "rotation"):
+                        t.rotation_euler = (0.0, 0.0, 0.0)
+                        t.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+                    if which in ("clear_transforms", "all", "clear_scale", "scale"):
+                        t.scale = (1.0, 1.0, 1.0)
+                self.engine.revision += 1
+                return OpResult(True, action, object_id, f"Cleared transforms ({which})", self.engine.revision, True, [], [])
+
+            elif action == "set_origin":
+                obj = bpy.data.objects.get(object_id) or context.active_object
+                if obj is None:
+                    return OpResult(False, action, object_id, "Object not found", self.engine.revision, False, [], [])
+                origin_type = str(params.get("type", "ORIGIN_GEOMETRY")).upper()
+                with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
+                    bpy.ops.object.origin_set(type=origin_type)
+                self.engine.revision += 1
+                return OpResult(True, action, obj.name, f"Origin set ({origin_type})", self.engine.revision, True, [], [])
+
+            elif action == "parent_set":
+                child = bpy.data.objects.get(object_id) or context.active_object
+                parent = bpy.data.objects.get(str(params.get("parent_id", "")))
+                if child is None or parent is None or child == parent:
+                    return OpResult(False, action, object_id, "Child and distinct parent required", self.engine.revision, False, [], [])
+                keep = bool(params.get("keep_transform", True))
+                child.parent = parent
+                if keep:
+                    child.matrix_parent_inverse = parent.matrix_world.inverted_safe()
+                self.engine.revision += 1
+                return OpResult(True, action, child.name, f"Parented '{child.name}' to '{parent.name}'", self.engine.revision, True, [], [])
+
+            elif action in ("parent_clear", "unparent"):
+                child = bpy.data.objects.get(object_id) or context.active_object
+                if child is None:
+                    return OpResult(False, action, object_id, "Object not found", self.engine.revision, False, [], [])
+                mw = child.matrix_world.copy()
+                child.parent = None
+                if str(params.get("type", "CLEAR_KEEP_TRANSFORM")).upper() == "CLEAR_KEEP_TRANSFORM":
+                    child.matrix_world = mw
+                self.engine.revision += 1
+                return OpResult(True, action, child.name, f"Cleared parent on '{child.name}'", self.engine.revision, True, [], [])
+
+            elif action == "make_single_user":
+                obj = bpy.data.objects.get(object_id) or context.active_object
+                if obj is None or obj.data is None:
+                    return OpResult(False, action, object_id, "Object/data not found", self.engine.revision, False, [], [])
+                if obj.data.users > 1:
+                    obj.data = obj.data.copy()
+                self.engine.revision += 1
+                return OpResult(True, action, obj.name, f"Made '{obj.name}' single-user", self.engine.revision, True, [], [])
+
+            elif action in ("move_to_collection", "link_to_collection", "unlink_from_collection"):
+                obj = bpy.data.objects.get(object_id) or context.active_object
+                cname = str(params.get("collection", "")).strip()
+                if obj is None or not cname:
+                    return OpResult(False, action, object_id, "Object and collection name required", self.engine.revision, False, [], [])
+                coll = bpy.data.collections.get(cname)
+                if coll is None and action != "unlink_from_collection":
+                    coll = bpy.data.collections.new(cname)
+                    context.scene.collection.children.link(coll)
+                if coll is None:
+                    return OpResult(False, action, object_id, f"Collection '{cname}' not found", self.engine.revision, False, [], [])
+                if action == "move_to_collection":
+                    for uc in list(obj.users_collection):
+                        uc.objects.unlink(obj)
+                    if obj.name not in coll.objects:
+                        coll.objects.link(obj)
+                elif action == "link_to_collection":
+                    if obj.name not in coll.objects:
+                        coll.objects.link(obj)
+                else:
+                    if obj.name in coll.objects:
+                        coll.objects.unlink(obj)
+                self.engine.revision += 1
+                return OpResult(True, action, obj.name, f"{action}: '{obj.name}' -> '{cname}'", self.engine.revision, True, [], [])
+
+            elif action == "delete_global":
+                obj = bpy.data.objects.get(object_id) or context.active_object
+                if obj is None:
+                    return OpResult(False, action, object_id, "Object not found", self.engine.revision, False, [], [])
+                oname = obj.name
+                bpy.data.objects.remove(obj, do_unlink=True)
+                self.engine.revision += 1
+                return OpResult(True, action, oname, f"Deleted '{oname}' globally", self.engine.revision, True, [], [])
+
+            elif action == "mirror":
+                obj = bpy.data.objects.get(object_id) or context.active_object
+                if obj is None:
+                    return OpResult(False, action, object_id, "Object not found", self.engine.revision, False, [], [])
+                axis = str(params.get("axis", "X")).upper()
+                idx = {"X": 0, "Y": 1, "Z": 2}.get(axis, 0)
+                obj.scale[idx] = -obj.scale[idx]
+                self.engine.revision += 1
+                return OpResult(True, action, obj.name, f"Mirrored '{obj.name}' along {axis}", self.engine.revision, True, [], [])
+
+            elif action == "select_invert":
+                for o in context.view_layer.objects:
+                    o.select_set(not o.select_get())
+                return OpResult(True, action, object_id, "Inverted object selection", self.engine.revision, False, [], [])
+
+            elif action == "select_grouped":
+                ref = bpy.data.objects.get(object_id) or context.active_object
+                if ref is None:
+                    return OpResult(False, action, object_id, "No active object", self.engine.revision, False, [], [])
+                gtype = str(params.get("type", "TYPE")).upper()
+                count = 0
+                for o in context.view_layer.objects:
+                    match = (
+                        (gtype == "TYPE" and o.type == ref.type)
+                        or (gtype == "COLLECTION" and bool(set(o.users_collection) & set(ref.users_collection)))
+                        or (gtype == "PARENT" and o.parent == ref.parent and ref.parent is not None)
+                        or (gtype == "CHILDREN" and o.parent == ref)
+                    )
+                    if match:
+                        o.select_set(True)
+                        count += 1
+                return OpResult(True, action, ref.name, f"Selected {count} grouped ({gtype})", self.engine.revision, False, [], [])
+
+            elif action == "select_linked":
+                ref = bpy.data.objects.get(object_id) or context.active_object
+                if ref is None:
+                    return OpResult(False, action, object_id, "No active object", self.engine.revision, False, [], [])
+                ltype = str(params.get("type", "OBDATA")).upper()
+                count = 0
+                for o in context.view_layer.objects:
+                    match = (
+                        (ltype == "OBDATA" and o.data is not None and o.data == ref.data)
+                        or (ltype == "MATERIAL" and getattr(o, "active_material", None) == getattr(ref, "active_material", None) and getattr(ref, "active_material", None) is not None)
+                    )
+                    if match:
+                        o.select_set(True)
+                        count += 1
+                return OpResult(True, action, ref.name, f"Selected {count} linked ({ltype})", self.engine.revision, False, [], [])
+
+            elif action == "add_collection_instance":
+                cname = str(params.get("collection", "")).strip()
+                coll = bpy.data.collections.get(cname)
+                if coll is None:
+                    return OpResult(False, action, object_id, f"Collection '{cname}' not found", self.engine.revision, False, [], [])
+                inst = bpy.data.objects.new(f"{cname}_Instance", None)
+                inst.instance_type = "COLLECTION"
+                inst.instance_collection = coll
+                context.scene.collection.objects.link(inst)
+                self.engine.revision += 1
+                return OpResult(True, action, inst.name, f"Added collection instance '{inst.name}'", self.engine.revision, True, [], [])
+
+            elif action == "add_mesh_extra":
+                prim = str(params.get("primitive", "icosphere")).lower()
+                name = str(params.get("name", prim.title()))
+                import bmesh
+                bm = bmesh.new()
+                if prim == "circle":
+                    bmesh.ops.create_circle(bm, cap_ends=bool(params.get("fill", False)), radius=float(params.get("radius", 0.5)), segments=int(params.get("segments", 32)))
+                elif prim == "grid":
+                    bmesh.ops.create_grid(bm, x_segments=int(params.get("x_subdivisions", 8)), y_segments=int(params.get("y_subdivisions", 8)), size=float(params.get("size", 0.5)))
+                else:
+                    bmesh.ops.create_icosphere(bm, subdivisions=int(params.get("subdivisions", 2)), radius=float(params.get("radius", 0.5)))
+                me = bpy.data.meshes.new(name)
+                bm.to_mesh(me)
+                bm.free()
+                obj = bpy.data.objects.new(name, me)
+                context.scene.collection.objects.link(obj)
+                self.engine.revision += 1
+                return OpResult(True, action, obj.name, f"Added {prim} '{obj.name}'", self.engine.revision, True, [], [])
+
+            elif action == "annotation_stroke":
+                pts = params.get("points", [])
+                if not pts or len(pts) < 2:
+                    return OpResult(False, action, object_id, "Need >=2 annotation points", self.engine.revision, False, [], [])
+                gp_coll = getattr(bpy.data, "grease_pencils_v3", None) or bpy.data.grease_pencils
+                ann = gp_coll.get("Annotations") or gp_coll.new("Annotations")
+                ann_obj = bpy.data.objects.get("Annotations")
+                if ann_obj is None:
+                    ann_obj = bpy.data.objects.new("Annotations", ann)
+                    context.scene.collection.objects.link(ann_obj)
+                layer = ann.layers.get("Note") or ann.layers.new("Note")
+                fnum = int(context.scene.frame_current)
+                fr = next((f for f in layer.frames if f.frame_number == fnum), None) or layer.frames.new(fnum)
+                dr = fr.drawing
+                dr.add_strokes([len(pts)])
+                st = dr.strokes[-1]
+                for i, p in enumerate(pts):
+                    st.points[i].position = (float(p[0]), float(p[1]), float(p[2]))
+                    st.points[i].radius = float(params.get("radius", 0.015))
+                self.engine.revision += 1
+                return OpResult(True, action, ann_obj.name, f"Added 3D annotation stroke ({len(pts)} pts)", self.engine.revision, True, [], [])
+
+            return OpResult(False, action, object_id, f"Unknown action: {action}",
                           self.engine.revision, False, [], [])
-            
+
         except Exception as e:
-            return OpResult(False, action, object_id, str(e), 
+            return OpResult(False, action, object_id, str(e),
                           self.engine.revision, False, [], [])
+
+    def op_viewport_action(self, object_id: str, params: Dict[str, Any]) -> OpResult:
+        """Headless-safe Blender 5.3 viewport, 3D cursor, snap, orientation, pivot, proportional & render-region ops."""
+        action = str(params.get("action", "")).lower()
+        context = bpy.context
+        scene = context.scene
+
+        def _targets() -> List[Any]:
+            if object_id and object_id in bpy.data.objects:
+                return [bpy.data.objects[object_id]]
+            return list(context.selected_objects)
+
+        def _snap(v: float, step: float) -> float:
+            return round(v / step) * step if step > 0.0 else v
+
+        try:
+            if action == "cursor_to_world_origin":
+                scene.cursor.location = (0.0, 0.0, 0.0)
+                scene.cursor.rotation_euler = (0.0, 0.0, 0.0)
+                self.engine.revision += 1
+                return OpResult(True, "viewport_action_op", object_id, "Cursor -> World Origin", self.engine.revision, False, [], [])
+
+            if action == "cursor_to_selected":
+                tgts = _targets()
+                if not tgts:
+                    return OpResult(False, "viewport_action_op", object_id, "No selected objects", self.engine.revision, False, [], [])
+                n = float(len(tgts))
+                scene.cursor.location = (
+                    sum(o.matrix_world.translation.x for o in tgts) / n,
+                    sum(o.matrix_world.translation.y for o in tgts) / n,
+                    sum(o.matrix_world.translation.z for o in tgts) / n,
+                )
+                self.engine.revision += 1
+                return OpResult(True, "viewport_action_op", object_id, "Cursor -> Selected", self.engine.revision, False, [], [])
+
+            if action == "cursor_to_active":
+                obj = bpy.data.objects.get(object_id) or context.active_object
+                if obj is None:
+                    return OpResult(False, "viewport_action_op", object_id, "No active object", self.engine.revision, False, [], [])
+                scene.cursor.location = obj.matrix_world.translation.copy()
+                self.engine.revision += 1
+                return OpResult(True, "viewport_action_op", obj.name, "Cursor -> Active", self.engine.revision, False, [], [])
+
+            if action == "cursor_to_grid":
+                step = float(params.get("grid_step", 1.0))
+                loc = scene.cursor.location
+                scene.cursor.location = (_snap(loc.x, step), _snap(loc.y, step), _snap(loc.z, step))
+                self.engine.revision += 1
+                return OpResult(True, "viewport_action_op", object_id, f"Cursor -> Grid ({step})", self.engine.revision, False, [], [])
+
+            if action == "set_cursor":
+                loc = params.get("location")
+                if not isinstance(loc, (list, tuple)) or len(loc) != 3:
+                    return OpResult(False, "viewport_action_op", object_id, "location [x,y,z] required", self.engine.revision, False, [], [])
+                scene.cursor.location = (float(loc[0]), float(loc[1]), float(loc[2]))
+                rot = params.get("rotation_euler")
+                if isinstance(rot, (list, tuple)) and len(rot) == 3:
+                    scene.cursor.rotation_euler = (float(rot[0]), float(rot[1]), float(rot[2]))
+                self.engine.revision += 1
+                return OpResult(True, "viewport_action_op", object_id, "3D Cursor updated", self.engine.revision, False, [], [])
+
+            if action == "selection_to_cursor":
+                tgts = _targets()
+                if not tgts:
+                    return OpResult(False, "viewport_action_op", object_id, "No selected objects", self.engine.revision, False, [], [])
+                cloc = scene.cursor.location.copy()
+                if bool(params.get("keep_offset", False)):
+                    n = float(len(tgts))
+                    cx = sum(o.location.x for o in tgts) / n
+                    cy = sum(o.location.y for o in tgts) / n
+                    cz = sum(o.location.z for o in tgts) / n
+                    for o in tgts:
+                        o.location = (o.location.x + cloc.x - cx, o.location.y + cloc.y - cy, o.location.z + cloc.z - cz)
+                else:
+                    for o in tgts:
+                        o.location = cloc.copy()
+                self.engine.revision += 1
+                return OpResult(True, "viewport_action_op", object_id, "Selection -> Cursor", self.engine.revision, True, [], [])
+
+            if action == "selection_to_grid":
+                tgts = _targets()
+                if not tgts:
+                    return OpResult(False, "viewport_action_op", object_id, "No selected objects", self.engine.revision, False, [], [])
+                step = float(params.get("grid_step", 1.0))
+                for o in tgts:
+                    o.location = (_snap(o.location.x, step), _snap(o.location.y, step), _snap(o.location.z, step))
+                self.engine.revision += 1
+                return OpResult(True, "viewport_action_op", object_id, f"Selection -> Grid ({step})", self.engine.revision, True, [], [])
+
+            if action == "selection_to_active":
+                act = bpy.data.objects.get(object_id) or context.active_object
+                if act is None:
+                    return OpResult(False, "viewport_action_op", object_id, "No active object", self.engine.revision, False, [], [])
+                for o in context.selected_objects:
+                    if o != act:
+                        o.location = act.location.copy()
+                self.engine.revision += 1
+                return OpResult(True, "viewport_action_op", act.name, "Selection -> Active", self.engine.revision, True, [], [])
+
+            if action == "set_transform_orientation":
+                orient = str(params.get("orientation", "GLOBAL")).upper()
+                slots = getattr(scene, "transform_orientation_slots", None)
+                if not slots:
+                    return OpResult(False, "viewport_action_op", object_id, "No transform orientation slots", self.engine.revision, False, [], [])
+                if orient in ("GLOBAL", "LOCAL", "NORMAL", "GIMBAL", "VIEW", "CURSOR"):
+                    slots[0].type = orient
+                    self.engine.revision += 1
+                    return OpResult(True, "viewport_action_op", object_id, f"Orientation = {orient}", self.engine.revision, False, [], [])
+                return OpResult(False, "viewport_action_op", object_id, f"Invalid orientation: {orient}", self.engine.revision, False, [], [])
+
+            if action == "set_pivot_point":
+                pivot = str(params.get("pivot", "MEDIAN_POINT")).upper()
+                if pivot not in ("BOUNDING_BOX_CENTER", "CURSOR", "INDIVIDUAL_ORIGINS", "MEDIAN_POINT", "ACTIVE_ELEMENT"):
+                    return OpResult(False, "viewport_action_op", object_id, f"Invalid pivot: {pivot}", self.engine.revision, False, [], [])
+                scene.tool_settings.transform_pivot_point = pivot
+                self.engine.revision += 1
+                return OpResult(True, "viewport_action_op", object_id, f"Pivot = {pivot}", self.engine.revision, False, [], [])
+
+            if action == "set_proportional":
+                ts = scene.tool_settings
+                if "enabled" in params:
+                    ts.use_proportional_edit = bool(params["enabled"])
+                if "falloff" in params:
+                    ts.proportional_edit_falloff = str(params["falloff"]).upper()
+                if "size" in params:
+                    ts.proportional_size = float(params["size"])
+                self.engine.revision += 1
+                return OpResult(True, "viewport_action_op", object_id, "Proportional editing updated", self.engine.revision, False, [], [])
+
+            if action == "set_render_region":
+                r = scene.render
+                r.use_border = bool(params.get("use_border", True))
+                for k in ("min_x", "max_x", "min_y", "max_y"):
+                    if k in params:
+                        setattr(r, f"border_{k}", float(params[k]))
+                if "use_crop_to_border" in params:
+                    r.use_crop_to_border = bool(params["use_crop_to_border"])
+                self.engine.revision += 1
+                return OpResult(True, "viewport_action_op", object_id, f"Render Region border={r.use_border}", self.engine.revision, False, [], [])
+
+            if action == "transfer_mode":
+                target = bpy.data.objects.get(str(params.get("target_object_id", "")))
+                if target is None:
+                    return OpResult(False, "viewport_action_op", object_id, "Target object not found", self.engine.revision, False, [], [])
+                cur_mode = getattr(context.active_object, "mode", "OBJECT") if context.active_object else "OBJECT"
+                return self.engine.execute_command("set_blender_mode", target.name, {"mode": cur_mode})
+
+            return OpResult(False, "viewport_action_op", object_id, f"Unknown viewport action: {action}", self.engine.revision, False, [], [])
+        except Exception as exc:
+            return OpResult(False, "viewport_action_op", object_id, str(exc), self.engine.revision, False, [], [])

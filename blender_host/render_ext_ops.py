@@ -189,7 +189,106 @@ class RenderExtOpsHandler:
                         if hasattr(view_layer, prop):
                             setattr(view_layer, prop, value)
                     return OpResult(ok=True)
-            
+
+            elif action == "view_layer_override":
+                vl = scene.view_layers.get(layer_name) if layer_name else scene.view_layers[0]
+                if "material_override" in params:
+                    mname = params.get("material_override")
+                    vl.material_override = bpy.data.materials.get(mname) if mname else None
+                if "world_override" in params:
+                    wname = params.get("world_override")
+                    vl.world_override = bpy.data.worlds.get(wname) if wname else None
+                if "samples" in params:
+                    vl.samples = int(params["samples"])
+                return OpResult(ok=True, data={"layer": vl.name})
+
+            elif action == "aov_add":
+                vl = scene.view_layers.get(layer_name) if layer_name else scene.view_layers[0]
+                aov = vl.aovs.add()
+                aov.name = str(params.get("aov_name") or "AOV")
+                aov_t = str(params.get("aov_type", "VALUE")).upper()
+                aov.type = aov_t if aov_t in ("COLOR", "VALUE") else "VALUE"
+                return OpResult(ok=True, data={"aov": aov.name, "type": aov.type})
+
+            elif action == "cryptomatte_setup":
+                vl = scene.view_layers.get(layer_name) if layer_name else scene.view_layers[0]
+                vl.use_pass_cryptomatte_object = bool(params.get("use_pass_cryptomatte_object", True))
+                vl.use_pass_cryptomatte_material = bool(params.get("use_pass_cryptomatte_material", True))
+                vl.use_pass_cryptomatte_asset = bool(params.get("use_pass_cryptomatte_asset", False))
+                vl.pass_cryptomatte_depth = int(params.get("pass_cryptomatte_depth", 6))
+                return OpResult(ok=True, data={"layer": vl.name})
+
+            elif action == "view_layer_passes":
+                vl = scene.view_layers.get(layer_name) if layer_name else scene.view_layers[0]
+                for prop in ("use_pass_z", "use_pass_normal", "use_pass_vector", "use_pass_uv", "use_pass_mist", "use_pass_ambient_occlusion", "use_pass_emit", "use_pass_shadow"):
+                    if prop in params and hasattr(vl, prop):
+                        setattr(vl, prop, bool(params[prop]))
+                return OpResult(ok=True, data={"layer": vl.name})
+
+            elif action == "workbench_shading":
+                shading = scene.display.shading
+                for prop in ("light", "color_type", "show_cavity", "show_shadows"):
+                    if prop in params and hasattr(shading, prop):
+                        setattr(shading, prop, params[prop])
+                return OpResult(ok=True, data={"engine": scene.render.engine})
+
+            elif action == "dof_depth_set":
+                cam_name = str(params.get("camera_name") or object_id or (scene.camera.name if scene.camera else ""))
+                cam = bpy.data.objects.get(cam_name)
+                if cam is None or cam.type != "CAMERA":
+                    return OpResult(ok=False, error=f"Camera '{cam_name}' not found")
+                cam.data.dof.use_dof = True
+                if "focus_distance" in params:
+                    cam.data.dof.focus_distance = float(params["focus_distance"])
+                if "aperture_fstop" in params:
+                    cam.data.dof.aperture_fstop = float(params["aperture_fstop"])
+                return OpResult(ok=True, data={"camera": cam.name, "focus_distance": cam.data.dof.focus_distance})
+
+            elif action == "compositor_effect_add":
+                tree = getattr(scene, "compositing_node_group", None) or getattr(scene, "node_tree", None)
+                if tree is None:
+                    if hasattr(scene, "compositing_node_group"):
+                        tree = bpy.data.node_groups.new("CompositorEffects", "CompositorNodeTree")
+                        scene.compositing_node_group = tree
+                    else:
+                        scene.use_nodes = True
+                        tree = scene.node_tree
+                node_type = str(params.get("node_type", "CompositorNodeGlare"))
+                node = tree.nodes.new(type=node_type)
+                node.location = (float(params.get("x", 0.0)), float(params.get("y", 0.0)))
+                for prop, val in (params.get("props") or {}).items():
+                    if hasattr(node, prop):
+                        setattr(node, prop, val)
+                return OpResult(ok=True, data={"node": node.name, "type": node_type})
+
+            elif action == "render_animation_config":
+                if "frame_start" in params:
+                    scene.frame_start = int(params["frame_start"])
+                if "frame_end" in params:
+                    scene.frame_end = int(params["frame_end"])
+                if "filepath" in params:
+                    scene.render.filepath = str(params["filepath"])
+                if "file_format" in params:
+                    scene.render.image_settings.file_format = str(params["file_format"])
+                if bool(params.get("execute", False)):
+                    bpy.ops.render.render(animation=True)
+                return OpResult(ok=True, data={"frame_start": scene.frame_start, "frame_end": scene.frame_end})
+
+            elif action == "audio_mixdown_config":
+                codec = str(params.get("audio_codec", "AAC")).upper()
+                if codec not in {"NONE", "AAC", "AC3", "MP2", "MP3", "OPUS", "VORBIS", "FLAC", "PCM"}:
+                    return OpResult(ok=False, error=f"Invalid audio_codec: {codec}")
+                scene.render.ffmpeg.audio_codec = codec
+                if "audio_channels" in params:
+                    scene.render.ffmpeg.audio_channels = str(params["audio_channels"])
+                if "audio_bitrate" in params:
+                    scene.render.ffmpeg.audio_bitrate = int(params["audio_bitrate"])
+                if bool(params.get("execute", False)):
+                    fp = str(params.get("filepath") or scene.render.filepath)
+                    if fp:
+                        bpy.ops.sound.mixdown(filepath=fp, codec=codec)
+                return OpResult(ok=True, data={"audio_codec": codec})
+
             return OpResult(ok=False, error=f"Unknown action: {action}")
             
         except Exception as e:
@@ -204,66 +303,65 @@ class RenderExtOpsHandler:
         return passes
     
     def op_light_linking_op(self, object_id: str, params: Dict[str, Any]) -> OpResult:
-        """Light linking operations for Blender 5.3"""
+        """Light linking operations for Blender 5.3 (links receiver/blocker targets onto a light emitter)."""
         try:
-            action = params.get("action", "link")
-            obj_name = params.get("object_name", "")
-            collection_name = params.get("collection_name", "")
-            link_type = params.get("link_type", "INCLUDE")
-            
-            if obj_name not in bpy.data.objects:
-                return OpResult(ok=False, error=f"Object '{obj_name}' not found")
-            
-            obj = bpy.data.objects[obj_name]
-            
+            action = str(params.get("action", "link_receiver"))
+            emitter_name = str(params.get("emitter_name") or object_id or params.get("object_name") or "")
+            target_name = str(params.get("target_object_id") or params.get("target_name") or params.get("object_name") or "")
+            collection_name = str(params.get("collection_name") or "")
+            link_state = str(params.get("link_type") or params.get("link_state") or "INCLUDE").upper()
+
             if action == "create_collection":
-                if collection_name in bpy.data.collections:
-                    return OpResult(ok=False, error=f"Collection '{collection_name}' already exists")
-                coll = bpy.data.collections.new(collection_name)
-                bpy.context.scene.collection.children.link(coll)
-                return OpResult(ok=True, data={"collection": collection_name})
-            
-            elif action == "link_receiver":
-                if collection_name not in bpy.data.collections:
-                    return OpResult(ok=False, error=f"Collection '{collection_name}' not found")
-                
-                coll = bpy.data.collections[collection_name]
-                if obj_name not in coll.objects:
-                    coll.objects.link(obj)
-                
-                obj.light_linking.receiver_collection = coll
-                return OpResult(ok=True)
-            
-            elif action == "link_blocker":
-                if collection_name not in bpy.data.collections:
-                    return OpResult(ok=False, error=f"Collection '{collection_name}' not found")
-                
-                coll = bpy.data.collections[collection_name]
-                if obj_name not in coll.objects:
-                    coll.objects.link(obj)
-                
-                obj.light_linking.blocker_collection = coll
-                return OpResult(ok=True)
-            
+                if not collection_name:
+                    collection_name = f"LightLink_{emitter_name or 'Coll'}"
+                coll = bpy.data.collections.get(collection_name) or bpy.data.collections.new(collection_name)
+                if coll.name not in bpy.context.scene.collection.children:
+                    bpy.context.scene.collection.children.link(coll)
+                self.engine.revision += 1
+                return OpResult(True, "light_linking_op", emitter_name, f"Created collection '{coll.name}'", self.engine.revision, [], [], data={"collection": coll.name}, extra_events=[{"type": "light_linking_state", "emitter": emitter_name, "collection": coll.name}])
+
+            emitter = bpy.data.objects.get(emitter_name)
+            if emitter is None:
+                return OpResult(False, "light_linking_op", object_id, f"Emitter object '{emitter_name}' not found", self.engine.revision, [], [], error=f"Emitter object '{emitter_name}' not found")
+
+            target = bpy.data.objects.get(target_name) if target_name else None
+
+            if action in ("link_receiver", "link_blocker"):
+                is_receiver = (action == "link_receiver")
+                coll = bpy.data.collections.get(collection_name) if collection_name else (emitter.light_linking.receiver_collection if is_receiver else emitter.light_linking.blocker_collection)
+                if coll is None:
+                    cname = collection_name or f"{emitter.name}_{'Receivers' if is_receiver else 'Blockers'}"
+                    coll = bpy.data.collections.new(cname)
+                    bpy.context.scene.collection.children.link(coll)
+                if is_receiver:
+                    emitter.light_linking.receiver_collection = coll
+                else:
+                    emitter.light_linking.blocker_collection = coll
+                if target is not None and target.name not in coll.objects:
+                    coll.objects.link(target)
+                if hasattr(coll, "light_linking") and hasattr(coll.light_linking, "link_state") and link_state in ("INCLUDE", "EXCLUDE"):
+                    try:
+                        coll.light_linking.link_state = link_state
+                    except Exception:
+                        pass
+                self.engine.revision += 1
+                return OpResult(True, "light_linking_op", emitter.name, f"Linked '{target.name if target else coll.name}' as {action}", self.engine.revision, [emitter.name], [], extra_events=[{"type": "light_linking_state", "emitter": emitter.name, "action": action, "collection": coll.name, "target": target.name if target else ""}])
+
             elif action == "unlink":
-                if collection_name not in bpy.data.collections:
-                    return OpResult(ok=False, error=f"Collection '{collection_name}' not found")
-                
-                coll = bpy.data.collections[collection_name]
-                if obj_name in coll.objects:
-                    coll.objects.unlink(obj)
-                
-                if obj.light_linking.receiver_collection == coll:
-                    obj.light_linking.receiver_collection = None
-                if obj.light_linking.blocker_collection == coll:
-                    obj.light_linking.blocker_collection = None
-                
-                return OpResult(ok=True)
-            
-            return OpResult(ok=False, error=f"Unknown action: {action}")
-            
+                coll = bpy.data.collections.get(collection_name) if collection_name else None
+                if coll is not None and target is not None and target.name in coll.objects:
+                    coll.objects.unlink(target)
+                if coll is not None:
+                    if emitter.light_linking.receiver_collection == coll and target is None:
+                        emitter.light_linking.receiver_collection = None
+                    if emitter.light_linking.blocker_collection == coll and target is None:
+                        emitter.light_linking.blocker_collection = None
+                self.engine.revision += 1
+                return OpResult(True, "light_linking_op", emitter.name, "Unlinked light linking target", self.engine.revision, [emitter.name], [])
+
+            return OpResult(False, "light_linking_op", object_id, f"Unknown action: {action}", self.engine.revision, [], [], error=f"Unknown action: {action}")
         except Exception as e:
-            return OpResult(ok=False, error=f"Light linking error: {str(e)}")
+            return OpResult(False, "light_linking_op", object_id, f"Light linking error: {e}", self.engine.revision, [], [], error=str(e))
     
     def op_cycles_bake(self, object_id: str, params: Dict[str, Any]) -> OpResult:
         """Headless-safe Cycles texture baking"""
@@ -341,17 +439,21 @@ class RenderExtOpsHandler:
                     use_clear=params.get("use_clear", True)
                 )
             
+            self.engine.revision += 1
+            bake_info = {
+                "image_name": image_name,
+                "bake_type": bake_type,
+                "dimensions": [width, height],
+            }
             return OpResult(
-                success=True,
-                data={
-                    "image_name": image_name,
-                    "bake_type": bake_type,
-                    "dimensions": (width, height)
-                }
+                True, "cycles_bake", obj.name, f"Baked {bake_type} to '{image_name}'",
+                self.engine.revision, [obj.name], [],
+                data=bake_info,
+                extra_events=[{"type": "bake_result", "object_id": obj.name, **bake_info}],
             )
-            
+
         except Exception as e:
-            return OpResult(ok=False, error=f"Bake error: {str(e)}")
+            return OpResult(False, "cycles_bake", object_id, f"Bake error: {e}", self.engine.revision, [], [], error=str(e))
     
     def op_freestyle_op(self, object_id: str, params: Dict[str, Any]) -> OpResult:
         """Freestyle NPR line rendering with 39 modifiers"""

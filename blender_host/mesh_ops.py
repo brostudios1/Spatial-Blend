@@ -531,6 +531,14 @@ class OpResult:
     def make_err(cls, message: str = "Error", *, op: str = "", object_id: str = "", revision: int = 0) -> "OpResult":
         return cls(False, op, object_id, message, revision, [], [])
 
+    @classmethod
+    def success(cls, message: str = "OK", data: Any = None, *, op: str = "", object_id: str = "", revision: int = 0, dirty_objects: list[str] | None = None, extra_events: list[dict[str, Any]] | None = None) -> "OpResult":
+        return cls(True, op, object_id, message, revision, list(dirty_objects or []), [], extra_events=list(extra_events or []), data=data)
+
+    @classmethod
+    def error(cls, message: str = "Error", *, op: str = "", object_id: str = "", revision: int = 0) -> "OpResult":
+        return cls(False, op, object_id, message, revision, [], [], error=message)
+
 
 # ---------------------------------------------------------------------------
 # Blender Full Production Pipeline Engine
@@ -1009,7 +1017,10 @@ class BlenderMeshEngine:
             elif ptype == "ENUM" and not getattr(prop, "is_enum_flag", False):
                 scalars[pid] = str(val)
             elif ptype in ("FLOAT", "BOOLEAN") and arr_len > 0:
-                arrays[pid] = tuple(bool(x) if ptype == "BOOLEAN" else float(x) for x in val)
+                try:
+                    arrays[pid] = tuple(bool(x) if ptype == "BOOLEAN" else float(x) for x in val)
+                except (TypeError, ValueError):
+                    pass
             elif ptype == "POINTER" and getattr(getattr(prop, "fixed_type", None), "identifier", "") == "Object":
                 obj_refs[pid] = val.name if val is not None else ""
         gn_name = ""
@@ -2928,6 +2939,8 @@ class BlenderMeshEngine:
             "armature_ext": lambda oid, p: self.anim_rig_ext_ops.op_armature_ext(oid, p),
             "pose_ext": lambda oid, p: self.anim_rig_ext_ops.op_pose_ext(oid, p),
             "timeline_markers_keysets": lambda oid, p: self.anim_rig_ext_ops.op_timeline_markers_keysets(oid, p),
+            "insert_keyframe_keyingset": lambda oid, p: self.anim_rig_ext_ops.op_insert_keyframe_keyingset(oid, p),
+            "clear_keyframes": lambda oid, p: self.anim_rig_ext_ops.op_clear_keyframes(oid, p),
             "fmodifier_op": lambda oid, p: self.anim_rig_ext_ops.op_fmodifier_op(oid, p),
             "fcurve_channel_op": lambda oid, p: self.anim_rig_ext_ops.op_fcurve_channel_op(oid, p),
             "driver_variables_op": lambda oid, p: self.anim_rig_ext_ops.op_driver_variables_op(oid, p),
@@ -2936,6 +2949,7 @@ class BlenderMeshEngine:
             "physics_dynamic_paint": lambda oid, p: self.physics_ext_ops.op_physics_dynamic_paint(oid, p),
             "add_force_field": lambda oid, p: self.physics_ext_ops.op_add_force_field(oid, p),
             "particle_system_op": lambda oid, p: self.physics_ext_ops.op_particle_system_op(oid, p),
+            "physics_toggle": lambda oid, p: self.physics_ext_ops.op_physics_toggle(oid, p),
             "render_engine_props": lambda oid, p: self.render_ext_ops.op_render_engine_props(oid, p),
             "view_layer_op": lambda oid, p: self.render_ext_ops.op_view_layer_op(oid, p),
             "light_linking_op": lambda oid, p: self.render_ext_ops.op_light_linking_op(oid, p),
@@ -2954,6 +2968,9 @@ class BlenderMeshEngine:
             "outliner_ext": lambda oid, p: self.outliner_prefs_f3_ops.op_outliner_ext(oid, p),
             "preferences_and_addons": lambda oid, p: self.outliner_prefs_f3_ops.op_preferences_and_addons(oid, p),
             "f3_search": lambda oid, p: self.outliner_prefs_f3_ops.op_f3_search(oid, p),
+            "dispatch_f3_op": lambda oid, p: self.outliner_prefs_f3_ops.op_dispatch_f3_op(oid, p),
+            "repeat_last": self._op_repeat_last,
+            "viewport_action_op": lambda oid, p: self.viewport_image_ops.op_viewport_action(oid, p),
             "info_and_text_blocks": lambda oid, p: self.outliner_prefs_f3_ops.op_info_and_text_blocks(oid, p),
             # Universal Blender 5.30 Feature Windows, Popovers, Sidebars & F9 Schema
             "get_properties_context": lambda oid, p: self.panel_introspector.op_get_properties_context(oid, p),
@@ -5285,8 +5302,25 @@ class BlenderMeshEngine:
         return OpResult(True, "snap_to_grid", obj.name, f"Snapped '{obj.name}' to {step:.2f}m grid", self.revision, dirty, [])
 
     def _op_set_blender_mode(self, object_id: str, params: dict[str, Any]) -> OpResult:
-        """Sync mode selection safely to Blender (OBJECT, EDIT, WEIGHT_PAINT, POSE, SCULPT)."""
-        target_mode = str(params.get("mode", "OBJECT")).upper()
+        """Sync mode selection safely to Blender across all Blender 5.3 modes & object types."""
+        if "lock_object_mode" in params:
+            ts = getattr(bpy.context.scene, "tool_settings", None)
+            if ts is not None and hasattr(ts, "lock_object_mode"):
+                ts.lock_object_mode = bool(params["lock_object_mode"])
+                if "mode" not in params:
+                    self.revision += 1
+                    return OpResult(True, "set_blender_mode", object_id, f"Lock Object Modes = {ts.lock_object_mode}", self.revision, [], [])
+
+        raw_mode = str(params.get("mode", "OBJECT")).upper()
+        mode_aliases = {
+            "EDIT_MESH": "EDIT", "EDIT_CURVE": "EDIT", "EDIT_SURFACE": "EDIT",
+            "EDIT_TEXT": "EDIT", "EDIT_ARMATURE": "EDIT", "EDIT_METABALL": "EDIT",
+            "EDIT_LATTICE": "EDIT", "EDIT_CURVES": "EDIT", "EDIT_GREASE_PENCIL": "EDIT",
+            "PAINT_VERTEX": "VERTEX_PAINT", "PAINT_WEIGHT": "WEIGHT_PAINT",
+            "PAINT_TEXTURE": "TEXTURE_PAINT", "PARTICLE": "PARTICLE_EDIT",
+            "PAINT_GPENCIL": "PAINT_GREASE_PENCIL",
+        }
+        target_mode = mode_aliases.get(raw_mode, raw_mode)
         obj = self._find_object(object_id, allow_any=True) if object_id else None
         vl = self._view_layer()
 
@@ -5321,7 +5355,8 @@ class BlenderMeshEngine:
             except Exception:
                 pass
 
-        if target_mode == "EDIT" and obj is not None and obj.type in ("MESH", "ARMATURE"):
+        editable_types = ("MESH", "ARMATURE", "CURVE", "SURFACE", "FONT", "META", "LATTICE", "CURVES", "GREASEPENCIL")
+        if target_mode == "EDIT" and obj is not None and obj.type in editable_types:
             self._edit_mode_objects.add(obj.name)
             self._explicit_mode_override = "EDIT"
         elif target_mode == "OBJECT":
@@ -5334,7 +5369,7 @@ class BlenderMeshEngine:
             self._explicit_mode_override = target_mode
 
         try:
-            if obj is not None and (not bpy.app.background or target_mode in ("POSE", "OBJECT")):
+            if obj is not None and (not bpy.app.background or target_mode in ("POSE", "OBJECT", "EDIT")):
                 with self._ctx_override(active_obj=obj, selected_objs=[obj]):
                     bpy.ops.object.mode_set(mode=target_mode)
         except Exception:
@@ -5347,7 +5382,7 @@ class BlenderMeshEngine:
 
         self.revision += 1
         dirty = self.rig_ops._find_skinned_children(obj) if (obj is not None and obj.type == "ARMATURE" and target_mode == "POSE") else []
-        topo = [obj.name] if (obj is not None and obj.type == "MESH" and target_mode in ("EDIT", "WEIGHT_PAINT")) else []
+        topo = [obj.name] if (obj is not None and obj.type in ("MESH", "CURVE", "SURFACE", "LATTICE") and target_mode in ("EDIT", "WEIGHT_PAINT", "VERTEX_PAINT")) else []
         return OpResult(True, "set_blender_mode", obj.name if obj else "", f"Mode -> {target_mode}", self.revision, dirty, [], topology_objects=topo)
 
     def _op_set_light_props(self, object_id: str, params: dict[str, Any]) -> OpResult:
@@ -7513,6 +7548,17 @@ class BlenderMeshEngine:
         kind_label = "linked instance (Alt+D)" if linked else "duplicate (Shift+D)"
         dirty = [dup.name] if dup.type in ("MESH", "CURVE") else []
         return OpResult(True, "clone_pull", dup.name, f"Clone-pulled {kind_label} '{dup.name}'", self.revision, dirty, [])
+
+    def _op_repeat_last(self, object_id: str, _params: dict[str, Any]) -> OpResult:
+        """Blender Shift+R Repeat Last Operation — replays the most recent recorded mutating command."""
+        if self._last_op_record is None:
+            return OpResult(False, "repeat_last", object_id, "No previous operation to repeat", self.revision, [], [])
+        rec = dict(self._last_op_record)
+        op_name = str(rec.get("op", ""))
+        if not op_name or op_name in ("repeat_last", "adjust_last_op"):
+            return OpResult(False, "repeat_last", object_id, "Last operation cannot be repeated", self.revision, [], [])
+        target_oid = object_id or str(rec.get("object_id", ""))
+        return self.execute_command(op_name, target_oid, dict(rec.get("params") or {}))
 
     def _op_adjust_last_op(self, _object_id: str, params: dict[str, Any]) -> OpResult:
         """Blender F9 Adjust Last Operation — replays last modeling op with updated Radial Puppet params."""

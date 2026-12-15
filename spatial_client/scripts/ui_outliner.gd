@@ -13,6 +13,16 @@ var _panel_id: String = "outliner"
 var _list_box: VBoxContainer = null
 var _selected_id: String = ""
 
+const _DISPLAY_MODE_IDS: Array[String] = [
+	"VIEW_LAYER", "SCENES", "BLENDER_FILE", "DATA_API", "ORPHAN_DATA", "LIBRARY_OVERRIDES",
+]
+const _DISPLAY_MODE_LABELS: Array[String] = [
+	"View Layer", "Scenes", "Blender File", "Data API", "Orphan Data", "Library Overrides",
+]
+var _display_mode_opt: OptionButton = null
+var _outliner_data_lbl: Label = null
+var _outliner_data_mode: String = "VIEW_LAYER"
+
 
 func setup(window_mgr: SpatialWindowManager) -> void:
 	_window_mgr = window_mgr
@@ -194,6 +204,39 @@ func _build_ui(root: Control) -> void:
 	BlenderIcons.apply_button_icon(unhide_btn, "hide_off", 13)
 	act_row.add_child(unhide_btn)
 
+	var mode_row := HBoxContainer.new()
+	mode_row.name = "OutlinerDisplayModeRow"
+	mode_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	mode_row.add_theme_constant_override(&"separation", 4)
+	vbox.add_child(mode_row)
+
+	var mode_lbl := Label.new()
+	mode_lbl.text = "Display"
+	mode_lbl.add_theme_font_size_override(&"font_size", 10)
+	mode_lbl.add_theme_color_override(&"font_color", Color(0.55, 0.78, 0.96))
+	mode_row.add_child(mode_lbl)
+
+	_display_mode_opt = OptionButton.new()
+	_display_mode_opt.name = "OutlinerDisplayModeOption"
+	_display_mode_opt.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_display_mode_opt.add_theme_font_size_override(&"font_size", 10)
+	for i in range(_DISPLAY_MODE_IDS.size()):
+		_display_mode_opt.add_item(_DISPLAY_MODE_LABELS[i], i)
+	_display_mode_opt.select(0)
+	_display_mode_opt.item_selected.connect(func(idx: int) -> void:
+		if idx >= 0 and idx < _DISPLAY_MODE_IDS.size():
+			command_requested.emit("outliner_ext", "", {"mode": _DISPLAY_MODE_IDS[idx]})
+	)
+	mode_row.add_child(_display_mode_opt)
+
+	_outliner_data_lbl = Label.new()
+	_outliner_data_lbl.name = "OutlinerDataStatus"
+	_outliner_data_lbl.add_theme_font_size_override(&"font_size", 10)
+	_outliner_data_lbl.add_theme_color_override(&"font_color", Color(0.78, 0.85, 0.92))
+	_outliner_data_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_outliner_data_lbl.visible = false
+	vbox.add_child(_outliner_data_lbl)
+
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	vbox.add_child(scroll)
@@ -210,3 +253,28 @@ func _mini_btn(txt: String, cb: Callable) -> Button:
 	b.add_theme_font_size_override(&"font_size", 9)
 	b.pressed.connect(cb)
 	return b
+
+
+func apply_outliner_data(data: Dictionary) -> void:
+	var mode: String = str(data.get("mode", _outliner_data_mode)).to_upper()
+	_outliner_data_mode = mode
+	if _display_mode_opt != null:
+		var mi: int = _DISPLAY_MODE_IDS.find(mode)
+		if mi >= 0 and _display_mode_opt.selected != mi:
+			_display_mode_opt.select(mi)
+	if _outliner_data_lbl == null:
+		return
+	if mode == "VIEW_LAYER":
+		_outliner_data_lbl.visible = false
+		_outliner_data_lbl.text = ""
+		return
+	var entries_v: Variant = data.get("entries", [])
+	var entries: Array = entries_v if entries_v is Array else []
+	var lines: Array[String] = ["%s (%d items)" % [mode, entries.size()]]
+	for i in range(mini(entries.size(), 12)):
+		var e: Variant = entries[i]
+		if e is Dictionary:
+			var ed: Dictionary = e as Dictionary
+			lines.append("  • %s" % str(ed.get("name", ed.get("data_type", ed.get("type", str(ed))))))
+	_outliner_data_lbl.text = "\n".join(lines)
+	_outliner_data_lbl.visible = true

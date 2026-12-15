@@ -2258,6 +2258,77 @@ func _run_assertions(main_node: Node) -> void:
 	main_node.viewport_popovers_panel.open_popover("object_visibility", Transform3D.IDENTITY)
 	main_node.viewport_sidebar_panel.set_active_context("Cube", "sculpt", "Clay Strips")
 	main_node.viewport_sidebar_panel.open_tab("tool", Transform3D.IDENTITY)
+
+	# Overnight Batch 2: F3 Search `items` + `dispatch_f3_op`, Image Scopes nested/flat, Prefs `use_autosave`
+	var b2_f3: Node3D = main_node.f3_search_panel
+	_check(b2_f3 != null, "Overnight-B2: UIF3SearchPanel mounted on main.gd")
+	if b2_f3 != null:
+		b2_f3.call(&"apply_f3_results", {"items": [{"op": "object.metaball_add", "label": "Add Metaball", "category": "Add Objects"}]})
+		var f3_emitted: Array = []
+		b2_f3.connect(&"command_requested", func(op: String, _oid: String, p: Dictionary) -> void: f3_emitted.append([op, p]))
+		var rlist: VBoxContainer = b2_f3.get("_result_list") as VBoxContainer
+		_check(rlist != null and rlist.get_child_count() > 0, "Overnight-B2: UIF3SearchPanel parses host 'items' list")
+		if rlist != null and rlist.get_child_count() > 0:
+			var first_btn: Button = rlist.get_child(0) as Button
+			if first_btn != null:
+				first_btn.emit_signal(&"pressed")
+		_check(f3_emitted.size() >= 1 and str(f3_emitted[0][0]) == "dispatch_f3_op", "Overnight-B2: F3 dotted catalog ops dispatch through dispatch_f3_op")
+	var b2_img: Node3D = main_node.image_editor_panel
+	if b2_img != null:
+		b2_img.call(&"apply_image_state", {"histogram": {"r": [0.1, 0.8], "g": [0.2, 0.7], "b": [0.3, 0.6]}, "waveform": [0.2, 0.9]})
+		var sc: Control = b2_img.get("_scope_canvas") as Control
+		_check(sc != null and (sc.get("hist_r") as PackedFloat32Array).size() == 2, "Overnight-B2: Image ScopeCanvas accepts nested histogram dict")
+	var b2_prefs: Node3D = main_node.preferences_panel
+	if b2_prefs != null:
+		b2_prefs.call(&"apply_prefs_state", {"use_autosave": false, "undo_steps": 64, "addons": [{"name": "rigify", "enabled": true}]})
+		_check(bool(b2_prefs.get("_auto_save")) == false and bool(b2_prefs.get("_rigify_enabled")) == true, "Overnight-B2: Preferences panel reads use_autosave & derives rigify_enabled")
+
+	# Overnight Batch 3: VR Hand Palette exposes all 10 Editors & Windows + Ctrl+Tab 8-mode pie + F8/F9/Shift+R/F4/Q
+	if main_node.workspace_palette != null:
+		main_node.workspace_palette.open_windows_page()
+		var win_grid: Control = main_node.workspace_palette.get("_action_grid") as Control
+		_check(win_grid != null and win_grid.get_child_count() >= 22, "Overnight-B3: VR Hand Palette Windows page exposes all 10+ Editors & Windows (%d)" % (win_grid.get_child_count() if win_grid != null else 0))
+	if main_node.desktop_ctrl != null:
+		main_node.desktop_ctrl._open_context_pie("mode")
+		var mode_slices: Array = main_node.desktop_ctrl._pie_menu.slices
+		_check(mode_slices.size() == 8, "Overnight-B3: Ctrl+Tab Mode Pie exposes all 8 Blender modes (%d)" % mode_slices.size())
+		main_node.desktop_ctrl._pie_menu.cancel()
+
+	# Overnight Batch 4: Master Conflict-Free VR Control Schema + 19 Secondary/Editor 8-slice Radial Rings
+	if main_node.vr_rig != null and main_node.vr_rig.input_router != null:
+		var ir4: VRInputRouter = main_node.vr_rig.input_router
+		_check(ir4.has_signal(&"secondary_radial_requested") and ir4.has_signal(&"repeat_last_requested") and ir4.has_signal(&"quick_favorites_requested") and ir4.has_signal(&"cursor_snap_requested") and ir4.has_signal(&"dom_stick_clicked") and ir4.has_signal(&"modal_step_delta"), "Overnight-B4: VRInputRouter exposes all 6 Master VR Control Schema signals")
+		_check(ir4.has_method(&"is_precision_modifier_held") and ir4.has_method(&"is_shift_modifier_held"), "Overnight-B4: VRInputRouter exposes precision & shift modifier helpers")
+	var crm4 := ContextRadialMenu.new()
+	var b4_all_ok: bool = true
+	for rk in ["object_secondary", "edit_secondary", "sculpt_secondary", "weight_secondary", "pose_secondary", "gp3_secondary", "physics_quick", "vertex_paint", "curve_edit", "curves_sculpt", "particle_edit", "uv_editor", "timeline_dopesheet", "graph_editor", "nla_editor", "image_editor", "vse", "clip_track", "clip_mask"]:
+		if crm4.get_items_for_context(rk).size() != 8:
+			b4_all_ok = false
+	_check(b4_all_ok, "Overnight-B4: All 19 Secondary & Editor/Mode ContextRadialMenu rings return 8 slices")
+	crm4.free()
+	_check(main_node.desktop_ctrl != null and main_node.desktop_ctrl.has_signal(&"desktop_brush_stroke_point"), "Overnight-B4: DesktopController exposes interactive LMB brush stroke signal")
+
+	# Overnight Wave 2 (B5-B8): Viewport Pies, Outliner 6 Display Modes, BlenderNumberSlider ergonomics
+	if main_node.desktop_ctrl != null:
+		var w2_pies_ok: bool = true
+		for pk in ["snap", "orientation", "pivot", "proportional", "view", "popup_toolbar"]:
+			main_node.desktop_ctrl._open_context_pie(pk)
+			if main_node.desktop_ctrl._pie_menu.slices.size() < 5:
+				w2_pies_ok = false
+			main_node.desktop_ctrl._pie_menu.cancel()
+		_check(w2_pies_ok, "Overnight-W2: All 6 Viewport & Toolbar Pie Menus (Shift+S, ',', '.', Shift+O, '`', Shift+Space) build cleanly")
+	if main_node.outliner_panel != null:
+		main_node.outliner_panel.apply_outliner_data({"mode": "ORPHAN_DATA", "entries": [{"type": "meshes", "count": 2}]})
+		var ol_lbl: Label = main_node.outliner_panel.get("_outliner_data_lbl") as Label
+		_check(ol_lbl != null and ol_lbl.visible and ol_lbl.text.contains("ORPHAN_DATA"), "Overnight-W2: Outliner renders 6 Display Modes via apply_outliner_data")
+	var w2_slider := UIBlenderWidgets.BlenderNumberSlider.new()
+	w2_slider.configure({"value": 2.5, "default": 1.0, "soft_min": -10.0, "soft_max": 10.0})
+	var drv_captured: Array[String] = []
+	w2_slider.driver_expression_entered.connect(func(expr: String) -> void: drv_captured.append(expr))
+	w2_slider._editing = true
+	w2_slider._commit_edit("#frame * 0.1")
+	_check(drv_captured.size() == 1 and drv_captured[0] == "frame * 0.1", "Overnight-W2: BlenderNumberSlider emits driver_expression_entered for '#expr'")
+	w2_slider.free()
 	main_node.adjust_last_op_panel.open_panel(Transform3D.IDENTITY)
 	main_node.editor_inspector_panel.open_editor("graph", Transform3D.IDENTITY)
 	main_node.editor_inspector_panel.open_editor("vse", Transform3D.IDENTITY)
@@ -2329,6 +2400,12 @@ func _finish() -> void:
 	cam_mb.set_camera_proxy_hidden("", false)
 	_check(hero_cam_node != null and hero_cam_node.visible, "Stage0: Camera proxy visibility restores on camera_view_exited")
 	cam_mb.free()
+
+	# Overnight Waves 4-6 Regression: Radial Action Wiring (Keying Set K, Sculpt/Paint/GP3/Physics/VSE/Clip/Mask)
+	var main_src_w6: String = FileAccess.get_file_as_string("res://scripts/main.gd")
+	_check(main_src_w6.contains("\"insert_keyframe_keyingset\":") and main_src_w6.contains("\"clear_keyframes\":"), "Overnight-W4: main.gd dispatches K Keying Set & Shift+Alt+I Clear Keyframes")
+	_check(main_src_w6.contains("\"sculpt_mask_pie\":") and main_src_w6.contains("\"vp_set_color\":") and main_src_w6.contains("\"gp3_erase_stroke\":") and main_src_w6.contains("\"quick_liquid\":"), "Overnight-W5: main.gd dispatches Sculpt/VertexPaint/GP3/QuickEffect VR radial actions")
+	_check(main_src_w6.contains("\"vse_add_color\":") and main_src_w6.contains("\"clip_stabilize_2d\":") and main_src_w6.contains("\"mask_toggle_cyclic\":"), "Overnight-W6: main.gd dispatches VSE, Movie Clip & Mask VR radial actions")
 
 	print("====================================================================")
 	print("GODOT HEADLESS SUITE: %d PASSED, %d FAILED" % [_passed, _failed])

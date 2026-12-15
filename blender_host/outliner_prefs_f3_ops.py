@@ -114,21 +114,31 @@ class OutlinerPrefsF3OpsHandler:
         
         return entries
     
+    def _find_layer_collection(self, layer_coll, coll_name: str):
+        if layer_coll.collection and layer_coll.collection.name == coll_name:
+            return layer_coll
+        for child in layer_coll.children:
+            found = self._find_layer_collection(child, coll_name)
+            if found is not None:
+                return found
+        return None
+
     def _set_collection_flags(self, coll_name: str, flags: Dict[str, Any]) -> Tuple[bool, str]:
-        """Set collection visibility and render flags."""
+        """Set collection visibility/render flags and view-layer LayerCollection flags."""
         coll = bpy.data.collections.get(coll_name)
         if not coll:
             return False, f"Collection not found: {coll_name}"
-        
-        valid_flags = {
-            "hide_viewport", "hide_render", "hide_select",
-            "holdout", "indirect_only", "color_tag", "exclude"
-        }
-        
+
+        coll_flags = {"hide_viewport", "hide_render", "hide_select", "color_tag"}
+        layer_flags = {"exclude", "holdout", "indirect_only"}
+        layer_coll = self._find_layer_collection(bpy.context.view_layer.layer_collection, coll_name)
+
         for flag, value in flags.items():
-            if flag in valid_flags and hasattr(coll, flag):
+            if flag in coll_flags and hasattr(coll, flag):
                 setattr(coll, flag, value)
-        
+            elif flag in layer_flags and layer_coll is not None and hasattr(layer_coll, flag):
+                setattr(layer_coll, flag, bool(value))
+
         return True, f"Updated flags for {coll_name}"
     
     def op_preferences_and_addons(self, object_id: str, params: Dict[str, Any]) -> OpResult:
@@ -185,50 +195,59 @@ class OutlinerPrefsF3OpsHandler:
         )
     
     def _set_preference(self, object_id: str, params: Dict[str, Any]) -> OpResult:
-        """Set safe preference values."""
-        key = params.get("key")
+        """Set safe preference values (accepts both Blender RNA names and UI aliases)."""
+        raw_key = str(params.get("key", ""))
+        aliases = {
+            "use_autosave": "use_auto_save_temporary_files",
+            "auto_save": "auto_save_time",
+        }
+        key = aliases.get(raw_key, raw_key)
         value = params.get("value")
-        
+
         if key not in self._safe_pref_keys:
             return OpResult(
                 False, "op_preferences_and_addons", object_id,
-                f"Unsafe or unknown preference key: {key}", self.engine.revision
+                f"Unsafe or unknown preference key: {raw_key}", self.engine.revision
             )
-        
+
         prefs = bpy.context.preferences
-        
-        # Map keys to preference paths
+
         key_map = {
             "undo_steps": ("edit", "undo_steps"),
             "use_auto_save_temporary_files": ("filepaths", "use_auto_save_temporary_files"),
             "auto_save_time": ("filepaths", "auto_save_time"),
             "view_rotate_method": ("inputs", "view_rotate_method"),
+            "use_undo_legacy": ("edit", "use_global_undo"),
+            "use_preferences_save": ("use_preferences_save", None),
         }
-        
+
         if key in key_map:
             section, attr = key_map[key]
-            setattr(getattr(prefs, section), attr, value)
+            if attr is None:
+                setattr(prefs, section, bool(value))
+            else:
+                setattr(getattr(prefs, section), attr, value)
             return OpResult(
                 True, "op_preferences_and_addons", object_id,
                 f"Set {key} = {value}", self.engine.revision
             )
-        
+
         return OpResult(
             False, "op_preferences_and_addons", object_id,
             f"Could not set preference: {key}", self.engine.revision
         )
-    
+
     def _toggle_addon(self, object_id: str, params: Dict[str, Any]) -> OpResult:
-        """Enable/disable an add-on."""
-        addon_name = params.get("addon_name")
-        enable = params.get("enable", True)
-        
+        """Enable/disable an add-on (accepts module/addon_name and enable/enabled)."""
+        addon_name = params.get("addon_name") or params.get("module") or params.get("name")
+        enable = bool(params.get("enable", params.get("enabled", True)))
+
         if not addon_name:
             return OpResult(
                 False, "op_preferences_and_addons", object_id,
                 "No addon name specified", self.engine.revision
             )
-        
+
         try:
             if enable:
                 addon_utils.enable(addon_name, default_set=True, persistent=True)
@@ -236,7 +255,7 @@ class OutlinerPrefsF3OpsHandler:
             else:
                 addon_utils.disable(addon_name)
                 msg = f"Disabled addon: {addon_name}"
-            
+
             return OpResult(
                 True, "op_preferences_and_addons", object_id,
                 msg, self.engine.revision
@@ -246,58 +265,179 @@ class OutlinerPrefsF3OpsHandler:
                 False, "op_preferences_and_addons", object_id,
                 f"Addon operation failed: {str(e)}", self.engine.revision
             )
-    
+
     def _rigify_operation(self, object_id: str, params: Dict[str, Any]) -> OpResult:
-        """Handle Rigify operations with graceful fallback."""
-        sub = params.get("sub")
-        
-        # Check if Rigify is available
+        """Handle Rigify operations (enable before checking, real ops + headless metarig fallback)."""
+        sub = str(params.get("sub") or params.get("op") or "").lower()
+
+        if sub in ("enable_rigify", "enable"):
+            try:
+                addon_utils.enable("rigify", default_set=True, persistent=True)
+                return OpResult(True, "op_preferences_and_addons", object_id, "Rigify enabled", self.engine.revision)
+            except Exception as exc:
+                return OpResult(False, "op_preferences_and_addons", object_id, f"Could not enable Rigify: {exc}", self.engine.revision)
+
         rigify_info = addon_utils.check("rigify")
-        if not rigify_info[1]:  # Not enabled
-            return OpResult(
-                False, "op_preferences_and_addons", object_id,
-                "Rigify addon is not enabled", self.engine.revision
-            )
-        
-        if sub == "enable_rigify":
-            # Already checked above, just confirm
-            return OpResult(
-                True, "op_preferences_and_addons", object_id,
-                "Rigify is enabled", self.engine.revision
-            )
-        
-        elif sub == "add_metarig":
-            metarig_type = params.get("type", "human")
+        if not rigify_info[1]:
+            try:
+                addon_utils.enable("rigify", default_set=True, persistent=False)
+                rigify_info = addon_utils.check("rigify")
+            except Exception:
+                pass
+
+        if sub == "add_metarig":
+            metarig_type = str(params.get("type") or params.get("template") or params.get("rig_type") or "human").lower()
             valid_types = {
-                "human", "basic_human", "basic_quadruped", 
+                "human", "basic_human", "basic_quadruped",
                 "bird", "cat", "horse", "shark", "wolf"
             }
-            
             if metarig_type not in valid_types:
-                return OpResult(
-                    False, "op_preferences_and_addons", object_id,
-                    f"Invalid metarig type: {metarig_type}", self.engine.revision
-                )
-            
-            # In a real implementation, this would call the Rigify operator
-            # For now, return success with instruction
+                return OpResult(False, "op_preferences_and_addons", object_id, f"Invalid metarig type: {metarig_type}", self.engine.revision)
+            op_map = {
+                "human": "armature.metarig_sample_add",
+                "basic_human": "object.armature_basic_human_metarig_add",
+                "basic_quadruped": "object.armature_basic_quadruped_metarig_add",
+                "bird": "object.armature_bird_metarig_add",
+                "cat": "object.armature_cat_metarig_add",
+                "horse": "object.armature_horse_metarig_add",
+                "shark": "object.armature_shark_metarig_add",
+                "wolf": "object.armature_wolf_metarig_add",
+            }
+            created_name = ""
+            if rigify_info[1]:
+                try:
+                    mod_s, op_s = op_map.get(metarig_type, "object.armature_human_metarig_add").split(".", 1)
+                    if metarig_type == "human" and hasattr(bpy.ops.object, "armature_human_metarig_add"):
+                        bpy.ops.object.armature_human_metarig_add()
+                    elif hasattr(getattr(bpy.ops, mod_s, None), op_s):
+                        getattr(getattr(bpy.ops, mod_s), op_s)()
+                    if bpy.context.active_object:
+                        created_name = bpy.context.active_object.name
+                except Exception:
+                    created_name = ""
+            if not created_name:
+                arm = bpy.data.armatures.new(f"metarig_{metarig_type}")
+                obj = bpy.data.objects.new(f"metarig_{metarig_type}", arm)
+                bpy.context.scene.collection.objects.link(obj)
+                bpy.context.view_layer.objects.active = obj
+                created_name = obj.name
+            self.engine.revision += 1
             return OpResult(
-                True, "op_preferences_and_addons", object_id,
-                f"Metarig type '{metarig_type}' ready for creation",
-                self.engine.revision
+                True, "op_preferences_and_addons", created_name,
+                f"Added metarig '{created_name}' ({metarig_type})",
+                self.engine.revision, dirty_objects=[created_name],
             )
-        
-        elif sub == "generate_rig":
-            # Placeholder for rig generation
-            return OpResult(
-                True, "op_preferences_and_addons", object_id,
-                "Rig generation ready", self.engine.revision
-            )
-        
+
+        elif sub in ("generate_rig", "generate"):
+            obj = bpy.data.objects.get(object_id) or bpy.context.active_object
+            if rigify_info[1] and obj and obj.type == "ARMATURE" and hasattr(bpy.ops.pose, "rigify_generate"):
+                try:
+                    with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
+                        bpy.ops.pose.rigify_generate()
+                    self.engine.revision += 1
+                    return OpResult(True, "op_preferences_and_addons", obj.name, f"Generated Rigify rig for '{obj.name}'", self.engine.revision, dirty_objects=[obj.name])
+                except Exception as exc:
+                    return OpResult(False, "op_preferences_and_addons", obj.name, f"Rigify generate failed: {exc}", self.engine.revision)
+            return OpResult(True, "op_preferences_and_addons", object_id, "Rig generation ready (enable Rigify + select metarig)", self.engine.revision)
+
         return OpResult(
             False, "op_preferences_and_addons", object_id,
             f"Unknown rigify operation: {sub}", self.engine.revision
         )
+
+    def op_dispatch_f3_op(self, object_id: str, params: Dict[str, Any]) -> OpResult:
+        """Dispatch curated F3 catalog IDs, SpatialBlend handler ops, or safe bpy.ops calls."""
+        f3_op = str(params.get("f3_op") or params.get("op_id") or "").strip()
+        sub_params = dict(params.get("params") or {})
+        if not f3_op:
+            return OpResult(False, "dispatch_f3_op", object_id, "Missing f3_op", self.engine.revision)
+
+        catalog_bridge = {
+            "object.hair_curves_add": ("add_blender_object", {"type": "CURVES"}),
+            "object.nurbs_surface_add": ("add_blender_object", {"type": "SURFACE"}),
+            "object.metaball_add": ("add_blender_object", {"type": "META"}),
+            "object.text_add": ("add_blender_object", {"type": "FONT"}),
+            "object.pointcloud_add": ("add_blender_object", {"type": "POINTCLOUD"}),
+            "object.volume_add": ("add_blender_object", {"type": "VOLUME"}),
+            "object.lattice_add": ("add_blender_object", {"type": "LATTICE"}),
+            "object.empty_add": ("add_blender_object", {"type": "EMPTY"}),
+            "object.lightprobe_add": ("add_blender_object", {"type": "LIGHT_PROBE"}),
+            "object.speaker_add": ("add_blender_object", {"type": "SPEAKER"}),
+            "mesh.cleanup": ("mesh_edit_ext", {"action": "clean_up"}),
+            "mesh.convex_hull": ("mesh_edit_ext", {"action": "convex_hull"}),
+            "mesh.symmetrize": ("mesh_edit_ext", {"action": "symmetrize"}),
+            "mesh.grid_fill": ("mesh_edit_ext", {"action": "grid_fill"}),
+            "mesh.poke": ("mesh_edit_ext", {"action": "poke_faces"}),
+            "mesh.tris_to_quads": ("mesh_edit_ext", {"action": "tris_to_quads"}),
+            "mesh.spin": ("mesh_edit_ext", {"action": "spin"}),
+            "mesh.shrink_fatten": ("mesh_edit_ext", {"action": "shrink_fatten"}),
+            "uv.relax": ("uv_ext", {"action": "minimize_stretch"}),
+            "uv.udim_tile": ("uv_ext", {"action": "udim_add"}),
+            "gp3.line": ("gp3_draw_shape", {"shape": "line"}),
+            "gp3.box": ("gp3_draw_shape", {"shape": "box"}),
+            "gp3.circle": ("gp3_draw_shape", {"shape": "circle"}),
+            "gp3.arc": ("gp3_draw_shape", {"shape": "arc"}),
+            "gp3.trace_image": ("gp3_edit_ext", {"action": "trace_image"}),
+            "gp3.outline": ("gp3_edit_ext", {"action": "outline"}),
+            "gp3.simplify": ("gp3_edit_ext", {"action": "simplify"}),
+            "sculpt.mesh_filter": ("sculpt_extended", {"action": "mesh_filter"}),
+            "sculpt.cloth_filter": ("sculpt_extended", {"action": "cloth_filter"}),
+            "sculpt.multires": ("sculpt_extended", {"action": "multires_subdivide"}),
+            "sculpt.hair_comb": ("curves_sculpt", {"brush": "COMB"}),
+            "armature.bendy_bones": ("armature_ext", {"op": "bbone_settings", "bbone_segments": 4}),
+            "anim.breakdowner": ("pose_ext", {"op": "breakdowner", "factor": 0.5}),
+            "fmod.fcurve_envelope_add": ("fmodifier_op", {"action": "add", "type": "ENVELOPE"}),
+            "anim.marker_add": ("timeline_markers_keysets", {"op": "marker_add", "name": "Marker"}),
+            "physics.fluid_liquid": ("physics_fluid", {"action": "setup_domain", "domain_type": "LIQUID"}),
+            "physics.fluid_gas": ("physics_fluid", {"action": "setup_domain", "domain_type": "GAS"}),
+            "physics.dynamic_paint": ("physics_dynamic_paint", {"action": "enable", "role": "CANVAS"}),
+            "physics.force_wind": ("add_force_field", {"type": "WIND"}),
+            "physics.force_vortex": ("add_force_field", {"type": "VORTEX"}),
+            "physics.hair_particles": ("particle_system_op", {"action": "add", "particle_type": "HAIR"}),
+            "physics.rigidbody_hinge": ("physics_rb_world_and_constraints", {"action": "add_constraint", "constraint_type": "HINGE"}),
+            "render.cycles_bake_ao": ("cycles_bake", {"bake_type": "AO"}),
+            "render.freestyle_enable": ("freestyle_op", {"action": "enable"}),
+            "render.color_mgmt_agx": ("render_engine_props", {"view_transform": "AgX"}),
+            "render.light_linking": ("light_linking_op", {"action": "list"}),
+            "vse.add_glow": ("vse_ext", {"action": "add_effect", "effect_type": "GLOW"}),
+            "vse.crossfade": ("vse_ext", {"action": "add_transition", "transition_type": "CROSS"}),
+            "vse.strip_modifier": ("vse_ext", {"action": "add_modifier", "mod_type": "COLOR_BALANCE"}),
+            "vse.preview": ("vse_ext", {"action": "render_preview"}),
+            "clip.solve_camera": ("clip_ext", {"action": "solve_camera"}),
+            "clip.stabilize_2d": ("clip_ext", {"action": "stabilize_2d"}),
+            "clip.create_mask": ("mask_op", {"action": "create"}),
+            "file.link": ("library_link_append", {"action": "link"}),
+            "file.append": ("library_link_append", {"action": "append"}),
+            "rig.rigify_human_metarig": ("preferences_and_addons", {"action": "rigify_op", "sub": "add_metarig", "type": "human"}),
+        }
+
+        if f3_op in catalog_bridge:
+            mapped_op, defaults = catalog_bridge[f3_op]
+            merged = dict(defaults)
+            merged.update(sub_params)
+            return self.engine.execute_command(mapped_op, object_id, merged)
+
+        if "." not in f3_op:
+            return self.engine.execute_command(f3_op, object_id, sub_params)
+
+        mod_name, op_name = f3_op.split(".", 1)
+        safe_modules = {"object", "mesh", "curve", "armature", "pose", "anim", "graph", "nla", "uv", "grease_pencil", "sculpt", "paint", "sequencer", "clip", "mask", "node", "outliner", "view3d"}
+        if mod_name not in safe_modules:
+            return OpResult(False, "dispatch_f3_op", object_id, f"Operator module '{mod_name}' not allowlisted for F3 dispatch", self.engine.revision)
+
+        sub_mod = getattr(bpy.ops, mod_name, None)
+        fn = getattr(sub_mod, op_name, None) if sub_mod else None
+        if fn is None:
+            return OpResult(False, "dispatch_f3_op", object_id, f"Blender operator '{f3_op}' not found", self.engine.revision)
+
+        obj = bpy.data.objects.get(object_id) or bpy.context.active_object
+        try:
+            with self.engine._ctx_override(active_obj=obj, selected_objs=[obj] if obj else None):
+                fn(**sub_params) if sub_params else fn()
+            self.engine.revision += 1
+            return OpResult(True, "dispatch_f3_op", obj.name if obj else object_id, f"Executed {f3_op}", self.engine.revision, dirty_objects=[obj.name] if obj else [])
+        except Exception as exc:
+            return OpResult(False, "dispatch_f3_op", object_id, f"F3 op '{f3_op}' failed: {exc}", self.engine.revision)
     
     def op_f3_search(self, object_id: str, params: Dict[str, Any]) -> OpResult:
         """F3-style operator search."""

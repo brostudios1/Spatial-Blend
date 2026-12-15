@@ -5,20 +5,24 @@ Blender 5.3 Python API - Strictly typed, concise implementation
 
 import bpy
 import os
+import re
 from typing import Dict, Any, List, Optional, Tuple
-from dataclasses import dataclass
+from mesh_ops import OpResult as _CanonicalOpResult
 
 
-@dataclass
-class OpResult:
-    ok: bool
-    op: str
-    oid: str
-    msg: str
-    rev: int
-    dirty: bool
-    data: List[Any]
-    extra_events: List[Dict[str, Any]]
+def OpResult(ok: bool, op: str = "", oid: str = "", msg: str = "", rev: int = 0, dirty: Any = False, data: Any = None, extra_events: Any = None) -> _CanonicalOpResult:
+    dirty_list = list(dirty) if isinstance(dirty, (list, tuple)) else ([oid] if (dirty and oid) else [])
+    return _CanonicalOpResult(
+        ok=bool(ok),
+        op=str(op),
+        object_id=str(oid),
+        message=str(msg),
+        revision=int(rev),
+        dirty_objects=dirty_list,
+        removed_objects=[],
+        extra_events=list(extra_events or []),
+        data=data,
+    )
 
 
 class FilesAssetsOpsHandler:
@@ -74,18 +78,25 @@ class FilesAssetsOpsHandler:
             elif fmt == "pdf_gp" and direction == "export":
                 bpy.ops.wm.grease_pencil_export_pdf(filepath=filepath, **params.get("options", {}))
             
-            # Standard formats with import_scene/export_scene operators
+            # Standard formats (Blender 5.3 wm.* and import_scene/export_scene)
             elif fmt in ["gltf", "glb", "fbx", "obj", "stl", "ply"]:
-                op_prefix = "import_scene" if direction == "import" else "export_scene"
-                op_name = f"wm.{op_prefix}.{fmt}"
-                
-                if hasattr(bpy.ops, op_name.split('.')[-1]):
-                    getattr(bpy.ops, op_name.split('.')[-1])(
-                        filepath=filepath, **params.get("options", {})
-                    )
+                op_map = {
+                    "obj":  ("wm.obj_import", "wm.obj_export"),
+                    "stl":  ("wm.stl_import", "wm.stl_export"),
+                    "ply":  ("wm.ply_import", "wm.ply_export"),
+                    "gltf": ("import_scene.gltf", "export_scene.gltf"),
+                    "glb":  ("import_scene.gltf", "export_scene.gltf"),
+                    "fbx":  ("import_scene.fbx", "export_scene.fbx"),
+                }
+                dotted = op_map[fmt][0] if direction == "import" else op_map[fmt][1]
+                mod_name, op_fn = dotted.split(".")
+                submod = getattr(bpy.ops, mod_name, None)
+                fn = getattr(submod, op_fn, None) if submod is not None else None
+                if fn is not None:
+                    fn(filepath=filepath, **params.get("options", {}))
                 else:
                     return OpResult(False, "import_export_ext", object_id,
-                                  f"Operator not found: {op_name}", self.engine.revision, False, [], [])
+                                  f"Operator not found: bpy.ops.{dotted}", self.engine.revision, False, [], [])
             
             else:
                 return OpResult(False, "import_export_ext", object_id,
@@ -105,7 +116,17 @@ class FilesAssetsOpsHandler:
         
         try:
             if action == "save_incremental":
-                bpy.ops.wm.save_as_mainfile(filepath=bpy.data.filepath, copy=True)
+                src = bpy.data.filepath
+                if not src:
+                    return OpResult(False, "blend_data_ops", object_id, "No filepath to increment from", self.engine.revision, False, [], [])
+                root, ext = os.path.splitext(src)
+                base = re.sub(r"_\d{3,}$", "", root)
+                n = 1
+                while os.path.exists(f"{base}_{n:03d}{ext}"):
+                    n += 1
+                candidate = f"{base}_{n:03d}{ext}"
+                bpy.ops.wm.save_as_mainfile(filepath=candidate, copy=True)
+                return OpResult(True, "blend_data_ops", object_id, f"Saved incremental: {candidate}", self.engine.revision, False, [candidate], [])
             
             elif action == "revert":
                 bpy.ops.wm.revert_mainfile()
@@ -120,13 +141,21 @@ class FilesAssetsOpsHandler:
                 bpy.ops.outliner.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
             
             elif action == "batch_rename":
-                # Simple rename based on data type
-                data_type = params.get("data_type", "OBJECT")
-                pattern = params.get("pattern", "")
-                if data_type in bpy.data and pattern:
-                    collection = getattr(bpy.data, data_type.lower())
-                    for i, item in enumerate(collection):
-                        item.name = f"{pattern}_{i:03d}"
+                data_type = str(params.get("data_type", "objects")).lower()
+                type_aliases = {"object": "objects", "mesh": "meshes", "material": "materials", "collection": "collections", "action": "actions"}
+                coll_attr = type_aliases.get(data_type, data_type)
+                pattern = str(params.get("pattern", ""))
+                find_str = str(params.get("find", ""))
+                replace_str = str(params.get("replace", ""))
+                collection = getattr(bpy.data, coll_attr, None)
+                if collection is not None:
+                    if find_str:
+                        for item in list(collection):
+                            if find_str in item.name:
+                                item.name = item.name.replace(find_str, replace_str)
+                    elif pattern:
+                        for i, item in enumerate(list(collection)):
+                            item.name = f"{pattern}_{i:03d}"
             
             elif action == "set_custom_prop":
                 obj = bpy.data.objects.get(params.get("object_name", ""))
@@ -143,7 +172,77 @@ class FilesAssetsOpsHandler:
                 props = list(obj.keys()) if obj else []
                 return OpResult(True, "blend_data_ops", object_id,
                               "Custom properties listed", self.engine.revision, False, props, [])
-            
+
+            elif action == "project_settings":
+                scene = bpy.context.scene
+                if "project_name" in params:
+                    scene["sb_project_name"] = str(params["project_name"])
+                if "ocio_config" in params:
+                    scene["sb_ocio_config"] = str(params["ocio_config"])
+                if "variables" in params and isinstance(params["variables"], dict):
+                    scene["sb_project_vars"] = str(params["variables"])
+                return OpResult(True, "blend_data_ops", object_id, "Project settings updated", self.engine.revision, False, {
+                    "project_name": scene.get("sb_project_name", ""),
+                    "ocio_config": scene.get("sb_ocio_config", ""),
+                    "variables": scene.get("sb_project_vars", "{}"),
+                }, [])
+
+            elif action == "export_all_collections":
+                colls = [{"name": c.name, "objects": len(c.objects), "children": len(c.children), "has_exporters": hasattr(c, "exporters")} for c in bpy.data.collections]
+                return OpResult(True, "blend_data_ops", object_id, f"Listed {len(colls)} collections", self.engine.revision, False, {"collections": colls}, [])
+
+            elif action == "library_override_make":
+                tname = str(params.get("object_name") or object_id)
+                obj = bpy.data.objects.get(tname)
+                if obj is None:
+                    return OpResult(False, "blend_data_ops", object_id, f"Object not found: {tname}", self.engine.revision, False, [], [])
+                if getattr(obj, "library", None) is None:
+                    return OpResult(True, "blend_data_ops", obj.name, "Object is local (no library override needed)", self.engine.revision, False, {"local": True}, [])
+                ov = obj.override_create()
+                return OpResult(True, "blend_data_ops", obj.name, f"Override created: {ov.name if ov else ''}", self.engine.revision, True, {"override": ov.name if ov else None}, [])
+
+            elif action == "autosave_list":
+                import tempfile
+                tmp = tempfile.gettempdir()
+                files = [fn for fn in os.listdir(tmp) if fn.lower().endswith(".blend")] if os.path.isdir(tmp) else []
+                return OpResult(True, "blend_data_ops", object_id, f"Found {len(files)} autosaves", self.engine.revision, False, {"tempdir": tmp, "files": files}, [])
+
+            elif action == "asset_catalog_list":
+                assets = []
+                for attr in ("objects", "materials", "actions", "node_groups"):
+                    for item in getattr(bpy.data, attr, ()):
+                        if getattr(item, "asset_data", None) is not None:
+                            assets.append({"name": item.name, "type": attr, "catalog_id": getattr(item.asset_data, "catalog_id", "")})
+                return OpResult(True, "blend_data_ops", object_id, f"Found {len(assets)} assets", self.engine.revision, False, {"assets": assets}, [])
+
+            elif action == "copy_attributes":
+                src = bpy.data.objects.get(str(params.get("source_name") or object_id))
+                if src is None:
+                    return OpResult(False, "blend_data_ops", object_id, "Source object not found", self.engine.revision, False, [], [])
+                targets = params.get("targets") or []
+                if isinstance(targets, str):
+                    targets = [targets]
+                copied = []
+                for tname in targets:
+                    tgt = bpy.data.objects.get(str(tname))
+                    if tgt is None:
+                        continue
+                    tgt.location = src.location.copy()
+                    tgt.rotation_euler = src.rotation_euler.copy()
+                    tgt.scale = src.scale.copy()
+                    copied.append(tgt.name)
+                return OpResult(True, "blend_data_ops", src.name, f"Copied attributes to {len(copied)} object(s)", self.engine.revision, copied, {"copied": copied}, [])
+
+            elif action == "system_info":
+                import platform, sys
+                info = {
+                    "blender_version": bpy.app.version_string,
+                    "platform": platform.platform(),
+                    "python_version": sys.version.split()[0],
+                    "scene_objects": len(bpy.data.objects),
+                }
+                return OpResult(True, "blend_data_ops", object_id, f"Blender {info['blender_version']}", self.engine.revision, False, info, [])
+
             else:
                 return OpResult(False, "blend_data_ops", object_id,
                               f"Unknown action: {action}", self.engine.revision, False, [], [])
@@ -162,16 +261,20 @@ class FilesAssetsOpsHandler:
         
         try:
             if action == "browse_blend":
-                # Return list of blend data blocks
-                with bpy.data.libraries.load(filepath, link=False) as (data_from, data_to):
-                    data_list = []
+                # data_from attributes are lists of string names, not ID objects.
+                with bpy.data.libraries.load(filepath, link=False) as (data_from, _data_to):
+                    contents: Dict[str, List[str]] = {}
+                    data_list: List[str] = []
                     for attr in dir(data_from):
                         if not attr.startswith('_'):
-                            collection = getattr(data_from, attr)
-                            if len(collection) > 0:
-                                data_list.append(f"{attr}: {[item.name for item in collection]}")
+                            names = getattr(data_from, attr, None)
+                            if isinstance(names, (list, tuple)) and len(names) > 0:
+                                clean_names = [str(x) for x in names]
+                                contents[attr] = clean_names
+                                data_list.append(f"{attr}: {clean_names}")
                     return OpResult(True, "library_link_append", object_id,
-                                  "Blend file contents", self.engine.revision, False, data_list, [])
+                                  "Blend file contents", self.engine.revision, False, data_list,
+                                  [{"type": "blend_contents_state", "filepath": filepath, "contents": contents}])
             
             elif action == "append":
                 bpy.ops.wm.append(filepath=filepath, 

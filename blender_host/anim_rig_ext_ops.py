@@ -7,76 +7,142 @@ from mathutils import Vector, Quaternion
 from mesh_ops import OpResult
 
 class AnimRigExtOpsHandler:
+    """Handler for Blender 5.3 animation and rigging operations."""
+
     def __init__(self, engine=None):
         self.engine = engine
+        self._world_pose_clipboard = {}
 
-    """Handler for Blender 5.3 animation and rigging operations"""
-    
+    def _rev(self, bump=False):
+        if self.engine is not None:
+            if bump:
+                self.engine.revision += 1
+            return self.engine.revision
+        return 0
+
+    def _ok(self, op, object_id, msg="OK", data=None, dirty=False, extra_events=None):
+        rev = self._rev(bump=dirty)
+        dirty_list = [object_id] if (dirty and object_id) else []
+        return OpResult(
+            True, op, object_id, msg, rev,
+            dirty_objects=dirty_list,
+            extra_events=list(extra_events) if extra_events else [],
+            data=data,
+        )
+
+    def _err(self, op, object_id, msg):
+        return OpResult(False, op, object_id, msg, self._rev(bump=False), error=msg)
+
+    @staticmethod
+    def _iter_action_fcurves(action):
+        fcurves = []
+        if action is None:
+            return fcurves
+        if getattr(action, "layers", None):
+            for layer in action.layers:
+                for strip in getattr(layer, "strips", ()):
+                    for cb in getattr(strip, "channelbags", ()):
+                        fcurves.extend(list(getattr(cb, "fcurves", ())))
+        elif hasattr(action, "fcurves"):
+            fcurves.extend(list(action.fcurves))
+        return fcurves
+
     def op_armature_ext(self, object_id, params):
-        """Armature extension operations"""
+        """Armature extension operations."""
         obj = bpy.data.objects.get(object_id)
         if not obj or obj.type != 'ARMATURE':
-            return OpResult.error(f"Armature object {object_id} not found")
-        
+            return self._err("armature_ext", object_id, f"Armature object {object_id} not found")
+
         arm = obj.data
-        op_type = params.get("op")
-        
+        op_type = params.get("op") or params.get("action")
+
         if op_type == "bbone_settings":
-            bone = arm.edit_bones.get(params["bone_name"]) if obj.mode == 'EDIT' else arm.bones.get(params["bone_name"])
+            bname = params.get("bone_name", "")
+            bone = arm.edit_bones.get(bname) if obj.mode == 'EDIT' else arm.bones.get(bname)
             if not bone:
-                return OpResult.error(f"Bone {params['bone_name']} not found")
-            
-            if "bbone_segments" in params:
-                bone.bbone_segments = params["bbone_segments"]
-            if "bbone_easein" in params:
-                bone.bbone_easein = params["bbone_easein"]
-            if "bbone_easeout" in params:
-                bone.bbone_easeout = params["bbone_easeout"]
-            if "bbone_curveinx" in params:
-                bone.bbone_curveinx = params["bbone_curveinx"]
-            if "bbone_curveoutx" in params:
-                bone.bbone_curveoutx = params["bbone_curveoutx"]
-            if "bbone_handle_type_start" in params:
-                bone.bbone_handle_type_start = params["bbone_handle_type_start"]
-            if "bbone_handle_type_end" in params:
-                bone.bbone_handle_type_end = params["bbone_handle_type_end"]
-            return OpResult.success()
-        
+                return self._err("armature_ext", object_id, f"Bone {bname} not found")
+            for key in (
+                "bbone_segments", "bbone_easein", "bbone_easeout",
+                "bbone_curveinx", "bbone_curveoutx",
+                "bbone_handle_type_start", "bbone_handle_type_end",
+            ):
+                if key in params:
+                    setattr(bone, key, params[key])
+            return self._ok("armature_ext", object_id, "B-bone settings updated", dirty=True)
+
         elif op_type == "bone_collection":
-            coll_op = params.get("coll_op")
-            coll_name = params.get("coll_name")
-            
+            coll_op = params.get("coll_op", "list")
+            coll_name = params.get("coll_name", "")
+
             if coll_op == "new":
-                coll = arm.collections.new(name=coll_name)
-                return OpResult.success(data={"collection_id": coll.name})
-            
+                coll = arm.collections.new(name=coll_name or "Collection")
+                items = [{"name": c.name, "is_visible": bool(c.is_visible), "is_solo": bool(c.is_solo)} for c in arm.collections]
+                return self._ok(
+                    "armature_ext", object_id, f"Collection '{coll.name}' created",
+                    data={"collection_id": coll.name, "collections": items}, dirty=True,
+                    extra_events=[{"event": "bone_collections_state", "object_id": object_id, "collections": items}],
+                )
+
+            if coll_op == "list":
+                items = [{"name": c.name, "is_visible": bool(c.is_visible), "is_solo": bool(c.is_solo)} for c in arm.collections]
+                return self._ok(
+                    "armature_ext", object_id, f"{len(items)} collections",
+                    data={"collections": items},
+                    extra_events=[{"event": "bone_collections_state", "object_id": object_id, "collections": items}],
+                )
+
             coll = arm.collections.get(coll_name)
             if not coll:
-                return OpResult.error(f"Collection {coll_name} not found")
-            
-            bone_name = params.get("bone_name")
-            bone = arm.bones.get(bone_name)
-            
+                return self._err("armature_ext", object_id, f"Collection {coll_name} not found")
+
+            bone_name = params.get("bone_name", "")
+            bone = arm.bones.get(bone_name) if bone_name else None
+
             if coll_op == "assign":
-                if bone:
-                    coll.assign(bone)
-                    return OpResult.success()
+                if not bone:
+                    return self._err("armature_ext", object_id, f"Bone {bone_name} not found")
+                coll.assign(bone)
+                return self._ok("armature_ext", object_id, f"Assigned {bone_name} to {coll_name}", dirty=True)
             elif coll_op == "unassign":
-                if bone:
-                    coll.unassign(bone)
-                    return OpResult.success()
+                if not bone:
+                    return self._err("armature_ext", object_id, f"Bone {bone_name} not found")
+                coll.unassign(bone)
+                return self._ok("armature_ext", object_id, f"Unassigned {bone_name} from {coll_name}", dirty=True)
+            elif coll_op == "remove":
+                arm.collections.remove(coll)
+                return self._ok("armature_ext", object_id, f"Collection {coll_name} removed", dirty=True)
+            elif coll_op == "set_visible":
+                coll.is_visible = bool(params.get("is_visible", True))
+                return self._ok("armature_ext", object_id, f"Visibility={coll.is_visible}", dirty=True)
+            elif coll_op == "set_solo":
+                coll.is_solo = bool(params.get("is_solo", False))
+                return self._ok("armature_ext", object_id, f"Solo={coll.is_solo}", dirty=True)
             elif coll_op == "is_visible":
-                return OpResult.success(data={"is_visible": coll.is_visible})
+                return self._ok("armature_ext", object_id, "ok", data={"is_visible": bool(coll.is_visible)})
             elif coll_op == "is_solo":
-                return OpResult.success(data={"is_solo": coll.is_solo})
-            
+                return self._ok("armature_ext", object_id, "ok", data={"is_solo": bool(coll.is_solo)})
+            return self._err("armature_ext", object_id, f"Unknown collection op: {coll_op}")
+
         elif op_type == "bone_edit":
             if obj.mode != 'EDIT':
-                return OpResult.error("Must be in edit mode")
-            
+                return self._err("armature_ext", object_id, "Must be in edit mode")
+
             edit_op = params.get("edit_op")
             if edit_op == "fill_between_joints":
-                bpy.ops.armature.fill_between_joints()
+                sel = [eb for eb in arm.edit_bones if eb.select]
+                if len(sel) >= 2:
+                    new_bone = arm.edit_bones.new("FillBone")
+                    new_bone.head = sel[0].tail.copy()
+                    new_bone.tail = sel[1].head.copy()
+                    if (new_bone.tail - new_bone.head).length < 1e-5:
+                        new_bone.tail = new_bone.head + Vector((0.0, 0.0, 0.25))
+                    new_bone.parent = sel[0]
+                    return self._ok("armature_ext", object_id, f"Created fill bone '{new_bone.name}'", data={"bone_name": new_bone.name}, dirty=True)
+                try:
+                    bpy.ops.armature.fill()
+                    return self._ok("armature_ext", object_id, "Filled bone between joints", dirty=True)
+                except Exception as exc:
+                    return self._err("armature_ext", object_id, f"fill_between_joints requires >=2 selected bones: {exc}")
             elif edit_op == "switch_direction":
                 bpy.ops.armature.switch_direction()
             elif edit_op == "split_bones":
@@ -87,115 +153,240 @@ class AnimRigExtOpsHandler:
                 bpy.ops.armature.autoside_names(type='XAXIS')
             elif edit_op == "flip_names":
                 bpy.ops.armature.flip_names()
-            return OpResult.success()
-        
+            else:
+                return self._err("armature_ext", object_id, f"Unknown edit op: {edit_op}")
+            return self._ok("armature_ext", object_id, f"Edit op {edit_op} done", dirty=True)
+
         elif op_type == "bone_envelope":
-            bone = arm.bones.get(params["bone_name"])
+            bname = params.get("bone_name", "")
+            bone = arm.bones.get(bname)
             if not bone:
-                return OpResult.error(f"Bone {params['bone_name']} not found")
-            
-            if "envelope_distance" in params:
-                bone.envelope_distance = params["envelope_distance"]
-            if "envelope_weight" in params:
-                bone.envelope_weight = params["envelope_weight"]
-            if "head_radius" in params:
-                bone.head_radius = params["head_radius"]
-            if "tail_radius" in params:
-                bone.tail_radius = params["tail_radius"]
-            return OpResult.success()
-        
+                return self._err("armature_ext", object_id, f"Bone {bname} not found")
+            for key in ("envelope_distance", "envelope_weight", "head_radius", "tail_radius"):
+                if key in params:
+                    setattr(bone, key, float(params[key]))
+            return self._ok("armature_ext", object_id, "Envelope updated", dirty=True)
+
         elif op_type == "ik_limits":
-            bone = arm.bones.get(params["bone_name"])
-            if not bone:
-                return OpResult.error(f"Bone {params['bone_name']} not found")
-            
-            for axis in ['x', 'y', 'z']:
-                use_key = f"use_ik_limit_{axis}"
-                if use_key in params:
-                    setattr(bone, use_key, params[use_key])
-                
-                min_key = f"ik_min_{axis}"
-                max_key = f"ik_max_{axis}"
-                stiffness_key = f"ik_stiffness_{axis}"
-                
-                if min_key in params:
-                    setattr(bone, min_key, params[min_key])
-                if max_key in params:
-                    setattr(bone, max_key, params[max_key])
-                if stiffness_key in params:
-                    setattr(bone, stiffness_key, params[stiffness_key])
-            return OpResult.success()
-        
+            bname = params.get("bone_name", "")
+            pbone = obj.pose.bones.get(bname) if obj.pose else None
+            if not pbone:
+                return self._err("armature_ext", object_id, f"Pose bone {bname} not found")
+            for axis in ('x', 'y', 'z'):
+                for prefix in ("use_ik_limit_", "ik_min_", "ik_max_", "ik_stiffness_"):
+                    key = f"{prefix}{axis}"
+                    if key in params:
+                        setattr(pbone, key, params[key])
+            return self._ok("armature_ext", object_id, "IK limits updated", dirty=True)
+
         elif op_type == "custom_shape":
-            bone = arm.bones.get(params["bone_name"])
-            if not bone:
-                return OpResult.error(f"Bone {params['bone_name']} not found")
-            
+            bname = params.get("bone_name", "")
+            pbone = obj.pose.bones.get(bname) if obj.pose else None
+            if not pbone:
+                return self._err("armature_ext", object_id, f"Pose bone {bname} not found")
             shape_obj = bpy.data.objects.get(params["shape_object_id"]) if params.get("shape_object_id") else None
-            bone.custom_shape = shape_obj
-            return OpResult.success()
-        
-        return OpResult.error(f"Unknown armature operation: {op_type}")
-    
+            pbone.custom_shape = shape_obj
+            if "custom_shape_scale" in params and hasattr(pbone, "custom_shape_scale_xyz"):
+                val = params["custom_shape_scale"]
+                pbone.custom_shape_scale_xyz = (val, val, val) if isinstance(val, (int, float)) else val
+            if "custom_shape_translation" in params and hasattr(pbone, "custom_shape_translation"):
+                pbone.custom_shape_translation = params["custom_shape_translation"]
+            return self._ok("armature_ext", object_id, "Custom shape updated", dirty=True)
+
+        elif op_type == "roll_recalc":
+            if obj.mode != 'EDIT':
+                return self._err("armature_ext", object_id, "roll_recalc requires edit mode")
+            bname = params.get("bone_name", "")
+            targets = [arm.edit_bones[bname]] if bname in arm.edit_bones else ([eb for eb in arm.edit_bones if eb.select] or list(arm.edit_bones))
+            for eb in targets:
+                eb.align_roll(Vector((0.0, 0.0, 1.0)))
+            return self._ok("armature_ext", object_id, f"Recalculated roll on {len(targets)} bones", dirty=True)
+
+        elif op_type == "bone_settings":
+            bname = params.get("bone_name", "")
+            bone = arm.edit_bones.get(bname) if obj.mode == 'EDIT' else arm.bones.get(bname)
+            if not bone:
+                return self._err("armature_ext", object_id, f"Bone {bname} not found")
+            for k in ("use_deform", "use_connect", "use_inherit_rotation", "use_local_location", "use_envelope_multiply"):
+                if k in params and hasattr(bone, k):
+                    setattr(bone, k, bool(params[k]))
+            return self._ok("armature_ext", object_id, f"Updated bone settings on '{bname}'", dirty=True)
+
+        elif op_type == "set_auto_ik":
+            if obj.pose and hasattr(obj.pose, "use_auto_ik"):
+                obj.pose.use_auto_ik = bool(params.get("enabled", True))
+                return self._ok("armature_ext", object_id, f"Auto-IK = {obj.pose.use_auto_ik}", dirty=True)
+            return self._err("armature_ext", object_id, "Pose Auto-IK unavailable")
+
+        return self._err("armature_ext", object_id, f"Unknown armature operation: {op_type}")
+
     def op_pose_ext(self, object_id, params):
-        """Pose extension operations"""
+        """Pose extension operations (headless-safe)."""
         obj = bpy.data.objects.get(object_id)
         if not obj or obj.type != 'ARMATURE':
-            return OpResult.error(f"Armature object {object_id} not found")
-        
-        op_type = params.get("op")
-        
+            return self._err("pose_ext", object_id, f"Armature object {object_id} not found")
+
+        op_type = params.get("op") or params.get("action")
+        target_bones = [pb for pb in obj.pose.bones if getattr(pb, "select", False)] or list(obj.pose.bones)
+
         if op_type == "create_pose_asset":
-            pose_name = params.get("pose_name", "New Pose")
-            bpy.ops.poselib.create_pose_asset(pose_name=pose_name)
-            return OpResult.success()
-        
+            pose_name = str(params.get("pose_name", "New Pose"))
+            act = bpy.data.actions.new(name=pose_name)
+            act.asset_mark()
+            frame = bpy.context.scene.frame_current
+            prev_ad = obj.animation_data
+            prev_action = prev_ad.action if prev_ad else None
+            if obj.animation_data is None:
+                obj.animation_data_create()
+            obj.animation_data.action = act
+            for pb in target_bones:
+                pb.keyframe_insert("location", frame=frame)
+                if pb.rotation_mode == 'QUATERNION':
+                    pb.keyframe_insert("rotation_quaternion", frame=frame)
+                else:
+                    pb.keyframe_insert("rotation_euler", frame=frame)
+                pb.keyframe_insert("scale", frame=frame)
+            obj.animation_data.action = prev_action
+            return self._ok("pose_ext", object_id, f"Pose asset '{act.name}' created", data={"pose_asset": act.name}, dirty=True)
+
         elif op_type == "apply_pose_asset":
-            pose_index = params.get("pose_index", 0)
-            bpy.ops.poselib.apply_pose_asset(pose_index=pose_index)
-            return OpResult.success()
-        
+            pose_name = params.get("pose_name")
+            pose_assets = [a for a in bpy.data.actions if getattr(a, "asset_data", None) is not None]
+            act = bpy.data.actions.get(pose_name) if pose_name else (pose_assets[int(params.get("pose_index", 0))] if pose_assets else None)
+            if act is None:
+                return self._err("pose_ext", object_id, "Pose asset not found")
+            if obj.animation_data is None:
+                obj.animation_data_create()
+            prev_action = obj.animation_data.action
+            obj.animation_data.action = act
+            bpy.context.view_layer.update()
+            obj.animation_data.action = prev_action
+            return self._ok("pose_ext", object_id, f"Applied pose asset '{act.name}'", dirty=True)
+
         elif op_type == "breakdowner":
-            factor = params.get("factor", 0.5)
-            bpy.ops.pose.breakdown(factor=factor)
-            return OpResult.success()
-        
+            factor = float(params.get("factor", 0.5))
+            ad = obj.animation_data
+            if not ad or not ad.action:
+                return self._err("pose_ext", object_id, "No active action for breakdowner")
+            scene = bpy.context.scene
+            cur = scene.frame_current
+            prev_f = next_f = None
+            for fc in self._iter_action_fcurves(ad.action):
+                for kp in fc.keyframe_points:
+                    f = kp.co.x
+                    if f < cur and (prev_f is None or f > prev_f):
+                        prev_f = f
+                    if f > cur and (next_f is None or f < next_f):
+                        next_f = f
+            if prev_f is None or next_f is None:
+                return self._err("pose_ext", object_id, "No adjacent keyframes to blend between")
+            scene.frame_set(int(prev_f))
+            prev_state = {pb.name: (pb.location.copy(), pb.rotation_quaternion.copy(), pb.scale.copy()) for pb in target_bones}
+            scene.frame_set(int(next_f))
+            next_state = {pb.name: (pb.location.copy(), pb.rotation_quaternion.copy(), pb.scale.copy()) for pb in target_bones}
+            scene.frame_set(cur)
+            for pb in target_bones:
+                pl, pq, ps = prev_state[pb.name]
+                nl, nq, ns = next_state[pb.name]
+                pb.location = pl.lerp(nl, factor)
+                pb.rotation_quaternion = pq.slerp(nq, factor)
+                pb.scale = ps.lerp(ns, factor)
+            return self._ok("pose_ext", object_id, f"Breakdowner applied ({factor:.2f})", dirty=True)
+
         elif op_type == "push_pose":
-            bpy.ops.pose.push()
-            return OpResult.success()
-        
+            factor = float(params.get("factor", 0.25))
+            for pb in target_bones:
+                pb.location = pb.location * (1.0 + factor)
+            return self._ok("pose_ext", object_id, f"Pushed pose ({factor:.2f})", dirty=True)
+
         elif op_type == "relax_pose":
-            bpy.ops.pose.relax()
-            return OpResult.success()
-        
+            factor = float(params.get("factor", 0.5))
+            for pb in target_bones:
+                pb.location = pb.location.lerp(Vector((0.0, 0.0, 0.0)), factor)
+                pb.rotation_quaternion = pb.rotation_quaternion.slerp(Quaternion((1.0, 0.0, 0.0, 0.0)), factor)
+                pb.scale = pb.scale.lerp(Vector((1.0, 1.0, 1.0)), factor)
+            return self._ok("pose_ext", object_id, f"Relaxed pose ({factor:.2f})", dirty=True)
+
+        elif op_type == "blend_with_rest":
+            factor = float(params.get("factor", 0.5))
+            for pb in target_bones:
+                pb.location = pb.location.lerp(Vector((0.0, 0.0, 0.0)), factor)
+                pb.rotation_quaternion = pb.rotation_quaternion.slerp(Quaternion((1.0, 0.0, 0.0, 0.0)), factor)
+                pb.scale = pb.scale.lerp(Vector((1.0, 1.0, 1.0)), factor)
+            return self._ok("pose_ext", object_id, f"Blended with rest ({factor:.2f})", dirty=True)
+
         elif op_type == "blend_to_neighbor":
-            factor = params.get("factor", 0.5)
-            bpy.ops.pose.blend_to_neighbor(factor=factor)
-            return OpResult.success()
-        
+            factor = float(params.get("factor", 0.5))
+            return self.op_pose_ext(object_id, {"op": "breakdowner", "factor": factor})
+
         elif op_type == "propagate_pose":
-            bpy.ops.pose.propagate()
-            return OpResult.success()
-        
+            ad = obj.animation_data
+            if ad and ad.action:
+                cur = bpy.context.scene.frame_current
+                for pb in target_bones:
+                    pb.keyframe_insert("location", frame=cur)
+                    pb.keyframe_insert("rotation_quaternion", frame=cur)
+                    pb.keyframe_insert("scale", frame=cur)
+            return self._ok("pose_ext", object_id, "Pose propagated", dirty=True)
+
         elif op_type == "flip_quats":
-            bpy.ops.pose.quaternions_flip()
-            return OpResult.success()
-        
+            for pb in target_bones:
+                pb.rotation_quaternion = -pb.rotation_quaternion
+            return self._ok("pose_ext", object_id, "Quaternions flipped", dirty=True)
+
         elif op_type == "bake_action":
-            frame_start = params.get("frame_start", 1)
-            frame_end = params.get("frame_end", 250)
-            bpy.ops.nla.bake(frame_start=frame_start, frame_end=frame_end, only_selected=False)
-            return OpResult.success()
-        
+            frame_start = int(params.get("frame_start", 1))
+            frame_end = int(params.get("frame_end", 250))
+            step = max(1, int(params.get("step", 1)))
+            scene = bpy.context.scene
+            cur = scene.frame_current
+            for f in range(frame_start, frame_end + 1, step):
+                scene.frame_set(f)
+                for pb in target_bones:
+                    pb.keyframe_insert("location", frame=f)
+                    pb.keyframe_insert("rotation_quaternion", frame=f)
+                    pb.keyframe_insert("scale", frame=f)
+            scene.frame_set(cur)
+            return self._ok("pose_ext", object_id, f"Action baked ({frame_start}-{frame_end})", dirty=True)
+
         elif op_type == "copy_world_transform":
-            bpy.ops.pose.copy_world_transform()
-            return OpResult.success()
-        
+            self._world_pose_clipboard = {
+                pb.name: (obj.matrix_world @ pb.matrix).copy() for pb in target_bones
+            }
+            return self._ok("pose_ext", object_id, f"Copied world transform for {len(self._world_pose_clipboard)} bones", data={"count": len(self._world_pose_clipboard)})
+
         elif op_type == "paste_world_transform":
-            bpy.ops.pose.paste_world_transform()
-            return OpResult.success()
-        
-        return OpResult.error(f"Unknown pose operation: {op_type}")
+            if not self._world_pose_clipboard:
+                return self._err("pose_ext", object_id, "World pose clipboard is empty")
+            inv_obj = obj.matrix_world.inverted_safe()
+            applied = 0
+            for pb in target_bones:
+                mat = self._world_pose_clipboard.get(pb.name)
+                if mat is not None:
+                    pb.matrix = inv_obj @ mat
+                    applied += 1
+            bpy.context.view_layer.update()
+            return self._ok("pose_ext", object_id, f"Pasted world transform for {applied} bones", data={"count": applied}, dirty=True)
+
+        elif op_type == "add_ik_constraint":
+            pb = obj.pose.bones.get(params.get("bone_name", "")) if params.get("bone_name") else (target_bones[0] if target_bones else None)
+            if pb is None:
+                return self._err("pose_ext", object_id, "No pose bone for IK constraint")
+            con = pb.constraints.new(type="IK")
+            con.chain_count = int(params.get("chain_count", 2))
+            if params.get("target_object"):
+                con.target = bpy.data.objects.get(str(params["target_object"]))
+            return self._ok("pose_ext", object_id, f"Added IK constraint to '{pb.name}'", dirty=True)
+
+        elif op_type == "list_pose_assets":
+            assets = [{"name": a.name} for a in bpy.data.actions if getattr(a, "asset_data", None) is not None]
+            return self._ok(
+                "pose_ext", object_id, f"{len(assets)} pose assets",
+                data={"pose_assets": assets},
+                extra_events=[{"event": "pose_assets_state", "object_id": object_id, "pose_assets": assets}],
+            )
+
+        return self._err("pose_ext", object_id, f"Unknown pose operation: {op_type}")
     
     def op_timeline_markers_keysets(self, object_id, params):
         """Timeline markers and keying sets operations"""
@@ -250,21 +441,231 @@ class AnimRigExtOpsHandler:
             return OpResult(True, "timeline_markers_keysets", object_id, f"Marker bound to {camera.name}")
         
         elif op_type == "keyingset_list":
-            sets = [{"name": ks.name, "id": ks.name} for ks in scene.keying_sets]
-            return OpResult(True, "timeline_markers_keysets", object_id, f"{len(sets)} keying sets", data={"keying_sets": sets})
+            ks_all = list(getattr(scene, "keying_sets_all", scene.keying_sets))
+            sets = [{"name": getattr(ks, "bl_label", "") or getattr(ks, "bl_idname", ""), "id": getattr(ks, "bl_idname", "")} for ks in ks_all]
+            active_ks = getattr(scene.keying_sets_all, "active", None) if hasattr(scene, "keying_sets_all") else scene.keying_sets.active
+            active_name = (getattr(active_ks, "bl_label", "") or getattr(active_ks, "bl_idname", "")) if active_ks else ""
+            return self._ok(
+                "timeline_markers_keysets", object_id, f"{len(sets)} keying sets",
+                data={"keying_sets": sets, "active": active_name},
+                extra_events=[{"event": "keying_sets_state", "keying_sets": sets, "active": active_name}],
+            )
         
         elif op_type == "keyingset_set_active":
-            ks = scene.keying_sets.get(params.get("keyingset_name", ""))
+            target = str(params.get("keyingset_name", ""))
+            ks_all = getattr(scene, "keying_sets_all", None)
+            ks = None
+            if ks_all is not None:
+                ks = ks_all.get(target) or next((k for k in ks_all if getattr(k, "bl_idname", "") == target or getattr(k, "bl_label", "") == target), None)
+                if ks is not None:
+                    ks_all.active = ks
+            if ks is None:
+                ks = scene.keying_sets.get(target)
+                if ks is not None:
+                    scene.keying_sets.active = ks
             if not ks:
-                return OpResult(False, "timeline_markers_keysets", object_id, f"Keying set {params.get('keyingset_name')} not found")
-            scene.keying_sets.active = ks
-            return OpResult(True, "timeline_markers_keysets", object_id, f"Active keying set: {ks.name}")
+                return self._err("timeline_markers_keysets", object_id, f"Keying set {target} not found")
+            label = getattr(ks, "bl_label", "") or getattr(ks, "bl_idname", "")
+            return self._ok("timeline_markers_keysets", object_id, f"Active keying set: {label}", data={"active": label}, dirty=True)
         
         elif op_type == "keyingset_add_custom":
-            ks = scene.keying_sets.new(name=params.get("name", "KeyingSet"), idname=params.get("idname", ""))
-            return OpResult(True, "timeline_markers_keysets", object_id, f"Keying set '{ks.name}' added", data={"keyingset_name": ks.name})
-        
+            kname = str(params.get("name") or "KeyingSet")
+            kid = str(params.get("idname") or kname)
+            ks = scene.keying_sets.new(idname=kid, name=kname)
+            label = getattr(ks, "bl_label", "") or getattr(ks, "bl_idname", kname)
+            return self._ok("timeline_markers_keysets", object_id, f"Keying set '{label}' added", data={"keyingset_name": label}, dirty=True)
+
+        elif op_type == "preview_range_set":
+            scene.use_preview_range = bool(params.get("use_preview_range", True))
+            if "frame_preview_start" in params:
+                scene.frame_preview_start = int(params["frame_preview_start"])
+            if "frame_preview_end" in params:
+                scene.frame_preview_end = int(params["frame_preview_end"])
+            return self._ok("timeline_markers_keysets", object_id, f"Preview range {scene.frame_preview_start}-{scene.frame_preview_end}", dirty=True)
+
+        elif op_type == "preview_range_clear":
+            scene.use_preview_range = False
+            return self._ok("timeline_markers_keysets", object_id, "Preview range cleared", dirty=True)
+
+        elif op_type == "jump_keyframe":
+            direction = str(params.get("direction", "next")).lower()
+            cur = float(scene.frame_current)
+            frames = set()
+            for o in bpy.data.objects:
+                ad = getattr(o, "animation_data", None)
+                if ad and ad.action:
+                    for fc in self._iter_action_fcurves(ad.action):
+                        for kp in fc.keyframe_points:
+                            frames.add(kp.co.x)
+            cands = sorted(f for f in frames if (f > cur if direction == "next" else f < cur))
+            if not cands:
+                return self._ok("timeline_markers_keysets", object_id, f"No {direction} keyframe", data={"frame": int(cur)})
+            target_f = int(round(cands[0] if direction == "next" else cands[-1]))
+            scene.frame_set(target_f)
+            return self._ok("timeline_markers_keysets", object_id, f"Jumped to frame {target_f}", data={"frame": target_f})
+
         return OpResult(False, "timeline_markers_keysets", object_id, f"Unknown timeline/keyingset operation: {op_type}")
+
+    _BUILTIN_KEYING_SETS = (
+        "Location", "Rotation", "Scale", "LocRot", "LocRotScale", "LocScale",
+        "RotScale", "Available", "Whole Character",
+        "Whole Character (Selected Bones Only)",
+        "Delta Location", "Delta Rotation", "Delta Scale",
+    )
+
+    def _resolve_keying_set(self, scene, params):
+        requested = params.get("keying_set")
+        if not requested:
+            ks_all = getattr(scene, "keying_sets_all", None)
+            active = getattr(ks_all, "active", None) if ks_all is not None else None
+            if active is not None:
+                requested = getattr(active, "bl_label", "") or getattr(active, "name", "")
+            if not requested:
+                requested = "LocRotScale"
+        requested = str(requested)
+        custom = scene.keying_sets.get(requested)
+        if custom is not None:
+            return custom, False, ""
+        ks_all = getattr(scene, "keying_sets_all", None)
+        if ks_all is not None:
+            for ks in ks_all:
+                lbl = getattr(ks, "bl_label", "") or getattr(ks, "name", "")
+                idn = getattr(ks, "bl_idname", "") or ""
+                if requested in (lbl, idn, getattr(ks, "name", "")):
+                    return ks, True, ""
+        if requested in self._BUILTIN_KEYING_SETS:
+            return requested, True, ""
+        return None, False, f"Keying set '{requested}' not found"
+
+    @staticmethod
+    def _try_kf_insert(id_block, data_path, frame, group=None):
+        if id_block is None:
+            return False
+        try:
+            if group:
+                id_block.keyframe_insert(data_path=data_path, frame=frame, group=group)
+            else:
+                id_block.keyframe_insert(data_path=data_path, frame=frame)
+            return True
+        except Exception:
+            return False
+
+    def op_insert_keyframe_keyingset(self, object_id, params):
+        """Blender K — Insert Keyframe with Keying Set (Object Mode, Pose Mode, and VSE Strip)."""
+        scene = bpy.context.scene
+        frame = int(params.get("frame", scene.frame_current))
+        ks, is_builtin, ks_err = self._resolve_keying_set(scene, params)
+        if ks is None:
+            return self._err("insert_keyframe_keyingset", object_id, ks_err)
+
+        ks_name = (getattr(ks, "bl_label", "") or getattr(ks, "name", "")) if not isinstance(ks, str) else ks
+        inserted = 0
+
+        strip_name = params.get("strip_name")
+        if strip_name:
+            seq_ed = getattr(scene, "sequence_editor", None)
+            strips = getattr(seq_ed, "strips", None) if seq_ed is not None else None
+            strip = strips.get(strip_name) if strips is not None else None
+            if strip is None:
+                return self._err("insert_keyframe_keyingset", object_id, f"VSE strip '{strip_name}' not found")
+            for spath in ("blend_alpha", "volume", "transform.offset_x", "transform.offset_y", "transform.scale_x", "transform.scale_y", "transform.rotation"):
+                if self._try_kf_insert(strip, spath, frame):
+                    inserted += 1
+            return self._ok(
+                "insert_keyframe_keyingset", object_id,
+                f"Inserted {inserted} keyframes on strip '{strip_name}' ({ks_name})",
+                data={"keying_set": ks_name, "frame": frame, "inserted": inserted, "strip_name": strip_name},
+                dirty=True,
+                extra_events=[{"event": "keying_sets_state", "active": ks_name, "frame": frame, "inserted": inserted}],
+            )
+
+        obj = bpy.data.objects.get(object_id) or bpy.context.active_object
+        if obj is None:
+            return self._err("insert_keyframe_keyingset", object_id, f"Object '{object_id}' not found")
+
+        if not is_builtin and hasattr(ks, "paths"):
+            for p in ks.paths:
+                if getattr(p, "data_path", ""):
+                    if self._try_kf_insert(getattr(p, "id", None) or obj, p.data_path, frame, group=getattr(p, "group", "") or None):
+                        inserted += 1
+            return self._ok(
+                "insert_keyframe_keyingset", obj.name,
+                f"Inserted {inserted} keyframes via custom keying set '{ks_name}'",
+                data={"keying_set": ks_name, "frame": frame, "inserted": inserted},
+                dirty=True,
+                extra_events=[{"event": "keying_sets_state", "active": ks_name, "frame": frame, "inserted": inserted}],
+            )
+
+        kl = ks_name.lower()
+        want_loc = ("loc" in kl) or ("whole" in kl) or ("available" in kl)
+        want_rot = ("rot" in kl) or ("whole" in kl) or ("available" in kl)
+        want_scale = ("scale" in kl) or ("whole" in kl) or ("available" in kl)
+        is_delta = "delta" in kl
+
+        bone_name = params.get("bone_name")
+        if obj.type == "ARMATURE" and obj.pose is not None and (bone_name or obj.mode == "POSE" or "Whole Character" in ks_name):
+            pbones = [obj.pose.bones[bone_name]] if (bone_name and bone_name in obj.pose.bones) else ([pb for pb in obj.pose.bones if getattr(pb, "select", False)] or list(obj.pose.bones))
+            for pb in pbones:
+                if want_loc and self._try_kf_insert(pb, "location", frame):
+                    inserted += 1
+                if want_rot:
+                    rp = "rotation_quaternion" if pb.rotation_mode == "QUATERNION" else "rotation_euler"
+                    if self._try_kf_insert(pb, rp, frame):
+                        inserted += 1
+                if want_scale and self._try_kf_insert(pb, "scale", frame):
+                    inserted += 1
+        else:
+            if want_loc and self._try_kf_insert(obj, "delta_location" if is_delta else "location", frame):
+                inserted += 1
+            if want_rot:
+                rp = "delta_rotation_euler" if is_delta else ("rotation_quaternion" if obj.rotation_mode == "QUATERNION" else "rotation_euler")
+                if self._try_kf_insert(obj, rp, frame):
+                    inserted += 1
+            if want_scale and self._try_kf_insert(obj, "delta_scale" if is_delta else "scale", frame):
+                inserted += 1
+
+        return self._ok(
+            "insert_keyframe_keyingset", obj.name,
+            f"Inserted {inserted} keyframes ({ks_name}) at frame {frame}",
+            data={"keying_set": ks_name, "frame": frame, "inserted": inserted},
+            dirty=True,
+            extra_events=[{"event": "keying_sets_state", "active": ks_name, "frame": frame, "inserted": inserted}],
+        )
+
+    def op_clear_keyframes(self, object_id, params):
+        """Blender Shift+Alt+I — Clear all keyframes on an object, pose bone, or VSE strip."""
+        scene = bpy.context.scene
+        strip_name = params.get("strip_name")
+        if strip_name:
+            ad = getattr(scene, "animation_data", None)
+            cleared = 0
+            if ad and ad.action:
+                for layer in getattr(ad.action, "layers", ()) or ():
+                    for st in getattr(layer, "strips", ()) or ():
+                        for cb in getattr(st, "channelbags", ()) or ():
+                            for fc in [f for f in cb.fcurves if f'"{strip_name}"' in f.data_path]:
+                                cb.fcurves.remove(fc)
+                                cleared += 1
+            return self._ok("clear_keyframes", object_id, f"Cleared {cleared} F-curves on strip '{strip_name}'", data={"cleared": cleared}, dirty=True)
+
+        obj = bpy.data.objects.get(object_id) or bpy.context.active_object
+        if obj is None:
+            return self._err("clear_keyframes", object_id, f"Object '{object_id}' not found")
+        ad = getattr(obj, "animation_data", None)
+        if ad and ad.action:
+            bone_name = params.get("bone_name")
+            if bone_name:
+                prefix = f'pose.bones["{bone_name}"].'
+                cleared = 0
+                for layer in getattr(ad.action, "layers", ()) or ():
+                    for st in getattr(layer, "strips", ()) or ():
+                        for cb in getattr(st, "channelbags", ()) or ():
+                            for fc in [f for f in cb.fcurves if f.data_path.startswith(prefix)]:
+                                cb.fcurves.remove(fc)
+                                cleared += 1
+                return self._ok("clear_keyframes", obj.name, f"Cleared {cleared} F-curves on bone '{bone_name}'", data={"cleared": cleared}, dirty=True)
+            ad.action = None
+        return self._ok("clear_keyframes", obj.name, f"Cleared all keyframes on '{obj.name}'", dirty=True)
     
     def _resolve_action_and_fcurve(self, object_id, params):
         """Resolve an Action (by action name OR object name) and matching FCurve in Blender 5.3 Slotted Actions."""
@@ -385,152 +786,224 @@ class AnimRigExtOpsHandler:
         return OpResult(False, "fmodifier_op", object_id, f"Unknown fmodifier operation: {op_type}")
     
     def op_fcurve_channel_op(self, object_id, params):
-        """F-curve channel operations"""
-        action = bpy.data.actions.get(object_id)
-        if not action:
-            return OpResult.error(f"Action {object_id} not found")
-        
-        op_type = params.get("op")
-        fcurve_index = params.get("fcurve_index", 0)
-        
-        if action.layers:
-            strips = action.layers[0].strips
-            if strips:
-                channelbags = strips[0].channelbags
-                if channelbags and fcurve_index < len(channelbags[0].fcurves):
-                    fcurve = channelbags[0].fcurves[fcurve_index]
-                else:
-                    return OpResult.error("F-curve not found")
-            else:
-                return OpResult.error("No strips in action layer")
-        else:
-            return OpResult.error("No layers in action")
-        
+        """F-curve channel operations (headless-safe for Blender 5.3 Slotted Actions)."""
+        action, fcurve, err = self._resolve_action_and_fcurve(object_id, params)
+        if err or fcurve is None:
+            return self._err("fcurve_channel_op", object_id, err or "F-curve not found")
+
+        op_type = params.get("op") or params.get("action")
+
         if op_type == "extrapolation":
-            extrap_type = params.get("extrapolation")
-            if extrap_type in ['CONSTANT', 'LINEAR', 'MAKE_CYCLIC', 'CLEAR_CYCLIC']:
+            extrap_type = str(params.get("extrapolation", "")).upper()
+            if extrap_type in ("CONSTANT", "LINEAR"):
                 fcurve.extrapolation = extrap_type
-                return OpResult.success()
-            return OpResult.error(f"Invalid extrapolation type: {extrap_type}")
-        
+                return self._ok("fcurve_channel_op", object_id, f"Extrapolation set to {extrap_type}", dirty=True)
+            if extrap_type == "MAKE_CYCLIC":
+                if not any(m.type == "CYCLES" for m in fcurve.modifiers):
+                    fcurve.modifiers.new(type="CYCLES")
+                return self._ok("fcurve_channel_op", object_id, "Added CYCLES F-modifier", dirty=True)
+            if extrap_type == "CLEAR_CYCLIC":
+                for m in [m for m in fcurve.modifiers if m.type == "CYCLES"]:
+                    fcurve.modifiers.remove(m)
+                return self._ok("fcurve_channel_op", object_id, "Cleared CYCLES F-modifiers", dirty=True)
+            return self._err("fcurve_channel_op", object_id, f"Invalid extrapolation type: {extrap_type}")
+
         elif op_type == "bake":
-            frame_start = params.get("frame_start", 1)
-            frame_end = params.get("frame_end", 250)
-            step = params.get("step", 1)
-            bpy.ops.graph.bake(fcurve=fcurve, frame_start=frame_start, frame_end=frame_end, step=step)
-            return OpResult.success()
-        
+            frame_start = int(params.get("frame_start", 1))
+            frame_end = int(params.get("frame_end", 250))
+            step = max(1, int(params.get("step", 1)))
+            samples = [(float(f), float(fcurve.evaluate(f))) for f in range(frame_start, frame_end + 1, step)]
+            fcurve.keyframe_points.clear()
+            for f, val in samples:
+                fcurve.keyframe_points.insert(f, val, options={'FAST'})
+            fcurve.update()
+            return self._ok("fcurve_channel_op", object_id, f"Baked {len(samples)} keyframes", data={"count": len(samples)}, dirty=True)
+
         elif op_type == "sample":
-            bpy.ops.graph.sample(fcurve=fcurve)
-            return OpResult.success()
-        
+            kps = fcurve.keyframe_points
+            if len(kps) < 2:
+                return self._ok("fcurve_channel_op", object_id, "Nothing to sample (<2 keys)")
+            f0 = int(round(kps[0].co.x))
+            f1 = int(round(kps[-1].co.x))
+            vals = [(float(f), float(fcurve.evaluate(f))) for f in range(f0, f1 + 1)]
+            for f, val in vals:
+                kps.insert(f, val, options={'FAST'})
+            fcurve.update()
+            return self._ok("fcurve_channel_op", object_id, f"Sampled frames {f0}..{f1}", dirty=True)
+
         elif op_type == "smooth":
-            bpy.ops.graph.smooth(fcurve=fcurve)
-            return OpResult.success()
-        
+            kps = fcurve.keyframe_points
+            if len(kps) >= 3:
+                orig = [kp.co.y for kp in kps]
+                for i in range(1, len(kps) - 1):
+                    kps[i].co.y = (orig[i - 1] + 2.0 * orig[i] + orig[i + 1]) * 0.25
+                fcurve.update()
+            return self._ok("fcurve_channel_op", object_id, "Smoothed F-curve", dirty=True)
+
         elif op_type == "clean":
-            threshold = params.get("threshold", 0.001)
-            bpy.ops.graph.clean(fcurve=fcurve, threshold=threshold)
-            return OpResult.success()
-        
+            threshold = float(params.get("threshold", 0.001))
+            kps = fcurve.keyframe_points
+            to_remove = []
+            for i in range(1, len(kps) - 1):
+                if abs(kps[i].co.y - kps[i - 1].co.y) <= threshold and abs(kps[i].co.y - kps[i + 1].co.y) <= threshold:
+                    to_remove.append(i)
+            for idx in reversed(to_remove):
+                kps.remove(kps[idx], fast=True)
+            fcurve.update()
+            return self._ok("fcurve_channel_op", object_id, f"Cleaned {len(to_remove)} redundant keys", data={"removed": len(to_remove)}, dirty=True)
+
         elif op_type == "handle_type":
-            handle_type = params.get("handle_type")
-            if handle_type in ['FREE', 'ALIGNED', 'VECTOR', 'AUTO', 'AUTO_CLAMPED']:
-                bpy.ops.graph.handle_type(fcurve=fcurve, type=handle_type)
-                return OpResult.success()
-            return OpResult.error(f"Invalid handle type: {handle_type}")
-        
+            handle_type = str(params.get("handle_type", "")).upper()
+            if handle_type in ("FREE", "ALIGNED", "VECTOR", "AUTO", "AUTO_CLAMPED"):
+                for kp in fcurve.keyframe_points:
+                    kp.handle_left_type = handle_type
+                    kp.handle_right_type = handle_type
+                fcurve.update()
+                return self._ok("fcurve_channel_op", object_id, f"Handle type set to {handle_type}", dirty=True)
+            return self._err("fcurve_channel_op", object_id, f"Invalid handle type: {handle_type}")
+
         elif op_type == "mute":
-            fcurve.mute = params.get("mute", True)
-            return OpResult.success()
-        
-        return OpResult.error(f"Unknown fcurve operation: {op_type}")
-    
+            fcurve.mute = bool(params.get("mute", True))
+            return self._ok("fcurve_channel_op", object_id, f"Mute={fcurve.mute}", dirty=True)
+
+        elif op_type == "interpolation":
+            interp = str(params.get("interpolation", "BEZIER")).upper()
+            valid = ("CONSTANT", "LINEAR", "BEZIER", "SINE", "QUAD", "CUBIC", "QUART", "QUINT", "EXPO", "CIRC", "BACK", "BOUNCE", "ELASTIC")
+            if interp not in valid:
+                return self._err("fcurve_channel_op", object_id, f"Invalid interpolation: {interp}")
+            for kp in fcurve.keyframe_points:
+                kp.interpolation = interp
+            fcurve.update()
+            return self._ok("fcurve_channel_op", object_id, f"Interpolation -> {interp}", dirty=True)
+
+        elif op_type == "easing":
+            ease = str(params.get("easing", "AUTO")).upper()
+            if ease not in ("AUTO", "EASE_IN", "EASE_OUT", "EASE_IN_OUT"):
+                return self._err("fcurve_channel_op", object_id, f"Invalid easing: {ease}")
+            for kp in fcurve.keyframe_points:
+                kp.easing = ease
+            fcurve.update()
+            return self._ok("fcurve_channel_op", object_id, f"Easing -> {ease}", dirty=True)
+
+        elif op_type == "euler_filter":
+            import math as _m
+            kps = fcurve.keyframe_points
+            for i in range(1, len(kps)):
+                diff = kps[i].co.y - kps[i - 1].co.y
+                while diff > _m.pi:
+                    kps[i].co.y -= 2.0 * _m.pi
+                    diff -= 2.0 * _m.pi
+                while diff < -_m.pi:
+                    kps[i].co.y += 2.0 * _m.pi
+                    diff += 2.0 * _m.pi
+            fcurve.update()
+            return self._ok("fcurve_channel_op", object_id, "Applied Euler discontinuity filter", dirty=True)
+
+        elif op_type == "blend_to_default":
+            factor = float(params.get("factor", 0.5))
+            default_v = float(params.get("default_value", 0.0))
+            for kp in fcurve.keyframe_points:
+                kp.co.y = kp.co.y + (default_v - kp.co.y) * factor
+            fcurve.update()
+            return self._ok("fcurve_channel_op", object_id, f"Blended F-curve toward default ({factor:.2f})", dirty=True)
+
+        return self._err("fcurve_channel_op", object_id, f"Unknown fcurve operation: {op_type}")
+
     def op_driver_variables_op(self, object_id, params):
-        """Driver variables operations"""
+        """Driver variables operations (looks up existing driver before creating)."""
         obj = bpy.data.objects.get(object_id)
         if not obj:
-            return OpResult.error(f"Object {object_id} not found")
-        
-        op_type = params.get("op")
+            return self._err("driver_variables_op", object_id, f"Object {object_id} not found")
+
+        op_type = params.get("op") or params.get("action")
         data_path = params.get("data_path")
-        index = params.get("index", -1)
-        
+        index = int(params.get("index", -1))
+
         if not data_path:
-            return OpResult.error("data_path parameter required")
-        
-        driver = obj.driver_add(data_path, index).driver
+            return self._err("driver_variables_op", object_id, "data_path parameter required")
+
+        fcu = None
+        if obj.animation_data and obj.animation_data.drivers:
+            for d_fcu in obj.animation_data.drivers:
+                if d_fcu.data_path == data_path and (index < 0 or d_fcu.array_index == index):
+                    fcu = d_fcu
+                    break
+
+        if fcu is None:
+            if op_type in ("get_state", "remove_var", "update_var", "set_type", "update_dependencies"):
+                return self._err("driver_variables_op", object_id, f"No driver found at {data_path}[{index}]")
+            added = obj.driver_add(data_path, index) if index >= 0 else obj.driver_add(data_path)
+            fcu = added[0] if isinstance(added, list) else added
+
+        driver = fcu.driver
         if not driver:
-            return OpResult.error(f"No driver found at {data_path}[{index}]")
-        
+            return self._err("driver_variables_op", object_id, f"No driver found at {data_path}[{index}]")
+
         if op_type == "add_var":
-            var_name = params.get("var_name", "var")
-            var_type = params.get("var_type", "SINGLE_PROP")
+            var_name = str(params.get("var_name", "var"))
+            var_type = str(params.get("var_type", "SINGLE_PROP")).upper()
             var = driver.variables.new()
             var.name = var_name
             var.type = var_type
-            return OpResult.success(data={"variable_name": var.name})
-        
+            return self._ok("driver_variables_op", object_id, f"Added variable '{var.name}'", data={"variable_name": var.name}, dirty=True)
+
         elif op_type == "update_var":
             var_name = params.get("var_name")
             var = driver.variables.get(var_name)
             if not var:
-                return OpResult.error(f"Variable {var_name} not found")
-            
-            if "target_id" in params:
-                var.targets[0].id = bpy.data.objects.get(params["target_id"])
-            if "data_path" in params:
-                var.targets[0].data_path = params["data_path"]
-            if "transform_type" in params and var.type == 'TRANSFORMS':
-                var.targets[0].transform_type = params["transform_type"]
-            return OpResult.success()
-        
+                return self._err("driver_variables_op", object_id, f"Variable {var_name} not found")
+            t_idx = int(params.get("target_index", 0))
+            if "target_id" in params and t_idx < len(var.targets):
+                var.targets[t_idx].id = bpy.data.objects.get(params["target_id"])
+            if "target_data_path" in params and t_idx < len(var.targets):
+                var.targets[t_idx].data_path = params["target_data_path"]
+            elif "var_data_path" in params and t_idx < len(var.targets):
+                var.targets[t_idx].data_path = params["var_data_path"]
+            if "transform_type" in params and var.type == "TRANSFORMS" and t_idx < len(var.targets):
+                var.targets[t_idx].transform_type = params["transform_type"]
+            if "expression" in params:
+                driver.expression = str(params["expression"])
+            return self._ok("driver_variables_op", object_id, f"Updated variable '{var_name}'", dirty=True)
+
         elif op_type == "remove_var":
             var_name = params.get("var_name")
             var = driver.variables.get(var_name)
             if not var:
-                return OpResult.error(f"Variable {var_name} not found")
+                return self._err("driver_variables_op", object_id, f"Variable {var_name} not found")
             driver.variables.remove(var)
-            return OpResult.success()
-        
+            return self._ok("driver_variables_op", object_id, f"Removed variable '{var_name}'", dirty=True)
+
         elif op_type == "set_type":
             var_name = params.get("var_name")
             var = driver.variables.get(var_name)
             if not var:
-                return OpResult.error(f"Variable {var_name} not found")
-            
-            var_type = params.get("var_type")
-            if var_type in ['SINGLE_PROP', 'TRANSFORMS', 'ROTATION_DIFF', 'LOC_DIFF']:
+                return self._err("driver_variables_op", object_id, f"Variable {var_name} not found")
+            var_type = str(params.get("var_type", "")).upper()
+            if var_type in ("SINGLE_PROP", "TRANSFORMS", "ROTATION_DIFF", "LOC_DIFF"):
                 var.type = var_type
-                return OpResult.success()
-            return OpResult.error(f"Invalid variable type: {var_type}")
-        
+                return self._ok("driver_variables_op", object_id, f"Set variable type {var_type}", dirty=True)
+            return self._err("driver_variables_op", object_id, f"Invalid variable type: {var_type}")
+
         elif op_type == "update_dependencies":
-            bpy.ops.driver.update_dependencies()
-            return OpResult.success()
-        
+            driver.expression = driver.expression
+            obj.update_tag()
+            bpy.context.evaluated_depsgraph_get().update()
+            return self._ok("driver_variables_op", object_id, "Driver dependencies refreshed", dirty=True)
+
         elif op_type == "get_state":
             variables = []
             for var in driver.variables:
-                var_data = {
-                    "name": var.name,
-                    "type": var.type,
-                    "targets": []
-                }
+                var_data = {"name": var.name, "type": var.type, "targets": []}
                 for target in var.targets:
-                    target_data = {
+                    var_data["targets"].append({
                         "id": target.id.name if target.id else None,
                         "data_path": target.data_path,
-                        "transform_type": target.transform_type if var.type == 'TRANSFORMS' else None
-                    }
-                    var_data["targets"].append(target_data)
+                        "transform_type": target.transform_type if var.type == "TRANSFORMS" else None,
+                    })
                 variables.append(var_data)
-            
-            return OpResult.success(data={
-                "driver_state": {
-                    "expression": driver.expression,
-                    "variables": variables
-                }
-            })
-        
-        return OpResult.error(f"Unknown driver operation: {op_type}")
+            return self._ok(
+                "driver_variables_op", object_id, f"{len(variables)} variables",
+                data={"driver_state": {"expression": driver.expression, "variables": variables}},
+            )
+
+        return self._err("driver_variables_op", object_id, f"Unknown driver operation: {op_type}")

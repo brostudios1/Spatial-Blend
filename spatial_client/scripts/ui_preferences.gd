@@ -9,10 +9,10 @@ signal command_requested(op: String, object_id: String, params: Dictionary)
 const PANEL_ID: String = "preferences"
 const UNIT_SYSTEMS: Array[String] = ["METRIC", "IMPERIAL", "NONE"]
 const RIGIFY_TEMPLATES: Array[String] = [
-	"human", "basic_human", "quadruped", "bird", "cat", "horse", "shark", "wolf"
+	"human", "basic_human", "basic_quadruped", "bird", "cat", "horse", "shark", "wolf"
 ]
 const RIGIFY_LABELS: Dictionary = {
-	"human": "+Human", "basic_human": "+Basic Human", "quadruped": "+Quadruped",
+	"human": "+Human", "basic_human": "+Basic Human", "basic_quadruped": "+Quadruped",
 	"bird": "+Bird", "cat": "+Cat", "horse": "+Horse", "shark": "+Shark", "wolf": "+Wolf",
 }
 const LOG_LIMIT: int = 128
@@ -86,14 +86,19 @@ func apply_prefs_state(data: Dictionary) -> void:
 	if data.has("undo_steps") and _undo_spin != null:
 		_undo_steps = int(data.get("undo_steps", _undo_steps))
 		_undo_spin.value = float(_undo_steps)
-	if data.has("auto_save") and _auto_save_check != null:
-		_auto_save = bool(data.get("auto_save", _auto_save))
+	if (data.has("use_autosave") or data.has("auto_save")) and _auto_save_check != null:
+		_auto_save = bool(data.get("use_autosave", data.get("auto_save", _auto_save)))
 		_auto_save_check.button_pressed = _auto_save
-	if data.has("rigify_enabled"):
-		_rigify_enabled = bool(data.get("rigify_enabled", _rigify_enabled))
-		_update_rigify_status()
 	var av: Variant = data.get("addons", [])
 	var addons: Array = av if av is Array else []
+	if data.has("rigify_enabled"):
+		_rigify_enabled = bool(data.get("rigify_enabled", _rigify_enabled))
+	else:
+		for a_item in addons:
+			if a_item is Dictionary and str((a_item as Dictionary).get("name", "")) == "rigify":
+				_rigify_enabled = bool((a_item as Dictionary).get("enabled", false))
+				break
+	_update_rigify_status()
 	_rebuild_addons(addons)
 
 

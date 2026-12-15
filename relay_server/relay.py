@@ -311,6 +311,12 @@ LEASE_GUARDED_OPS = frozenset({
     "preferences_and_addons",
     "info_and_text_blocks",
     "set_panel_rna_prop",
+    "physics_toggle",
+    "dispatch_f3_op",
+    "repeat_last",
+    "viewport_action_op",
+    "insert_keyframe_keyingset",
+    "clear_keyframes",
 })
 
 HOST_BROADCAST_EVENTS = frozenset({
@@ -360,6 +366,20 @@ HOST_BROADCAST_EVENTS = frozenset({
     "viewport_sidebar_state",
     "editor_inspector_state",
     "last_op_schema_state",
+    # Wave 1+ Parity Events
+    "gp3_layers_state",
+    "mask_list",
+    "mask_state",
+    "markers_state",
+    "keying_sets_state",
+    "view_layer_state",
+    "bake_result",
+    "light_linking_state",
+    "blend_contents_state",
+    "asset_catalogs_state",
+    "recovery_files_state",
+    "pose_assets_state",
+    "bone_collections_state",
 })
 
 # High-contrast, color-blind-friendly collaborator palette (hex strings).

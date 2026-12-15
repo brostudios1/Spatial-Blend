@@ -33,6 +33,7 @@ signal peer_frustum_clicked(peer_id: String)
 signal tool_selected_from_pie(tool_name: String)
 signal primitive_requested(primitive_name: String)
 signal quick_action_requested(action_name: String)
+signal desktop_brush_stroke_point(ray_origin: Vector3, ray_dir: Vector3, phase: String, shift_held: bool, ctrl_held: bool)
 signal modal_hint_changed(hint_text: String)
 signal camera_view_exited()
 signal lasso_select_requested(polygon: Array, action: String, cam_data: Dictionary)
@@ -46,8 +47,9 @@ class RadialPieOverlay:
 
 	signal slice_activated(slice_id: String)
 
-	const OUTER_RADIUS: float = 152.0
+	const OUTER_RADIUS: float = 166.0
 	const INNER_RADIUS: float = 42.0
+	var center_label: String = "TOOLS"
 
 	var slices: Array[Dictionary] = [
 		{"id": "select", "label": "Select", "color": Color(0.32, 0.78, 1.0)},
@@ -145,7 +147,7 @@ class RadialPieOverlay:
 		# Center cancel ring
 		draw_circle(center_pos, INNER_RADIUS - 3.0, Color(0.08, 0.10, 0.15, 0.95))
 		draw_arc(center_pos, INNER_RADIUS - 3.0, 0.0, TAU, 32, Color(0.45, 0.60, 0.78, 0.8), 2.0, true)
-		var center_txt: String = "TOOLS"
+		var center_txt: String = center_label if not center_label.is_empty() else "TOOLS"
 		var csize: Vector2 = font.get_string_size(center_txt, HORIZONTAL_ALIGNMENT_CENTER, -1, 12)
 		draw_string(font, center_pos - Vector2(csize.x * 0.5, -4.0), center_txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 12, Color(0.75, 0.85, 0.95))
 
@@ -298,6 +300,7 @@ func setup(world_root: Node3D, mesh_builder: SpatialMeshBuilder, ui_layer: Canva
 
 	_pie_menu = RadialPieOverlay.new()
 	_pie_menu.name = "RadialPieMenu"
+	_pie_menu.z_index = 100
 	_pie_menu.slice_activated.connect(_on_pie_slice_activated)
 	ui_layer.add_child(_pie_menu)
 
@@ -513,12 +516,16 @@ func _input(event: InputEvent) -> void:
 
 func _open_context_pie(kind: String) -> void:
 	_pie_context = kind
+	_pie_menu.center_label = kind.to_upper()
 	match kind:
 		"mode":
 			_pie_menu.slices = [
 				{"id": "mode:object", "label": "Object Mode", "color": Color(0.32, 0.78, 1.0)},
 				{"id": "mode:edit", "label": "Edit Mode", "color": Color(1.0, 0.64, 0.18)},
 				{"id": "mode:sculpt", "label": "Sculpt Mode", "color": Color(0.96, 0.36, 0.48)},
+				{"id": "mode:vertex_paint", "label": "Vertex Paint", "color": Color(0.95, 0.52, 0.82)},
+				{"id": "mode:weight_paint", "label": "Weight Paint", "color": Color(0.28, 0.62, 1.0)},
+				{"id": "mode:texture_paint", "label": "Texture Paint", "color": Color(0.98, 0.78, 0.25)},
 				{"id": "mode:pose", "label": "Pose Mode", "color": Color(0.24, 0.90, 0.64)},
 				{"id": "mode:draw", "label": "Draw GP3", "color": Color(0.76, 0.56, 1.0)},
 			]
@@ -531,6 +538,67 @@ func _open_context_pie(kind: String) -> void:
 				{"id": "shade:xray", "label": "X-Ray [Alt+Z]", "color": Color(0.68, 0.56, 1.0)},
 				{"id": "shade:face_orientation", "label": "Face Normals", "color": Color(0.96, 0.32, 0.36)},
 				{"id": "shade:uv_grid", "label": "UV Map Grid", "color": Color(0.94, 0.44, 0.78)},
+			]
+		"snap":
+			_pie_menu.slices = [
+				{"id": "snap:selection_to_cursor", "label": "Sel -> Cursor", "color": Color(0.28, 0.90, 1.0)},
+				{"id": "snap:selection_to_grid", "label": "Sel -> Grid", "color": Color(0.26, 0.94, 0.78)},
+				{"id": "snap:selection_to_active", "label": "Sel -> Active", "color": Color(0.36, 0.76, 1.0)},
+				{"id": "snap:selection_to_cursor_offset", "label": "Sel->Cur Off", "color": Color(0.45, 0.88, 1.0)},
+				{"id": "snap:cursor_to_world_origin", "label": "Cur -> Origin", "color": Color(1.0, 0.42, 0.34)},
+				{"id": "snap:cursor_to_selected", "label": "Cur -> Sel", "color": Color(1.0, 0.72, 0.24)},
+				{"id": "snap:cursor_to_grid", "label": "Cur -> Grid", "color": Color(0.76, 0.56, 1.0)},
+				{"id": "snap:cursor_to_active", "label": "Cur -> Active", "color": Color(0.36, 0.96, 0.68)},
+			]
+		"orientation":
+			_pie_menu.slices = [
+				{"id": "orient:GLOBAL", "label": "Global", "color": Color(0.28, 0.90, 1.0)},
+				{"id": "orient:LOCAL", "label": "Local", "color": Color(0.26, 0.94, 0.78)},
+				{"id": "orient:NORMAL", "label": "Normal", "color": Color(0.36, 0.76, 1.0)},
+				{"id": "orient:GIMBAL", "label": "Gimbal", "color": Color(1.0, 0.72, 0.24)},
+				{"id": "orient:VIEW", "label": "View", "color": Color(0.76, 0.56, 1.0)},
+				{"id": "orient:CURSOR", "label": "Cursor", "color": Color(0.36, 0.96, 0.68)},
+			]
+		"pivot":
+			_pie_menu.slices = [
+				{"id": "pivot:MEDIAN_POINT", "label": "Median Point", "color": Color(0.28, 0.90, 1.0)},
+				{"id": "pivot:CURSOR", "label": "3D Cursor", "color": Color(1.0, 0.72, 0.24)},
+				{"id": "pivot:INDIVIDUAL_ORIGINS", "label": "Indiv Origins", "color": Color(0.26, 0.94, 0.78)},
+				{"id": "pivot:ACTIVE_ELEMENT", "label": "Active Elem", "color": Color(0.76, 0.56, 1.0)},
+				{"id": "pivot:BOUNDING_BOX_CENTER", "label": "BBox Center", "color": Color(0.36, 0.76, 1.0)},
+			]
+		"proportional":
+			_pie_menu.slices = [
+				{"id": "prop_falloff:SMOOTH", "label": "Smooth", "color": Color(0.28, 0.90, 1.0)},
+				{"id": "prop_falloff:SPHERE", "label": "Sphere", "color": Color(0.26, 0.94, 0.78)},
+				{"id": "prop_falloff:ROOT", "label": "Root", "color": Color(0.36, 0.76, 1.0)},
+				{"id": "prop_falloff:INVERSE_SQUARE", "label": "Inv Square", "color": Color(1.0, 0.72, 0.24)},
+				{"id": "prop_falloff:SHARP", "label": "Sharp", "color": Color(1.0, 0.42, 0.34)},
+				{"id": "prop_falloff:LINEAR", "label": "Linear", "color": Color(0.76, 0.56, 1.0)},
+				{"id": "prop_falloff:CONSTANT", "label": "Constant", "color": Color(0.45, 0.88, 1.0)},
+				{"id": "prop_falloff:RANDOM", "label": "Random", "color": Color(0.36, 0.96, 0.68)},
+			]
+		"view":
+			_pie_menu.slices = [
+				{"id": "view:top", "label": "Top [7]", "color": Color(0.28, 0.90, 1.0)},
+				{"id": "view:right", "label": "Right [3]", "color": Color(0.26, 0.94, 0.78)},
+				{"id": "view:front", "label": "Front [1]", "color": Color(0.36, 0.76, 1.0)},
+				{"id": "view:camera", "label": "Camera [0]", "color": Color(1.0, 0.72, 0.24)},
+				{"id": "view:bottom", "label": "Bottom", "color": Color(1.0, 0.42, 0.34)},
+				{"id": "view:left", "label": "Left", "color": Color(0.76, 0.56, 1.0)},
+				{"id": "view:back", "label": "Back", "color": Color(0.45, 0.88, 1.0)},
+				{"id": "view:frame_selected", "label": "Frame Sel", "color": Color(0.36, 0.96, 0.68)},
+			]
+		"popup_toolbar":
+			_pie_menu.slices = [
+				{"id": "tool:select_box", "label": "Select Box", "color": Color(0.28, 0.90, 1.0)},
+				{"id": "tool:cursor", "label": "3D Cursor", "color": Color(1.0, 0.72, 0.24)},
+				{"id": "tool:move", "label": "Move [G]", "color": Color(0.26, 0.94, 0.78)},
+				{"id": "tool:rotate", "label": "Rotate [R]", "color": Color(0.36, 0.76, 1.0)},
+				{"id": "tool:scale", "label": "Scale [S]", "color": Color(0.76, 0.56, 1.0)},
+				{"id": "tool:annotate", "label": "Annotate [D]", "color": Color(0.95, 0.52, 0.82)},
+				{"id": "tool:measure", "label": "Measure", "color": Color(0.45, 0.88, 1.0)},
+				{"id": "tool:add_cube", "label": "Add Cube", "color": Color(0.36, 0.96, 0.68)},
 			]
 		"add":
 			_pie_menu.slices = [
@@ -673,14 +741,31 @@ func _unhandled_input(event: InputEvent) -> void:
 		if bev.button_index == MOUSE_BUTTON_RIGHT and not bev.alt_pressed:
 			if bev.pressed:
 				_exit_camera_view()
-			_rmb_flying = bev.pressed
+				set_meta(&"_rmb_press_ms", Time.get_ticks_msec())
+				set_meta(&"_rmb_press_pos", bev.position)
+				_rmb_flying = true
+			else:
+				_rmb_flying = false
+				var dt_ms: int = Time.get_ticks_msec() - int(get_meta(&"_rmb_press_ms", 0))
+				var p0: Vector2 = get_meta(&"_rmb_press_pos", bev.position) as Vector2
+				if dt_ms < 220 and bev.position.distance_to(p0) < 5.0:
+					quick_action_requested.emit("open_context_menu")
 			return
 
-		if bev.button_index == MOUSE_BUTTON_LEFT and bev.pressed and not bev.alt_pressed:
-			if _try_begin_desktop_gizmo_drag(bev.position):
+		if bev.button_index == MOUSE_BUTTON_LEFT and not bev.alt_pressed:
+			var brush_active: bool = bool(get_meta(&"desktop_brush_mode_active", false))
+			if brush_active and camera != null:
+				var r_orig: Vector3 = camera.project_ray_origin(bev.position)
+				var r_dir: Vector3 = camera.project_ray_normal(bev.position)
+				set_meta(&"_desktop_brush_dragging", bev.pressed)
+				desktop_brush_stroke_point.emit(r_orig, r_dir, "start" if bev.pressed else "end", bev.shift_pressed, bev.ctrl_pressed)
 				get_viewport().set_input_as_handled()
 				return
-			_handle_viewport_click(bev.position, bev.shift_pressed)
+			if bev.pressed:
+				if _try_begin_desktop_gizmo_drag(bev.position):
+					get_viewport().set_input_as_handled()
+					return
+				_handle_viewport_click(bev.position, bev.shift_pressed)
 
 
 # ---------------------------------------------------------------------------
@@ -832,18 +917,108 @@ func _handle_hotkey(kev: InputEventKey) -> void:
 	if kev.ctrl_pressed or kev.alt_pressed:
 		if kev.keycode == KEY_KP_DIVIDE:
 			quick_action_requested.emit("toggle_scope")
+		elif kev.alt_pressed and not kev.ctrl_pressed:
+			match kev.keycode:
+				KEY_G:
+					quick_action_requested.emit("clear_location")
+				KEY_R:
+					quick_action_requested.emit("clear_rotation")
+				KEY_S:
+					quick_action_requested.emit("clear_scale")
+				KEY_P:
+					quick_action_requested.emit("unparent")
+				KEY_B:
+					quick_action_requested.emit("toggle_clipping_box")
+				KEY_Q:
+					quick_action_requested.emit("transfer_mode")
+				KEY_I:
+					quick_action_requested.emit("clear_keyframes" if kev.shift_pressed else "delete_keyframe")
+			get_viewport().set_input_as_handled()
+		elif kev.ctrl_pressed and kev.alt_pressed:
+			match kev.keycode:
+				KEY_Q:
+					quick_action_requested.emit("toggle_quad_view")
+				KEY_KP_0, KEY_0:
+					quick_action_requested.emit("align_camera_to_view")
+			get_viewport().set_input_as_handled()
+		elif kev.ctrl_pressed and not kev.alt_pressed:
+			match kev.keycode:
+				KEY_M:
+					quick_action_requested.emit("mirror_x")
+				KEY_L:
+					quick_action_requested.emit("link_data")
+				KEY_I:
+					quick_action_requested.emit("select_invert")
+				KEY_1:
+					quick_action_requested.emit("subsurf_level:1")
+				KEY_2:
+					quick_action_requested.emit("subsurf_level:2")
+				KEY_3:
+					quick_action_requested.emit("subsurf_level:3")
+				KEY_4:
+					quick_action_requested.emit("subsurf_level:4")
+				KEY_5:
+					quick_action_requested.emit("subsurf_level:5")
+				KEY_LEFT:
+					quick_action_requested.emit("jump_keyframe_prev")
+				KEY_RIGHT:
+					quick_action_requested.emit("jump_keyframe_next")
+				KEY_SPACE:
+					if kev.shift_pressed:
+						quick_action_requested.emit("play_reverse")
+			get_viewport().set_input_as_handled()
 		return
 
 	match kev.keycode:
 		KEY_G:
-			if not kev.shift_pressed:
+			if kev.shift_pressed:
+				quick_action_requested.emit("select_grouped")
+				get_viewport().set_input_as_handled()
+			else:
 				_begin_modal_transform("grab")
 		KEY_R:
-			if not kev.shift_pressed:
+			if kev.shift_pressed:
+				quick_action_requested.emit("repeat_last")
+				get_viewport().set_input_as_handled()
+			else:
 				_begin_modal_transform("rotate")
 		KEY_S:
-			if not kev.shift_pressed:
+			if kev.shift_pressed:
+				_open_context_pie("snap")
+				get_viewport().set_input_as_handled()
+			else:
 				_begin_modal_transform("scale")
+		KEY_COMMA:
+			_open_context_pie("orientation")
+			get_viewport().set_input_as_handled()
+		KEY_PERIOD:
+			_open_context_pie("pivot")
+			get_viewport().set_input_as_handled()
+		KEY_QUOTELEFT:
+			_open_context_pie("view")
+			get_viewport().set_input_as_handled()
+		KEY_W:
+			if not _rmb_flying:
+				quick_action_requested.emit("cycle_select_tool")
+				get_viewport().set_input_as_handled()
+		KEY_D:
+			if not _rmb_flying and not kev.shift_pressed:
+				quick_action_requested.emit("toggle_annotations")
+				get_viewport().set_input_as_handled()
+		KEY_F1:
+			quick_action_requested.emit("open_context_help")
+			get_viewport().set_input_as_handled()
+		KEY_HOME:
+			focus_aabb(AABB(Vector3(-2.0, -0.5, -2.0), Vector3(4.0, 3.0, 4.0)))
+			get_viewport().set_input_as_handled()
+		KEY_KP_5:
+			if camera != null:
+				if camera.projection == Camera3D.PROJECTION_PERSPECTIVE:
+					camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+					camera.size = maxf(1.5, _distance * 0.85)
+				else:
+					camera.projection = Camera3D.PROJECTION_PERSPECTIVE
+			get_viewport().set_input_as_handled()
 		KEY_1:
 			quick_action_requested.emit("sel_vert")
 			get_viewport().set_input_as_handled()
@@ -860,7 +1035,7 @@ func _handle_hotkey(kev: InputEventKey) -> void:
 			quick_action_requested.emit("hide_selected")
 			get_viewport().set_input_as_handled()
 		KEY_L:
-			quick_action_requested.emit("select_linked")
+			quick_action_requested.emit("select_linked_objects" if kev.shift_pressed else "select_linked")
 			get_viewport().set_input_as_handled()
 		KEY_E:
 			quick_action_requested.emit("extrude")
@@ -869,6 +1044,23 @@ func _handle_hotkey(kev: InputEventKey) -> void:
 			var in_mesh_edit: bool = (_mesh_builder != null and _mesh_builder.get_selection_mode() != "object")
 			quick_action_requested.emit("inset" if in_mesh_edit else "insert_keyframe")
 			get_viewport().set_input_as_handled()
+		KEY_K:
+			var in_mesh_edit_k: bool = (_mesh_builder != null and _mesh_builder.get_selection_mode() != "object")
+			if in_mesh_edit_k:
+				quick_action_requested.emit("knife_bisect")
+			elif kev.shift_pressed:
+				quick_action_requested.emit("open_keying_set_picker")
+			else:
+				quick_action_requested.emit("insert_keyframe_keyingset")
+			get_viewport().set_input_as_handled()
+		KEY_LEFT:
+			if kev.shift_pressed:
+				quick_action_requested.emit("jump_frame_start")
+				get_viewport().set_input_as_handled()
+		KEY_RIGHT:
+			if kev.shift_pressed:
+				quick_action_requested.emit("jump_frame_end")
+				get_viewport().set_input_as_handled()
 		KEY_M:
 			quick_action_requested.emit("merge_verts")
 			get_viewport().set_input_as_handled()
@@ -880,25 +1072,39 @@ func _handle_hotkey(kev: InputEventKey) -> void:
 			else:
 				focus_aabb(_mesh_builder.get_object_aabb_world(_selected_object_id))
 		KEY_O:
-			quick_action_requested.emit("toggle_proportional")
+			if kev.shift_pressed:
+				_open_context_pie("proportional")
+			else:
+				quick_action_requested.emit("toggle_proportional")
+			get_viewport().set_input_as_handled()
 		KEY_P:
 			quick_action_requested.emit("separate_selection")
 		KEY_KP_DIVIDE:
 			quick_action_requested.emit("toggle_scope")
 		KEY_X, KEY_DELETE, KEY_BACKSPACE:
-			quick_action_requested.emit("delete")
+			quick_action_requested.emit("delete_global" if (kev.keycode == KEY_X and kev.shift_pressed) else "delete")
 		KEY_T:
 			quick_action_requested.emit("toggle_toolbar")
 		KEY_N:
 			quick_action_requested.emit("toggle_properties")
 		KEY_F3:
 			quick_action_requested.emit("open_search")
+		KEY_F4:
+			quick_action_requested.emit("open_file_menu")
+			get_viewport().set_input_as_handled()
 		KEY_F9:
-			if kev.shift_pressed:
-				quick_action_requested.emit("open_f9")
+			quick_action_requested.emit("open_f9")
+			get_viewport().set_input_as_handled()
+		KEY_Q:
+			if not _rmb_flying:
+				quick_action_requested.emit("open_quick_favorites")
 				get_viewport().set_input_as_handled()
 		KEY_SPACE:
-			quick_action_requested.emit("play_pause")
+			if kev.shift_pressed:
+				_open_context_pie("popup_toolbar")
+				get_viewport().set_input_as_handled()
+			else:
+				quick_action_requested.emit("play_pause")
 		KEY_KP_PERIOD:
 			if not _selected_object_id.is_empty():
 				focus_aabb(_mesh_builder.get_object_aabb_world(_selected_object_id))

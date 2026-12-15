@@ -54,6 +54,14 @@ signal scope_toggled()
 signal camera_shutter_triggered()
 signal swatch_orb_picked(color: Color)
 
+# Unified Conflict-Free Master VR Control Schema (Overnight Batch 4)
+signal secondary_radial_requested(anchor_xform: Transform3D)
+signal repeat_last_requested()
+signal quick_favorites_requested()
+signal cursor_snap_requested(aim_origin: Vector3, aim_dir: Vector3)
+signal dom_stick_clicked()
+signal modal_step_delta(delta: int)
+
 const HOLD_THRESHOLD: float = 0.25
 const FLICK_MAX_DURATION: float = 0.15
 const DIRECT_TOUCH_RADIUS: float = 0.16
@@ -118,6 +126,13 @@ var _a_stick_peak: Vector2 = Vector2.ZERO
 var _support_trigger_active: bool = false
 var _undo_dir_held: int = 0
 var _undo_timer: float = 0.0
+var _a_last_tap_ms: int = 0
+var _a_secondary_active: bool = false
+var _dom_stick_click_pressed: bool = false
+var _quick_fav_chord_fired: bool = false
+var _cursor_chord_fired: bool = false
+var _modal_step_dir: int = 0
+var _modal_step_timer: float = 0.0
 
 # Wrist-flick panel summon velocity tracker
 var _prev_support_pos: Vector3 = Vector3.ZERO
@@ -348,6 +363,18 @@ func is_context_radial_spring_held() -> bool:
 	return (not radial_tap_toggle_mode) and (_a_radial_visual_open or _sup_shade_visual_open)
 
 
+func is_precision_modifier_held() -> bool:
+	return _x_hold_active or _x_pressed
+
+
+func is_shift_modifier_held() -> bool:
+	return _support_trigger_active
+
+
+func is_secondary_radial_modifier_held() -> bool:
+	return _support_trigger_active
+
+
 func set_radial_tap_toggle_mode(enabled: bool) -> void:
 	radial_tap_toggle_mode = enabled
 	_a_toggle_open = false
@@ -420,8 +447,31 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 				palette_toggle_requested.emit()
 		_sup_shade_from_by = false
 
-	# 2. Support X button: Tap = Isolate Scope In / Out, Hold = Universal Modifier (Clone-Pull / Multi-Select)
+	# 2. Support X button: Tap = Isolate Scope In / Out, Hold = Universal Modifier (1/10x Precision / Clone-Pull / Temp-Invert-Eraser)
+	#    Chords: Sup X + Sup Y = Quick Favorites [Q]; Sup X + Sup Trigger = Set 3D Cursor
 	var x_now: bool = sup.is_button_pressed(&"ax_button")
+	var sup_trig_chord: bool = sup.get_float(&"trigger") > 0.55
+	if x_now and sup_by_now:
+		if not _quick_fav_chord_fired:
+			_quick_fav_chord_fired = true
+			_x_hold_active = true
+			_sup_shade_from_by = false
+			trigger_haptic(false, 220.0, 0.32, 0.025)
+			quick_favorites_requested.emit()
+	else:
+		_quick_fav_chord_fired = false
+
+	if x_now and sup_trig_chord:
+		if not _cursor_chord_fired:
+			_cursor_chord_fired = true
+			_x_hold_active = true
+			var c_orig: Vector3 = dominant_aim_origin if dominant_aim_override_active else dom.global_position
+			var c_dir: Vector3 = dominant_aim_dir if dominant_aim_override_active else (-dom.global_transform.basis.z).normalized()
+			trigger_haptic(true, 210.0, 0.30, 0.025)
+			cursor_snap_requested.emit(c_orig, c_dir)
+	else:
+		_cursor_chord_fired = false
+
 	if x_now and not _x_pressed:
 		_x_pressed = true
 		_x_press_time = 0.0
@@ -438,6 +488,15 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 			scope_toggle_requested.emit()
 			scope_toggled.emit()
 		_x_hold_active = false
+
+	# 2b. Dominant Stick Click: Cycle / Confirm Modal Axis or Mode Pie
+	var dom_stick_click_now: bool = dom.is_button_pressed(&"primary_click")
+	if dom_stick_click_now and not _dom_stick_click_pressed:
+		_dom_stick_click_pressed = true
+		trigger_haptic(true, 200.0, 0.28, 0.02)
+		dom_stick_clicked.emit()
+	elif not dom_stick_click_now:
+		_dom_stick_click_pressed = false
 
 	# 3. Dominant A button:
 	#    - If gripping a Camera -> VR Camera Render Shutter
@@ -470,6 +529,7 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 		else:
 			_a_radial_armed = true
 			_a_radial_visual_open = false
+			_a_secondary_active = _support_trigger_active
 			_a_open_xform = dom.global_transform
 	elif a_now and _a_pressed:
 		_a_press_time += delta
@@ -479,7 +539,10 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 		if _a_radial_armed and not _a_radial_visual_open and _a_press_time > FLICK_MAX_DURATION:
 			_a_radial_visual_open = true
 			trigger_haptic(true, 160.0, 0.24, 0.02)
-			context_radial_requested.emit(_a_open_xform)
+			if _a_secondary_active:
+				secondary_radial_requested.emit(_a_open_xform)
+			else:
+				context_radial_requested.emit(_a_open_xform)
 			secondary_context_triggered.emit(_a_open_xform, active_interaction_mode)
 	elif not a_now and _a_pressed:
 		_a_pressed = false
@@ -487,10 +550,23 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 			_a_radial_armed = false
 			if _a_radial_visual_open:
 				_a_radial_visual_open = false
+				_a_secondary_active = false
 				context_radial_closed.emit(false, _a_stick_peak)
 			else:
-				# Eyes-Free Flick Mode (duration <= FLICK_MAX_DURATION) — never spawns ring!
-				context_radial_flicked.emit(_a_open_xform, dom.global_transform, _a_stick_peak)
+				var a_disp: float = dom.global_position.distance_to(_a_open_xform.origin)
+				if a_disp <= ContextRadialMenu.RADIAL_DEADZONE_M and _a_stick_peak.length() < 0.45:
+					var now_ms: int = Time.get_ticks_msec()
+					if _a_last_tap_ms > 0 and (now_ms - _a_last_tap_ms) <= 280:
+						_a_last_tap_ms = 0
+						trigger_haptic(true, 230.0, 0.34, 0.025)
+						repeat_last_requested.emit()
+					else:
+						_a_last_tap_ms = now_ms
+				else:
+					_a_last_tap_ms = 0
+					# Eyes-Free Flick Mode (duration <= FLICK_MAX_DURATION) — never spawns ring!
+					context_radial_flicked.emit(_a_open_xform, dom.global_transform, _a_stick_peak)
+				_a_secondary_active = false
 
 	# 3b. Phase 5 Semantic Primary Stroke Routing (Texture Paint / Weight Paint — analog trigger pressure)
 	if active_interaction_mode in ["texture_paint", "weight_paint"]:
@@ -541,6 +617,19 @@ func process_frame(delta: float, is_holding_prop_near_armature: bool = false, is
 
 	if absf(s_stick.y) > 0.22:
 		radius_adjusted.emit(s_stick.y * delta * 0.45)
+	var step_dir: int = 1 if s_stick.y > 0.65 else (-1 if s_stick.y < -0.65 else 0)
+	if step_dir != 0:
+		if step_dir != _modal_step_dir:
+			_modal_step_dir = step_dir
+			_modal_step_timer = UNDO_REPEAT_DELAY
+			modal_step_delta.emit(step_dir)
+		else:
+			_modal_step_timer -= delta
+			if _modal_step_timer <= 0.0:
+				_modal_step_timer = UNDO_REPEAT_RATE
+				modal_step_delta.emit(step_dir)
+	else:
+		_modal_step_dir = 0
 
 	# 6. Support Grip + Wrist-Flick Spatial Panel Summon
 	var cur_sup_pos: Vector3 = sup.global_position
@@ -660,7 +749,7 @@ func _update_capacitive_tooltips(sup: XRController3D, dom: XRController3D) -> vo
 		if dom.is_button_pressed(&"ax_touch"):
 			dom_txt = "A: Hold-Flick Context Radial"
 		elif dom.is_button_pressed(&"by_touch"):
-			dom_txt = "B: Tap Palette / Hold F9 Puppet"
+			dom_txt = "B: Tap Palette / Hold F9 Adjust Window"
 		elif dom.is_button_pressed(&"primary_touch"):
 			dom_txt = "Stick: Push-Pull / Twist / Scale"
 		elif dom.is_button_pressed(&"trigger_touch"):

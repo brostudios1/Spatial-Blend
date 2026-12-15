@@ -418,15 +418,25 @@ class ViewportInspectorOpsHandler:
         elif editor == "preferences":
             cat = str(params.get("category", "editing")).lower()
             prefs = bpy.context.preferences
+            theme0 = prefs.themes[0] if len(prefs.themes) > 0 else None
             cat_map = {
-                "editing": ("Editing", "prefs.edit", prefs.edit, ["undo_steps", "undo_memory_limit", "use_global_undo", "keyframe_new_interpolation_type"]),
-                "viewport": ("Viewport", "prefs.view", prefs.view, ["ui_scale", "show_tooltips", "show_developer_ui", "gizmo_size"]),
-                "input": ("Input & Navigation", "prefs.inputs", prefs.inputs, ["view_rotate_method", "use_zoom_to_mouse", "use_rotate_around_active", "use_mouse_emulate_3_button"]),
+                "interface": ("Interface", "prefs.view", prefs.view, ["ui_scale", "ui_line_width", "show_tooltips", "show_developer_ui", "color_picker_type", "show_splash"]),
+                "themes": ("Themes", "prefs.themes", theme0, ["name"] if theme0 else []),
+                "viewport": ("Viewport", "prefs.view", prefs.view, ["gizmo_size", "gizmo_size_navigate_v3d", "use_region_overlap", "use_auto_perspective", "pie_tap_timeout"]),
+                "lights": ("Lights", "prefs.view", prefs.view, ["show_object_info", "show_view_name", "show_playback_fps"]),
+                "editing": ("Editing", "prefs.edit", prefs.edit, ["undo_steps", "undo_memory_limit", "use_global_undo", "keyframe_new_interpolation_type", "use_negative_frames"]),
+                "animation": ("Animation", "prefs.edit", prefs.edit, ["keyframe_new_interpolation_type", "keyframe_new_handle_type", "use_keyframe_insert_needed", "use_keyframe_cycle_aware", "fcurve_new_auto_smoothing"]),
+                "addons": ("Add-ons", "prefs.view", prefs.view, ["show_developer_ui"]),
+                "input": ("Input", "prefs.inputs", prefs.inputs, ["use_mouse_emulate_3_button", "use_emulate_numpad", "use_mouse_continuous", "use_mouse_depth_navigate"]),
+                "navigation": ("Navigation", "prefs.inputs", prefs.inputs, ["view_rotate_method", "use_zoom_to_mouse", "use_rotate_around_active", "invert_mouse_zoom", "invert_zoom_wheel"]),
+                "keymap": ("Keymap", "prefs.keymap", getattr(prefs, "keymap", None), ["active_keyconfig", "show_ui_keyconfig"]),
+                "system": ("System", "prefs.system", prefs.system, ["memory_cache_limit", "scrollback", "anisotropic_filter", "audio_device", "audio_channels"]),
                 "save_load": ("Save & Load", "prefs.filepaths", prefs.filepaths, ["use_auto_save_temporary_files", "auto_save_time", "save_version", "use_relative_paths"]),
-                "system": ("System", "prefs.system", prefs.system, ["memory_cache_limit", "scrollback", "anisotropic_filter"]),
+                "file_paths": ("File Paths", "prefs.filepaths", prefs.filepaths, ["font_directory", "texture_directory", "render_output_directory", "temporary_directory"]),
+                "experimental": ("Experimental", "prefs.experimental", getattr(prefs, "experimental", None), ["use_undo_legacy", "use_extended_asset_browser"]),
             }
             lbl, rp, st, pnames = cat_map.get(cat, cat_map["editing"])
-            panels.append(_panel(f"prefs_{cat}", lbl, rp, introspect_struct_props(st, pnames), icon="preferences"))
+            panels.append(_panel(f"prefs_{cat}", lbl, rp, introspect_struct_props(st, pnames) if st is not None else [], icon="preferences"))
 
         else:
             return OpResult(False, "get_editor_inspector", oid, f"Unknown editor inspector: {editor}", self._rev())

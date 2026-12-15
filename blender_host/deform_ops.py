@@ -456,7 +456,7 @@ class DeformOpsHandler:
 
         obj, ccoll, label = self._resolve_constraint_owner(object_id, params)
         cname = str(params.get("name", ""))
-        op_type = str(params.get("op_type", ""))
+        op_type = str(params.get("op_type") or params.get("action") or "")
         con = ccoll.get(cname) if ccoll is not None else None
         if obj is None or con is None:
             return OpResult(False, "constraint_helper_op", object_id, f"Constraint '{cname}' not found", self.engine.revision, [], [])
@@ -465,6 +465,11 @@ class DeformOpsHandler:
             if op_type == "set_inverse":
                 con.set_inverse_pending = True
             elif op_type == "clear_inverse":
+                con.clear_inverse_pending = True
+        elif con.type == "OBJECT_SOLVER":
+            if op_type == "set_inverse" and hasattr(con, "set_inverse_pending"):
+                con.set_inverse_pending = True
+            elif op_type == "clear_inverse" and hasattr(con, "clear_inverse_pending"):
                 con.clear_inverse_pending = True
         elif con.type == "STRETCH_TO" and op_type == "reset_length":
             if hasattr(con, "rest_length"):
@@ -488,11 +493,12 @@ class DeformOpsHandler:
         if kb is None:
             return OpResult(False, "shapekey_set_props", object_id, f"Shape key '{kname}' not found", self.engine.revision, [], [])
         self.engine._push_undo()
+        sk_block = obj.data.shape_keys
         if "use_relative" in params:
-            kb.use_relative = bool(params["use_relative"])
+            sk_block.use_relative = bool(params["use_relative"])
         if "eval_time" in params:
             try:
-                kb.eval_time = float(params["eval_time"])
+                sk_block.eval_time = float(params["eval_time"])
             except (TypeError, ValueError):
                 pass
         if "vertex_group" in params:
@@ -509,15 +515,26 @@ class DeformOpsHandler:
                 kb.slider_max = float(params["slider_max"])
             except (TypeError, ValueError):
                 pass
+        if bool(params.get("reset_timing", False)):
+            for i_kb, block in enumerate(sk_block.key_blocks):
+                block.frame = float(i_kb * 10)
         move = str(params.get("move", "")).lower()
         if move in ("up", "down"):
-            idx = list(obj.data.shape_keys.key_blocks).index(kb)
+            idx = list(sk_block.key_blocks).index(kb)
             if move == "up" and idx > 1:
                 obj.active_shape_key_index = idx
-                bpy.ops.object.shape_key_move(type='UP')
-            elif move == "down" and idx < len(obj.data.shape_keys.key_blocks) - 1:
+                try:
+                    with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
+                        bpy.ops.object.shape_key_move(type='UP')
+                except Exception:
+                    pass
+            elif move == "down" and idx < len(sk_block.key_blocks) - 1:
                 obj.active_shape_key_index = idx
-                bpy.ops.object.shape_key_move(type='DOWN')
+                try:
+                    with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
+                        bpy.ops.object.shape_key_move(type='DOWN')
+                except Exception:
+                    pass
         self.engine.revision += 1
         return OpResult(True, "shapekey_set_props", obj.name, f"Updated properties for '{kb.name}'", self.engine.revision, [obj.name], [])
 
@@ -541,7 +558,9 @@ class DeformOpsHandler:
         if obj.data.shape_keys is None:
             obj.shape_key_add(name="Basis", from_mix=False)
         new_kb = obj.shape_key_add(name=kname, from_mix=False)
-        new_kb.data.foreach_set("co", source_kb.data.foreach_get("co"))
+        coords = [0.0] * (len(source_kb.data) * 3)
+        source_kb.data.foreach_get("co", coords)
+        new_kb.data.foreach_set("co", coords)
         self.engine.revision += 1
         return OpResult(True, "shapekey_transfer", obj.name, f"Transferred shape key '{kname}' from {source_name}", self.engine.revision, [obj.name], [])
 

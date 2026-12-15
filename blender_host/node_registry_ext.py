@@ -13,7 +13,7 @@ category heuristics and the shared-utility allowlists required for parity.
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Optional
 
 try:
     import bpy
@@ -22,6 +22,11 @@ try:
 except ImportError:
     bpy = None  # type: ignore[assignment]
     HAS_BPY = False
+
+try:
+    from mesh_ops import OpResult
+except ImportError:
+    OpResult = None  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -488,13 +493,38 @@ def _extract_columns(ev: Any, domain: str, limit: int) -> tuple[list[dict[str, A
     else:
         total = len(getattr(ev, "vertices", []))
 
-    # Always include position / normal for POINT domain
+    # Always initialize rows for every domain so named attributes append cleanly
+    row_n = min(limit, total)
     if domain_u == "POINT":
         cols.append({"name": "position", "type": "VECTOR", "domain": "POINT"})
         cols.append({"name": "normal", "type": "VECTOR", "domain": "POINT"})
-        for i in range(min(limit, total)):
+        for i in range(row_n):
             v = ev.vertices[i]
             rows.append([_vector_to_list(v.co, 3), _vector_to_list(v.normal, 3)])
+    elif domain_u == "EDGE":
+        cols.append({"name": "index", "type": "INT", "domain": "EDGE"})
+        cols.append({"name": "verts", "type": "INT2", "domain": "EDGE"})
+        for i in range(row_n):
+            e = ev.edges[i]
+            rows.append([i, [int(e.vertices[0]), int(e.vertices[1])]])
+    elif domain_u == "FACE":
+        cols.append({"name": "index", "type": "INT", "domain": "FACE"})
+        cols.append({"name": "material_index", "type": "INT", "domain": "FACE"})
+        cols.append({"name": "area", "type": "FLOAT", "domain": "FACE"})
+        for i in range(row_n):
+            p = ev.polygons[i]
+            rows.append([i, int(p.material_index), round(_safe_float(p.area), 4)])
+    elif domain_u == "CORNER":
+        cols.append({"name": "index", "type": "INT", "domain": "CORNER"})
+        cols.append({"name": "vertex_index", "type": "INT", "domain": "CORNER"})
+        cols.append({"name": "edge_index", "type": "INT", "domain": "CORNER"})
+        for i in range(row_n):
+            lp = ev.loops[i]
+            rows.append([i, int(lp.vertex_index), int(lp.edge_index)])
+    else:
+        cols.append({"name": "index", "type": "INT", "domain": domain_u})
+        for i in range(row_n):
+            rows.append([i])
 
     # Named attributes
     try:
@@ -555,6 +585,7 @@ class NodeRegistryExtHandler:
 
     def __init__(self, engine: Any) -> None:
         self.engine = engine
+        self._group_stack: list[dict[str, Any]] = []
 
     # -- 2. Full live catalog ------------------------------------------------
 
@@ -659,261 +690,334 @@ class NodeRegistryExtHandler:
 
     def op_node_group_nav(self, object_id: str, params: dict[str, Any]) -> Any:
         """Navigate into/out of node groups."""
-        action: str = params.get("action", "")
-        node_id: str = params.get("node_id", "")
-        
+        from mesh_ops import OpResult
+        action: str = str(params.get("action", ""))
+        node_id: str = str(params.get("node_id", ""))
+        tree_kind: str = str(params.get("tree_kind", "geometry"))
+
         if action == "enter":
-            # Get current node tree
-            tree_kind: str = params.get("tree_kind", "OBJECT")
-            nt: Optional[bpy.types.NodeTree] = _resolve_tree(self.engine, object_id, tree_kind)
-            if not nt:
-                return OpResult(False, "node_group_nav", object_id, 
-                              f"Could not resolve tree for {object_id}", 
-                              self.engine.revision)
-            
-            # Find the node
-            node: Optional[bpy.types.Node] = None
-            for n in nt.nodes:
-                if n.name == node_id:
-                    node = n
-                    break
-            
-            if not node or not hasattr(node, "node_tree"):
-                return OpResult(False, "node_group_nav", object_id,
-                              f"Node {node_id} not found or not a group", 
-                              self.engine.revision)
-            
-            # Push onto stack and emit state
-            self._group_stack.append(nt)
-            return OpResult(True, "node_group_nav", object_id, 
-                          f"Entered group {node.node_tree.name}",
-                          self.engine.revision,
-                          extra_events=[{
-                              "type": "node_tree_state",
-                              "object_id": object_id,
-                              "tree_kind": tree_kind,
-                              "node_tree": self.engine.serialize_node_tree(node.node_tree)
-                          }])
-        
-        elif action == "exit":
-            if not self._group_stack:
-                return OpResult(False, "node_group_nav", object_id,
-                              "No group to exit from", 
-                              self.engine.revision)
-            
-            # Pop and get parent tree
-            self._group_stack.pop()
-            parent_nt: Optional[bpy.types.NodeTree] = (
-                self._group_stack[-1] if self._group_stack 
-                else _resolve_tree(self.engine, object_id, params.get("tree_kind", "OBJECT"))
+            _owner, nt = _resolve_tree(self.engine, object_id, tree_kind)
+            if nt is None:
+                return OpResult(False, "node_group_nav", object_id, f"Could not resolve tree for {object_id}", self.engine.revision, [], [])
+            node = next((n for n in nt.nodes if n.name == node_id), None)
+            if node is None or not getattr(node, "node_tree", None):
+                return OpResult(False, "node_group_nav", object_id, f"Node {node_id} not found or not a group", self.engine.revision, [], [])
+            self._group_stack.append({"object_id": object_id, "tree_kind": tree_kind, "tree_name": nt.name})
+            inner = node.node_tree
+            payload = self.engine.node_ops.serialize_node_tree(inner) if hasattr(self.engine.node_ops, "serialize_node_tree") else {"nodes": [n.name for n in inner.nodes]}
+            return OpResult(
+                True, "node_group_nav", object_id, f"Entered group {inner.name}", self.engine.revision, [], [],
+                extra_events=[{"type": "node_tree_state", "object_id": object_id, "tree_kind": tree_kind, "node_tree": payload, "breadcrumb": [f["tree_name"] for f in self._group_stack] + [inner.name]}],
             )
-            
-            if not parent_nt:
-                return OpResult(False, "node_group_nav", object_id,
-                              "Could not resolve parent tree", 
-                              self.engine.revision)
-            
-            return OpResult(True, "node_group_nav", object_id,
-                          "Exited group",
-                          self.engine.revision,
-                          extra_events=[{
-                              "type": "node_tree_state",
-                              "object_id": object_id,
-                              "tree_kind": params.get("tree_kind", "OBJECT"),
-                              "node_tree": self.engine.serialize_node_tree(parent_nt)
-                          }])
-        
-        return OpResult(False, "node_group_nav", object_id,
-                      f"Unknown action: {action}", 
-                      self.engine.revision)
+
+        if action == "exit":
+            if not self._group_stack:
+                return OpResult(False, "node_group_nav", object_id, "No group to exit from", self.engine.revision, [], [])
+            frame = self._group_stack.pop()
+            parent_kind = frame.get("tree_kind", tree_kind)
+            parent_nt = bpy.data.node_groups.get(frame.get("tree_name", ""))
+            if parent_nt is None:
+                _po, parent_nt = _resolve_tree(self.engine, frame.get("object_id", object_id), parent_kind)
+            if parent_nt is None:
+                return OpResult(False, "node_group_nav", object_id, "Could not resolve parent tree", self.engine.revision, [], [])
+            payload = self.engine.node_ops.serialize_node_tree(parent_nt) if hasattr(self.engine.node_ops, "serialize_node_tree") else {"nodes": [n.name for n in parent_nt.nodes]}
+            return OpResult(
+                True, "node_group_nav", object_id, "Exited group", self.engine.revision, [], [],
+                extra_events=[{"type": "node_tree_state", "object_id": object_id, "tree_kind": parent_kind, "node_tree": payload, "breadcrumb": [f["tree_name"] for f in self._group_stack]}],
+            )
+
+        return OpResult(False, "node_group_nav", object_id, f"Unknown action: {action}", self.engine.revision, [], [])
 
     def op_node_wrangler_op(self, object_id: str, params: dict[str, Any]) -> Any:
         """Apply Node Wrangler-style operations."""
-        action: str = params.get("action", "")
-        tree_kind: str = params.get("tree_kind", "OBJECT")
-        
-        nt: Optional[bpy.types.NodeTree] = _resolve_tree(self.engine, object_id, tree_kind)
-        if not nt:
-            return OpResult(False, "node_wrangler_op", object_id,
-                          f"Could not resolve tree for {object_id}", 
-                          self.engine.revision)
-        
+        from mesh_ops import OpResult
+        action: str = str(params.get("action", ""))
+        tree_kind: str = str(params.get("tree_kind", "shader"))
+
+        _owner, nt = _resolve_tree(self.engine, object_id, tree_kind)
+        if nt is None:
+            return OpResult(False, "node_wrangler_op", object_id, f"Could not resolve tree for {object_id}", self.engine.revision, [], [])
+
         if action == "preview_node":
-            node_id: str = params.get("node_id", "")
-            for node in nt.nodes:
-                if node.name == node_id:
-                    node.show_preview = not node.show_preview
-                    break
-            return OpResult(True, "node_wrangler_op", object_id,
-                          f"Toggled preview for {node_id}",
-                          self.engine.revision)
-        
+            node_id: str = str(params.get("node_id", ""))
+            target = next((n for n in nt.nodes if n.name == node_id), None)
+            if target is None:
+                return OpResult(False, "node_wrangler_op", object_id, f"Node '{node_id}' not found", self.engine.revision, [], [])
+            src = next((s for s in target.outputs if getattr(s, "enabled", True)), None)
+            if src is None:
+                return OpResult(False, "node_wrangler_op", object_id, f"Node '{node_id}' has no output socket", self.engine.revision, [], [])
+            kind_u = tree_kind.upper()
+            sink = None
+            sink_sock = None
+            if kind_u in ("SHADER", "OBJECT"):
+                sink = next((n for n in nt.nodes if n.bl_idname in ("ShaderNodeOutputMaterial", "ShaderNodeOutputWorld", "ShaderNodeOutputLight")), None)
+                if sink is None:
+                    sink = nt.nodes.new("ShaderNodeOutputMaterial")
+                sink_sock = sink.inputs[0] if len(sink.inputs) > 0 else None
+            elif kind_u == "COMPOSITOR":
+                sink = next((n for n in nt.nodes if n.bl_idname == "CompositorNodeViewer"), None)
+                if sink is None:
+                    sink = nt.nodes.new("CompositorNodeViewer")
+                sink_sock = sink.inputs[0] if len(sink.inputs) > 0 else None
+            else:
+                sink = next((n for n in nt.nodes if n.bl_idname == "GeometryNodeViewer"), None)
+                if sink is None:
+                    sink = nt.nodes.new("GeometryNodeViewer")
+                sink_sock = sink.inputs[0] if len(sink.inputs) > 0 else None
+            if sink_sock is not None:
+                nt.links.new(src, sink_sock)
+            try:
+                target.show_preview = True
+            except Exception:
+                pass
+            self.engine.revision += 1
+            return OpResult(True, "node_wrangler_op", object_id, f"Preview linked '{node_id}'", self.engine.revision, [object_id] if object_id else [], [])
+
         elif action == "lazy_mix":
-            # Simple mix: connect first two outputs to Mix node
-            from_node: Optional[bpy.types.Node] = None
-            to_node: Optional[bpy.types.Node] = None
-            
-            for node in nt.nodes:
-                if node.select:
-                    if not from_node:
-                        from_node = node
-                    elif not to_node:
-                        to_node = node
-                        break
-            
-            if from_node and to_node:
-                mix = nt.nodes.new(type="ShaderNodeMix")
-                mix.location = (
-                    (from_node.location.x + to_node.location.x) / 2,
-                    (from_node.location.y + to_node.location.y) / 2 - 100
-                )
-                
-                # Connect first color output from each
-                for i, node in enumerate([from_node, to_node]):
-                    for output in node.outputs:
-                        if output.type == 'RGBA':
-                            nt.links.new(output, mix.inputs[i])
-                            break
-                
-                return OpResult(True, "node_wrangler_op", object_id,
-                              "Created lazy mix",
-                              self.engine.revision)
-        
+            selected = [n for n in nt.nodes if getattr(n, "select", False)]
+            if len(selected) < 2:
+                return OpResult(False, "node_wrangler_op", object_id, "lazy_mix requires two selected nodes", self.engine.revision, [], [])
+            from_node, to_node = selected[0], selected[1]
+            mix = nt.nodes.new(type="ShaderNodeMix")
+            try:
+                mix.data_type = "RGBA"
+            except Exception:
+                pass
+            mix.location = ((from_node.location.x + to_node.location.x) / 2.0, (from_node.location.y + to_node.location.y) / 2.0 - 100.0)
+            in_a = next((s for s in mix.inputs if s.name == "A" and getattr(s, "enabled", True)), mix.inputs[6] if len(mix.inputs) > 6 else mix.inputs[0])
+            in_b = next((s for s in mix.inputs if s.name == "B" and getattr(s, "enabled", True)), mix.inputs[7] if len(mix.inputs) > 7 else mix.inputs[1])
+            for src_n, dst_s in ((from_node, in_a), (to_node, in_b)):
+                out_s = next((o for o in src_n.outputs if o.type == "RGBA" and getattr(o, "enabled", True)), None)
+                if out_s is None and len(src_n.outputs) > 0:
+                    out_s = src_n.outputs[0]
+                if out_s is not None:
+                    nt.links.new(out_s, dst_s)
+            self.engine.revision += 1
+            return OpResult(True, "node_wrangler_op", object_id, "Created lazy mix", self.engine.revision, [object_id] if object_id else [], [])
+
         elif action == "swap_links":
-            link_a_idx: int = params.get("link_a", -1)
-            link_b_idx: int = params.get("link_b", -1)
-            
+            link_a_idx: int = int(params.get("link_a", -1))
+            link_b_idx: int = int(params.get("link_b", -1))
             if 0 <= link_a_idx < len(nt.links) and 0 <= link_b_idx < len(nt.links):
-                link_a = nt.links[link_a_idx]
-                link_b = nt.links[link_b_idx]
-                
-                # Store original connections
+                link_a, link_b = nt.links[link_a_idx], nt.links[link_b_idx]
                 a_from, a_to = link_a.from_socket, link_a.to_socket
                 b_from, b_to = link_b.from_socket, link_b.to_socket
-                
-                # Remove and reconnect
                 nt.links.remove(link_a)
                 nt.links.remove(link_b)
                 nt.links.new(a_from, b_to)
                 nt.links.new(b_from, a_to)
-                
-                return OpResult(True, "node_wrangler_op", object_id,
-                              "Swapped links",
-                              self.engine.revision)
-        
+                self.engine.revision += 1
+                return OpResult(True, "node_wrangler_op", object_id, "Swapped links", self.engine.revision, [object_id] if object_id else [], [])
+            return OpResult(False, "node_wrangler_op", object_id, "Invalid link indices", self.engine.revision, [], [])
+
         elif action == "delete_unused":
+            terminals = {
+                "NodeGroupOutput", "ShaderNodeOutputMaterial", "ShaderNodeOutputWorld",
+                "ShaderNodeOutputLight", "CompositorNodeViewer", "CompositorNodeOutputFile",
+                "CompositorNodeComposite", "GeometryNodeViewer", "TextureNodeOutput",
+                "NodeFrame", "NodeReroute",
+            }
             removed: int = 0
             for node in list(nt.nodes):
-                if not node.inputs and not node.outputs:
+                if node.bl_idname in terminals:
+                    continue
+                if not any(s.is_linked for s in node.outputs):
                     nt.nodes.remove(node)
                     removed += 1
-            
-            return OpResult(True, "node_wrangler_op", object_id,
-                          f"Removed {removed} unused nodes",
-                          self.engine.revision)
-        
+            self.engine.revision += 1
+            return OpResult(True, "node_wrangler_op", object_id, f"Removed {removed} unused nodes", self.engine.revision, [object_id] if object_id else [], [])
+
         elif action == "principled_setup":
-            # Create basic principled setup
             principled = nt.nodes.new(type="ShaderNodeBsdfPrincipled")
             principled.location = (0, 0)
-            
-            output = None
-            for node in nt.nodes:
-                if node.type == 'OUTPUT_MATERIAL':
-                    output = node
-                    break
-            
-            if output:
+            output = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+            if output and len(output.inputs) > 0:
                 nt.links.new(principled.outputs[0], output.inputs[0])
-            
-            return OpResult(True, "node_wrangler_op", object_id,
-                          "Created principled setup",
-                          self.engine.revision)
-        
-        return OpResult(False, "node_wrangler_op", object_id,
-                      f"Unknown action: {action}", 
-                      self.engine.revision)
+            self.engine.revision += 1
+            return OpResult(True, "node_wrangler_op", object_id, "Created principled setup", self.engine.revision, [object_id] if object_id else [], [])
+
+        elif action == "texture_setup":
+            target = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
+            if target is None:
+                target = nt.nodes.new(type="ShaderNodeBsdfPrincipled")
+            coord = nt.nodes.new(type="ShaderNodeTexCoord")
+            mapping = nt.nodes.new(type="ShaderNodeMapping")
+            tex = nt.nodes.new(type="ShaderNodeTexImage")
+            coord.location = (target.location.x - 800.0, target.location.y)
+            mapping.location = (target.location.x - 600.0, target.location.y)
+            tex.location = (target.location.x - 400.0, target.location.y)
+            uv_out = coord.outputs.get("UV") or coord.outputs[0]
+            nt.links.new(uv_out, mapping.inputs[0])
+            nt.links.new(mapping.outputs[0], tex.inputs[0])
+            base_in = target.inputs.get("Base Color") or target.inputs[0]
+            nt.links.new(tex.outputs[0], base_in)
+            self.engine.revision += 1
+            return OpResult(True, "node_wrangler_op", object_id, "Created Ctrl+T Texture Setup", self.engine.revision, [object_id] if object_id else [], [])
+
+        elif action == "swap_links":
+            na = nt.nodes.get(str(params.get("node_a", "")))
+            nb = nt.nodes.get(str(params.get("node_b", "")))
+            if na is None or nb is None:
+                return OpResult(False, "node_wrangler_op", object_id, "swap_links requires node_a and node_b", self.engine.revision, [], [])
+            a_dst = [lk.to_socket for lk in nt.links if lk.from_node == na]
+            b_dst = [lk.to_socket for lk in nt.links if lk.from_node == nb]
+            for lk in [lk for lk in list(nt.links) if lk.from_node in (na, nb)]:
+                nt.links.remove(lk)
+            for d in a_dst:
+                if len(nb.outputs) > 0:
+                    nt.links.new(nb.outputs[0], d)
+            for d in b_dst:
+                if len(na.outputs) > 0:
+                    nt.links.new(na.outputs[0], d)
+            self.engine.revision += 1
+            return OpResult(True, "node_wrangler_op", object_id, f"Swapped links ({na.name} <-> {nb.name})", self.engine.revision, [object_id] if object_id else [], [])
+
+        elif action == "delete_reconnect":
+            t = nt.nodes.get(str(params.get("node_name", "")))
+            if t is None:
+                return OpResult(False, "node_wrangler_op", object_id, "Node not found", self.engine.revision, [], [])
+            in_lk = next((lk for lk in nt.links if lk.to_node == t), None)
+            src_sock = in_lk.from_socket if in_lk else None
+            dst_socks = [lk.to_socket for lk in nt.links if lk.from_node == t]
+            for lk in [lk for lk in list(nt.links) if lk.from_node == t or lk.to_node == t]:
+                nt.links.remove(lk)
+            if src_sock is not None:
+                for ds in dst_socks:
+                    nt.links.new(src_sock, ds)
+            nt.nodes.remove(t)
+            self.engine.revision += 1
+            return OpResult(True, "node_wrangler_op", object_id, "Deleted node & reconnected links", self.engine.revision, [object_id] if object_id else [], [])
+
+        elif action == "frame_selected":
+            names = [str(x) for x in (params.get("node_names") or [])]
+            tgts = [n for n in nt.nodes if n.name in names] if names else [n for n in nt.nodes if getattr(n, "select", False)]
+            if not tgts:
+                return OpResult(False, "node_wrangler_op", object_id, "No nodes to frame", self.engine.revision, [], [])
+            fr = nt.nodes.new(type="NodeFrame")
+            fr.label = str(params.get("label", "Frame"))
+            for n in tgts:
+                n.parent = fr
+            self.engine.revision += 1
+            return OpResult(True, "node_wrangler_op", object_id, f"Framed {len(tgts)} nodes", self.engine.revision, [object_id] if object_id else [], [])
+
+        elif action == "detach_from_frame":
+            names = [str(x) for x in (params.get("node_names") or [])]
+            tgts = [n for n in nt.nodes if n.name in names] if names else list(nt.nodes)
+            for n in tgts:
+                n.parent = None
+            self.engine.revision += 1
+            return OpResult(True, "node_wrangler_op", object_id, "Detached nodes from frame", self.engine.revision, [object_id] if object_id else [], [])
+
+        elif action == "add_reroute":
+            rr = nt.nodes.new(type="NodeReroute")
+            loc = params.get("location", [0.0, 0.0])
+            rr.location = (float(loc[0]), float(loc[1]))
+            self.engine.revision += 1
+            return OpResult(True, "node_wrangler_op", object_id, f"Added reroute '{rr.name}'", self.engine.revision, [object_id] if object_id else [], [])
+
+        elif action == "group_wrap":
+            gtype = nt.bl_idname
+            grp = bpy.data.node_groups.new(str(params.get("group_name", "NodeGroup")), gtype)
+            grp.nodes.new("NodeGroupInput")
+            grp.nodes.new("NodeGroupOutput")
+            gnode_type = "ShaderNodeGroup" if "Shader" in gtype else ("GeometryNodeGroup" if "Geometry" in gtype else "CompositorNodeGroup")
+            gnode = nt.nodes.new(type=gnode_type)
+            gnode.node_tree = grp
+            self.engine.revision += 1
+            return OpResult(True, "node_wrangler_op", object_id, f"Created group '{grp.name}'", self.engine.revision, [object_id] if object_id else [], [])
+
+        return OpResult(False, "node_wrangler_op", object_id, f"Unknown action: {action}", self.engine.revision, [], [])
 
     def op_get_spreadsheet_data(self, object_id: str, params: dict[str, Any]) -> Any:
-        """Extract spreadsheet data from object attributes."""
+        """Extract live evaluated spreadsheet data including named attributes & vertex groups."""
         from mesh_ops import OpResult
-        domain: str = params.get("domain", "POINT")
-        limit: int = min(params.get("limit", 64), 64)
-        
-        obj: Optional[bpy.types.Object] = bpy.data.objects.get(object_id)
+        domain: str = str(params.get("domain", "POINT")).upper()
+        limit: int = min(max(1, int(params.get("limit", 64))), 128)
+
+        obj: Optional[Any] = bpy.data.objects.get(object_id)
         if not obj:
-            return OpResult(False, "get_spreadsheet_data", object_id,
-                          f"Object {object_id} not found", 
-                          self.engine.revision)
-        
+            return OpResult(False, "get_spreadsheet_data", object_id, f"Object {object_id} not found", self.engine.revision, [], [])
+
         depsgraph = bpy.context.evaluated_depsgraph_get()
-        ev = obj.evaluated_get(depsgraph)
-        
-        cols: List[Dict[str, Any]] = []
-        rows: List[List[Any]] = []
+        ev_obj = obj.evaluated_get(depsgraph)
+        cols: list[dict[str, Any]] = []
+        rows: list[list[Any]] = []
         total: int = 0
-        
-        if domain == "POINT" and ev.data.vertices:
-            total = len(ev.data.vertices)
-            cols = [
-                {"name": "index", "type": "INT"},
-                {"name": "co", "type": "VECTOR"},
-                {"name": "normal", "type": "VECTOR"}
-            ]
-            for i, v in enumerate(ev.data.vertices[:limit]):
-                rows.append([i, list(v.co), list(v.normal)])
-        
-        elif domain == "FACE" and ev.data.polygons:
-            total = len(ev.data.polygons)
-            cols = [
-                {"name": "index", "type": "INT"},
-                {"name": "material_index", "type": "INT"},
-                {"name": "area", "type": "FLOAT"}
-            ]
-            for i, p in enumerate(ev.data.polygons[:limit]):
-                rows.append([i, p.material_index, p.area])
-        
-        elif domain == "CORNER" and hasattr(ev.data, "loops"):
-            total = len(ev.data.loops)
-            cols = [
-                {"name": "index", "type": "INT"},
-                {"name": "vertex_index", "type": "INT"},
-                {"name": "edge_index", "type": "INT"}
-            ]
-            for i, loop in enumerate(ev.data.loops[:limit]):
-                rows.append([i, loop.vertex_index, loop.edge_index])
-        
-        elif domain == "INSTANCE" and hasattr(ev, "particle_systems"):
-            total = 0
-            for ps in ev.particle_systems:
+
+        if domain == "INSTANCE" and hasattr(ev_obj, "particle_systems"):
+            for ps in ev_obj.particle_systems:
                 total += len(ps.particles)
             cols = [
                 {"name": "system", "type": "STRING"},
                 {"name": "location", "type": "VECTOR"},
-                {"name": "velocity", "type": "VECTOR"}
+                {"name": "velocity", "type": "VECTOR"},
             ]
-            for ps in ev.particle_systems:
-                for p in ps.particles[:limit - len(rows)]:
-                    rows.append([ps.name, list(p.location), list(p.velocity)])
+            for ps in ev_obj.particle_systems:
+                for p in ps.particles[: max(0, limit - len(rows))]:
+                    rows.append([ps.name, _vector_to_list(p.location, 3), _vector_to_list(p.velocity, 3)])
                     if len(rows) >= limit:
                         break
-                if len(rows) >= limit:
-                    break
-        
+        elif ev_obj.type == "MESH" and ev_obj.data is not None:
+            ev_mesh = ev_obj.data
+            cols, rows, total = _extract_columns(ev_mesh, domain, limit)
+            # Attach vertex group weights on POINT domain from object
+            if domain == "POINT" and len(obj.vertex_groups) > 0 and len(rows) > 0:
+                for vg in obj.vertex_groups:
+                    cols.append({"name": f"vg:{vg.name}", "type": "FLOAT", "domain": "POINT"})
+                    for i in range(len(rows)):
+                        try:
+                            w = vg.weight(i)
+                        except Exception:
+                            w = 0.0
+                        rows[i].append(round(_safe_float(w), 4))
+        elif ev_obj.type == "GREASEPENCIL" and ev_obj.data is not None:
+            layers = list(getattr(ev_obj.data, "layers", []))
+            total = len(layers)
+            cols = [
+                {"name": "index", "type": "INT"},
+                {"name": "name", "type": "STRING"},
+                {"name": "opacity", "type": "FLOAT"},
+                {"name": "frames", "type": "INT"},
+            ]
+            for i, ly in enumerate(layers[:limit]):
+                rows.append([i, ly.name, round(_safe_float(getattr(ly, "opacity", 1.0)), 3), len(getattr(ly, "frames", []))])
         else:
-            # Generic fallback
             cols = [{"name": "index", "type": "INT"}]
-            rows = [[i] for i in range(min(limit, 10))]
-            total = 10
-        
+            rows = [[0]]
+            total = 1
+
+        # Batch 17: optional row filter on column value
+        filter_col = str(params.get("filter_col", "")).strip()
+        filter_val = params.get("filter_val", None)
+        if filter_col and filter_val is not None and cols and rows:
+            c_idx = next((i for i, c in enumerate(cols) if c.get("name") == filter_col), -1)
+            if c_idx >= 0:
+                fop = str(params.get("filter_op", "eq")).lower()
+                filtered = []
+                for row in rows:
+                    rv = row[c_idx] if c_idx < len(row) else None
+                    try:
+                        if fop == "gt" and float(rv) > float(filter_val):
+                            filtered.append(row)
+                        elif fop == "lt" and float(rv) < float(filter_val):
+                            filtered.append(row)
+                        elif fop == "eq" and str(rv) == str(filter_val):
+                            filtered.append(row)
+                        elif fop == "contains" and str(filter_val).lower() in str(rv).lower():
+                            filtered.append(row)
+                    except Exception:
+                        pass
+                rows = filtered
+
         msg = f"Extracted {len(rows)}/{total} {domain} rows"
-        return OpResult(True, "get_spreadsheet_data", obj.name, msg,
-                      self.engine.revision, [], [],
-                      extra_events=[{
-                          "type": "spreadsheet_state",
-                          "object_id": obj.name,
-                          "domain": domain,
-                          "columns": cols,
-                          "rows": rows,
-                          "total_count": total
-                      }])
+        return OpResult(
+            True, "get_spreadsheet_data", obj.name, msg, self.engine.revision, [], [],
+            extra_events=[{
+                "type": "spreadsheet_state",
+                "object_id": obj.name,
+                "domain": domain,
+                "columns": cols,
+                "rows": rows,
+                "total_count": total,
+            }],
+        )
