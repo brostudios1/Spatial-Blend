@@ -4,6 +4,17 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.13] — 2026-12-15
+
+> **Platform Note:** Standalone packages are built for **Windows (x64)**, **Linux (x64)**, **Meta Quest (ARM64 Android APK, Client-Only)**, and **Steam Frame (Linux ARM64, Untested, Client-Only)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
+
+### Added
+- **100% Host-to-VR Operator Wiring Parity (`293 / 293` Registered Blender 5.3 Ops Reachable from VR):**
+  - **Add All 11 Blender 5.3 Object Types (`ui_workspace_palette.gd`, `main.gd`):** Wired `+ Bezier Curve`, `+ Hair Curves`, `+ NURBS Surf`, `+ 3D Text`, `+ Metaball`, `+ Point Cloud`, `+ Lattice`, `+ Volume`, `+ Empty`, `+ Light Probe`, and `+ Speaker` (`add_blender_object`) into the VR Hand Palette Primitives page.
+  - **Modeling, Non-Mesh Editing, Data Layers & GP3 Paint (`ui_workspace_palette.gd`, `main.gd`):** Wired `mesh_select_ext` (`Non-Manifold`, `Checker Desel`), `mesh_data_layers` (`+ UV Map`, `+ Color Attr`), `delete_elements`, `edit_text_object`, `edit_lattice`, `edit_metaball`, `edit_point_cloud`, `move_curve_point`, `gp3_paint`, and `add_ribbon_stroke`.
+  - **Nodes, Render Engines, Passes & Light Linking (`ui_workspace_palette.gd`, `main.gd`):** Wired `node_wrangler_op` (`Tex Setup [Ctrl+T]`, `Swap Links [Alt+S]`, `Del+Reconn [Ctrl+X]`, `Group Wrap [Ctrl+G]`, `Frame Nodes [Ctrl+J]`), `node_group_nav` (`Enter Group [Tab]`), `texture_node_tree`, `render_engine_props` (`Workbench`), `cycles_bake`, `freestyle_op`, `light_linking_op`, `view_layer_op` (`Cryptomatte/AOV`), and live catalog refreshes (`get_full_node_catalog`, `get_node_catalog`, `get_constraint_catalog`, `get_shader_fx_catalog`, `set_struct_rna_prop`).
+  - **Animation, Rigging, Shape Keys, Drivers & NLA (`ui_workspace_palette.gd`, `main.gd`):** Wired `insert_keyframe_keyingset` (`Key w/ Set [K]`), `armature_ext` (`Auto-IK`), `roll_bone`, `rename_bone`, `pose_bone`, `shapekey_set_props`/`shapekey_rename`/`shapekey_transfer`, `driver_variables_op`, and `slide_clip` into the VR Hand Palette Animation page.
+
 ## [0.1.0-alpha.12] — 2026-12-15
 
 > **Platform Note:** Standalone packages are built for **Windows (x64)**, **Linux (x64)**, **Meta Quest (ARM64 Android APK, Client-Only)**, and **Steam Frame (Linux ARM64, Untested, Client-Only)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).

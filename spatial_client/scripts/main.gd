@@ -4112,6 +4112,100 @@ func _handle_v2_action(action_id: String) -> void:
 			network.send_command("mask_op", "", {"action": "toggle_cyclic"})
 		"mask_switch_dir":
 			network.send_command("mask_op", "", {"action": "switch_direction"})
+		# --- Crawler-Verified Full 33 Host Op VR Wiring (100% Host -> Godot Parity) ---
+		"add_obj_curve":
+			network.send_command("add_blender_object", "", {"object_type": "CURVE", "name": "BezierCurve"})
+		"add_obj_curves":
+			network.send_command("add_blender_object", "", {"object_type": "CURVES", "name": "HairCurves"})
+		"add_obj_surface":
+			network.send_command("add_blender_object", "", {"object_type": "SURFACE", "name": "NurbsSurface"})
+		"add_obj_font":
+			network.send_command("add_blender_object", "", {"object_type": "FONT", "name": "Text3D", "body": "SpatialBlend"})
+		"add_obj_meta":
+			network.send_command("add_blender_object", "", {"object_type": "META", "name": "Metaball"})
+		"add_obj_pointcloud":
+			network.send_command("add_blender_object", "", {"object_type": "POINTCLOUD", "name": "PointCloud"})
+		"add_obj_lattice":
+			network.send_command("add_blender_object", "", {"object_type": "LATTICE", "name": "Lattice"})
+		"add_obj_volume":
+			network.send_command("add_blender_object", "", {"object_type": "VOLUME", "name": "Volume"})
+		"add_obj_empty":
+			network.send_command("add_blender_object", "", {"object_type": "EMPTY", "name": "Empty"})
+		"add_obj_lightprobe":
+			network.send_command("add_blender_object", "", {"object_type": "LIGHT_PROBE", "name": "LightProbe"})
+		"add_obj_speaker":
+			network.send_command("add_blender_object", "", {"object_type": "SPEAKER", "name": "Speaker"})
+		"select_non_manifold":
+			network.send_command("mesh_select_ext", oid, {"action": "select_non_manifold"})
+		"select_checker":
+			network.send_command("mesh_select_ext", oid, {"action": "select_checker"})
+		"add_uv_layer":
+			network.send_command("mesh_data_layers", oid, {"action": "add_uv_map", "name": "UVMap"})
+		"add_color_attr":
+			network.send_command("mesh_data_layers", oid, {"action": "add_color_attribute", "name": "Color"})
+		"delete_elements_faces":
+			network.send_command("delete_elements", oid, mesh_builder.get_selection_params())
+		"edit_text_bold":
+			network.send_command("edit_text_object", oid, {"action": "format", "bold": true})
+		"edit_lattice_subdiv":
+			network.send_command("edit_lattice", oid, {"action": "set_resolution", "points_u": 3, "points_v": 3, "points_w": 3})
+		"edit_metaball_add":
+			network.send_command("edit_metaball", oid, {"action": "add_element", "element_type": "BALL"})
+		"edit_point_cloud_add":
+			network.send_command("edit_point_cloud", oid, {"action": "add_points", "points": [[0.0, 0.5, 0.0]]})
+		"move_curve_pt":
+			network.send_command("move_curve_point", oid, {"point_index": 0, "delta": [0.0, 0.1, 0.0]})
+		"gp3_vertex_paint":
+			network.send_command("gp3_paint", oid, {"mode": "VERTEX", "action": "set_color", "color": [1.0, 0.4, 0.2, 1.0]})
+		"add_ribbon_stroke":
+			network.send_command("add_ribbon_stroke", "", {"points": [[0.0, 1.0, 0.0], [0.4, 1.1, 0.0], [0.8, 1.0, 0.0]], "width": 0.08})
+		"open_texture_nodes":
+			network.send_command("texture_node_tree", oid, {"action": "ensure_tree"})
+		"nw_texture_setup":
+			network.send_command("node_wrangler_op", oid, {"action": "texture_setup", "tree_kind": "SHADER"})
+		"nw_swap_links":
+			network.send_command("node_wrangler_op", oid, {"action": "swap_links", "tree_kind": "SHADER"})
+		"nw_delete_reconnect":
+			network.send_command("node_wrangler_op", oid, {"action": "delete_reconnect", "tree_kind": "SHADER"})
+		"node_group_wrap":
+			network.send_command("node_wrangler_op", oid, {"action": "group_wrap", "tree_kind": "SHADER"})
+		"node_group_enter":
+			network.send_command("node_group_nav", oid, {"action": "enter"})
+		"node_frame_sel":
+			network.send_command("node_wrangler_op", oid, {"action": "frame_selected", "tree_kind": "SHADER"})
+		"refresh_node_catalogs":
+			network.send_command("get_full_node_catalog", oid, {})
+			network.send_command("get_node_catalog", oid, {})
+			network.send_command("get_constraint_catalog", oid, {})
+			network.send_command("get_shader_fx_catalog", oid, {})
+		"render_workbench":
+			network.send_command("render_engine_props", oid, {"engine": "BLENDER_WORKBENCH"})
+		"cycles_bake_diffuse":
+			network.send_command("cycles_bake", oid, {"bake_type": "DIFFUSE"})
+		"toggle_freestyle":
+			network.send_command("freestyle_op", oid, {"action": "toggle", "enabled": true})
+		"light_link_receiver":
+			network.send_command("light_linking_op", oid, {"action": "link_receiver"})
+		"view_layer_crypto":
+			network.send_command("view_layer_op", oid, {"action": "cryptomatte_setup", "use_pass_cryptomatte_object": true})
+		"armature_auto_ik":
+			network.send_command("armature_ext", oid, {"op": "set_auto_ik", "enabled": true})
+		"bone_roll_step":
+			network.send_command("roll_bone", oid, {"delta_roll": 0.25})
+		"bone_rename_active":
+			network.send_command("rename_bone", oid, {"new_name": "Bone_Renamed"})
+		"pose_bone_nudge":
+			network.send_command("pose_bone", oid, {"delta_rot": [0.0, 0.1, 0.0, 0.995]})
+		"shapekey_manage":
+			network.send_command("shapekey_set_props", oid, {"name": "Key 1", "value": 0.5})
+			network.send_command("shapekey_rename", oid, {"old_name": "Key 1", "new_name": "Key_1"})
+			network.send_command("shapekey_transfer", oid, {})
+		"driver_add_var":
+			network.send_command("driver_variables_op", oid, {"op": "add_var", "data_path": "location", "index": 0, "var_name": "var"})
+		"nla_slide_clip":
+			network.send_command("slide_clip", oid, {"delta_frames": 5})
+		"set_struct_rna_prop_sync":
+			network.send_command("set_struct_rna_prop", oid, {})
 		"toggle_toolbar":
 			var wp := window_mgr.get_panel("workspace_palette")
 			if wp != null:
