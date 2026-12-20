@@ -4,6 +4,34 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.14] — 2026-12-20
+
+> **Platform Note:** Standalone packages are built for **Windows (x64)**, **Linux (x64)**, **Meta Quest (ARM64 Android APK, Client-Only)**, and **Steam Frame (Linux ARM64, Untested, Client-Only)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
+
+### Added
+- **Headless Blender Default & On-Demand `F7` GUI Hot-Swap (`local_stack_manager.gd`, `session_hud_controller.gd`, `file_ops.py`, `host_worker.py`, `relay.py`):**
+  - Defaulted Local Studio and Cloud Host launches to headless Blender (`--background`) to eliminate duplicate GPU/VRAM viewport load on heavy scenes.
+  - Added host-only `prepare_gui_handoff` command, temporary `.handoff/` `.blend` transfer with automatic startup cleanup (`--handoff-cleanup`), and `LocalStackManager.swap_blender_gui_mode(...)` to hot-swap Blender between Headless and Desktop GUI while keeping the relay and connected room peers alive.
+  - Bound **`F7`** (preserving plain `F` Fill Face / Frame Selected), added a `GUI [F7]` / `Hide [F7]` Desktop top-bar button, `Panels` menu entry, and VR Hand Palette controls, plus automatic GUI hot-swap when opening the Live Blender Window Portal from headless mode.
+- **Modular Godot Client Refactor (`action_dispatcher.gd`, `menu_catalog.gd`, `panel_sync_bridge.gd`, `session_hud_controller.gd`):**
+  - Extracted action dispatch, context radial/menu catalogs, panel signal sync, and session/network HUD lifecycle out of `main.gd` into dedicated, statically typed `RefCounted` modules.
+- **Continuous Integration & Contract Regression Suites (`.github/workflows/ci.yml`, `test_blender_workflows.py`, `test_relay_auth_tls.py`, `test_godot_headless.gd`):**
+  - Added a cached Blender 5.3.0 `blender-workflows` CI job in `.github/workflows/ci.yml`.
+  - Added automated AST payload-contract, radial-menu coverage, duplicate-arm, undo/security/lease, and `F7` handoff regression tests (**61** Blender 5.3 workflow checks, **448** Godot 4.7 headless checks, and full Relay auth/lease/handoff tests passing).
+
+### Changed
+- **Hardened Host Sandboxing & Relay Authorization (`file_ops.py`, `panel_introspector.py`, `outliner_prefs_f3_ops.py`, `relay.py`, `host_worker.py`):**
+  - Routed host file, asset, media, HDRI, volume, speaker, and render paths through `safe_host_path()` / `SPATIALBLEND_ALLOWED_ROOTS` and allowlisted `SAFE_IO_OPTIONS`.
+  - Enforced trusted server-stamped `sender_is_host` checks across Relay and Host, gated preferences/add-ons/Rigify/host-file ops (`open_blend`, `new_scene`, `revert`, `prepare_gui_handoff`) to the session host, blocked `prefs.*` writes in `set_panel_rna_prop`, and replaced the F3 module allowlist with explicit safe operator allowlisting.
+  - Expanded Relay `LEASE_GUARDED_OPS`, added atomic foreign-lease checks for multi-object mutators (`MULTI_OBJECT_LEASE_OPS`) and room history ops (`undo`, `redo`, `adjust_last_op`), and omitted plaintext `room_password` in `hello` over non-loopback `ws://`.
+- **Whole-Datablock Undo Engine & Native Rotation Preservation (`mesh_ops.py`, `rig_ops.py`, `anim_ops.py`, `node_ops.py`, `file_ops.py`):**
+  - Preserved native Blender `rotation_mode` and rotation values across snapshots and transforms, cloned whole datablocks safely with `is_runtime_data = True` (including `shape_keys`), restored all 14 object types without spurious materials, and centralized undo category handling.
+
+### Fixed
+- **Client-to-Host Parity, Selection, VSE & Blender 5.3 API Fixes:**
+  - Wired all 22 previously unhandled radial menu actions (`parent_set`, `knife_cut`, `move_collection`, `pose_motion_paths`, UV ops, NLA ops, and Image Editor ops), fixed Blender 5.3 `PointCloud.resize()`/`update_tag()`, pixel-buffer image flipping, `Strip.split(frame=..., split_method=...)`, explicit VSE strip selection without `strips[0]` fallback, VR selection syncing in `mesh_edit_ext`, and all 9 payload mismatches.
+  - Fixed `OpResult.failure` vs. `OpResult.error` shadowing, `cmd_ack` `data`/`error` passthrough, `timeline_markers`/`reload_strips` broadcast routing, `full_sync=True` on import/revert/library ops, signed negative-scale preservation and wire-only rendering in `mesh_builder.gd`, duplicate weight-arm shadowing in `action_dispatcher.gd`, and unauthenticated `role="host"` room-password ordering in `relay.py`.
+
 ## [0.1.0-alpha.13] — 2026-12-15
 
 > **Platform Note:** Standalone packages are built for **Windows (x64)**, **Linux (x64)**, **Meta Quest (ARM64 Android APK, Client-Only)**, and **Steam Frame (Linux ARM64, Untested, Client-Only)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
