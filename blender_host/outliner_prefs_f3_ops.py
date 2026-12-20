@@ -195,7 +195,12 @@ class OutlinerPrefsF3OpsHandler:
         )
     
     def _set_preference(self, object_id: str, params: Dict[str, Any]) -> OpResult:
-        """Set safe preference values (accepts both Blender RNA names and UI aliases)."""
+        """Set safe preference values (session host only; accepts Blender RNA names and UI aliases)."""
+        if not self.engine.is_sender_host(params):
+            return OpResult(
+                False, "op_preferences_and_addons", object_id,
+                "Only the session host can modify Blender preferences", self.engine.revision
+            )
         raw_key = str(params.get("key", ""))
         aliases = {
             "use_autosave": "use_auto_save_temporary_files",
@@ -238,14 +243,25 @@ class OutlinerPrefsF3OpsHandler:
         )
 
     def _toggle_addon(self, object_id: str, params: Dict[str, Any]) -> OpResult:
-        """Enable/disable an add-on (accepts module/addon_name and enable/enabled)."""
-        addon_name = params.get("addon_name") or params.get("module") or params.get("name")
-        enable = bool(params.get("enable", params.get("enabled", True)))
-
-        if not addon_name:
+        """Enable/disable an add-on (session host only; accepts module/addon_name and enable/enabled)."""
+        if not self.engine.is_sender_host(params):
             return OpResult(
                 False, "op_preferences_and_addons", object_id,
-                "No addon name specified", self.engine.revision
+                "Only the session host can enable or disable add-ons", self.engine.revision
+            )
+        addon_name = str(params.get("addon_name") or params.get("module") or params.get("name") or "").strip()
+        enable = bool(params.get("enable", params.get("enabled", True)))
+
+        if not addon_name or ".." in addon_name or any(c.isspace() for c in addon_name):
+            return OpResult(
+                False, "op_preferences_and_addons", object_id,
+                "Invalid or missing addon name", self.engine.revision
+            )
+        installed = {m.__name__ for m in addon_utils.modules()}
+        if addon_name not in installed:
+            return OpResult(
+                False, "op_preferences_and_addons", object_id,
+                f"Unknown or uninstalled addon: {addon_name}", self.engine.revision
             )
 
         try:
@@ -271,6 +287,8 @@ class OutlinerPrefsF3OpsHandler:
         sub = str(params.get("sub") or params.get("op") or "").lower()
 
         if sub in ("enable_rigify", "enable"):
+            if not self.engine.is_sender_host(params):
+                return OpResult(False, "op_preferences_and_addons", object_id, "Only the session host can enable Rigify", self.engine.revision)
             try:
                 addon_utils.enable("rigify", default_set=True, persistent=True)
                 return OpResult(True, "op_preferences_and_addons", object_id, "Rigify enabled", self.engine.revision)
@@ -278,7 +296,7 @@ class OutlinerPrefsF3OpsHandler:
                 return OpResult(False, "op_preferences_and_addons", object_id, f"Could not enable Rigify: {exc}", self.engine.revision)
 
         rigify_info = addon_utils.check("rigify")
-        if not rigify_info[1]:
+        if not rigify_info[1] and self.engine.is_sender_host(params):
             try:
                 addon_utils.enable("rigify", default_set=True, persistent=False)
                 rigify_info = addon_utils.check("rigify")
@@ -345,12 +363,54 @@ class OutlinerPrefsF3OpsHandler:
             f"Unknown rigify operation: {sub}", self.engine.revision
         )
 
+    _ALLOWED_F3_OPS: frozenset[str] = frozenset({
+        "object.metaball_add", "object.text_add", "object.empty_add", "object.light_add",
+        "object.camera_add", "object.armature_add", "object.speaker_add",
+        "object.shade_smooth", "object.shade_flat", "object.shade_auto_smooth",
+        "object.select_all", "object.origin_set", "object.transform_apply",
+        "object.location_clear", "object.rotation_clear", "object.scale_clear",
+        "object.convert", "object.join", "object.duplicate", "object.delete",
+        "mesh.primitive_cube_add", "mesh.primitive_uv_sphere_add", "mesh.primitive_ico_sphere_add",
+        "mesh.primitive_cylinder_add", "mesh.primitive_cone_add", "mesh.primitive_torus_add",
+        "mesh.primitive_plane_add", "mesh.primitive_circle_add", "mesh.primitive_grid_add",
+        "mesh.primitive_monkey_add", "mesh.subdivide", "mesh.bevel", "mesh.inset",
+        "mesh.extrude_region", "mesh.normals_make_consistent", "mesh.flip_normals",
+        "mesh.remove_doubles", "mesh.fill", "mesh.fill_grid", "mesh.poke",
+        "mesh.quads_convert_to_tris", "mesh.tris_convert_to_quads", "mesh.symmetrize",
+        "mesh.convex_hull", "mesh.bridge_edge_loops", "mesh.select_all", "mesh.select_mode",
+        "mesh.select_non_manifold", "mesh.select_loose", "mesh.select_linked",
+        "curve.primitive_bezier_curve_add", "curve.primitive_bezier_circle_add",
+        "curve.primitive_nurbs_path_add", "curve.subdivide", "curve.cyclic_toggle",
+        "armature.select_all", "armature.calculate_roll", "armature.subdivide",
+        "pose.select_all", "pose.transforms_clear", "pose.loc_clear", "pose.rot_clear", "pose.scale_clear",
+        "anim.keyframe_insert", "anim.keyframe_delete_v3d", "anim.marker_add",
+        "graph.clean", "graph.smooth", "graph.sample", "graph.euler_filter",
+        "uv.unwrap", "uv.smart_project", "uv.cube_project", "uv.pack_islands",
+        "uv.average_islands_scale", "uv.reset", "uv.select_all",
+        "grease_pencil.select_all", "sculpt.sculptmode_toggle", "sculpt.optimize",
+        "node.select_all", "node.mute_toggle", "node.duplicate",
+        "view3d.snap_cursor_to_center", "view3d.snap_cursor_to_selected", "view3d.snap_selected_to_cursor",
+        "marker.add", "marker.delete", "marker.rename",
+    })
+    _BLOCKED_F3_PARAM_KEYS: frozenset[str] = frozenset({
+        "filepath", "directory", "files", "filename", "use_scripts", "filter_glob",
+    })
+
     def op_dispatch_f3_op(self, object_id: str, params: Dict[str, Any]) -> OpResult:
-        """Dispatch curated F3 catalog IDs, SpatialBlend handler ops, or safe bpy.ops calls."""
+        """Dispatch curated F3 catalog IDs, SpatialBlend handler ops, or allowlisted bpy.ops calls."""
         f3_op = str(params.get("f3_op") or params.get("op_id") or "").strip()
-        sub_params = dict(params.get("params") or {})
+        raw_sub = params.get("params") if isinstance(params.get("params"), dict) else {}
+        sub_params = {k: v for k, v in raw_sub.items() if isinstance(k, str) and not k.startswith("_")}
         if not f3_op:
             return OpResult(False, "dispatch_f3_op", object_id, "Missing f3_op", self.engine.revision)
+
+        def _with_sender(d: Dict[str, Any]) -> Dict[str, Any]:
+            out = dict(d)
+            if "_sender_id" in params:
+                out["_sender_id"] = params["_sender_id"]
+            if "_sender_is_host" in params:
+                out["_sender_is_host"] = params["_sender_is_host"]
+            return out
 
         catalog_bridge = {
             "object.hair_curves_add": ("add_blender_object", {"type": "CURVES"}),
@@ -373,10 +433,10 @@ class OutlinerPrefsF3OpsHandler:
             "mesh.shrink_fatten": ("mesh_edit_ext", {"action": "shrink_fatten"}),
             "uv.relax": ("uv_ext", {"action": "minimize_stretch"}),
             "uv.udim_tile": ("uv_ext", {"action": "udim_add"}),
-            "gp3.line": ("gp3_draw_shape", {"shape": "line"}),
-            "gp3.box": ("gp3_draw_shape", {"shape": "box"}),
-            "gp3.circle": ("gp3_draw_shape", {"shape": "circle"}),
-            "gp3.arc": ("gp3_draw_shape", {"shape": "arc"}),
+            "gp3.line": ("gp3_draw_shape", {"tool": "line"}),
+            "gp3.box": ("gp3_draw_shape", {"tool": "box"}),
+            "gp3.circle": ("gp3_draw_shape", {"tool": "circle"}),
+            "gp3.arc": ("gp3_draw_shape", {"tool": "arc"}),
             "gp3.trace_image": ("gp3_edit_ext", {"action": "trace_image"}),
             "gp3.outline": ("gp3_edit_ext", {"action": "outline"}),
             "gp3.simplify": ("gp3_edit_ext", {"action": "simplify"}),
@@ -415,15 +475,20 @@ class OutlinerPrefsF3OpsHandler:
             mapped_op, defaults = catalog_bridge[f3_op]
             merged = dict(defaults)
             merged.update(sub_params)
-            return self.engine.execute_command(mapped_op, object_id, merged)
+            return self.engine.execute_command(mapped_op, object_id, _with_sender(merged))
 
         if "." not in f3_op:
-            return self.engine.execute_command(f3_op, object_id, sub_params)
+            f3_lower = f3_op.lower()
+            if f3_lower == "dispatch_f3_op" or f3_lower.startswith("portal_"):
+                return OpResult(False, "dispatch_f3_op", object_id, f"Operator '{f3_op}' is not allowed via F3 dispatch", self.engine.revision)
+            return self.engine.execute_command(f3_lower, object_id, _with_sender(sub_params))
 
+        if f3_op not in self._ALLOWED_F3_OPS:
+            return OpResult(False, "dispatch_f3_op", object_id, f"Operator '{f3_op}' is not allowlisted for F3 dispatch", self.engine.revision)
+        bad_keys = [k for k in sub_params if k.lower() in self._BLOCKED_F3_PARAM_KEYS]
+        if bad_keys:
+            return OpResult(False, "dispatch_f3_op", object_id, f"Disallowed F3 parameter(s): {', '.join(bad_keys)}", self.engine.revision)
         mod_name, op_name = f3_op.split(".", 1)
-        safe_modules = {"object", "mesh", "curve", "armature", "pose", "anim", "graph", "nla", "uv", "grease_pencil", "sculpt", "paint", "sequencer", "clip", "mask", "node", "outliner", "view3d"}
-        if mod_name not in safe_modules:
-            return OpResult(False, "dispatch_f3_op", object_id, f"Operator module '{mod_name}' not allowlisted for F3 dispatch", self.engine.revision)
 
         sub_mod = getattr(bpy.ops, mod_name, None)
         fn = getattr(sub_mod, op_name, None) if sub_mod else None

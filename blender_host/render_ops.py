@@ -197,8 +197,12 @@ class RenderLookDevHandler:
                 sky.aerosol_density = self._dust_density
             nt.links.new(sky.outputs["Color"], bg_n.inputs["Color"])
         elif mode == "HDRI":
-            if not self._hdri_path or not os.path.isfile(self._hdri_path):
-                return OpResult(False, "world_set_mode", "", f"HDRI file not found: '{self._hdri_path}'", self.engine.revision, [], [])
+            from file_ops import REFERENCES_DIR, safe_host_path
+            try:
+                safe_hdri = safe_host_path(self._hdri_path, base_dir=REFERENCES_DIR, must_exist=True)
+            except (ValueError, FileNotFoundError) as exc:
+                return OpResult(False, "world_set_mode", "", str(exc), self.engine.revision, [], [])
+            self._hdri_path = safe_hdri
             tc = nt.nodes.new("ShaderNodeTexCoord")
             tc.location = (-680.0, 0.0)
             mp = nt.nodes.new("ShaderNodeMapping")

@@ -2334,6 +2334,23 @@ func _run_assertions(main_node: Node) -> void:
 	main_node.editor_inspector_panel.open_editor("vse", Transform3D.IDENTITY)
 	_check(true, "Windows-Audit: Popovers (8), N-Panel (Item/Tool/View), Dynamic F9 & Editor Inspector (F-Curve Envelope / VSE Mods / Prefs) render cleanly")
 
+	# Post-Audit F7 Live Main Scene UI & Layout Assertions
+	_check(main_node._local_gui_check != null and not main_node._local_gui_check.button_pressed, "F7: Shipped default leaves Blender GUI checkbox unchecked (headless)")
+	_check(main_node._blender_gui_btn != null and "F7" in main_node._blender_gui_btn.text and "GUI" in main_node._blender_gui_btn.text, "F7: Desktop top bar exposes GUI [F7] toggle button")
+	var f7_hud: Variant = main_node._get_session_hud()
+	if f7_hud != null and main_node._blender_gui_btn != null and main_node._local_gui_check != null:
+		f7_hud._on_host_background_state_updated(false)
+		_check(main_node._blender_gui_btn.text == "Hide [F7]" and main_node._local_gui_check.button_pressed, "F7: Live GUI host updates button to Hide [F7] and syncs checkbox")
+		f7_hud._on_host_background_state_updated(true)
+		_check(main_node._blender_gui_btn.text == "GUI [F7]" and not main_node._local_gui_check.button_pressed, "F7: Live Headless host restores button to GUI [F7] and unchecks GUI")
+	await main_node.get_tree().process_frame
+	if main_node._blender_gui_btn != null and main_node._mode_badge != null:
+		var f7_rect: Rect2 = main_node._blender_gui_btn.get_global_rect()
+		var vr_rect: Rect2 = main_node._mode_badge.get_global_rect()
+		_check(f7_rect.size.x > 10.0 and f7_rect.size.y > 10.0, "F7: Blender [F7] top bar button has positive layout size")
+		var f7_ov: bool = f7_rect.position.x < vr_rect.end.x - 0.5 and vr_rect.position.x < f7_rect.end.x - 0.5
+		_check(not f7_ov, "F7: Blender [F7] button has zero horizontal overlap with VR [F9] button")
+
 	_assertions_completed = true
 
 
@@ -2402,10 +2419,77 @@ func _finish() -> void:
 	cam_mb.free()
 
 	# Overnight Waves 4-6 Regression: Radial Action Wiring (Keying Set K, Sculpt/Paint/GP3/Physics/VSE/Clip/Mask)
-	var main_src_w6: String = FileAccess.get_file_as_string("res://scripts/main.gd")
+	var main_src_w6: String = FileAccess.get_file_as_string("res://scripts/main.gd") + "\n" + FileAccess.get_file_as_string("res://scripts/action_dispatcher.gd")
 	_check(main_src_w6.contains("\"insert_keyframe_keyingset\":") and main_src_w6.contains("\"clear_keyframes\":"), "Overnight-W4: main.gd dispatches K Keying Set & Shift+Alt+I Clear Keyframes")
 	_check(main_src_w6.contains("\"sculpt_mask_pie\":") and main_src_w6.contains("\"vp_set_color\":") and main_src_w6.contains("\"gp3_erase_stroke\":") and main_src_w6.contains("\"quick_liquid\":"), "Overnight-W5: main.gd dispatches Sculpt/VertexPaint/GP3/QuickEffect VR radial actions")
 	_check(main_src_w6.contains("\"vse_add_color\":") and main_src_w6.contains("\"clip_stabilize_2d\":") and main_src_w6.contains("\"mask_toggle_cyclic\":"), "Overnight-W6: main.gd dispatches VSE, Movie Clip & Mask VR radial actions")
+
+	# Audit Section 5 Regressions: B-15 signed scale clamp, wire-only helper, B-10/B-08 selection getters, B-14 no shadowing arm
+	var mb_cls: GDScript = preload("res://scripts/mesh_builder.gd")
+	_check(is_equal_approx(mb_cls._safe_scale_axis(-2.5), -2.5), "B-15: _safe_scale_axis preserves negative scale")
+	_check(is_equal_approx(mb_cls._safe_scale_axis(-0.00001), -0.001), "B-15: _safe_scale_axis clamps tiny negative scale preserving sign")
+	_check(is_equal_approx(mb_cls._safe_scale_axis(0.0), 0.001), "B-15: _safe_scale_axis clamps zero scale to +0.001")
+	_check(is_equal_approx(mb_cls._safe_scale_axis(NAN), 1.0), "B-15: _safe_scale_axis guards NaN to 1.0")
+	var vse_cls: GDScript = preload("res://scripts/ui_vse_editor.gd")
+	var vse_inst: Node3D = vse_cls.new()
+	_check(vse_inst.has_method("get_selected_strip_name") and str(vse_inst.call("get_selected_strip_name")) == "", "B-10: UIVSEPanel exposes empty initial get_selected_strip_name")
+	vse_inst.free()
+	var img_cls: GDScript = preload("res://scripts/ui_image_editor.gd")
+	var img_inst: Node3D = img_cls.new()
+	_check(img_inst.has_method("get_active_image_name") and img_inst.has_method("get_active_colorspace"), "B-08: UIImageEditorPanel exposes active image & colorspace getters")
+	img_inst.free()
+	var ad_src_s5: String = FileAccess.get_file_as_string("res://scripts/action_dispatcher.gd")
+	_check(not ad_src_s5.contains("\t\t\"weight_clean\", \"weight_limit_total\":"), "B-14: Duplicate shadowing weight arm removed from action_dispatcher.gd")
+
+	# Post-Audit F7: Headless Blender Default + On-Demand GUI Hot-Swap
+	var lsm_cls: GDScript = preload("res://scripts/local_stack_manager.gd")
+	var headless_launch: Dictionary = lsm_cls.build_blender_launch_args(
+		"/usr/bin/blender", false, "/app/blender_host/host_worker.py",
+		"wss://127.0.0.1:8765", "studio-1", false, "", "htok", "rpw", "/tmp/cert.crt", false
+	)
+	var h_args: PackedStringArray = headless_launch.get("args", PackedStringArray())
+	_check(str(headless_launch.get("exec", "")) == "/usr/bin/blender", "F7: headless exec matches blender_path")
+	_check(h_args.has("--background") and h_args.has("--python") and h_args.has("--relay") and h_args.has("--room"), "F7: headless args include --background, --python, --relay, --room")
+	_check(not h_args.has("--keep-scene") and not h_args.has("--handoff-cleanup"), "F7: headless default without handoff omits --keep-scene and --handoff-cleanup")
+
+	var gui_launch: Dictionary = lsm_cls.build_blender_launch_args(
+		"/usr/bin/blender", false, "/app/blender_host/host_worker.py",
+		"wss://127.0.0.1:8765", "studio-1", true, "/tmp/handoff.blend", "htok", "rpw", "/tmp/cert.crt", false
+	)
+	var g_args: PackedStringArray = gui_launch.get("args", PackedStringArray())
+	var h_idx: int = g_args.find("/tmp/handoff.blend")
+	var py_idx: int = g_args.find("--python")
+	_check(not g_args.has("--background"), "F7: GUI handoff omits --background")
+	_check(h_idx >= 0 and py_idx > h_idx, "F7: GUI handoff places .blend path before --python")
+	_check(g_args.has("--keep-scene") and g_args.has("--handoff-cleanup") and g_args.has("--host-token") and g_args.has("--password") and g_args.has("--tls-cert"), "F7: GUI handoff preserves keep-scene, cleanup, token, password & TLS cert")
+
+	var fp_launch: Dictionary = lsm_cls.build_blender_launch_args(
+		"/var/lib/flatpak/exports/bin/org.blender.Blender", true, "/app/blender_host/host_worker.py",
+		"ws://127.0.0.1:8765", "studio-1", false
+	)
+	var fp_args: PackedStringArray = fp_launch.get("args", PackedStringArray())
+	_check(str(fp_launch.get("exec", "")) == "flatpak" and fp_args.size() >= 3 and fp_args[0] == "run" and fp_args[1] == "org.blender.Blender" and fp_args[2] == "--background", "F7: Flatpak headless builds flatpak run org.blender.Blender --background")
+
+	var lsm_rt: Node = lsm_cls.new()
+	var lsm_rt2: Node = lsm_cls.new()
+	var rt_cfg: Dictionary = {
+		"show_gui": true, "relay_url": "wss://127.0.0.1:8765", "room": "swap-rm",
+		"host_token": "tok123", "password": "pw!", "tls_cert": "/tmp/c.crt",
+		"tls_insecure": true, "is_remote_host": true,
+	}
+	lsm_rt.call("adopt_launch_config", rt_cfg)
+	lsm_rt2.call("adopt_launch_config", lsm_rt.call("get_launch_config"))
+	_check(lsm_rt2.call("get_launch_config") == rt_cfg and bool(lsm_rt2.call("has_blender_launch_config")), "F7: LocalStackManager launch config round-trips across adopt/get")
+	lsm_rt.free()
+	lsm_rt2.free()
+
+	var main_src_f7: String = FileAccess.get_file_as_string("res://scripts/main.gd")
+	var menu_src_f7: String = FileAccess.get_file_as_string("res://scripts/menu_catalog.gd")
+	var pal_src_f7: String = FileAccess.get_file_as_string("res://scripts/ui_workspace_palette.gd")
+	var desk_src_f7: String = FileAccess.get_file_as_string("res://scripts/desktop_controller.gd")
+	_check(main_src_f7.contains("KEY_F7") and main_src_f7.contains("\"toggle_blender_gui\":"), "F7: main.gd wires KEY_F7 hotkey and toggle_blender_gui action")
+	_check(ad_src_s5.contains("\"toggle_blender_gui\":") and menu_src_f7.contains("act:toggle_blender_gui") and pal_src_f7.contains("toggle_blender_gui"), "F7: action_dispatcher, menu_catalog & VR palette expose toggle_blender_gui")
+	_check(desk_src_f7.contains("KEY_F:") and desk_src_f7.contains("\"fill_face\""), "F7: Plain KEY_F Fill Face / Frame Selected preserved untouched")
 
 	print("====================================================================")
 	print("GODOT HEADLESS SUITE: %d PASSED, %d FAILED" % [_passed, _failed])

@@ -616,8 +616,13 @@ class NodeRegistryExtHandler:
     def op_texture_node_tree(self, object_id: str, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
 
+        action = str(params.get("action", "")).lower()
         tex_name = str(params.get("texture_name", object_id))
         tex = bpy.data.textures.get(tex_name) if HAS_BPY else None
+        if tex is None and HAS_BPY and action == "ensure_tree":
+            tex_type = str(params.get("texture_type", "CLOUDS")).upper()
+            tex = bpy.data.textures.new(name=tex_name.strip() or "SB_Texture", type=tex_type)
+            tex_name = tex.name
         if tex is None:
             return OpResult(
                 False, "texture_node_tree", object_id,

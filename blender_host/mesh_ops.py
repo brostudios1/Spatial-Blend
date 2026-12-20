@@ -373,6 +373,10 @@ class _LightSnapshot:
     spot_size: float
     location: tuple[float, float, float]
     rotation_quaternion: tuple[float, float, float, float]
+    rotation_mode: str = "QUATERNION"
+    rotation_values: tuple[float, ...] = ()
+    data_copy_ref: tuple[str, str, int] = ("", "", 0)
+    data_name: str = ""
 
 
 @dataclass
@@ -441,6 +445,9 @@ class _ObjectSnapshot:
     hide_render: bool = False
     sb_is_cutter: bool = False
     _blob: Any = None
+    rotation_mode: str = "QUATERNION"
+    rotation_values: tuple[float, ...] = ()
+    data_copy_ref: tuple[str, str, int] = ("", "", 0)
 
 
 @dataclass
@@ -455,6 +462,8 @@ class _BoneSnapshot:
     pose_loc: tuple[float, float, float]
     use_deform: bool = True
     pose_scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    pose_rot_mode: str = "QUATERNION"
+    pose_rot_values: tuple[float, ...] = ()
 
 
 @dataclass
@@ -465,6 +474,8 @@ class _ArmatureSnapshot:
     scale: tuple[float, float, float]
     bones: list[_BoneSnapshot]
     sel_state: dict[str, Any]
+    rotation_mode: str = "QUATERNION"
+    rotation_values: tuple[float, ...] = ()
 
 
 @dataclass
@@ -475,6 +486,11 @@ class _GreasePencilSnapshot:
     scale: tuple[float, float, float]
     color: tuple[float, float, float, float]
     layers: list[tuple[str, list[tuple[int, list[list[tuple[tuple[float, float, float], float, float, tuple[float, float, float, float]]]]]]]]
+    rotation_mode: str = "QUATERNION"
+    rotation_values: tuple[float, ...] = ()
+    data_copy_ref: tuple[str, str, int] = ("", "", 0)
+    data_name: str = ""
+    has_material: bool = False
 
 
 @dataclass
@@ -490,6 +506,11 @@ class _CurveSnapshot:
     mirror_x: bool
     color: tuple[float, float, float, float]
     splines: list[tuple[str, list[tuple[tuple[float, float, float, float], float]]]]
+    rotation_mode: str = "QUATERNION"
+    rotation_values: tuple[float, ...] = ()
+    data_copy_ref: tuple[str, str, int] = ("", "", 0)
+    data_name: str = ""
+    has_material: bool = False
 
 
 @dataclass
@@ -505,6 +526,7 @@ class _SceneSnapshot:
     lights: list[_LightSnapshot] = field(default_factory=list)
     grease_pencils: list[_GreasePencilSnapshot] = field(default_factory=list)
     curves: list[_CurveSnapshot] = field(default_factory=list)
+    extra_objects: list[tuple[str, str, tuple[float, float, float], str, tuple[float, ...], tuple[float, float, float], str, tuple[str, str, int]]] = field(default_factory=list)
 
 
 @dataclass
@@ -536,7 +558,7 @@ class OpResult:
         return cls(True, op, object_id, message, revision, list(dirty_objects or []), [], extra_events=list(extra_events or []), data=data)
 
     @classmethod
-    def error(cls, message: str = "Error", *, op: str = "", object_id: str = "", revision: int = 0) -> "OpResult":
+    def failure(cls, message: str = "Error", *, op: str = "", object_id: str = "", revision: int = 0) -> "OpResult":
         return cls(False, op, object_id, message, revision, [], [], error=message)
 
 
@@ -575,6 +597,9 @@ class BlenderMeshEngine:
         self._explicit_mode_override: str = ""
         self._in_adjust_last_op: bool = False
         self._open_drag_undo: set[tuple[str, str]] = set()
+        self._preexisting_orphans: set[int] = set()
+        self._pending_central_snap: _SceneSnapshot | None = None
+        self._handler_pushed_undo: bool = False
 
         from modifier_stack_ops import ModifierStackOpsHandler
         from node_registry_ext import NodeRegistryExtHandler
@@ -592,6 +617,7 @@ class BlenderMeshEngine:
         from panel_introspector import PanelIntrospectorHandler
         from viewport_inspector_ops import ViewportInspectorOpsHandler
         self._op_history: list[dict[str, Any]] = []
+        self._op_handlers: dict[str, Any] | None = None
         self.file_ops = FileOpsHandler(self)
         self.scene_tree = SceneTreeHandler(self)
         self.sculpt_draw = SculptDrawHandler(self)
@@ -684,6 +710,154 @@ class BlenderMeshEngine:
             kwargs["selected_editable_objects"] = sel
         return bpy.context.temp_override(**kwargs)
 
+    _EULER_MODES: tuple[str, ...] = ("XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX")
+    _DATA_COL_BY_OBJ_TYPE: dict[str, str] = {
+        "MESH": "meshes",
+        "CURVE": "curves",
+        "SURFACE": "curves",
+        "FONT": "curves",
+        "CURVES": "hair_curves",
+        "GREASEPENCIL": "grease_pencils",
+        "META": "metaballs",
+        "POINTCLOUD": "pointclouds",
+        "LATTICE": "lattices",
+        "VOLUME": "volumes",
+        "LIGHT_PROBE": "lightprobes",
+        "SPEAKER": "speakers",
+        "CAMERA": "cameras",
+        "LIGHT": "lights",
+    }
+
+    @staticmethod
+    def _read_native_rotation(target: Any) -> tuple[str, tuple[float, ...]]:
+        mode = str(getattr(target, "rotation_mode", "QUATERNION"))
+        if mode == "QUATERNION":
+            q = target.rotation_quaternion
+            return ("QUATERNION", (float(q.w), float(q.x), float(q.y), float(q.z)))
+        if mode == "AXIS_ANGLE":
+            aa = target.rotation_axis_angle
+            return ("AXIS_ANGLE", (float(aa[0]), float(aa[1]), float(aa[2]), float(aa[3])))
+        e = target.rotation_euler
+        return (mode if mode in BlenderMeshEngine._EULER_MODES else "XYZ", (float(e.x), float(e.y), float(e.z)))
+
+    @staticmethod
+    def _write_native_rotation(target: Any, mode: str, vals: tuple[float, ...]) -> None:
+        if mode == "QUATERNION" and len(vals) >= 4:
+            target.rotation_mode = "QUATERNION"
+            target.rotation_quaternion = Quaternion((float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3])))
+        elif mode == "AXIS_ANGLE" and len(vals) >= 4:
+            target.rotation_mode = "AXIS_ANGLE"
+            target.rotation_axis_angle = (float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]))
+        elif len(vals) >= 3:
+            order = mode if mode in BlenderMeshEngine._EULER_MODES else "XYZ"
+            target.rotation_mode = order
+            target.rotation_euler = Euler((float(vals[0]), float(vals[1]), float(vals[2])), order)
+
+    @staticmethod
+    def _read_rotation_quaternion(target: Any) -> Quaternion:
+        mode = str(getattr(target, "rotation_mode", "QUATERNION"))
+        if mode == "QUATERNION":
+            q = target.rotation_quaternion
+            return Quaternion((float(q.w), float(q.x), float(q.y), float(q.z)))
+        if mode == "AXIS_ANGLE":
+            aa = target.rotation_axis_angle
+            return Quaternion(Vector((float(aa[1]), float(aa[2]), float(aa[3]))), float(aa[0]))
+        order = mode if mode in BlenderMeshEngine._EULER_MODES else "XYZ"
+        return Euler(target.rotation_euler, order).to_quaternion()
+
+    @staticmethod
+    def _write_rotation_quaternion_preserving_mode(target: Any, q: Quaternion) -> None:
+        mode = str(getattr(target, "rotation_mode", "QUATERNION"))
+        qn = q.normalized()
+        if mode == "QUATERNION":
+            target.rotation_quaternion = qn
+        elif mode == "AXIS_ANGLE":
+            axis, angle = qn.to_axis_angle()
+            target.rotation_axis_angle = (float(angle), float(axis.x), float(axis.y), float(axis.z))
+        else:
+            order = mode if mode in BlenderMeshEngine._EULER_MODES else "XYZ"
+            target.rotation_euler = qn.to_euler(order, target.rotation_euler)
+
+    @staticmethod
+    def _rotation_keyframe_data_path(target: Any) -> str:
+        mode = str(getattr(target, "rotation_mode", "QUATERNION"))
+        if mode == "QUATERNION":
+            return "rotation_quaternion"
+        if mode == "AXIS_ANGLE":
+            return "rotation_axis_angle"
+        return "rotation_euler"
+
+    @staticmethod
+    def _clone_datablock_for_snapshot(obj_type: str, data: Any) -> tuple[str, str, int]:
+        if data is None or not HAS_BPY:
+            return ("", "", 0)
+        col_attr = BlenderMeshEngine._DATA_COL_BY_OBJ_TYPE.get(obj_type, "")
+        if not col_attr or not hasattr(data, "copy"):
+            return ("", "", 0)
+        try:
+            cp = data.copy()
+            cp.name = "__sb_undo_" + str(data.name)
+            cp.use_fake_user = False
+            cp.use_extra_user = True
+            if hasattr(cp, "is_runtime_data"):
+                cp.is_runtime_data = True
+            sk = getattr(cp, "shape_keys", None)
+            if sk is not None and hasattr(sk, "is_runtime_data"):
+                sk.is_runtime_data = True
+            return (col_attr, str(cp.name), int(cp.session_uid))
+        except Exception:
+            return ("", "", 0)
+
+    @staticmethod
+    def _restore_datablock_from_snapshot(ref: tuple[str, str, int], orig_name: str = "") -> Any | None:
+        col_attr, copy_name, uid = ref
+        if not col_attr or not copy_name or not HAS_BPY:
+            return None
+        col = getattr(bpy.data, col_attr, None)
+        if col is None:
+            return None
+        src = col.get(copy_name)
+        if src is None or int(getattr(src, "session_uid", -1)) != int(uid):
+            return None
+        cp = src.copy()
+        if hasattr(cp, "is_runtime_data"):
+            cp.is_runtime_data = False
+        cp.use_extra_user = False
+        cp.use_fake_user = False
+        sk = getattr(cp, "shape_keys", None)
+        if sk is not None:
+            if hasattr(sk, "is_runtime_data"):
+                sk.is_runtime_data = False
+            try:
+                sk.use_extra_user = False
+                sk.use_fake_user = False
+            except Exception:
+                pass
+        if orig_name:
+            cp.name = orig_name
+        return cp
+
+    @staticmethod
+    def _free_datablock_ref(ref: tuple[str, str, int]) -> None:
+        col_attr, copy_name, uid = ref
+        if not col_attr or not copy_name or not HAS_BPY:
+            return
+        col = getattr(bpy.data, col_attr, None)
+        if col is None:
+            return
+        src = col.get(copy_name)
+        if src is None or int(getattr(src, "session_uid", -1)) != int(uid):
+            return
+        try:
+            src.use_extra_user = False
+            src.use_fake_user = False
+        except Exception:
+            pass
+        try:
+            col.remove(src, do_unlink=True)
+        except Exception:
+            pass
+
     @staticmethod
     def _ensure_quaternion_rotation(target: Any) -> None:
         """Convert Euler/Axis-Angle rotation to Quaternion BEFORE switching rotation_mode so rotations are never wiped."""
@@ -713,7 +887,6 @@ class BlenderMeshEngine:
             self._create_primitive_internal("cube", name="Cube", pos_godot=[0.0, 1.0, 0.0], size=0.8)
         else:
             for obj in meshes:
-                self._ensure_quaternion_rotation(obj)
                 if obj.name == "Cube" and obj.location.length < 1e-4:
                     obj.location = Vector((0.0, 0.0, 1.0))
                     obj.scale = Vector((0.4, 0.4, 0.4))
@@ -834,7 +1007,7 @@ class BlenderMeshEngine:
                 saved_c = list(mat["sb_base_color"])
                 if len(saved_c) == 4:
                     color = [float(x) for x in saved_c]
-        else:
+        elif hasattr(mat, "diffuse_color"):
             c = mat.diffuse_color
             color = [float(c[0]), float(c[1]), float(c[2]), float(c[3])]
             if "sb_base_color" in mat:
@@ -853,8 +1026,13 @@ class BlenderMeshEngine:
         }
 
     def _get_material_meta(self, obj: Any) -> dict[str, Any]:
-        mat = self._ensure_material(obj)
-        return self._get_material_meta_from_mat(mat)
+        # Read-only: serialization must never create materials in the user's file.
+        mats = getattr(obj.data, "materials", None)
+        mat = None
+        if mats:
+            idx = max(0, min(len(mats) - 1, int(getattr(obj, "active_material_index", 0))))
+            mat = mats[idx]
+        return self._get_material_meta_from_mat(mat if mat is not None else {})
 
     def _apply_material_props(
         self,
@@ -1098,46 +1276,55 @@ class BlenderMeshEngine:
         light_snaps: list[_LightSnapshot] = []
         gp_snaps: list[_GreasePencilSnapshot] = []
         curve_snaps: list[_CurveSnapshot] = []
-        extra_xfms: list[tuple[str, tuple[float, float, float], tuple[float, float, float, float], tuple[float, float, float]]] = []
+        extra_objs: list[tuple[str, str, tuple[float, float, float], str, tuple[float, ...], tuple[float, float, float], str, tuple[str, str, int]]] = []
+        data_copy_cache: dict[tuple[str, int], tuple[str, str, int]] = {}
         mesh_data_cache: dict[int, tuple[Any, ...]] = {}
         for obj in self._scene().objects:
             if obj.type == "MESH":
-                self._ensure_quaternion_rotation(obj)
                 me = obj.data
-                mptr = me.as_pointer()
-                cached_me = mesh_data_cache.get(mptr)
-                if cached_me is None:
-                    blob = self._capture_mesh_blob(me) if HAS_NUMPY else None
-                    if blob is not None:
-                        cached_me = ([], [], [], [], [], [], [], [], [], [], [], blob)
-                    else:
-                        verts = [(float(v.co.x), float(v.co.y), float(v.co.z)) for v in me.vertices]
-                        edges = [(int(e.vertices[0]), int(e.vertices[1])) for e in me.edges]
-                        faces = [tuple(int(vi) for vi in p.vertices) for p in me.polygons]
-                        smooth_flags = [bool(p.use_smooth) for p in me.polygons]
-                        mat_indices = [int(p.material_index) for p in me.polygons]
-                        seam_edges = [bool(e.use_seam) for e in me.edges]
-                        hidden_verts = [bool(v.hide) for v in me.vertices]
-                        hidden_edges = [bool(e.hide) for e in me.edges]
-                        hidden_faces = [bool(p.hide) for p in me.polygons]
-                        uv_layers_snap: list[tuple[str, list[tuple[float, float]]]] = []
-                        for uv_l in me.uv_layers:
-                            uv_layers_snap.append((uv_l.name, [(float(d.uv.x), float(d.uv.y)) for d in uv_l.data]))
-                        sk_snap: list[tuple[str, float, list[tuple[float, float, float]]]] = []
-                        if getattr(me, "shape_keys", None) is not None:
-                            for kb in me.shape_keys.key_blocks:
-                                sk_snap.append((kb.name, float(kb.value), [(float(pt.co.x), float(pt.co.y), float(pt.co.z)) for pt in kb.data]))
-                        cached_me = (
-                            verts, edges, faces, smooth_flags, mat_indices,
-                            seam_edges, hidden_verts, hidden_edges, hidden_faces,
-                            uv_layers_snap, sk_snap, None,
-                        )
-                    mesh_data_cache[mptr] = cached_me
-                (
-                    verts, edges, faces, smooth_flags, mat_indices,
-                    seam_edges, hidden_verts, hidden_edges, hidden_faces,
-                    uv_layers_snap, sk_snap, blob,
-                ) = cached_me
+                mptr = me.as_pointer() if me is not None else 0
+                dkey = ("MESH", mptr)
+                dref = data_copy_cache.get(dkey)
+                if dref is None and me is not None:
+                    dref = self._clone_datablock_for_snapshot("MESH", me)
+                    data_copy_cache[dkey] = dref
+                dref = dref or ("", "", 0)
+                if dref[0]:
+                    verts, edges, faces, smooth_flags, mat_indices = [], [], [], [], []
+                    seam_edges, hidden_verts, hidden_edges, hidden_faces = [], [], [], []
+                    uv_layers_snap, sk_snap, blob = [], [], None
+                else:
+                    cached_me = mesh_data_cache.get(mptr)
+                    if cached_me is None:
+                        blob = self._capture_mesh_blob(me) if HAS_NUMPY else None
+                        if blob is not None:
+                            cached_me = ([], [], [], [], [], [], [], [], [], [], [], blob)
+                        else:
+                            verts = [(float(v.co.x), float(v.co.y), float(v.co.z)) for v in me.vertices]
+                            edges = [(int(e.vertices[0]), int(e.vertices[1])) for e in me.edges]
+                            faces = [tuple(int(vi) for vi in p.vertices) for p in me.polygons]
+                            smooth_flags = [bool(p.use_smooth) for p in me.polygons]
+                            mat_indices = [int(p.material_index) for p in me.polygons]
+                            seam_edges = [bool(e.use_seam) for e in me.edges]
+                            hidden_verts = [bool(v.hide) for v in me.vertices]
+                            hidden_edges = [bool(e.hide) for e in me.edges]
+                            hidden_faces = [bool(p.hide) for p in me.polygons]
+                            uv_layers_snap = [(uv_l.name, [(float(d.uv.x), float(d.uv.y)) for d in uv_l.data]) for uv_l in me.uv_layers]
+                            sk_snap = []
+                            if getattr(me, "shape_keys", None) is not None:
+                                for kb in me.shape_keys.key_blocks:
+                                    sk_snap.append((kb.name, float(kb.value), [(float(pt.co.x), float(pt.co.y), float(pt.co.z)) for pt in kb.data]))
+                            cached_me = (
+                                verts, edges, faces, smooth_flags, mat_indices,
+                                seam_edges, hidden_verts, hidden_edges, hidden_faces,
+                                uv_layers_snap, sk_snap, None,
+                            )
+                        mesh_data_cache[mptr] = cached_me
+                    (
+                        verts, edges, faces, smooth_flags, mat_indices,
+                        seam_edges, hidden_verts, hidden_edges, hidden_faces,
+                        uv_layers_snap, sk_snap, blob,
+                    ) = cached_me
                 vg_snap: list[tuple[str, list[tuple[int, float]]]] = []
                 if obj.vertex_groups:
                     by_idx: dict[int, list[tuple[int, float]]] = {vg.index: [] for vg in obj.vertex_groups}
@@ -1157,11 +1344,13 @@ class BlenderMeshEngine:
                     for slot in getattr(obj, "material_slots", [])
                 ]
                 mods_snap = self._capture_modifiers_snapshot(obj)
+                obj_rmode, obj_rvals = self._read_native_rotation(obj)
+                obj_q = self._read_rotation_quaternion(obj)
                 snaps.append(
                     _ObjectSnapshot(
                         name=obj.name,
                         location=(float(obj.location.x), float(obj.location.y), float(obj.location.z)),
-                        rotation_quaternion=(float(obj.rotation_quaternion.w), float(obj.rotation_quaternion.x), float(obj.rotation_quaternion.y), float(obj.rotation_quaternion.z)),
+                        rotation_quaternion=(float(obj_q.w), float(obj_q.x), float(obj_q.y), float(obj_q.z)),
                         scale=(float(obj.scale.x), float(obj.scale.y), float(obj.scale.z)),
                         color=(c[0], c[1], c[2], c[3]),
                         metallic=meta["metallic"],
@@ -1190,19 +1379,23 @@ class BlenderMeshEngine:
                         hide_render=bool(getattr(obj, "hide_render", False)),
                         sb_is_cutter=bool(obj.get("sb_is_cutter", False)),
                         _blob=blob,
+                        rotation_mode=obj_rmode,
+                        rotation_values=obj_rvals,
+                        data_copy_ref=dref,
                     )
                 )
             elif obj.type == "ARMATURE":
-                self._ensure_quaternion_rotation(obj)
                 bones_s: list[_BoneSnapshot] = []
                 for dbone in obj.data.bones:
                     pbone = obj.pose.bones.get(dbone.name) if obj.pose else None
                     pr = (1.0, 0.0, 0.0, 0.0)
+                    pr_mode = "QUATERNION"
+                    pr_vals: tuple[float, ...] = pr
                     pl = (0.0, 0.0, 0.0)
                     ps = (1.0, 1.0, 1.0)
                     if pbone is not None:
-                        self._ensure_quaternion_rotation(pbone)
-                        q = pbone.rotation_quaternion
+                        pr_mode, pr_vals = self._read_native_rotation(pbone)
+                        q = self._read_rotation_quaternion(pbone)
                         pr = (float(q.w), float(q.x), float(q.y), float(q.z))
                         pl = (float(pbone.location.x), float(pbone.location.y), float(pbone.location.z))
                         ps = (float(pbone.scale.x), float(pbone.scale.y), float(pbone.scale.z))
@@ -1218,24 +1411,36 @@ class BlenderMeshEngine:
                             pose_loc=pl,
                             use_deform=bool(getattr(dbone, "use_deform", True)),
                             pose_scale=ps,
+                            pose_rot_mode=pr_mode,
+                            pose_rot_values=pr_vals,
                         )
                     )
                 sel_st = dict(self.rig_ops._get_sel_state(obj))
                 sel_st["selected"] = list(sel_st.get("selected", []))
+                arm_rmode, arm_rvals = self._read_native_rotation(obj)
+                arm_q = self._read_rotation_quaternion(obj)
                 arm_snaps.append(
                     _ArmatureSnapshot(
                         name=obj.name,
                         location=(float(obj.location.x), float(obj.location.y), float(obj.location.z)),
-                        rotation_quaternion=(float(obj.rotation_quaternion.w), float(obj.rotation_quaternion.x), float(obj.rotation_quaternion.y), float(obj.rotation_quaternion.z)),
+                        rotation_quaternion=(float(arm_q.w), float(arm_q.x), float(arm_q.y), float(arm_q.z)),
                         scale=(float(obj.scale.x), float(obj.scale.y), float(obj.scale.z)),
                         bones=bones_s,
                         sel_state=sel_st,
+                        rotation_mode=arm_rmode,
+                        rotation_values=arm_rvals,
                     )
                 )
             elif obj.type == "LIGHT" and obj.data is not None:
-                self._ensure_quaternion_rotation(obj)
                 ld = obj.data
                 lc = ld.color
+                l_rmode, l_rvals = self._read_native_rotation(obj)
+                l_q = self._read_rotation_quaternion(obj)
+                l_key = ("LIGHT", ld.as_pointer())
+                l_ref = data_copy_cache.get(l_key)
+                if l_ref is None:
+                    l_ref = self._clone_datablock_for_snapshot("LIGHT", ld)
+                    data_copy_cache[l_key] = l_ref
                 light_snaps.append(
                     _LightSnapshot(
                         name=obj.name,
@@ -1245,11 +1450,14 @@ class BlenderMeshEngine:
                         size=float(getattr(ld, "size", 1.2)),
                         spot_size=float(getattr(ld, "spot_size", 0.7854)),
                         location=(float(obj.location.x), float(obj.location.y), float(obj.location.z)),
-                        rotation_quaternion=(float(obj.rotation_quaternion.w), float(obj.rotation_quaternion.x), float(obj.rotation_quaternion.y), float(obj.rotation_quaternion.z)),
+                        rotation_quaternion=(float(l_q.w), float(l_q.x), float(l_q.y), float(l_q.z)),
+                        rotation_mode=l_rmode,
+                        rotation_values=l_rvals,
+                        data_copy_ref=l_ref,
+                        data_name=str(ld.name),
                     )
                 )
             elif obj.type == "GREASEPENCIL" and obj.data is not None:
-                self._ensure_quaternion_rotation(obj)
                 raw_col = obj.get("sb_gp_color", [1.0, 0.85, 0.25, 1.0])
                 gp_col = (
                     float(raw_col[0]) if len(raw_col) > 0 else 1.0,
@@ -1257,58 +1465,45 @@ class BlenderMeshEngine:
                     float(raw_col[2]) if len(raw_col) > 2 else 0.25,
                     float(raw_col[3]) if len(raw_col) > 3 else 1.0,
                 )
-                layers_snap: list[tuple[str, list[tuple[int, list[list[tuple[tuple[float, float, float], float, float, tuple[float, float, float, float]]]]]]]] = []
-                for gp_layer in obj.data.layers:
-                    frames_snap = []
-                    for gp_fr in gp_layer.frames:
-                        drw = getattr(gp_fr, "drawing", None)
-                        strokes_snap = []
-                        if drw is not None:
-                            for st in drw.strokes:
-                                pts_snap = []
-                                for pt in st.points:
-                                    pco = tuple(float(c) for c in pt.position)
-                                    prad = float(getattr(pt, "radius", 0.018))
-                                    popa = float(getattr(pt, "opacity", 1.0))
-                                    pvc_raw = getattr(pt, "vertex_color", (1.0, 1.0, 1.0, 1.0))
-                                    pvc = (
-                                        float(pvc_raw[0]),
-                                        float(pvc_raw[1]),
-                                        float(pvc_raw[2]),
-                                        float(pvc_raw[3]) if len(pvc_raw) > 3 else 1.0,
-                                    )
-                                    pts_snap.append((pco, prad, popa, pvc))
-                                strokes_snap.append(pts_snap)
-                        frames_snap.append((int(gp_fr.frame_number), strokes_snap))
-                    layers_snap.append((str(gp_layer.name), frames_snap))
+                gp_key = ("GREASEPENCIL", obj.data.as_pointer())
+                gp_ref = data_copy_cache.get(gp_key)
+                if gp_ref is None:
+                    gp_ref = self._clone_datablock_for_snapshot("GREASEPENCIL", obj.data)
+                    data_copy_cache[gp_key] = gp_ref
+                gp_rmode, gp_rvals = self._read_native_rotation(obj)
+                gp_q = self._read_rotation_quaternion(obj)
                 gp_snaps.append(
                     _GreasePencilSnapshot(
                         name=obj.name,
                         location=(float(obj.location.x), float(obj.location.y), float(obj.location.z)),
-                        rotation_quaternion=(float(obj.rotation_quaternion.w), float(obj.rotation_quaternion.x), float(obj.rotation_quaternion.y), float(obj.rotation_quaternion.z)),
+                        rotation_quaternion=(float(gp_q.w), float(gp_q.x), float(gp_q.y), float(gp_q.z)),
                         scale=(float(obj.scale.x), float(obj.scale.y), float(obj.scale.z)),
                         color=gp_col,
-                        layers=layers_snap,
+                        layers=[],
+                        rotation_mode=gp_rmode,
+                        rotation_values=gp_rvals,
+                        data_copy_ref=gp_ref,
+                        data_name=str(obj.data.name),
+                        has_material=any(m is not None for m in getattr(obj.data, "materials", ())),
                     )
                 )
             elif obj.type == "CURVE" and obj.data is not None:
-                self._ensure_quaternion_rotation(obj)
                 cd = obj.data
                 c_meta = self._get_material_meta(obj)
                 cc = c_meta["color"]
-                spl_snap: list[tuple[str, list[tuple[tuple[float, float, float, float], float]]]] = []
-                for spl in cd.splines:
-                    if spl.type == "BEZIER":
-                        pts_s = [((float(bp.co.x), float(bp.co.y), float(bp.co.z), 1.0), float(bp.radius)) for bp in spl.bezier_points]
-                    else:
-                        pts_s = [((float(pt.co.x), float(pt.co.y), float(pt.co.z), float(pt.co.w)), float(pt.radius)) for pt in spl.points]
-                    spl_snap.append((str(spl.type), pts_s))
+                c_key = ("CURVE", cd.as_pointer())
+                c_ref = data_copy_cache.get(c_key)
+                if c_ref is None:
+                    c_ref = self._clone_datablock_for_snapshot("CURVE", cd)
+                    data_copy_cache[c_key] = c_ref
+                c_rmode, c_rvals = self._read_native_rotation(obj)
+                c_q = self._read_rotation_quaternion(obj)
                 has_mir_x = any(m.type == "MIRROR" and bool(m.use_axis[0]) for m in obj.modifiers)
                 curve_snaps.append(
                     _CurveSnapshot(
                         name=obj.name,
                         location=(float(obj.location.x), float(obj.location.y), float(obj.location.z)),
-                        rotation_quaternion=(float(obj.rotation_quaternion.w), float(obj.rotation_quaternion.x), float(obj.rotation_quaternion.y), float(obj.rotation_quaternion.z)),
+                        rotation_quaternion=(float(c_q.w), float(c_q.x), float(c_q.y), float(c_q.z)),
                         scale=(float(obj.scale.x), float(obj.scale.y), float(obj.scale.z)),
                         bevel_depth=float(cd.bevel_depth),
                         bevel_resolution=int(cd.bevel_resolution),
@@ -1316,16 +1511,35 @@ class BlenderMeshEngine:
                         use_fill_caps=bool(getattr(cd, "use_fill_caps", True)),
                         mirror_x=has_mir_x,
                         color=(cc[0], cc[1], cc[2], cc[3]),
-                        splines=spl_snap,
+                        splines=[],
+                        rotation_mode=c_rmode,
+                        rotation_values=c_rvals,
+                        data_copy_ref=c_ref,
+                        data_name=str(cd.name),
+                        has_material=any(m is not None for m in getattr(cd, "materials", ())),
                     )
                 )
             else:
-                self._ensure_quaternion_rotation(obj)
-                extra_xfms.append((
+                e_rmode, e_rvals = self._read_native_rotation(obj)
+                e_ref: tuple[str, str, int] = ("", "", 0)
+                e_dname = ""
+                if obj.data is not None:
+                    e_dname = str(obj.data.name)
+                    e_key = (str(obj.type), obj.data.as_pointer())
+                    cached_e = data_copy_cache.get(e_key)
+                    if cached_e is None:
+                        cached_e = self._clone_datablock_for_snapshot(str(obj.type), obj.data)
+                        data_copy_cache[e_key] = cached_e
+                    e_ref = cached_e
+                extra_objs.append((
                     obj.name,
+                    str(obj.type),
                     (float(obj.location.x), float(obj.location.y), float(obj.location.z)),
-                    (float(obj.rotation_quaternion.w), float(obj.rotation_quaternion.x), float(obj.rotation_quaternion.y), float(obj.rotation_quaternion.z)),
+                    e_rmode,
+                    e_rvals,
                     (float(obj.scale.x), float(obj.scale.y), float(obj.scale.z)),
+                    e_dname,
+                    e_ref,
                 ))
         vl = self._view_layer()
         cur_act = vl.objects.active.name if (vl is not None and vl.objects.active is not None) else ""
@@ -1337,22 +1551,123 @@ class BlenderMeshEngine:
             active_object=cur_act,
             edit_objects=sorted(self._edit_mode_objects),
             explicit_mode=self._explicit_mode_override,
-            extra_transforms=extra_xfms,
+            extra_transforms=[],
             hidden_objects=hidden_objs,
             locked_objects=locked_objs,
             lights=light_snaps,
             grease_pencils=gp_snaps,
             curves=curve_snaps,
+            extra_objects=extra_objs,
         )
 
-    def _push_undo(self) -> None:
-        self._undo_stack.append(self._capture_snapshot())
+    @staticmethod
+    def _collect_snapshot_refs(snap: _SceneSnapshot | None) -> list[tuple[str, str, int]]:
+        if snap is None:
+            return []
+        refs: list[tuple[str, str, int]] = []
+        for s in snap.meshes:
+            if s.data_copy_ref[0]:
+                refs.append(s.data_copy_ref)
+        for ls in snap.lights:
+            if ls.data_copy_ref[0]:
+                refs.append(ls.data_copy_ref)
+        for gs in snap.grease_pencils:
+            if gs.data_copy_ref[0]:
+                refs.append(gs.data_copy_ref)
+        for cs in snap.curves:
+            if cs.data_copy_ref[0]:
+                refs.append(cs.data_copy_ref)
+        for eo in snap.extra_objects:
+            if eo[7][0]:
+                refs.append(eo[7])
+        return refs
+
+    def _active_snapshot_refs(self) -> set[tuple[str, str, int]]:
+        active: set[tuple[str, str, int]] = set()
+        for st in (self._undo_stack, self._redo_stack):
+            for sn in st:
+                active.update(self._collect_snapshot_refs(sn))
+        if self._pending_central_snap is not None:
+            active.update(self._collect_snapshot_refs(self._pending_central_snap))
+        if isinstance(self._last_op_record, dict):
+            pre_s = self._last_op_record.get("pre_snapshot")
+            if isinstance(pre_s, _SceneSnapshot):
+                active.update(self._collect_snapshot_refs(pre_s))
+        return active
+
+    def _free_snapshot(self, snap: _SceneSnapshot | None) -> None:
+        refs = self._collect_snapshot_refs(snap)
+        if not refs:
+            return
+        keep = self._active_snapshot_refs()
+        seen: set[tuple[str, str, int]] = set()
+        for ref in refs:
+            if ref in seen or ref in keep:
+                continue
+            seen.add(ref)
+            self._free_datablock_ref(ref)
+
+    @staticmethod
+    def is_sender_host(params: dict[str, Any] | None) -> bool:
+        """Return True iff the command comes from a trusted session host (or direct local engine call without sender_id)."""
+        if not isinstance(params, dict):
+            return True
+        if "_sender_is_host" in params:
+            return bool(params["_sender_is_host"])
+        if params.get("_sender_id"):
+            return False
+        return True
+
+    def _commit_undo_snapshot(self, snap: _SceneSnapshot) -> None:
+        self._undo_stack.append(snap)
+        evicted: _SceneSnapshot | None = None
         if len(self._undo_stack) > self.MAX_UNDO_STEPS:
-            self._undo_stack.pop(0)
-        had_redo = bool(self._redo_stack)
+            evicted = self._undo_stack.pop(0)
+        dropped_redo = list(self._redo_stack)
         self._redo_stack.clear()
-        if had_redo:
+        if evicted is not None:
+            self._free_snapshot(evicted)
+        dropped_ng_names: set[str] = set()
+        for rs in dropped_redo:
+            for ms_obj in rs.meshes:
+                for ms in ms_obj.modifiers:
+                    if ms.gn_group_name:
+                        dropped_ng_names.add(ms.gn_group_name)
+            self._free_snapshot(rs)
+        if dropped_ng_names and HAS_BPY:
+            for ng in bpy.data.node_groups:
+                if ng.name in dropped_ng_names and getattr(ng, "users", 1) == 0:
+                    self._preexisting_orphans.discard(int(ng.session_uid))
+        if dropped_redo:
             self._purge_orphan_datablocks(preserve_redo_ngs=False)
+        elif evicted is not None:
+            self._purge_orphan_datablocks(preserve_redo_ngs=bool(self._redo_stack))
+
+    def _push_undo(self) -> None:
+        if self._pending_central_snap is not None:
+            snap = self._pending_central_snap
+            self._pending_central_snap = None
+        else:
+            snap = self._capture_snapshot()
+        self._handler_pushed_undo = True
+        self._commit_undo_snapshot(snap)
+
+    def _discard_last_undo(self) -> None:
+        if self._undo_stack:
+            sn = self._undo_stack.pop()
+            self._free_snapshot(sn)
+
+    def clear_undo_stacks(self) -> None:
+        dropped = list(self._undo_stack) + list(self._redo_stack)
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._open_drag_undo.clear()
+        old_rec = self._last_op_record
+        self._last_op_record = None
+        if isinstance(old_rec, dict) and isinstance(old_rec.get("pre_snapshot"), _SceneSnapshot):
+            dropped.append(old_rec["pre_snapshot"])
+        for sn in dropped:
+            self._free_snapshot(sn)
 
     def _record_drag_undo(self, op_family: str, target_key: str, record_undo: bool) -> None:
         """Capture pre-drag snapshot on the FIRST streaming packet (record_undo=False) and close on commit (record_undo=True)."""
@@ -1412,9 +1727,18 @@ class BlenderMeshEngine:
                 "MESH": ("meshes",),
                 "ARMATURE": ("armatures",),
                 "CURVE": ("curves",),
+                "SURFACE": ("curves",),
+                "FONT": ("curves",),
+                "CURVES": ("hair_curves",),
                 "LIGHT": ("lights",),
                 "CAMERA": ("cameras",),
                 "GREASEPENCIL": ("grease_pencils_v3", "grease_pencils"),
+                "META": ("metaballs",),
+                "POINTCLOUD": ("pointclouds",),
+                "LATTICE": ("lattices",),
+                "VOLUME": ("volumes",),
+                "LIGHT_PROBE": ("lightprobes",),
+                "SPEAKER": ("speakers",),
             }
             for attr in col_map.get(obj_type, ()):
                 col = getattr(bpy.data, attr, None)
@@ -1468,6 +1792,15 @@ class BlenderMeshEngine:
 
         self._purge_orphan_datablocks(preserve_redo_ngs=bool(self._redo_stack))
 
+    @staticmethod
+    def _zero_user_uids() -> set[int]:
+        return {
+            int(item.session_uid)
+            for coll in (bpy.data.materials, bpy.data.images, bpy.data.node_groups, bpy.data.actions)
+            for item in coll
+            if item.users == 0
+        }
+
     def _purge_orphan_datablocks(self, preserve_redo_ngs: bool = False) -> None:
         """Sweep zero-user materials, images, node_groups, and actions while keeping active backups/redo trees."""
         backed_imgs: set[Any] = set()
@@ -1479,14 +1812,14 @@ class BlenderMeshEngine:
             backed_imgs = set(self.uv_paint._checker_backup.values())
 
         for mat_item in list(bpy.data.materials):
-            if getattr(mat_item, "users", 1) == 0:
+            if getattr(mat_item, "users", 1) == 0 and mat_item.session_uid not in self._preexisting_orphans:
                 try:
                     bpy.data.materials.remove(mat_item)
                 except Exception:
                     pass
 
         for im_item in list(bpy.data.images):
-            if getattr(im_item, "users", 1) == 0 and im_item not in backed_imgs:
+            if getattr(im_item, "users", 1) == 0 and im_item not in backed_imgs and im_item.session_uid not in self._preexisting_orphans:
                 if hasattr(self, "uv_paint") and self.uv_paint is not None:
                     self.uv_paint._canvases.pop(im_item.name, None)
                 try:
@@ -1506,14 +1839,14 @@ class BlenderMeshEngine:
                             keep_ng_names.add(ms.gn_group_name)
 
         for ng_item in list(bpy.data.node_groups):
-            if getattr(ng_item, "users", 1) == 0 and ng_item.name not in keep_ng_names:
+            if getattr(ng_item, "users", 1) == 0 and ng_item.name not in keep_ng_names and ng_item.session_uid not in self._preexisting_orphans:
                 try:
                     bpy.data.node_groups.remove(ng_item)
                 except Exception:
                     pass
 
         for act_item in list(bpy.data.actions):
-            if getattr(act_item, "users", 1) == 0:
+            if getattr(act_item, "users", 1) == 0 and act_item.session_uid not in self._preexisting_orphans:
                 try:
                     bpy.data.actions.remove(act_item)
                 except Exception:
@@ -1629,32 +1962,53 @@ class BlenderMeshEngine:
         keep_edit_objects = set(self._edit_mode_objects)
         keep_explicit_mode = self._explicit_mode_override
 
-        old_names = {o.name for o in self._scene().objects if o.type in ("MESH", "ARMATURE", "CURVE")}
+        old_names = {o.name for o in self._scene().objects}
         snap_mesh_names = {s.name for s in scene_snap.meshes}
         snap_arm_names = {s.name for s in scene_snap.armatures}
         snap_light_names = {ls.name for ls in scene_snap.lights}
         snap_gp_names = {gs.name for gs in scene_snap.grease_pencils}
         snap_curve_names = {cs.name for cs in scene_snap.curves}
+        snap_extra_names = {eo[0] for eo in scene_snap.extra_objects} | {et[0] for et in scene_snap.extra_transforms}
+        all_snap_names = snap_mesh_names | snap_arm_names | snap_light_names | snap_gp_names | snap_curve_names | snap_extra_names
 
         # Remove only objects that did not exist in the snapshot; update surviving objects IN-PLACE
-        # so modifiers, constraints, parenting, material slots, UVs, and armature links survive Undo/Redo!
-        for obj in [o for o in list(self._scene().objects) if o.type == "MESH" and o.name not in snap_mesh_names]:
-            self._remove_object_and_orphans(obj)
-        for obj in [o for o in list(self._scene().objects) if o.type == "ARMATURE" and o.name not in snap_arm_names]:
-            self._remove_object_and_orphans(obj)
-        for obj in [o for o in list(self._scene().objects) if o.type == "LIGHT" and o.name not in snap_light_names]:
-            self._remove_object_and_orphans(obj)
-        for obj in [o for o in list(self._scene().objects) if o.type == "GREASEPENCIL" and o.name not in snap_gp_names]:
-            self._remove_object_and_orphans(obj)
-        for obj in [o for o in list(self._scene().objects) if o.type == "CURVE" and o.name not in snap_curve_names]:
+        # so modifiers, constraints, parenting, and armature links survive Undo/Redo!
+        for obj in [o for o in list(self._scene().objects) if o.name not in all_snap_names]:
             self._remove_object_and_orphans(obj)
 
+        restored_data_by_ref: dict[tuple[str, str, int], Any] = {}
         new_names: set[str] = set()
         for snap in scene_snap.meshes:
             existing = bpy.data.objects.get(snap.name)
             rebuilt_topology = False
+            restored_from_copy = False
             blob: _MeshBlob | None = snap._blob
-            if existing is not None and existing.type == "MESH" and existing.name in self._scene().objects:
+            if snap.data_copy_ref[0]:
+                fresh_me = restored_data_by_ref.get(snap.data_copy_ref)
+                first_use = fresh_me is None
+                if first_use:
+                    fresh_me = self._restore_datablock_from_snapshot(snap.data_copy_ref, "")
+                if fresh_me is not None:
+                    restored_data_by_ref[snap.data_copy_ref] = fresh_me
+                    restored_from_copy = True
+                    if existing is not None and existing.type == "MESH" and existing.name in self._scene().objects:
+                        obj = existing
+                        old_me = obj.data
+                        obj.data = fresh_me
+                        if old_me is not None and old_me is not fresh_me and getattr(old_me, "users", 1) == 0:
+                            try:
+                                bpy.data.meshes.remove(old_me, do_unlink=True)
+                            except Exception:
+                                pass
+                    else:
+                        obj = bpy.data.objects.new(snap.name, fresh_me)
+                        self._scene().collection.objects.link(obj)
+                    if first_use and snap.data_name and fresh_me.name != snap.data_name:
+                        try:
+                            fresh_me.name = snap.data_name
+                        except Exception:
+                            pass
+            if not restored_from_copy and existing is not None and existing.type == "MESH" and existing.name in self._scene().objects:
                 obj = existing
                 me = obj.data
                 if blob is not None:
@@ -1737,7 +2091,7 @@ class BlenderMeshEngine:
                         me.update()
                     finally:
                         bm.free()
-            else:
+            elif not restored_from_copy:
                 self._materialize_snap(snap)
                 rebuilt_topology = True
                 shared_me = None
@@ -1766,21 +2120,21 @@ class BlenderMeshEngine:
                     me.update()
                 obj = bpy.data.objects.new(snap.name, me)
                 self._scene().collection.objects.link(obj)
-                if shared_me is None:
+                if shared_me is None and snap.material_slots:
                     mat = self._ensure_material(obj)
                     self._apply_material_props(
                         mat, color=list(snap.color), metallic=snap.metallic, roughness=snap.roughness,
                         emission_strength=snap.emission, texture_type=snap.texture_type, texture_scale=snap.texture_scale,
                     )
 
-            if blob is not None and blob.uv_arrays:
+            if not restored_from_copy and blob is not None and blob.uv_arrays:
                 n_loops = len(obj.data.loops)
                 for uv_name, uv_a in blob.uv_arrays:
                     if len(uv_a) == n_loops * 2 and n_loops > 0:
                         uv_l = obj.data.uv_layers.get(uv_name) or obj.data.uv_layers.new(name=uv_name)
                         uv_l.data.foreach_set("uv", uv_a)
                 obj.data.update()
-            elif snap.uv_layers:
+            elif not restored_from_copy and snap.uv_layers:
                 n_loops = len(obj.data.loops)
                 for uv_name, uv_coords in snap.uv_layers:
                     if len(uv_coords) == n_loops and n_loops > 0:
@@ -1789,7 +2143,7 @@ class BlenderMeshEngine:
                         uv_l.data.foreach_set("uv", flat_uv)
                 obj.data.update()
 
-            if blob is not None and blob.sk_arrays:
+            if not restored_from_copy and blob is not None and blob.sk_arrays:
                 v_cnt = len(obj.data.vertices)
                 cur_sk_obj = getattr(obj.data, "shape_keys", None)
                 cur_sk_names = [kb.name for kb in cur_sk_obj.key_blocks] if cur_sk_obj is not None else []
@@ -1814,7 +2168,7 @@ class BlenderMeshEngine:
                             kb.value = sk_val
                             if v_cnt > 0:
                                 kb.data.foreach_set("co", sk_a)
-            elif snap.shape_keys:
+            elif not restored_from_copy and snap.shape_keys:
                 v_cnt = len(obj.data.vertices)
                 cur_sk_obj = getattr(obj.data, "shape_keys", None)
                 cur_sk_names = [kb.name for kb in cur_sk_obj.key_blocks] if cur_sk_obj is not None else []
@@ -1839,15 +2193,14 @@ class BlenderMeshEngine:
                             kb.value = sk_val
                             flat_sk = [c for pt in sk_coords for c in pt]
                             kb.data.foreach_set("co", flat_sk)
-            elif getattr(obj.data, "shape_keys", None) is not None:
+            elif not restored_from_copy and getattr(obj.data, "shape_keys", None) is not None:
                 try:
                     obj.shape_key_clear()
                 except Exception:
                     pass
 
-            obj.rotation_mode = "QUATERNION"
             obj.location = Vector(snap.location)
-            obj.rotation_quaternion = Quaternion(snap.rotation_quaternion)
+            self._write_native_rotation(obj, snap.rotation_mode, snap.rotation_values or snap.rotation_quaternion)
             obj.scale = Vector(snap.scale)
             obj.display_type = snap.display_type
             obj.hide_render = snap.hide_render
@@ -1882,6 +2235,8 @@ class BlenderMeshEngine:
                             )
                 if len(obj.data.materials) > 0:
                     obj.active_material_index = max(0, min(len(obj.data.materials) - 1, snap.active_material_index))
+            elif not snap.material_slots and getattr(obj, "data", None) is not None and hasattr(obj.data, "materials") and len(obj.data.materials) > 0:
+                obj.data.materials.clear()
             if snap.vgroup_weights:
                 obj.vertex_groups.clear()
                 v_limit = len(obj.data.vertices)
@@ -1895,6 +2250,9 @@ class BlenderMeshEngine:
                     self.uv_paint._active_weight_group[obj.name] = snap.active_vgroup_name
                 elif obj.name in self.uv_paint._active_weight_group:
                     self.uv_paint._active_weight_group.pop(obj.name, None)
+            elif obj.vertex_groups:
+                obj.vertex_groups.clear()
+                self.uv_paint._active_weight_group.pop(obj.name, None)
             self._restore_modifiers_snapshot(obj, snap.modifiers)
             new_names.add(obj.name)
 
@@ -1908,9 +2266,8 @@ class BlenderMeshEngine:
                 arm_obj = bpy.data.objects.new(asnap.name, arm_data)
                 self._scene().collection.objects.link(arm_obj)
                 recreate_arm = True
-            arm_obj.rotation_mode = "QUATERNION"
             arm_obj.location = Vector(asnap.location)
-            arm_obj.rotation_quaternion = Quaternion(asnap.rotation_quaternion)
+            self._write_native_rotation(arm_obj, asnap.rotation_mode, asnap.rotation_values or asnap.rotation_quaternion)
             arm_obj.scale = Vector(asnap.scale)
             # Only rebuild edit bones when bone topology actually changed — preserves pose constraints,
             # bone collections, custom shapes, B-Bone settings, and use_deform!
@@ -1931,8 +2288,7 @@ class BlenderMeshEngine:
             for bsnap in asnap.bones:
                 pbone = arm_obj.pose.bones.get(bsnap.name) if arm_obj.pose else None
                 if pbone is not None:
-                    pbone.rotation_mode = "QUATERNION"
-                    pbone.rotation_quaternion = Quaternion(bsnap.pose_rot)
+                    self._write_native_rotation(pbone, bsnap.pose_rot_mode, bsnap.pose_rot_values or bsnap.pose_rot)
                     pbone.location = Vector(bsnap.pose_loc)
                     pbone.scale = Vector(bsnap.pose_scale)
             self.rig_ops._bone_sel[arm_obj.name] = dict(asnap.sel_state)
@@ -1940,105 +2296,163 @@ class BlenderMeshEngine:
 
         for gs in scene_snap.grease_pencils:
             gp_obj = bpy.data.objects.get(gs.name)
-            if gp_obj is not None and gp_obj.type == "GREASEPENCIL" and gp_obj.data is not None:
+            gp_restored_copy = False
+            if gs.data_copy_ref[0]:
+                fresh_gp = restored_data_by_ref.get(gs.data_copy_ref)
+                first_gp = fresh_gp is None
+                if first_gp:
+                    fresh_gp = self._restore_datablock_from_snapshot(gs.data_copy_ref, "")
+                if fresh_gp is not None:
+                    restored_data_by_ref[gs.data_copy_ref] = fresh_gp
+                    gp_restored_copy = True
+                    if gp_obj is not None and gp_obj.type == "GREASEPENCIL":
+                        if gp_obj.name not in self._scene().objects:
+                            self._scene().collection.objects.link(gp_obj)
+                        old_gp = gp_obj.data
+                        gp_obj.data = fresh_gp
+                        gp_col = getattr(bpy.data, gs.data_copy_ref[0], None)
+                        if old_gp is not None and old_gp is not fresh_gp and gp_col is not None and getattr(old_gp, "users", 1) == 0:
+                            try:
+                                gp_col.remove(old_gp, do_unlink=True)
+                            except Exception:
+                                pass
+                    else:
+                        gp_obj = bpy.data.objects.new(gs.name, fresh_gp)
+                        self._scene().collection.objects.link(gp_obj)
+                    if first_gp and gs.data_name and fresh_gp.name != gs.data_name:
+                        try:
+                            fresh_gp.name = gs.data_name
+                        except Exception:
+                            pass
+                    gp_data = fresh_gp
+            if not gp_restored_copy and gp_obj is not None and gp_obj.type == "GREASEPENCIL" and gp_obj.data is not None:
                 if gp_obj.name not in self._scene().objects:
                     self._scene().collection.objects.link(gp_obj)
                 gp_data = gp_obj.data
-            else:
+            elif not gp_restored_copy:
                 gp_data = bpy.data.grease_pencils.new(gs.name)
                 gp_obj = bpy.data.objects.new(gs.name, gp_data)
                 self._scene().collection.objects.link(gp_obj)
             gp_obj.location = gs.location
-            gp_obj.rotation_mode = "QUATERNION"
-            gp_obj.rotation_quaternion = gs.rotation_quaternion
+            self._write_native_rotation(gp_obj, gs.rotation_mode, gs.rotation_values or gs.rotation_quaternion)
             gp_obj.scale = gs.scale
             gp_obj["sb_gp_color"] = list(gs.color)
-            if len(gp_data.materials) == 0:
-                gp_mat = bpy.data.materials.get("SB_GP3_Ink")
-                if gp_mat is None:
-                    gp_mat = bpy.data.materials.new("SB_GP3_Ink")
-                    if hasattr(bpy.data.materials, "create_gpencil_data"):
-                        bpy.data.materials.create_gpencil_data(gp_mat)
-                    if getattr(gp_mat, "grease_pencil", None) is not None:
-                        gp_mat.grease_pencil.color = (1.0, 1.0, 1.0, 1.0)
-                gp_data.materials.append(gp_mat)
-            snap_layer_map = {lname: frames_list for lname, frames_list in gs.layers}
-            for cur_layer in list(gp_data.layers):
-                if cur_layer.name not in snap_layer_map:
-                    for fr in list(cur_layer.frames):
+            if not gp_restored_copy:
+                if gs.has_material and len(gp_data.materials) == 0:
+                    gp_mat = bpy.data.materials.get("SB_GP3_Ink")
+                    if gp_mat is None:
+                        gp_mat = bpy.data.materials.new("SB_GP3_Ink")
+                        if hasattr(bpy.data.materials, "create_gpencil_data"):
+                            bpy.data.materials.create_gpencil_data(gp_mat)
+                        if getattr(gp_mat, "grease_pencil", None) is not None:
+                            gp_mat.grease_pencil.color = (1.0, 1.0, 1.0, 1.0)
+                    gp_data.materials.append(gp_mat)
+                snap_layer_map = {lname: frames_list for lname, frames_list in gs.layers}
+                for cur_layer in list(gp_data.layers):
+                    if cur_layer.name not in snap_layer_map:
+                        for fr in list(cur_layer.frames):
+                            drw = getattr(fr, "drawing", None)
+                            if drw is not None and len(drw.strokes) > 0:
+                                drw.remove_strokes(indices=list(range(len(drw.strokes))))
+                            try:
+                                cur_layer.frames.remove(fr.frame_number)
+                            except Exception:
+                                pass
+                for lname, frames_list in gs.layers:
+                    gp_layer = gp_data.layers.get(lname) or gp_data.layers.new(lname)
+                    target_fnums = {fnum for fnum, _ in frames_list}
+                    for fr in list(gp_layer.frames):
+                        if fr.frame_number not in target_fnums:
+                            drw = getattr(fr, "drawing", None)
+                            if drw is not None and len(drw.strokes) > 0:
+                                drw.remove_strokes(indices=list(range(len(drw.strokes))))
+                            try:
+                                gp_layer.frames.remove(fr.frame_number)
+                            except Exception:
+                                pass
+                    for fnum, strokes_list in frames_list:
+                        fr = gp_layer.get_frame_at(fnum)
+                        if fr is None:
+                            fr = gp_layer.frames.new(fnum)
                         drw = getattr(fr, "drawing", None)
-                        if drw is not None and len(drw.strokes) > 0:
+                        if drw is None:
+                            continue
+                        if len(drw.strokes) > 0:
                             drw.remove_strokes(indices=list(range(len(drw.strokes))))
-                        try:
-                            cur_layer.frames.remove(fr.frame_number)
-                        except Exception:
-                            pass
-            for lname, frames_list in gs.layers:
-                gp_layer = gp_data.layers.get(lname) or gp_data.layers.new(lname)
-                target_fnums = {fnum for fnum, _ in frames_list}
-                for fr in list(gp_layer.frames):
-                    if fr.frame_number not in target_fnums:
-                        drw = getattr(fr, "drawing", None)
-                        if drw is not None and len(drw.strokes) > 0:
-                            drw.remove_strokes(indices=list(range(len(drw.strokes))))
-                        try:
-                            gp_layer.frames.remove(fr.frame_number)
-                        except Exception:
-                            pass
-                for fnum, strokes_list in frames_list:
-                    fr = gp_layer.get_frame_at(fnum)
-                    if fr is None:
-                        fr = gp_layer.frames.new(fnum)
-                    drw = getattr(fr, "drawing", None)
-                    if drw is None:
-                        continue
-                    if len(drw.strokes) > 0:
-                        drw.remove_strokes(indices=list(range(len(drw.strokes))))
-                    if strokes_list:
-                        drw.add_strokes([len(pts) for pts in strokes_list])
-                        for s_idx, pts in enumerate(strokes_list):
-                            st = drw.strokes[s_idx]
-                            for p_idx, (pco, prad, popa, pvc) in enumerate(pts):
-                                pt = st.points[p_idx]
-                                pt.position = pco
-                                pt.radius = prad
-                                if hasattr(pt, "opacity"):
-                                    pt.opacity = popa
-                                if hasattr(pt, "vertex_color"):
-                                    pt.vertex_color = pvc
-                    if hasattr(drw, "tag_positions_changed"):
-                        drw.tag_positions_changed()
+                        if strokes_list:
+                            drw.add_strokes([len(pts) for pts in strokes_list])
+                            for s_idx, pts in enumerate(strokes_list):
+                                st = drw.strokes[s_idx]
+                                for p_idx, (pco, prad, popa, pvc) in enumerate(pts):
+                                    pt = st.points[p_idx]
+                                    pt.position = pco
+                                    pt.radius = prad
+                                    if hasattr(pt, "opacity"):
+                                        pt.opacity = popa
+                                    if hasattr(pt, "vertex_color"):
+                                        pt.vertex_color = pvc
+                        if hasattr(drw, "tag_positions_changed"):
+                            drw.tag_positions_changed()
             new_names.add(gp_obj.name)
 
         for cs in scene_snap.curves:
             c_obj = bpy.data.objects.get(cs.name)
-            if c_obj is not None and c_obj.type == "CURVE" and c_obj.data is not None:
+            c_restored_copy = False
+            if cs.data_copy_ref[0]:
+                fresh_c = restored_data_by_ref.get(cs.data_copy_ref)
+                first_c = fresh_c is None
+                if first_c:
+                    fresh_c = self._restore_datablock_from_snapshot(cs.data_copy_ref, "")
+                if fresh_c is not None:
+                    restored_data_by_ref[cs.data_copy_ref] = fresh_c
+                    c_restored_copy = True
+                    if c_obj is not None and c_obj.type == "CURVE":
+                        if c_obj.name not in self._scene().objects:
+                            self._scene().collection.objects.link(c_obj)
+                        old_c = c_obj.data
+                        c_obj.data = fresh_c
+                        if old_c is not None and old_c is not fresh_c and getattr(old_c, "users", 1) == 0:
+                            try:
+                                bpy.data.curves.remove(old_c, do_unlink=True)
+                            except Exception:
+                                pass
+                    else:
+                        c_obj = bpy.data.objects.new(cs.name, fresh_c)
+                        self._scene().collection.objects.link(c_obj)
+                    if first_c and cs.data_name and fresh_c.name != cs.data_name:
+                        try:
+                            fresh_c.name = cs.data_name
+                        except Exception:
+                            pass
+                    c_data = fresh_c
+            if not c_restored_copy and c_obj is not None and c_obj.type == "CURVE" and c_obj.data is not None:
                 if c_obj.name not in self._scene().objects:
                     self._scene().collection.objects.link(c_obj)
                 c_data = c_obj.data
-            else:
+            elif not c_restored_copy:
                 c_data = bpy.data.curves.new(name=f"{cs.name}_Curve", type="CURVE")
                 c_data.dimensions = "3D"
                 c_obj = bpy.data.objects.new(cs.name, c_data)
                 self._scene().collection.objects.link(c_obj)
-            c_data.bevel_depth = float(cs.bevel_depth)
-            c_data.bevel_resolution = int(cs.bevel_resolution)
-            c_data.extrude = float(cs.extrude)
-            c_data.use_fill_caps = bool(cs.use_fill_caps)
-            c_data.splines.clear()
-            for stype, pts_s in cs.splines:
-                if not pts_s:
-                    continue
-                sp = c_data.splines.new(type="POLY" if stype not in ("POLY", "NURBS") else stype)
-                sp.points.add(len(pts_s) - 1)
-                for pi, (co4, rad) in enumerate(pts_s):
-                    sp.points[pi].co = co4
-                    sp.points[pi].radius = float(rad)
-            c_obj.rotation_mode = "QUATERNION"
+            if not c_restored_copy:
+                c_data.bevel_depth = float(cs.bevel_depth)
+                c_data.bevel_resolution = int(cs.bevel_resolution)
+                c_data.extrude = float(cs.extrude)
+                c_data.use_fill_caps = bool(cs.use_fill_caps)
+                c_data.splines.clear()
+                for stype, pts_s in cs.splines:
+                    if not pts_s:
+                        continue
+                    sp = c_data.splines.new(type="POLY" if stype not in ("POLY", "NURBS") else stype)
+                    sp.points.add(len(pts_s) - 1)
+                    for pi, (co4, rad) in enumerate(pts_s):
+                        sp.points[pi].co = co4
+                        sp.points[pi].radius = float(rad)
+                if cs.has_material:
+                    self._ensure_material(c_obj, list(cs.color))
             c_obj.location = Vector(cs.location)
-            c_obj.rotation_quaternion = Quaternion(cs.rotation_quaternion)
+            self._write_native_rotation(c_obj, cs.rotation_mode, cs.rotation_values or cs.rotation_quaternion)
             c_obj.scale = Vector(cs.scale)
-            self._ensure_material(c_obj, list(cs.color))
             has_mx = any(m.type == "MIRROR" and bool(m.use_axis[0]) for m in c_obj.modifiers)
             if cs.mirror_x and not has_mx:
                 m_x = c_obj.modifiers.new(name="MirrorX", type="MIRROR")
@@ -2068,17 +2482,54 @@ class BlenderMeshEngine:
                 ldata.size = float(ls.size)
             if hasattr(ldata, "spot_size"):
                 ldata.spot_size = float(ls.spot_size)
-            lobj.rotation_mode = "QUATERNION"
             lobj.location = Vector(ls.location)
-            lobj.rotation_quaternion = Quaternion(ls.rotation_quaternion)
+            self._write_native_rotation(lobj, ls.rotation_mode, ls.rotation_values or ls.rotation_quaternion)
+            new_names.add(lobj.name)
+
+        for ename, etype, eloc, ermode, ervals, eslc, edname, eref in scene_snap.extra_objects:
+            eobj = bpy.data.objects.get(ename)
+            restored_d = None
+            first_e = False
+            if eref[0]:
+                restored_d = restored_data_by_ref.get(eref)
+                first_e = restored_d is None
+                if first_e:
+                    restored_d = self._restore_datablock_from_snapshot(eref, "")
+                if restored_d is not None:
+                    restored_data_by_ref[eref] = restored_d
+            if eobj is not None and eobj.type == etype:
+                if eobj.name not in self._scene().objects:
+                    self._scene().collection.objects.link(eobj)
+                if restored_d is not None:
+                    old_d = eobj.data
+                    eobj.data = restored_d
+                    ecol = getattr(bpy.data, eref[0], None)
+                    if old_d is not None and old_d is not restored_d and ecol is not None and getattr(old_d, "users", 1) == 0:
+                        try:
+                            ecol.remove(old_d, do_unlink=True)
+                        except Exception:
+                            pass
+            elif etype == "EMPTY" or restored_d is not None:
+                eobj = bpy.data.objects.new(ename, None if etype == "EMPTY" else restored_d)
+                self._scene().collection.objects.link(eobj)
+            if first_e and restored_d is not None and edname and restored_d.name != edname:
+                try:
+                    restored_d.name = edname
+                except Exception:
+                    pass
+            if eobj is not None and eobj.name in self._scene().objects:
+                eobj.location = Vector(eloc)
+                self._write_native_rotation(eobj, ermode, ervals)
+                eobj.scale = Vector(eslc)
+                new_names.add(eobj.name)
 
         for ename, eloc, erot, eslc in scene_snap.extra_transforms:
             eobj = bpy.data.objects.get(ename)
             if eobj is not None and eobj.name in self._scene().objects:
-                eobj.rotation_mode = "QUATERNION"
                 eobj.location = Vector(eloc)
-                eobj.rotation_quaternion = Quaternion(erot)
+                self._write_native_rotation(eobj, "QUATERNION", erot)
                 eobj.scale = Vector(eslc)
+                new_names.add(eobj.name)
 
         hidden_set = set(scene_snap.hidden_objects)
         locked_set = set(scene_snap.locked_objects)
@@ -2231,7 +2682,6 @@ class BlenderMeshEngine:
                 else:
                     edge_indices = np.zeros((0,), dtype=np.uint32)
 
-            self._ensure_quaternion_rotation(obj)
             w_loc, w_rot, w_scl = eval_obj.matrix_world.decompose()
             inv_parent = eval_obj.matrix_world.inverted()
             loc_g = blender_vec_to_godot((w_loc.x, w_loc.y, w_loc.z))
@@ -2446,7 +2896,6 @@ class BlenderMeshEngine:
 
         depsgraph = bpy.context.evaluated_depsgraph_get() if (scene.rigidbody_world is not None or any(len(getattr(o, "constraints", [])) > 0 for o in scene.objects)) else None
         for obj in scene.objects:
-            self._ensure_quaternion_rotation(obj)
             eval_src = obj.evaluated_get(depsgraph) if (depsgraph is not None and (getattr(obj, "rigid_body", None) is not None or len(getattr(obj, "constraints", [])) > 0)) else obj
             w_loc, w_rot, w_scl = eval_src.matrix_world.decompose()
             loc_g = blender_vec_to_godot((w_loc.x, w_loc.y, w_loc.z))
@@ -2579,6 +3028,7 @@ class BlenderMeshEngine:
             "world": self.render_ops.build_world_state(),
             "compositor": self.render_ops.build_compositor_state(),
             "blender_context": self._build_blender_context_state(),
+            "host_is_background": bool(getattr(bpy.app, "background", True)) if HAS_BPY else True,
             "removed": removed or [],
             "renamed": ren_meta,
         }
@@ -2674,316 +3124,127 @@ class BlenderMeshEngine:
     # Command Dispatcher
     # ------------------------------------------------------------------
 
-    def execute_command(self, op: str, object_id: str, params: dict[str, Any]) -> OpResult:
-        op_lower = op.strip().lower()
-        handlers = {
-            # Core & Sub-Object Modeling
-            "add_primitive": self._op_add_primitive,
-            "transform": self._op_transform,
-            "transform_multi": self._op_transform_multi,
-            "move_elements": self._op_move_elements,
-            "scale_elements": self._op_scale_elements,
-            "rotate_elements": self._op_rotate_elements,
-            "extrude": self._op_extrude,
-            "inset": self._op_inset,
-            "bevel": self._op_bevel,
-            "subdivide": self._op_subdivide,
-            "smooth": self._op_smooth,
-            "merge_verts": self._op_merge_verts,
+    # Sub-handler `op_*` methods that are internal helpers or registered under an explicit alias below.
+    _SKIP_AUTO_SUB_OPS: frozenset[str] = frozenset({
+        "move_modifier_ext",
+        "paint_undo_redo",
+        "select_all_bones",
+        "select_bones_in_sphere",
+        "toggle_lock",
+        "viewport_action",
+    })
+
+    def get_handlers(self) -> dict[str, Any]:
+        """Build and cache the command dispatch map once via auto-discovery + explicit aliases."""
+        if self._op_handlers is not None:
+            return self._op_handlers
+
+        handlers: dict[str, Any] = {}
+        # 1. Core engine `_op_<name>` methods
+        for attr_name in dir(self):
+            if attr_name.startswith("_op_"):
+                fn = getattr(self, attr_name, None)
+                if callable(fn):
+                    handlers[attr_name[4:]] = fn
+
+        # 2. Sub-handler `op_<name>(object_id, params)` methods
+        sub_handlers = (
+            self.file_ops, self.scene_tree, self.sculpt_draw, self.node_ops,
+            self.anim_ops, self.vse_clip, self.rig_ops, self.uv_paint,
+            self.deform_ops, self.physics_ops, self.render_ops,
+            self.modifier_stack_ops, self.node_registry_ext, self.object_types_ops,
+            self.mesh_extra_ops, self.gp3_ext_ops, self.sculpt_paint_ext_ops,
+            self.anim_rig_ext_ops, self.physics_ext_ops, self.render_ext_ops,
+            self.vse_clip_ext_ops, self.viewport_image_ops, self.files_assets_ops,
+            self.outliner_prefs_f3_ops, self.panel_introspector,
+            self.viewport_inspector_ops,
+        )
+        for sub in sub_handlers:
+            for attr_name in dir(sub):
+                if attr_name.startswith("op_"):
+                    op_key = attr_name[3:]
+                    if op_key in self._SKIP_AUTO_SUB_OPS:
+                        continue
+                    fn = getattr(sub, attr_name, None)
+                    if callable(fn):
+                        handlers[op_key] = fn
+
+        # 3. Explicit aliases & 1-arg `(params,)` / flag-adapted wrappers
+        handlers.update({
             "delete": self._op_delete_elements,
-            "delete_elements": self._op_delete_elements,
-            "duplicate": self._op_duplicate,
-            "linked_duplicate": self._op_linked_duplicate,
-            "duplicate_elements": self._op_duplicate_elements,
-            "separate_selection": self._op_separate_selection,
-            "join_objects": self._op_join_objects,
-            "apply_transforms": self._op_apply_transforms,
-            "clone_pull": self._op_clone_pull,
-            "adjust_last_op": self._op_adjust_last_op,
-            "shade_smooth": self._op_shade_smooth,
-            "shade_flat": self._op_shade_flat,
-            "shade_toggle": self._op_shade_toggle,
-            "origin_to_geometry": self._op_origin_to_geometry,
-            "snap_to_grid": self._op_snap_to_grid,
-            "set_blender_mode": self._op_set_blender_mode,
-            "mirror_x": self._op_mirror_x,
-            "subsurf": self._op_subsurf,
-            # Phase 1: File Lifecycle, Outliner, Collections, Modifiers, Swatches & Camera Preview
             "new_scene": lambda _oid, p: self.file_ops.op_new_scene(p),
             "open_blend": lambda _oid, p: self.file_ops.op_open_blend(p),
             "save_blend": lambda _oid, p: self.file_ops.op_save_blend(p, save_as=False),
             "save_as": lambda _oid, p: self.file_ops.op_save_blend(p, save_as=True),
+            "prepare_gui_handoff": lambda _oid, p: self.file_ops.op_prepare_gui_handoff(p),
             "import_asset": lambda _oid, p: self.file_ops.op_import_asset(p),
             "export_asset": lambda _oid, p: self.file_ops.op_export_asset(p),
             "export_glb": lambda _oid, p: self.file_ops.op_export_asset({**p, "format": "glb"}),
             "list_files": lambda _oid, p: self.file_ops.op_list_files(p),
             "load_reference_image": lambda _oid, p: self.file_ops.op_load_reference_image(p),
-            "add_modifier": self._op_add_modifier,
-            "remove_modifier": self._op_remove_modifier,
-            "apply_modifier": self._op_apply_modifier,
-            "toggle_modifier": self._op_toggle_modifier,
-            "move_modifier": lambda oid, p: self.modifier_stack_ops.op_move_modifier_ext(oid, p),
-            "duplicate_modifier": lambda oid, p: self.modifier_stack_ops.op_duplicate_modifier(oid, p),
-            "rename_modifier": lambda oid, p: self.modifier_stack_ops.op_rename_modifier(oid, p),
-            "pin_modifier": lambda oid, p: self.modifier_stack_ops.op_pin_modifier(oid, p),
-            "toggle_modifier_flag": lambda oid, p: self.modifier_stack_ops.op_toggle_modifier_flag(oid, p),
-            "copy_modifier_to_selected": lambda oid, p: self.modifier_stack_ops.op_copy_modifier_to_selected(oid, p),
-            "apply_modifier_as_shapekey": lambda oid, p: self.modifier_stack_ops.op_apply_modifier_as_shapekey(oid, p),
-            "add_shader_fx": lambda oid, p: self.modifier_stack_ops.op_add_shader_fx(oid, p),
-            "remove_shader_fx": lambda oid, p: self.modifier_stack_ops.op_remove_shader_fx(oid, p),
-            "toggle_shader_fx": lambda oid, p: self.modifier_stack_ops.op_toggle_shader_fx(oid, p),
-            "move_shader_fx": lambda oid, p: self.modifier_stack_ops.op_move_shader_fx(oid, p),
-            "rename_shader_fx": lambda oid, p: self.modifier_stack_ops.op_rename_shader_fx(oid, p),
-            "get_modifier_catalog": lambda oid, p: self.modifier_stack_ops.op_get_modifier_catalog(oid, p),
-            "get_shader_fx_catalog": lambda oid, p: self.modifier_stack_ops.op_get_shader_fx_catalog(oid, p),
-            "get_constraint_catalog": lambda oid, p: self.modifier_stack_ops.op_get_constraint_catalog(oid, p),
-            "set_struct_rna_prop": lambda oid, p: self.modifier_stack_ops.op_set_struct_rna_prop(oid, p),
-            "toggle_rna_keyframe": lambda oid, p: self.modifier_stack_ops.op_toggle_rna_keyframe(oid, p),
-            "set_modifier_target": lambda oid, p: self.scene_tree.op_set_modifier_target(oid, p),
-            "set_rna_prop": self._op_set_rna_prop,
-            "set_visibility": self._op_set_visibility,
-            "set_lock": lambda oid, p: self.scene_tree.op_toggle_lock(oid, p),
-            "solo_object": self._op_solo_object,
-            "rename_object": lambda oid, p: self.scene_tree.op_rename_object(oid, p),
-            "parent_object": lambda oid, p: self.scene_tree.op_parent_object(oid, p),
-            "reorder_outliner": lambda oid, p: self.scene_tree.op_reorder_outliner(oid, p),
+            "move_modifier": self.modifier_stack_ops.op_move_modifier_ext,
+            "set_lock": self.scene_tree.op_toggle_lock,
             "create_collection": lambda _oid, p: self.scene_tree.op_create_collection(p),
-            "move_to_collection": lambda oid, p: self.scene_tree.op_move_to_collection(oid, p),
-            "apply_swatch": lambda oid, p: self.scene_tree.op_apply_swatch(oid, p),
-            "camera_preview": lambda oid, p: self.scene_tree.op_camera_preview(oid, p),
-            # Phase 2: Real Edit-Mode Topology (SBTP), BMesh Ops, Sculpt & Grease Pencil 3
-            "set_edit_mode": self._op_set_edit_mode,
-            "select_objects": self._op_select_objects,
-            "select_elements": self._op_select_elements,
-            "select_lasso": self._op_select_lasso,
-            "select_all": self._op_select_all,
-            "select_linked": self._op_select_linked,
-            "hide_elements": self._op_hide_elements,
-            "unhide_elements": self._op_unhide_elements,
-            "select_edge_loop": self._op_select_edge_loop,
-            "loop_cut": self._op_loop_cut,
-            "fill_face": self._op_fill_face,
-            "dissolve_elements": self._op_dissolve_elements,
-            "separate_selected": self._op_separate_selected,
-            "rip_selected": self._op_rip_selected,
-            "enable_mirror_clip": self._op_enable_mirror_clip,
-            "curve_spin_lathe": self._op_curve_spin_lathe,
-            "curve_bridge_loft": self._op_curve_bridge_loft,
-            "snap_to_floor": self._op_snap_to_floor,
-            "knife_bisect": self._op_knife_bisect,
-            "bridge_edge_loops": self._op_bridge_edge_loops,
-            "relax_edge_loops": self._op_relax_edge_loops,
-            "curve_edge_loops": self._op_curve_edge_loops,
-            "space_edge_loops": self._op_space_edge_loops,
-            "flatten_elements": self._op_flatten_elements,
-            "add_boolean_cutter": self._op_add_boolean_cutter,
             "add_curve_stroke": lambda _oid, p: self.sculpt_draw.op_add_ribbon_stroke(p),
             "add_ribbon_stroke": lambda _oid, p: self.sculpt_draw.op_add_ribbon_stroke(p),
-            "move_curve_point": lambda oid, p: self.sculpt_draw.op_move_curve_point(oid, p),
-            "add_gp3_stroke": lambda oid, p: self.sculpt_draw.op_add_gp3_stroke(oid, p),
-            "erase_gp3_stroke": lambda oid, p: self.sculpt_draw.op_erase_gp3_stroke(oid, p),
-            "gp3_layer_op": lambda oid, p: self.sculpt_draw.op_gp3_layer_op(oid, p),
-            "gp3_fill_stroke": lambda oid, p: self.sculpt_draw.op_gp3_fill_stroke(oid, p),
-            "gp3_sculpt_stroke": lambda oid, p: self.sculpt_draw.op_gp3_sculpt_stroke(oid, p),
-            "gp3_edit_points": lambda oid, p: self.sculpt_draw.op_gp3_edit_points(oid, p),
-            "sculpt_stroke": lambda oid, p: self.sculpt_draw.op_sculpt_stroke(oid, p),
-            "sculpt_mask_clear": lambda oid, p: self.sculpt_draw.op_sculpt_mask_clear(oid, p),
-            "sculpt_face_set_op": lambda oid, p: self.sculpt_draw.op_sculpt_face_set_op(oid, p),
-            "voxel_remesh": self._op_voxel_remesh,
-            # Phase 3: Spatial 3D Node Editor (GeoNodes / Shader / Compositor)
-            "unpack_node_tree": lambda oid, p: self.node_ops.op_unpack_node_tree(oid, p),
-            "pack_node_tree": lambda oid, p: self.node_ops.op_pack_node_tree(oid, p),
-            "add_node": lambda oid, p: self.node_ops.op_add_node(oid, p),
-            "remove_node": lambda oid, p: self.node_ops.op_remove_node(oid, p),
-            "move_node": lambda oid, p: self.node_ops.op_move_node(oid, p),
-            "link_sockets": lambda oid, p: self.node_ops.op_link_sockets(oid, p),
-            "unlink_sockets": lambda oid, p: self.node_ops.op_unlink_sockets(oid, p),
-            "set_node_input": lambda oid, p: self.node_ops.op_set_node_input(oid, p),
-            "set_node_props": lambda oid, p: self.node_ops.op_set_node_props(oid, p),
-            "bind_object_socket": lambda oid, p: self.node_ops.op_bind_object_socket(oid, p),
-            "get_node_catalog": lambda oid, p: self.node_ops.op_get_node_catalog(oid, p),
-            "node_mute": lambda oid, p: self.node_ops.op_node_mute(oid, p),
-            "node_reroute": lambda oid, p: self.node_ops.op_node_reroute(oid, p),
-            "node_frame": lambda oid, p: self.node_ops.op_node_frame(oid, p),
-            "node_group": lambda oid, p: self.node_ops.op_node_group(oid, p),
-            # Phase 4: Spatial Timeline (Slotted Actions) & Armature Rigging
-            "get_timeline": lambda oid, p: self.anim_ops.op_get_timeline(oid, p),
-            "set_frame": lambda oid, p: self.anim_ops.op_set_frame(oid, p),
-            "set_frame_range": lambda oid, p: self.anim_ops.op_set_frame_range(oid, p),
-            "insert_keyframe": lambda oid, p: self.anim_ops.op_insert_keyframe(oid, p),
-            "move_keyframe": lambda oid, p: self.anim_ops.op_move_keyframe(oid, p),
-            "duplicate_keyframe": lambda oid, p: self.anim_ops.op_duplicate_keyframe(oid, p),
-            "delete_keyframe": lambda oid, p: self.anim_ops.op_delete_keyframe(oid, p),
-            "set_keyframe_interpolation": lambda oid, p: self.anim_ops.op_set_keyframe_interpolation(oid, p),
-            "copy_pose": lambda oid, p: self.anim_ops.op_copy_pose(oid, p),
-            "paste_pose": lambda oid, p: self.anim_ops.op_paste_pose(oid, p),
-            "convert_rotation_mode": lambda oid, p: self.anim_ops.op_convert_rotation_mode(oid, p),
-            "get_motion_path": lambda oid, p: self.anim_ops.op_get_motion_path(oid, p),
-            "get_fcurves": lambda oid, p: self.anim_ops.op_get_fcurves(oid, p),
-            "set_fcurve_handle": lambda oid, p: self.anim_ops.op_set_fcurve_handle(oid, p),
-            "nla_op": lambda oid, p: self.anim_ops.op_nla_op(oid, p),
-            "driver_op": lambda oid, p: self.anim_ops.op_driver_op(oid, p),
-            "vse_op": lambda oid, p: self.vse_clip.op_vse_op(oid, p),
-            "clip_track_op": lambda oid, p: self.vse_clip.op_clip_track_op(oid, p),
-            "slide_clip": lambda oid, p: self.anim_ops.op_slide_clip(oid, p),
-            "get_onion_skin": lambda oid, p: self.anim_ops.op_get_onion_skin(oid, p),
-            "pose_bone": lambda oid, p: self.rig_ops.op_pose_bone(oid, p),
-            "set_pose_bone_transform": lambda oid, p: self.rig_ops.op_set_pose_bone_transform(oid, p),
-            "reset_pose": lambda oid, p: self.rig_ops.op_reset_pose(oid, p),
-            "parent_to_bone": lambda oid, p: self.rig_ops.op_parent_to_bone(oid, p),
-            "select_bone": lambda oid, p: self.rig_ops.op_select_bone(oid, p),
-            "add_bone": lambda oid, p: self.rig_ops.op_add_bone(oid, p),
-            "extrude_bone": lambda oid, p: self.rig_ops.op_extrude_bone(oid, p),
-            "subdivide_bone": lambda oid, p: self.rig_ops.op_subdivide_bone(oid, p),
-            "move_bone_joint": lambda oid, p: self.rig_ops.op_move_bone_joint(oid, p),
-            "delete_bone": lambda oid, p: self.rig_ops.op_delete_bone(oid, p),
-            "duplicate_bone": lambda oid, p: self.rig_ops.op_duplicate_bone(oid, p),
-            "parent_bone_edit": lambda oid, p: self.rig_ops.op_parent_bone_edit(oid, p),
-            "clear_bone_parent": lambda oid, p: self.rig_ops.op_clear_bone_parent(oid, p),
-            "symmetrize_armature": lambda oid, p: self.rig_ops.op_symmetrize_armature(oid, p),
-            "rename_bone": lambda oid, p: self.rig_ops.op_rename_bone(oid, p),
-            "roll_bone": lambda oid, p: self.rig_ops.op_roll_bone(oid, p),
-            "set_armature_x_mirror": lambda oid, p: self.rig_ops.op_set_armature_x_mirror(oid, p),
-            # Phase 5: UV Mapping, 3D Texture & Weight Paint, Shape Keys, Constraints, Physics & Look-Dev Render
-            "uv_mark_seam": lambda oid, p: self.uv_paint.op_uv_mark_seam(oid, p),
-            "uv_unwrap": lambda oid, p: self.uv_paint.op_uv_unwrap(oid, p),
-            "uv_pack_islands": lambda oid, p: self.uv_paint.op_uv_pack_islands(oid, p),
-            "uv_checker_toggle": lambda oid, p: self.uv_paint.op_uv_checker_toggle(oid, p),
-            "uv_set_image_props": lambda oid, p: self.uv_paint.op_uv_set_image_props(oid, p),
-            "uv_get_layout": lambda oid, p: self.uv_paint.op_uv_get_layout(oid, p),
-            "uv_transform_islands": lambda oid, p: self.uv_paint.op_uv_transform_islands(oid, p),
-            "uv_pin": lambda oid, p: self.uv_paint.op_uv_pin(oid, p),
-            "uv_stitch": lambda oid, p: self.uv_paint.op_uv_stitch(oid, p),
-            "paint_new_texture": lambda oid, p: self.uv_paint.op_paint_new_texture(oid, p),
-            "paint_dabs": lambda oid, p: self.uv_paint.op_paint_dabs(oid, p),
-            "paint_flood_fill": lambda oid, p: self.uv_paint.op_paint_flood_fill(oid, p),
             "paint_undo": lambda oid, _p: self.uv_paint.op_paint_undo_redo(oid, is_redo=False),
             "paint_redo": lambda oid, _p: self.uv_paint.op_paint_undo_redo(oid, is_redo=True),
-            "weight_paint_stroke": lambda oid, p: self.uv_paint.op_weight_paint_stroke(oid, p),
-            "weight_set_active_group": lambda oid, p: self.uv_paint.op_weight_set_active_group(oid, p),
-            "weight_normalize_all": lambda oid, p: self.uv_paint.op_weight_normalize_all(oid, p),
-            "weight_mirror": lambda oid, p: self.uv_paint.op_weight_mirror(oid, p),
-            "weight_auto_weights": lambda oid, p: self.uv_paint.op_weight_auto_weights(oid, p),
-            "weight_blur_all": lambda oid, p: self.uv_paint.op_weight_blur_all(oid, p),
-            "weight_gradient": lambda oid, p: self.uv_paint.op_weight_gradient(oid, p),
-            "weight_clean": lambda oid, p: self.uv_paint.op_weight_clean(oid, p),
-            "weight_limit_total": lambda oid, p: self.uv_paint.op_weight_limit_total(oid, p),
-            "shapekey_add": lambda oid, p: self.deform_ops.op_shapekey_add(oid, p),
-            "shapekey_remove": lambda oid, p: self.deform_ops.op_shapekey_remove(oid, p),
-            "shapekey_rename": lambda oid, p: self.deform_ops.op_shapekey_rename(oid, p),
-            "shapekey_set_active": lambda oid, p: self.deform_ops.op_shapekey_set_active(oid, p),
-            "shapekey_set_value": lambda oid, p: self.deform_ops.op_shapekey_set_value(oid, p),
-            "shapekey_keyframe": lambda oid, p: self.deform_ops.op_shapekey_keyframe(oid, p),
-            "shapekey_set_props": lambda oid, p: self.deform_ops.op_shapekey_set_props(oid, p),
-            "shapekey_transfer": lambda oid, p: self.deform_ops.op_shapekey_transfer(oid, p),
-            "constraint_add": lambda oid, p: self.deform_ops.op_constraint_add(oid, p),
-            "constraint_update": lambda oid, p: self.deform_ops.op_constraint_update(oid, p),
-            "constraint_remove": lambda oid, p: self.deform_ops.op_constraint_remove(oid, p),
-            "constraint_reorder": lambda oid, p: self.deform_ops.op_constraint_reorder(oid, p),
-            "constraint_set_target": lambda oid, p: self.deform_ops.op_constraint_set_target(oid, p),
-            "constraint_duplicate": lambda oid, p: self.deform_ops.op_constraint_duplicate(oid, p),
-            "constraint_apply": lambda oid, p: self.deform_ops.op_constraint_apply(oid, p),
-            "constraint_copy_to_selected": lambda oid, p: self.deform_ops.op_constraint_copy_to_selected(oid, p),
-            "constraint_helper_op": lambda oid, p: self.deform_ops.op_constraint_helper_op(oid, p),
-            "physics_set_rigidbody": lambda oid, p: self.physics_ops.op_physics_set_rigidbody(oid, p),
-            "physics_set_cloth": lambda oid, p: self.physics_ops.op_physics_set_cloth(oid, p),
-            "physics_set_softbody": lambda oid, p: self.physics_ops.op_physics_set_softbody(oid, p),
-            "physics_set_collision": lambda oid, p: self.physics_ops.op_physics_set_collision(oid, p),
-            "physics_bake_start": lambda oid, p: self.physics_ops.op_physics_bake_start(oid, p),
-            "physics_bake_cancel": lambda oid, p: self.physics_ops.op_physics_bake_cancel(oid, p),
-            "physics_free_bake": lambda oid, p: self.physics_ops.op_physics_free_bake(oid, p),
-            "world_set_mode": lambda oid, p: self.render_ops.op_world_set_mode(oid, p),
-            "compositor_update": lambda oid, p: self.render_ops.op_compositor_update(oid, p),
-            "render_queue_start": lambda oid, p: self.render_ops.op_render_queue_start(oid, p),
-            "render_cancel": lambda oid, p: self.render_ops.op_render_cancel(oid, p),
-            "add_shape_key": lambda oid, p: self.deform_ops.op_shapekey_add(oid, p),
-            "set_shape_key": lambda oid, p: self.deform_ops.op_shapekey_set_value(oid, p),
-            # Materials, Cameras, Lights, Rigging & Render
-            "set_material": self._op_set_material,
-            "add_material_slot": self._op_add_material_slot,
-            "remove_material_slot": self._op_remove_material_slot,
-            "assign_material_slot": self._op_assign_material_slot,
-            "set_active_material_slot": self._op_set_active_material_slot,
-            "set_light_props": self._op_set_light_props,
-            "set_camera_props": self._op_set_camera_props,
-            "place_camera": self._op_place_camera,
-            "add_light": self._op_add_light,
-            "add_armature": self._op_add_armature,
-            "parent_to_armature": self._op_parent_to_armature,
-            "render_still": self._op_render_still,
-            "undo": self._op_undo,
-            "redo": self._op_redo,
-            "sync_all": self._op_sync_all,
-            # Full Blender 5.30 Manual Parity — Batches 5-18 Handlers
-            "get_full_node_catalog": lambda oid, p: self.node_registry_ext.op_get_full_node_catalog(oid, p),
-            "texture_node_tree": lambda oid, p: self.node_registry_ext.op_texture_node_tree(oid, p),
-            "node_group_nav": lambda oid, p: self.node_registry_ext.op_node_group_nav(oid, p),
-            "node_wrangler_op": lambda oid, p: self.node_registry_ext.op_node_wrangler_op(oid, p),
-            "get_spreadsheet_data": lambda oid, p: self.node_registry_ext.op_get_spreadsheet_data(oid, p),
-            "add_blender_object": lambda oid, p: self.object_types_ops.op_add_blender_object(oid, p),
-            "edit_text_object": lambda oid, p: self.object_types_ops.op_edit_text_object(oid, p),
-            "edit_metaball": lambda oid, p: self.object_types_ops.op_edit_metaball(oid, p),
-            "edit_lattice": lambda oid, p: self.object_types_ops.op_edit_lattice(oid, p),
-            "edit_curve_ops": lambda oid, p: self.object_types_ops.op_edit_curve_ops(oid, p),
-            "edit_point_cloud": lambda oid, p: self.object_types_ops.op_edit_point_cloud(oid, p),
-            "mesh_select_ext": lambda oid, p: self.mesh_extra_ops.op_mesh_select_ext(oid, p),
-            "mesh_edit_ext": lambda oid, p: self.mesh_extra_ops.op_mesh_edit_ext(oid, p),
-            "mesh_data_layers": lambda oid, p: self.mesh_extra_ops.op_mesh_data_layers(oid, p),
-            "uv_ext": lambda oid, p: self.mesh_extra_ops.op_uv_ext(oid, p),
-            "gp3_draw_shape": lambda oid, p: self.gp3_ext_ops.op_gp3_draw_shape(oid, p),
-            "gp3_edit_ext": lambda oid, p: self.gp3_ext_ops.op_gp3_edit_ext(oid, p),
-            "gp3_paint": lambda oid, p: self.gp3_ext_ops.op_gp3_paint(oid, p),
-            "sculpt_extended": lambda oid, p: self.sculpt_paint_ext_ops.op_sculpt_extended(oid, p),
-            "curves_sculpt": lambda oid, p: self.sculpt_paint_ext_ops.op_curves_sculpt(oid, p),
-            "paint_ext": lambda oid, p: self.sculpt_paint_ext_ops.op_paint_ext(oid, p),
-            "armature_ext": lambda oid, p: self.anim_rig_ext_ops.op_armature_ext(oid, p),
-            "pose_ext": lambda oid, p: self.anim_rig_ext_ops.op_pose_ext(oid, p),
-            "timeline_markers_keysets": lambda oid, p: self.anim_rig_ext_ops.op_timeline_markers_keysets(oid, p),
-            "insert_keyframe_keyingset": lambda oid, p: self.anim_rig_ext_ops.op_insert_keyframe_keyingset(oid, p),
-            "clear_keyframes": lambda oid, p: self.anim_rig_ext_ops.op_clear_keyframes(oid, p),
-            "fmodifier_op": lambda oid, p: self.anim_rig_ext_ops.op_fmodifier_op(oid, p),
-            "fcurve_channel_op": lambda oid, p: self.anim_rig_ext_ops.op_fcurve_channel_op(oid, p),
-            "driver_variables_op": lambda oid, p: self.anim_rig_ext_ops.op_driver_variables_op(oid, p),
-            "physics_rb_world_and_constraints": lambda oid, p: self.physics_ext_ops.op_physics_rb_world_and_constraints(oid, p),
-            "physics_fluid": lambda oid, p: self.physics_ext_ops.op_physics_fluid(oid, p),
-            "physics_dynamic_paint": lambda oid, p: self.physics_ext_ops.op_physics_dynamic_paint(oid, p),
-            "add_force_field": lambda oid, p: self.physics_ext_ops.op_add_force_field(oid, p),
-            "particle_system_op": lambda oid, p: self.physics_ext_ops.op_particle_system_op(oid, p),
-            "physics_toggle": lambda oid, p: self.physics_ext_ops.op_physics_toggle(oid, p),
-            "render_engine_props": lambda oid, p: self.render_ext_ops.op_render_engine_props(oid, p),
-            "view_layer_op": lambda oid, p: self.render_ext_ops.op_view_layer_op(oid, p),
-            "light_linking_op": lambda oid, p: self.render_ext_ops.op_light_linking_op(oid, p),
-            "cycles_bake": lambda oid, p: self.render_ext_ops.op_cycles_bake(oid, p),
-            "freestyle_op": lambda oid, p: self.render_ext_ops.op_freestyle_op(oid, p),
-            "vse_ext": lambda oid, p: self.vse_clip_ext_ops.op_vse_ext(oid, p),
-            "clip_ext": lambda oid, p: self.vse_clip_ext_ops.op_clip_ext(oid, p),
-            "mask_op": lambda oid, p: self.vse_clip_ext_ops.op_mask_op(oid, p),
-            "image_editor_op": lambda oid, p: self.viewport_image_ops.op_image_editor_op(oid, p),
-            "scene_object_ext": lambda oid, p: self.viewport_image_ops.op_scene_object_ext(oid, p),
-            "import_export_ext": lambda oid, p: self.files_assets_ops.op_import_export_ext(oid, p),
-            "blend_data_ops": lambda oid, p: self.files_assets_ops.op_blend_data_ops(oid, p),
-            "library_link_append": lambda oid, p: self.files_assets_ops.op_library_link_append(oid, p),
-            "asset_browser_op": lambda oid, p: self.files_assets_ops.op_asset_browser_op(oid, p),
-            "project_settings": lambda oid, p: self.files_assets_ops.op_project_settings(oid, p),
-            "outliner_ext": lambda oid, p: self.outliner_prefs_f3_ops.op_outliner_ext(oid, p),
-            "preferences_and_addons": lambda oid, p: self.outliner_prefs_f3_ops.op_preferences_and_addons(oid, p),
-            "f3_search": lambda oid, p: self.outliner_prefs_f3_ops.op_f3_search(oid, p),
-            "dispatch_f3_op": lambda oid, p: self.outliner_prefs_f3_ops.op_dispatch_f3_op(oid, p),
-            "repeat_last": self._op_repeat_last,
-            "viewport_action_op": lambda oid, p: self.viewport_image_ops.op_viewport_action(oid, p),
-            "info_and_text_blocks": lambda oid, p: self.outliner_prefs_f3_ops.op_info_and_text_blocks(oid, p),
-            # Universal Blender 5.30 Feature Windows, Popovers, Sidebars & F9 Schema
-            "get_properties_context": lambda oid, p: self.panel_introspector.op_get_properties_context(oid, p),
-            "set_panel_rna_prop": lambda oid, p: self.panel_introspector.op_set_panel_rna_prop(oid, p),
-            "get_viewport_popover": lambda oid, p: self.viewport_inspector_ops.op_get_viewport_popover(oid, p),
-            "get_viewport_sidebar": lambda oid, p: self.viewport_inspector_ops.op_get_viewport_sidebar(oid, p),
-            "get_editor_inspector": lambda oid, p: self.viewport_inspector_ops.op_get_editor_inspector(oid, p),
-            "get_last_op_schema": lambda oid, p: self.viewport_inspector_ops.op_get_last_op_schema(oid, p),
-        }
+            "add_shape_key": self.deform_ops.op_shapekey_add,
+            "set_shape_key": self.deform_ops.op_shapekey_set_value,
+            "viewport_action_op": self.viewport_image_ops.op_viewport_action,
+        })
+
+        self._op_handlers = handlers
         self._last_handlers_keys = sorted(handlers.keys())
+        return handlers
+
+    _READ_OPS: frozenset[str] = frozenset({
+        "camera_preview", "copy_pose", "f3_search", "get_constraint_catalog", "get_editor_inspector",
+        "get_fcurves", "get_full_node_catalog", "get_last_op_schema", "get_modifier_catalog",
+        "get_motion_path", "get_node_catalog", "get_onion_skin", "get_properties_context",
+        "get_shader_fx_catalog", "get_spreadsheet_data", "get_timeline", "get_viewport_popover",
+        "get_viewport_sidebar", "list_files", "mesh_select_ext", "pack_node_tree",
+        "select_all", "select_bone", "select_edge_loop", "select_elements", "select_lasso",
+        "select_linked", "select_objects", "set_blender_mode", "set_edit_mode", "set_frame",
+        "solo_object", "sync_all", "uv_get_layout",
+    })
+    _EXTERNAL_OPS: frozenset[str] = frozenset({
+        "adjust_last_op", "cycles_bake", "export_asset", "export_glb", "new_scene", "open_blend",
+        "paint_dabs", "paint_flood_fill", "paint_redo", "paint_undo", "physics_bake_cancel",
+        "physics_bake_start", "prepare_gui_handoff", "redo", "render_cancel", "render_queue_start",
+        "render_still", "repeat_last", "save_as", "save_blend", "undo",
+    })
+    _STREAMING_DRAG_OPS: frozenset[str] = frozenset({
+        "gp3_edit_points", "gp3_layer_op", "gp3_sculpt_stroke", "move_bone_joint",
+        "move_curve_point", "move_elements", "pose_bone", "rotate_elements", "scale_elements",
+        "sculpt_face_set_op", "sculpt_mask_clear", "sculpt_stroke", "set_camera_props",
+        "set_light_props", "set_pose_bone_transform", "set_rna_prop", "shapekey_keyframe",
+        "shapekey_set_value", "transform", "transform_multi", "uv_pin", "uv_stitch",
+        "uv_transform_islands", "weight_paint_stroke", "weight_set_active_group",
+    })
+
+    @classmethod
+    def get_op_category(cls, op_name: str) -> str:
+        """Classify an operation as 'read', 'external', or 'mutate' for central undo recording."""
+        key = str(op_name or "").strip().lower()
+        if key in cls._READ_OPS:
+            return "read"
+        if key in cls._EXTERNAL_OPS:
+            return "external"
+        return "mutate"
+
+    def execute_command(self, op: str, object_id: str, params: dict[str, Any]) -> OpResult:
+        op_lower = op.strip().lower()
+        handlers = self.get_handlers()
         handler = handlers.get(op_lower)
         if handler is None:
             return OpResult(False, op, object_id, f"Unknown modeling operation: '{op}'", self.revision, [], [])
+
+        op_cat = self.get_op_category(op_lower)
+
+        # Anything already unused before this operation belongs to the user, not to us.
+        if op_cat != "read" and not self._in_adjust_last_op:
+            self._preexisting_orphans = self._zero_user_uids()
 
         adjustable_ops = {
             "extrude", "inset", "bevel", "subdivide", "loop_cut", "smooth",
@@ -3038,6 +3299,18 @@ class BlenderMeshEngine:
         except Exception:
             _gui_edit_obj_name = ""
 
+        owns_central_snap = False
+        if (
+            op_cat == "mutate"
+            and not self._in_adjust_last_op
+            and op_lower not in self._STREAMING_DRAG_OPS
+            and self._pending_central_snap is None
+            and HAS_BPY
+        ):
+            self._pending_central_snap = self._capture_snapshot()
+            self._handler_pushed_undo = False
+            owns_central_snap = True
+
         try:
             raw_res = handler(object_id, params)
             if isinstance(raw_res, OpResult):
@@ -3063,6 +3336,10 @@ class BlenderMeshEngine:
             if len(self._op_history) > 200:
                 self._op_history = self._op_history[-200:]
         except Exception as exc:
+            if owns_central_snap and self._pending_central_snap is not None:
+                unused = self._pending_central_snap
+                self._pending_central_snap = None
+                self._free_snapshot(unused)
             return OpResult(False, op, object_id, f"Operation '{op}' failed: {exc}", self.revision, [], [])
         finally:
             if (
@@ -3081,12 +3358,23 @@ class BlenderMeshEngine:
                     except Exception:
                         pass
 
+        if owns_central_snap:
+            pending_sn = self._pending_central_snap
+            self._pending_central_snap = None
+            if pending_sn is not None:
+                if res.ok and not self._handler_pushed_undo:
+                    self._commit_undo_snapshot(pending_sn)
+                else:
+                    self._free_snapshot(pending_sn)
+            self._handler_pushed_undo = False
+
         post_undo_snap = (
             self._undo_stack[-1]
             if (op_lower == "add_primitive" and res.ok and self._undo_stack and self._undo_stack[-1] is not prev_undo_snap)
             else None
         )
         if res.ok and (post_undo_snap is not None or pre_mesh_geo is not None) and not self._in_adjust_last_op:
+            old_rec = self._last_op_record
             self._last_op_record = {
                 "op": op_lower,
                 "object_id": res.object_id or object_id,
@@ -3094,6 +3382,8 @@ class BlenderMeshEngine:
                 "pre_snapshot": post_undo_snap,
                 "pre_mesh_geo": pre_mesh_geo,
             }
+            if isinstance(old_rec, dict) and isinstance(old_rec.get("pre_snapshot"), _SceneSnapshot):
+                self._free_snapshot(old_rec["pre_snapshot"])
 
         # Propagate dirty_objects across linked instances sharing the same mesh/curve data-block
         if res.ok and res.dirty_objects and op_lower not in ("add_primitive", "duplicate", "clone_pull", "linked_duplicate", "separate_selection"):
@@ -3541,14 +3831,13 @@ class BlenderMeshEngine:
         rec_undo = bool(params.get("record_undo", True))
         self._record_drag_undo("transform", obj.name, rec_undo)
 
-        self._ensure_quaternion_rotation(obj)
         self._apply_world_transform_record(obj, params, skip_relative_delta=False)
 
         if self.anim_ops.auto_key and rec_undo:
             fr = int(self._scene().frame_current)
             try:
                 obj.keyframe_insert(data_path="location", frame=fr)
-                obj.keyframe_insert(data_path="rotation_quaternion", frame=fr)
+                obj.keyframe_insert(data_path=self._rotation_keyframe_data_path(obj), frame=fr)
                 obj.keyframe_insert(data_path="scale", frame=fr)
             except Exception:
                 pass
@@ -3607,7 +3896,6 @@ class BlenderMeshEngine:
         vl = self._view_layer()
 
         for obj, rec in resolved:
-            self._ensure_quaternion_rotation(obj)
             has_parent_in_batch = self._has_ancestor_in_set(obj, batch_names)
             if has_parent_in_batch:
                 vl.update()
@@ -3617,7 +3905,7 @@ class BlenderMeshEngine:
                 fr = int(self._scene().frame_current)
                 try:
                     obj.keyframe_insert(data_path="location", frame=fr)
-                    obj.keyframe_insert(data_path="rotation_quaternion", frame=fr)
+                    obj.keyframe_insert(data_path=self._rotation_keyframe_data_path(obj), frame=fr)
                     obj.keyframe_insert(data_path="scale", frame=fr)
                 except Exception:
                     pass
@@ -5094,10 +5382,9 @@ class BlenderMeshEngine:
         apply_scl = bool(params.get("scale", True))
 
         self._push_undo()
-        self._ensure_quaternion_rotation(obj)
         from mathutils import Matrix
         mat_loc = Matrix.Translation(obj.location) if apply_loc else Matrix.Identity(4)
-        mat_rot = obj.rotation_quaternion.to_matrix().to_4x4() if apply_rot else Matrix.Identity(4)
+        mat_rot = self._read_rotation_quaternion(obj).to_matrix().to_4x4() if apply_rot else Matrix.Identity(4)
         mat_scl = Matrix.Diagonal((obj.scale.x, obj.scale.y, obj.scale.z, 1.0)) if apply_scl else Matrix.Identity(4)
         bake_mat = mat_loc @ mat_rot @ mat_scl
 
@@ -5120,7 +5407,7 @@ class BlenderMeshEngine:
         if apply_loc:
             obj.location = Vector((0.0, 0.0, 0.0))
         if apply_rot:
-            obj.rotation_quaternion = Quaternion((1.0, 0.0, 0.0, 0.0))
+            self._write_rotation_quaternion_preserving_mode(obj, Quaternion((1.0, 0.0, 0.0, 0.0)))
         if apply_scl:
             obj.scale = Vector((1.0, 1.0, 1.0))
 
@@ -5430,6 +5717,10 @@ class BlenderMeshEngine:
             obj.data.show_safe_areas = bool(params["show_safe_areas"])
         if bool(params.get("set_active", False)):
             self._scene().camera = obj
+        if "location" in params and isinstance(params["location"], (list, tuple)) and len(params["location"]) >= 3:
+            lx, ly, lz = float(params["location"][0]), float(params["location"][1]), float(params["location"][2])
+            if math.isfinite(lx) and math.isfinite(ly) and math.isfinite(lz):
+                obj.location = Vector((lx, ly, lz))
         self.revision += 1
         return OpResult(True, "set_camera_props", obj.name, f"Updated camera '{obj.name}'", self.revision, [], [])
 
@@ -5732,26 +6023,10 @@ class BlenderMeshEngine:
         return OpResult(True, "rename_object", obj.name, f"Renamed '{old_name}' -> '{obj.name}'", self.revision, [obj.name] if obj.type in ("MESH", "CURVE") else [], [old_name])
 
     def _op_save_blend(self, _object_id: str, params: dict[str, Any]) -> OpResult:
-        os.makedirs(SAVES_DIR, exist_ok=True)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        fname = str(params.get("filename") or f"spatialblend_{stamp}.blend")
-        if not fname.endswith(".blend"):
-            fname += ".blend"
-        out_path = os.path.join(SAVES_DIR, fname)
-        with self._ctx_override():
-            bpy.ops.wm.save_as_mainfile(filepath=out_path, copy=True)
-        return OpResult(True, "save_blend", "", f"Saved Blender project: {out_path}", self.revision, [], [])
+        return self.file_ops.op_save_blend(params, save_as=False)
 
     def _op_export_glb(self, _object_id: str, params: dict[str, Any]) -> OpResult:
-        os.makedirs(EXPORTS_DIR, exist_ok=True)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        fname = str(params.get("filename") or f"spatialblend_{stamp}.glb")
-        if not fname.endswith(".glb"):
-            fname += ".glb"
-        out_path = os.path.join(EXPORTS_DIR, fname)
-        with self._ctx_override():
-            bpy.ops.export_scene.gltf(filepath=out_path, export_format="GLB")
-        return OpResult(True, "export_glb", "", f"Exported GLB: {out_path}", self.revision, [], [])
+        return self.file_ops.op_export_asset({**params, "format": "glb"})
 
     # ------------------------------------------------------------------
     # Milestone 3: 3D Mid-Air Curves/Tubes, 6-DoF Sculpt, Voxel Remesh, Pose & Shape Keys
@@ -6487,8 +6762,10 @@ class BlenderMeshEngine:
     def _op_undo(self, _object_id: str, _params: dict[str, Any]) -> OpResult:
         if not self._undo_stack:
             return OpResult(False, "undo", "", "Nothing to undo", self.revision, [], [])
+        popped = self._undo_stack.pop()
         self._redo_stack.append(self._capture_snapshot())
-        removed = self._restore_snapshot(self._undo_stack.pop())
+        removed = self._restore_snapshot(popped)
+        self._free_snapshot(popped)
         self.revision += 1
         topo_objs = self._collect_undo_topology_objects()
         return OpResult(
@@ -6507,8 +6784,10 @@ class BlenderMeshEngine:
     def _op_redo(self, _object_id: str, _params: dict[str, Any]) -> OpResult:
         if not self._redo_stack:
             return OpResult(False, "redo", "", "Nothing to redo", self.revision, [], [])
+        popped = self._redo_stack.pop()
         self._undo_stack.append(self._capture_snapshot())
-        removed = self._restore_snapshot(self._redo_stack.pop())
+        removed = self._restore_snapshot(popped)
+        self._free_snapshot(popped)
         self.revision += 1
         topo_objs = self._collect_undo_topology_objects()
         return OpResult(

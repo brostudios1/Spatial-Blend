@@ -89,6 +89,14 @@ var _panel_id: String = PANEL_ID
 var _active_object_id: String = ""
 var _image_name: String = ""
 var _colorspace: String = "sRGB"
+
+
+func get_active_image_name() -> String:
+	return _image_name
+
+
+func get_active_colorspace() -> String:
+	return _colorspace
 var _image_selector: OptionButton = null
 var _colorspace_selector: OptionButton = null
 var _scope_canvas: ScopeCanvas = null

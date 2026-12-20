@@ -492,6 +492,14 @@ class DeformOpsHandler:
         kb = obj.data.shape_keys.key_blocks.get(kname)
         if kb is None:
             return OpResult(False, "shapekey_set_props", object_id, f"Shape key '{kname}' not found", self.engine.revision, [], [])
+        new_value: float | None = None
+        if "value" in params:
+            try:
+                new_value = float(params["value"])
+            except (TypeError, ValueError, OverflowError):
+                new_value = math.nan
+            if not math.isfinite(new_value):
+                return OpResult(False, "shapekey_set_props", obj.name, "Invalid shape key value", self.engine.revision, [], [])
         self.engine._push_undo()
         sk_block = obj.data.shape_keys
         if "use_relative" in params:
@@ -515,6 +523,8 @@ class DeformOpsHandler:
                 kb.slider_max = float(params["slider_max"])
             except (TypeError, ValueError):
                 pass
+        if new_value is not None:
+            kb.value = max(kb.slider_min, min(kb.slider_max, new_value))
         if bool(params.get("reset_timing", False)):
             for i_kb, block in enumerate(sk_block.key_blocks):
                 block.frame = float(i_kb * 10)

@@ -706,7 +706,7 @@ class ModifierStackOpsHandler:
         import rna_introspector as ri
         import bpy
         target_type = params.get("target")
-        prop_name = params.get("prop_name")
+        prop_name = params.get("prop_name") or params.get("prop")
         value = params.get("value")
         
         # Resolve target struct
@@ -724,7 +724,10 @@ class ModifierStackOpsHandler:
         elif target_type == "constraint":
             obj = bpy.data.objects.get(object_id)
             con_name = params.get("constraint_name")
-            struct = obj.constraints.get(con_name) if obj else None
+            owner = obj
+            if obj and str(params.get("owner_type", "OBJECT")).upper() == "BONE":
+                owner = obj.pose.bones.get(str(params.get("bone_name", ""))) if obj.pose else None
+            struct = owner.constraints.get(con_name) if owner else None
         elif target_type == "data":
             obj = bpy.data.objects.get(object_id)
             struct = obj.data if obj else None
@@ -787,10 +790,12 @@ class ModifierStackOpsHandler:
         import rna_introspector as ri
         import bpy
         owner_id = None
-        data_path = params.get("data_path")
+        data_path = params.get("data_path") or params.get("prop")
+        if not data_path:
+            return OpResult.make_err("Missing data_path/prop")
         
         # Resolve owner_id from object_id and target_type
-        target_type = params.get("target_type", "object")
+        target_type = params.get("target_type") or params.get("target") or "object"
         if target_type == "object":
             owner_id = bpy.data.objects.get(object_id)
         elif target_type == "modifier":

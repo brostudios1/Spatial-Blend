@@ -84,6 +84,9 @@ class GP3ExtOpsHandler:
             placement = params.get("placement") if isinstance(params.get("placement"), dict) else params
             layer, _frame, drawing = self._active_drawing(obj)
 
+            if tool == "fill":
+                return self.engine.sculpt_draw.op_gp3_fill_stroke(object_id, params)
+
             if tool in ("tint", "trim", "carver", "interpolate"):
                 return self._apply_special_tool(obj, layer, drawing, tool, params)
 

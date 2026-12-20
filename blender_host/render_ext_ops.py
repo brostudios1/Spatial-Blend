@@ -267,7 +267,8 @@ class RenderExtOpsHandler:
                 if "frame_end" in params:
                     scene.frame_end = int(params["frame_end"])
                 if "filepath" in params:
-                    scene.render.filepath = str(params["filepath"])
+                    from file_ops import RENDERS_DIR, safe_host_path
+                    scene.render.filepath = safe_host_path(params["filepath"], base_dir=RENDERS_DIR, create_parent=True)
                 if "file_format" in params:
                     scene.render.image_settings.file_format = str(params["file_format"])
                 if bool(params.get("execute", False)):
@@ -286,7 +287,9 @@ class RenderExtOpsHandler:
                 if bool(params.get("execute", False)):
                     fp = str(params.get("filepath") or scene.render.filepath)
                     if fp:
-                        bpy.ops.sound.mixdown(filepath=fp, codec=codec)
+                        from file_ops import RENDERS_DIR, safe_host_path
+                        safe_fp = safe_host_path(fp, base_dir=RENDERS_DIR, create_parent=True)
+                        bpy.ops.sound.mixdown(filepath=safe_fp, codec=codec)
                 return OpResult(ok=True, data={"audio_codec": codec})
 
             return OpResult(ok=False, error=f"Unknown action: {action}")
@@ -468,6 +471,10 @@ class RenderExtOpsHandler:
             elif action == "disable":
                 scene.render.use_freestyle = False
                 return OpResult(ok=True)
+
+            elif action == "toggle":
+                scene.render.use_freestyle = bool(params["enabled"]) if "enabled" in params else (not bool(scene.render.use_freestyle))
+                return OpResult(ok=True, data={"use_freestyle": bool(scene.render.use_freestyle)})
             
             elif action == "lineset":
                 layer_name = params.get("layer_name", "")

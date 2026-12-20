@@ -18,6 +18,8 @@ import sys
 import tempfile
 import traceback
 
+os.environ.setdefault("SPATIALBLEND_ALLOWED_ROOTS", tempfile.gettempdir())
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BLENDER_HOST_DIR = os.path.join(REPO_ROOT, "blender_host")
 if BLENDER_HOST_DIR not in sys.path:
@@ -100,13 +102,16 @@ def test_w1_object_and_scene_management() -> None:
     r_cam = eng.execute_command("place_camera", "", {"name": "MainCam", "lens": 50.0})
     _assert(r_cam.ok and bpy.data.objects.get("MainCam") is not None, "place_camera failed")
 
-    # Euler -> Quaternion conversion must preserve rotation (not wipe to identity!)
+    # Serializing scene state is read-only: it must not change the user's rotation mode or rotation.
     c1 = eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "EulerBox", "pos": [1.0, 1.0, 0.0]}).object_id
     e_obj = bpy.data.objects[c1]
     e_obj.rotation_mode = "XYZ"
     e_obj.rotation_euler = Euler((0.0, 0.0, math.radians(90.0)), "XYZ")
     _ = eng.build_scene_state()
-    _assert(e_obj.rotation_mode == "QUATERNION", "Expected QUATERNION mode")
+    _assert(e_obj.rotation_mode == "XYZ", "build_scene_state changed rotation_mode")
+    _assert(abs(e_obj.rotation_euler.z - math.radians(90.0)) < 1e-5, "build_scene_state changed rotation")
+    # Explicit conversion must still preserve the rotation.
+    eng._ensure_quaternion_rotation(e_obj)
     ang = e_obj.rotation_quaternion.angle
     _assert(abs(ang - math.radians(90.0)) < 0.02, f"Euler rotation wiped during QUATERNION switch: angle={ang}")
 
@@ -1220,19 +1225,34 @@ def test_w12_godot_host_command_contract_and_leases() -> None:
     eng = _fresh_engine()
     mesh_ops_src = open(os.path.join(BLENDER_HOST_DIR, "mesh_ops.py"), encoding="utf-8", errors="ignore").read()
     hw_src = open(os.path.join(BLENDER_HOST_DIR, "host_worker.py"), encoding="utf-8", errors="ignore").read()
-    m_h = re.search(r"handlers\s*=\s*\{(.*?)\n        \}", mesh_ops_src, flags=re.DOTALL)
-    _assert(m_h is not None, "Could not locate handlers dictionary in mesh_ops.py")
-    valid_ops = set(re.findall(r'"([a-z0-9_]+)"\s*:', m_h.group(1))) | set(re.findall(r'op\s*==\s*"([a-z0-9_]+)"', hw_src))
+    host_handlers = eng.get_handlers()
+    _assert(len(host_handlers) >= 293, f"Expected >=293 registered host handlers, got {len(host_handlers)}")
+    _assert(eng.get_handlers() is host_handlers, "get_handlers() must return a cached dispatch dict")
+    host_ops = set(host_handlers.keys())
+    valid_ops = host_ops | set(re.findall(r'op\s*==\s*"([a-z0-9_]+)"', hw_src))
+
+    # Guard against duplicate local OpResult wrapper shims across blender_host/
+    shim_files = []
+    for fn in os.listdir(BLENDER_HOST_DIR):
+        if fn.endswith(".py") and fn != "mesh_ops.py":
+            psrc = open(os.path.join(BLENDER_HOST_DIR, fn), encoding="utf-8", errors="ignore").read()
+            if re.search(r"^\s*(?:def|class)\s+OpResult\b", psrc, flags=re.MULTILINE):
+                shim_files.append(fn)
+    _assert(not shim_files, f"Duplicate OpResult shim(s) found in blender_host/: {shim_files}")
 
     gd_dir = os.path.join(REPO_ROOT, "spatial_client", "scripts")
     godot_sent: set[str] = set()
+    godot_mentioned: set[str] = set()
     for fn in os.listdir(gd_dir):
         if fn.endswith(".gd"):
             txt = open(os.path.join(gd_dir, fn), encoding="utf-8", errors="ignore").read()
             godot_sent.update(re.findall(r'send_command\(\s*"([a-z0-9_]+)"', txt))
             godot_sent.update(re.findall(r'command_requested\.emit\(\s*"([a-z0-9_]+)"', txt))
+            godot_mentioned.update(re.findall(r'"([a-z0-9_]+)"', txt))
     unknown_gd = sorted(godot_sent - valid_ops)
     _assert(not unknown_gd, f"Godot sends unknown command(s) missing from blender_host: {unknown_gd}")
+    unwired_host = sorted(host_ops - godot_mentioned)
+    _assert(not unwired_host, f"Registered host op(s) with ZERO references in spatial_client/scripts/: {unwired_host}")
 
     relay_src = open(os.path.join(REPO_ROOT, "relay_server", "relay.py"), encoding="utf-8", errors="ignore").read()
     m_lg = re.search(r"LEASE_GUARDED_OPS = frozenset\(\{(.*?)\}\)", relay_src, flags=re.DOTALL)
@@ -2390,6 +2410,7 @@ def test_full_parity_batches_6_to_11_objects_mesh_gp3_sculpt_anim() -> None:
         _assert(r.ok, f"add_blender_object({otype}) failed: {r.message}")
 
     # Batch 7: Mesh Select Ext, Edit Ext (Clean Up / Poke / Triangulate / Normals), Data Layers & UV Ext
+    _assert(eng.execute_command("select_all", "Cube", {"select": True, "selection_mode": "face"}).ok, "select_all Cube failed")
     _assert(eng.execute_command("mesh_edit_ext", "Cube", {"action": "poke_faces"}).ok, "poke_faces failed")
     _assert(eng.execute_command("mesh_edit_ext", "Cube", {"action": "normals", "sub": "recalc_outside"}).ok, "normals recalc failed")
     _assert(eng.execute_command("mesh_data_layers", "Cube", {"layer_kind": "uv_maps", "action": "add", "name": "UVMap2"}).ok, "uv_maps add failed")
@@ -2533,6 +2554,7 @@ def test_overnight_batch1_critical_host_fixes() -> None:
     _assert(r_me.ok, f"ExtraCube failed: {r_me.message}")
     extra = bpy.data.objects["ExtraCube"]
 
+    _assert(eng.execute_command("select_all", "ExtraCube", {"select": True, "selection_mode": "edge"}).ok, "select_all ExtraCube failed")
     r_crease = eng.execute_command("mesh_edit_ext", "ExtraCube", {"action": "crease", "value": 0.75})
     _assert(r_crease.ok, f"mesh_edit_ext crease failed: {r_crease.message}")
     _assert(extra.data.attributes.get("crease_edge") is not None, "crease_edge attribute not created")
@@ -2651,7 +2673,7 @@ def test_overnight_batch2_bridges_f3_and_introspector() -> None:
     r_fm_set = eng.execute_command("set_panel_rna_prop", "B2Cube", {"rna_path": "fmodifier:B2Cube:0:0", "prop": "reference_value", "value": 2.5})
     _assert(r_fm_set.ok, f"set_panel_rna_prop fmodifier:* failed: {r_fm_set.message}")
     r_pref_set = eng.execute_command("set_panel_rna_prop", "", {"rna_path": "prefs.navigation", "prop": "use_zoom_to_mouse", "value": True})
-    _assert(r_pref_set.ok, f"set_panel_rna_prop prefs.navigation failed: {r_pref_set.message}")
+    _assert(not r_pref_set.ok, "set_panel_rna_prop must reject prefs.* writes (B-03)")
     r_msk = eng.execute_command("mask_op", "", {"action": "create", "name": "B2Mask"})
     _assert(r_msk.ok, f"mask_op create failed: {r_msk.message}")
     r_msk_set = eng.execute_command("set_panel_rna_prop", "", {"rna_path": "mask:B2Mask", "prop": "frame_start", "value": 5})
@@ -2742,6 +2764,8 @@ def test_overnight_wave3_mesh_deforms_uv_and_non_mesh() -> None:
         rs = eng.execute_command("mesh_select_ext", "W3Mesh", {"action": sel_act, "start": 0, "end": 3})
         _assert(rs.ok, f"mesh_select_ext {sel_act} failed: {rs.message}")
     for edit_act in ("bevel_weight", "mark_sharp", "clear_sharp", "extrude_along_normals", "extrude_individual", "extrude_to_cursor", "hook_to_new_object", "auto_merge_toggle"):
+        if edit_act != "auto_merge_toggle":
+            eng.execute_command("select_all", "W3Mesh", {"select": True, "selection_mode": "face"})
         re = eng.execute_command("mesh_edit_ext", "W3Mesh", {"action": edit_act, "offset": 0.05})
         _assert(re.ok, f"mesh_edit_ext {edit_act} failed: {re.message}")
     _assert(any(m.type == "HOOK" for m in mesh_obj.modifiers), "HOOK modifier not created")
@@ -2749,6 +2773,7 @@ def test_overnight_wave3_mesh_deforms_uv_and_non_mesh() -> None:
     # Batch 10: Interactive Mesh Deforms & Bisect/Spin/Screw
     _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W3Def", "pos": [2.0, 0.0, 0.0], "size": 0.6}).ok, "W3Def failed")
     for def_act in ("bisect", "shrink_fatten", "push_pull", "shear", "to_sphere", "bend", "vertex_slide", "spin", "screw"):
+        eng.execute_command("select_all", "W3Def", {"select": True, "selection_mode": "face"})
         rd = eng.execute_command("mesh_edit_ext", "W3Def", {"action": def_act, "steps": 4, "use_fill": True})
         _assert(rd.ok, f"mesh_edit_ext {def_act} failed: {rd.message}")
 
@@ -2959,6 +2984,391 @@ def test_overnight_wave6_vse_clip_mask_render_projects() -> None:
         _assert(r.ok, f"blend_data_ops {fop} failed: {r.message}")
 
 
+def test_audit_payload_contract_and_radial_coverage() -> None:
+    """SB-37: Static AST payload contract across spatial_client/scripts/*.gd plus radial menu coverage & duplicate-arm guard."""
+    import ast
+    import glob
+    import inspect
+    import re
+    import textwrap
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    eng = BlenderMeshEngine(keep_default_scene=True)
+    handlers = eng.get_handlers()
+    _assert(len(handlers) >= 290, f"Expected >= 290 handlers, got {len(handlers)}")
+
+    allowed_unknown_ops = {"portal_start", "portal_stop", "portal_input"}
+    allowed_key_mismatches = {("insert_keyframe", "record_undo")}
+    allowed_action_mismatches = {("set_blender_mode", "SCULPT")}
+
+    def _collect_strings(fn, seen: set) -> set[str]:
+        fn = inspect.unwrap(fn)
+        raw_fn = getattr(fn, "__func__", fn)
+        owner = getattr(fn, "__self__", None)
+        if raw_fn in seen:
+            return set()
+        seen.add(raw_fn)
+        try:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(raw_fn)))
+        except Exception:
+            return {"<nosource>"}
+        out: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                out.add(node.value)
+            elif isinstance(node, ast.Call):
+                try:
+                    name = ast.unparse(node.func)
+                except Exception:
+                    continue
+                parts = name.split(".")
+                tgt = None
+                if parts[0] == "self" and owner is not None:
+                    tgt = owner
+                    for part in parts[1:]:
+                        tgt = getattr(tgt, part, None)
+                elif len(parts) == 1:
+                    tgt = raw_fn.__globals__.get(parts[0])
+                if inspect.ismethod(tgt) or inspect.isfunction(tgt):
+                    out |= _collect_strings(tgt, seen)
+        return out
+
+    def _balanced(src: str, start: int) -> str:
+        depth = 0
+        quote: str | None = None
+        i = start
+        while i < len(src):
+            ch = src[i]
+            if quote is not None:
+                if ch == "\\":
+                    i += 1
+                elif ch == quote:
+                    quote = None
+            elif ch in ("\"", "'"):
+                quote = ch
+            elif ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth -= 1
+                if depth == 0:
+                    return src[start:i + 1]
+            i += 1
+        return src[start:]
+
+    scripts_dir = os.path.join(REPO_ROOT, "spatial_client", "scripts")
+    gd_files = sorted(glob.glob(os.path.join(scripts_dir, "*.gd")))
+    _assert(len(gd_files) > 0, "No .gd scripts found")
+
+    sites = 0
+    unknown_ops: list[tuple[str, int, str]] = []
+    key_mismatches: list[tuple[str, int, str, str]] = []
+    action_mismatches: list[tuple[str, int, str, str]] = []
+    str_cache: dict[str, set[str]] = {}
+
+    for path in gd_files:
+        with open(path, "r", encoding="utf-8") as fh:
+            src = fh.read()
+        base = os.path.basename(path)
+        for m in re.finditer(r'send_command\(\s*"([a-z0-9_]+)"', src):
+            call = _balanced(src, m.start() + len("send_command"))
+            op = m.group(1)
+            ln = src.count("\n", 0, m.start()) + 1
+            sites += 1
+            if op not in handlers:
+                if op not in allowed_unknown_ops:
+                    unknown_ops.append((base, ln, op))
+                continue
+            if op not in str_cache:
+                str_cache[op] = _collect_strings(handlers[op], set())
+            h_strings = str_cache[op]
+            if "<nosource>" in h_strings:
+                continue
+            brace = call.find("{")
+            if brace < 0:
+                continue
+            body = _balanced(call, brace)
+            top_chars: list[str] = []
+            depth = 0
+            for ch in body:
+                if ch in "([{":
+                    depth += 1
+                if depth == 1:
+                    top_chars.append(ch)
+                if ch in ")]}":
+                    depth -= 1
+            top = "".join(top_chars)
+            for key in re.findall(r'"([A-Za-z_]+)"\s*:', top):
+                if key not in h_strings and (op, key) not in allowed_key_mismatches:
+                    key_mismatches.append((base, ln, op, key))
+            am = re.search(r'"(?:action|op|mode|tool)"\s*:\s*"([A-Za-z_]+)"', top)
+            if am:
+                aval = am.group(1)
+                if (
+                    aval not in h_strings
+                    and aval.lower() not in h_strings
+                    and aval.upper() not in h_strings
+                    and (op, aval) not in allowed_action_mismatches
+                ):
+                    action_mismatches.append((base, ln, op, aval))
+
+    _assert(sites >= 350, f"Expected >= 350 send_command sites, got {sites}")
+    _assert(not unknown_ops, f"Unknown ops: {unknown_ops[:10]}")
+    _assert(not key_mismatches, f"Literal-key mismatches: {key_mismatches[:10]}")
+    _assert(not action_mismatches, f"Action mismatches: {action_mismatches[:10]}")
+
+    with open(os.path.join(scripts_dir, "menu_catalog.gd"), "r", encoding="utf-8") as fh:
+        menu_txt = fh.read()
+    with open(os.path.join(scripts_dir, "action_dispatcher.gd"), "r", encoding="utf-8") as fh:
+        disp_txt = fh.read()
+    with open(os.path.join(scripts_dir, "main.gd"), "r", encoding="utf-8") as fh:
+        main_txt = fh.read()
+
+    combined = disp_txt + "\n" + main_txt
+    prefixes = set(re.findall(r'begins_with\("([^"]+)"\)', combined)) | {"act:", "prim:", "tool:", "view:"}
+    arms = set(re.findall(r'"([^"]+)"', "\n".join(
+        line for line in combined.splitlines()
+        if re.match(r'^\t+"[^"]+"', line) and line.rstrip().endswith(":")
+    )))
+    eqs = set(re.findall(r'action_id\s*==\s*"([^"]+)"', combined))
+    unhandled = sorted({
+        mid for mid in re.findall(r'"id":\s*"([^"]+)"', menu_txt)
+        if mid not in arms and mid not in eqs and not any(mid.startswith(p) for p in prefixes)
+    })
+    _assert(not unhandled, f"Unhandled radial menu items: {unhandled[:15]}")
+
+    seen_arms: dict[str, list[int]] = {}
+    for idx, line in enumerate(disp_txt.splitlines(), 1):
+        if re.match(r'^\t\t"[^"]+"', line) and line.rstrip().endswith(":"):
+            for tok in re.findall(r'"([^"]+)"', line):
+                seen_arms.setdefault(tok, []).append(idx)
+    dups = {k: v for k, v in seen_arms.items() if len(v) > 1}
+    _assert(not dups, f"Duplicate match arms in action_dispatcher.gd: {dups}")
+
+
+def test_audit_section5_regressions() -> None:
+    """Section 5 audit regressions: B-01, B-03, B-08 (NLA/Image), B-10, B-11, B-12/B-36, B-13, B-20 & payload fixes."""
+    import file_ops
+    from mesh_ops import OpResult
+
+    # B-12 / B-36: OpResult.error is a str field, not a bound method
+    ok_res = OpResult(ok=True)
+    _assert(isinstance(ok_res.error, str) and ok_res.error == "", f"OpResult.error shadowed: {ok_res.error!r}")
+    err_res = OpResult.failure("boom")
+    _assert(not err_res.ok and err_res.error == "boom", f"OpResult.failure failed: {err_res}")
+
+    # B-01: undo preserves attributes, rotation_mode, 0 materials, removes Empty, frees runtime copies
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    eng = BlenderMeshEngine(keep_default_scene=True)
+    bpy.ops.mesh.primitive_cube_add()
+    u1 = bpy.context.active_object
+    u1.name = "U1"
+    u1.rotation_mode = "ZYX"
+    u1.rotation_euler = Euler((0.3, -0.5, 0.7), "ZYX")
+    u1.data.attributes.new("my_tag", "INT", "FACE").data[0].value = 42
+    _assert(len(u1.data.materials) == 0, "Expected material-less cube")
+    _assert(eng.execute_command("add_blender_object", "", {"type": "EMPTY", "name": "E1"}).ok, "add EMPTY failed")
+    _assert("E1" in bpy.data.objects and eng.execute_command("undo", "", {}).ok, "undo EMPTY failed")
+    _assert("E1" not in bpy.data.objects and "U1" in bpy.data.objects, "EMPTY must be undone without removing U1")
+    _assert(eng.execute_command("subdivide", "U1", {"cuts": 1}).ok, "subdivide failed")
+    _assert(eng.execute_command("undo", "", {}).ok, "undo subdivide failed")
+    u1 = bpy.data.objects["U1"]
+    _assert(len(u1.data.vertices) == 8 and u1.rotation_mode == "ZYX", f"B-01 undo mismatch: {len(u1.data.vertices)} {u1.rotation_mode}")
+    _assert(abs(u1.rotation_euler.y - (-0.5)) < 1e-4, f"B-01 Euler mismatch: {u1.rotation_euler}")
+    _assert("my_tag" in u1.data.attributes and u1.data.attributes["my_tag"].data[0].value == 42, "B-01 custom attr lost")
+    _assert(len(u1.data.materials) == 0, "B-01 spurious material added")
+    eng.clear_undo_stacks()
+    _assert(not any(m.name.startswith("__sb_undo_") for m in bpy.data.meshes), "B-01 undo mesh leaked")
+
+    # B-03: path confinement, prefs.* block, guest gating, F3 operator allowlist
+    prev_roots = os.environ.pop("SPATIALBLEND_ALLOWED_ROOTS", None)
+    try:
+        try:
+            file_ops.safe_host_path("../evil.blend")
+            _assert(False, "Expected traversal ValueError")
+        except ValueError as exc:
+            _assert("traversal" in str(exc).lower(), f"Expected traversal message, got: {exc}")
+        outside = os.path.join(tempfile.gettempdir(), "sb_sec5_escape.blend")
+        _assert(not eng.execute_command("save_blend", "", {"path": outside}).ok, "save_blend escaped allowed roots")
+    finally:
+        if prev_roots is not None:
+            os.environ["SPATIALBLEND_ALLOWED_ROOTS"] = prev_roots
+    _assert(not eng.execute_command("set_panel_rna_prop", "", {"rna_path": "prefs.save_load", "prop": "use_scripts_auto_execute", "value": True}).ok, "prefs.* write must fail")
+    _assert(not eng.execute_command("preferences_and_addons", "", {"action": "addon_toggle", "module": "rigify", "enable": True, "_sender_id": "g1", "_sender_is_host": False}).ok, "guest addon toggle must fail")
+    _assert(not eng.execute_command("dispatch_f3_op", "", {"f3_op": "wm.save_as_mainfile", "params": {}}).ok, "non-allowlisted F3 op must fail")
+
+    # B-20: VR selection respected in mesh_edit_ext
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "C1"}).ok, "add C1 failed")
+    c1 = bpy.data.objects["C1"]
+    orig = [v.co.copy() for v in c1.data.vertices]
+    eng._selection_store["C1"] = {"verts": set(), "edges": set(), "faces": set()}
+    _assert(not eng.execute_command("mesh_edit_ext", "C1", {"action": "shrink_fatten", "offset": 0.2}).ok, "empty sel must fail")
+    eng._selection_store["C1"] = {"verts": set(), "edges": set(), "faces": {0}}
+    _assert(eng.execute_command("mesh_edit_ext", "C1", {"action": "shrink_fatten", "offset": 0.2}).ok, "shrink_fatten failed")
+    _assert(sum(1 for i, v in enumerate(c1.data.vertices) if (v.co - orig[i]).length > 1e-4) == 4, "shrink_fatten must move 4 verts")
+    orig2 = [v.co.copy() for v in c1.data.vertices]
+    _assert(eng.execute_command("mesh_edit_ext", "C1", {"action": "push_pull", "distance": 0.15}).ok, "push_pull failed")
+    _assert(sum(1 for i, v in enumerate(c1.data.vertices) if (v.co - orig2[i]).length > 1e-4) == 4, "push_pull must move 4 verts")
+
+    # B-10: VSE explicit strip_name & Strip.split on 40-frame SceneStrip
+    se = bpy.context.scene.sequence_editor or bpy.context.scene.sequence_editor_create()
+    se.strips.new_effect(name="S1", type="COLOR", channel=1, frame_start=1, length=20)
+    s2 = se.strips.new_effect(name="S2", type="COLOR", channel=2, frame_start=1, length=20)
+    se.active_strip = s2
+    for bad_op, bad_act in (("vse_ext", "delete_strip"), ("vse_op", "delete_strip"), ("vse_ext", "slip"), ("vse_ext", "add_fade")):
+        _assert(not eng.execute_command(bad_op, "", {"action": bad_act}).ok, f"{bad_op}.{bad_act} without strip_name must fail")
+    _assert("S1" in se.strips and "S2" in se.strips, "VSE strips must stay intact")
+    sc = se.strips.new_scene(name="Sc40", scene=bpy.context.scene, channel=3, frame_start=1)
+    sc.frame_final_duration = 40
+    _assert(eng.execute_command("vse_ext", "", {"action": "blade_split", "strip_name": "Sc40", "frame": 20}).ok, "blade_split failed")
+    sc_strips = [s for s in se.strips if s.type == "SCENE"]
+    _assert(len(sc_strips) == 2 and sum(int(s.frame_final_duration) for s in sc_strips) == 40, "SceneStrip split must preserve 40 frames")
+
+    # B-11: unknown actions return ok=False
+    for op_n, prm in (
+        ("mesh_select_ext", {"action": "nonexistent_xyz"}),
+        ("mesh_edit_ext", {"action": "nonexistent_xyz"}),
+        ("mesh_data_layers", {"layer_type": "uv_maps", "action": "nonexistent_xyz"}),
+        ("mesh_data_layers", {"layer_type": "color_attributes", "action": "nonexistent_xyz"}),
+        ("mesh_data_layers", {"layer_type": "attributes", "action": "nonexistent_xyz"}),
+        ("mesh_data_layers", {"layer_type": "bogus", "action": "add"}),
+        ("uv_ext", {"action": "nonexistent_xyz"}),
+    ):
+        _assert(not eng.execute_command(op_n, "C1", prm).ok, f"{op_n} {prm} must fail")
+    _assert(not eng.execute_command("vse_ext", "", {"action": "nonexistent_xyz"}).ok, "vse_ext unknown must fail")
+
+    # Payload fixes (Item 6)
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "uv_sphere", "name": "B1"}).ok, "add B1 failed")
+    c1.select_set(True)
+    b1 = bpy.data.objects["B1"]
+    b1.select_set(True)
+    bpy.context.view_layer.objects.active = c1
+    _assert(eng.execute_command("scene_object_ext", "C1", {"action": "link_data", "link_type": "OBDATA"}).ok and b1.data is c1.data, "link_data OBDATA failed")
+    cam_obj = bpy.data.objects.new("CamS5", bpy.data.cameras.new("CamS5D"))
+    bpy.context.scene.collection.objects.link(cam_obj)
+    _assert(eng.execute_command("set_camera_props", "CamS5", {"location": [3.0, -4.0, 5.0]}).ok and (cam_obj.location - Vector((3.0, -4.0, 5.0))).length < 1e-4, "camera location failed")
+    ft = bpy.data.curves.new("TxtS5D", type="FONT")
+    ft.body = "Hi"
+    fo = bpy.data.objects.new("TxtS5", ft)
+    bpy.context.scene.collection.objects.link(fo)
+    _assert(eng.execute_command("edit_text_object", "TxtS5", {"bold": True}).ok and all(bf.use_bold for bf in ft.body_format), "text bold failed")
+    mb = bpy.data.metaballs.new("MbS5D")
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new("MbS5", mb))
+    _assert(eng.execute_command("edit_metaball", "MbS5", {"action": "add_element", "type": "CAPSULE"}).ok and mb.elements[-1].type == "CAPSULE", "metaball type failed")
+    pc = bpy.data.pointclouds.new("PcS5D")
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new("PcS5", pc))
+    r_pc = eng.execute_command("edit_point_cloud", "PcS5", {"action": "add_points", "positions": [[0.0, 0.5, 0.0]]})
+    _assert(r_pc.ok and len(pc.points) == 1 and "PcS5" in r_pc.dirty_objects, f"point cloud failed: {r_pc}")
+    cu = bpy.data.curves.new("CuS5D", type="CURVE")
+    sp = cu.splines.new("BEZIER")
+    sp.bezier_points.add(1)
+    sp.bezier_points[0].co = (1.0, 2.0, 3.0)
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new("CuS5", cu))
+    _assert(eng.execute_command("move_curve_point", "CuS5", {"point_index": 0, "delta": [0.0, 0.1, 0.0]}).ok and abs(sp.bezier_points[0].co.z - 3.1) < 1e-4, "curve delta failed")
+    _assert(eng.execute_command("texture_node_tree", "MissingTexS5", {"action": "ensure_tree"}).ok and bpy.data.textures["MissingTexS5"].use_nodes, "texture ensure_tree failed")
+    _assert(not eng.execute_command("texture_node_tree", "StillMissingS5", {}).ok, "missing texture without ensure_tree must fail")
+    _assert(eng.execute_command("freestyle_op", "", {"action": "toggle", "enabled": True}).ok and bpy.context.scene.render.use_freestyle, "freestyle toggle on failed")
+    _assert(eng.execute_command("freestyle_op", "", {"action": "toggle"}).ok and not bpy.context.scene.render.use_freestyle, "freestyle toggle off failed")
+    gp = bpy.data.grease_pencils.new("GpS5D")
+    gp.layers.new("Lines").frames.new(1)
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new("GpS5", gp))
+    _assert(eng.execute_command("gp3_draw_shape", "GpS5", {"tool": "circle", "center": [0.0, 0.0, 0.0], "radius": 0.5}).ok, "gp3 circle failed")
+    _assert(eng.execute_command("gp3_fill_stroke", "GpS5", {"center": [0.0, 0.0, 0.0]}).ok, "gp3 fill_stroke failed")
+
+    # B-08: NLA extensions & Image flip (Blender 5.3 pixel buffer)
+    c1.keyframe_insert(data_path="location", frame=1)
+    c1.location.x += 2.0
+    c1.keyframe_insert(data_path="location", frame=20)
+    _assert(eng.execute_command("nla_op", "C1", {"action": "push_down", "start_frame": 1}).ok, "nla push_down failed")
+    _assert(eng.execute_command("nla_op", "C1", {"action": "add_track", "track_name": "ExtraTrack"}).ok, "nla add_track failed")
+    _assert(eng.execute_command("nla_op", "C1", {"action": "split_strip", "frame": 10}).ok, "nla split_strip failed")
+    _assert(eng.execute_command("nla_op", "C1", {"action": "sync_len"}).ok, "nla sync_len failed")
+    _assert(eng.execute_command("nla_op", "C1", {"action": "add_transition", "blend_in": 4.0}).ok, "nla add_transition failed")
+    _assert(eng.execute_command("nla_op", "C1", {"action": "bake_action", "frame_start": 1, "frame_end": 3}).ok, "nla bake_action failed")
+
+    _assert(eng.execute_command("image_editor_op", "", {"action": "create", "name": "FlipS5", "width": 2, "height": 2}).ok, "image create failed")
+    img = bpy.data.images["FlipS5"]
+    img.pixels[:] = [1.0, 0.0, 0.0, 1.0] + [0.0, 0.0, 0.0, 1.0] * 3
+    _assert(eng.execute_command("image_editor_op", "", {"action": "flip", "image_name": "FlipS5", "axis": "horizontal"}).ok, "image flip H failed")
+    _assert(img.pixels[4] > 0.9 and img.pixels[0] < 0.1, f"image flip H wrong pixels: {list(img.pixels[:8])}")
+    _assert(eng.execute_command("image_editor_op", "", {"action": "flip", "image_name": "FlipS5", "axis": "vertical"}).ok, "image flip V failed")
+    _assert(img.pixels[12] > 0.9 and img.pixels[4] < 0.1, f"image flip V wrong pixels: {list(img.pixels)}")
+
+    # B-13: blend_data_ops revert returns full_sync=True
+    os.makedirs(file_ops.SAVES_DIR, exist_ok=True)
+    tmp_blend = os.path.join(file_ops.SAVES_DIR, "_sb_sec5_revert_tmp.blend")
+    try:
+        bpy.ops.wm.save_as_mainfile(filepath=tmp_blend)
+        r_rev = eng.execute_command("blend_data_ops", "", {"action": "revert"})
+        _assert(r_rev.ok and r_rev.full_sync is True, f"revert must return full_sync=True: {r_rev}")
+    finally:
+        if os.path.exists(tmp_blend):
+            os.remove(tmp_blend)
+
+
+def test_post_audit_headless_gui_handoff() -> None:
+    import file_ops
+
+    eng = BlenderMeshEngine(keep_default_scene=False)
+
+    st = eng.build_scene_state()
+    _assert(st.get("host_is_background") is True, "Headless test must report host_is_background=True")
+
+    r_add = eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "HandoffCube", "pos": [1.5, 0.5, -0.5]})
+    _assert(r_add.ok, f"add_primitive HandoffCube failed: {r_add}")
+    r_sk = eng.execute_command("add_shape_key", "HandoffCube", {"name": "HandoffKey"})
+    _assert(r_sk.ok, f"add_shape_key failed: {r_sk}")
+    undo_len = len(eng._undo_stack)
+
+    res_non_host = eng.execute_command(
+        "prepare_gui_handoff", "", {"_sender_is_host": False, "target_gui": True, "shutdown": False}
+    )
+    _assert(not res_non_host.ok, "prepare_gui_handoff must reject non-host senders")
+
+    res_traversal = eng.execute_command(
+        "prepare_gui_handoff", "", {"_sender_is_host": True, "path": "../escape.blend", "shutdown": False}
+    )
+    _assert(not res_traversal.ok, "prepare_gui_handoff must reject path traversal")
+
+    res = eng.execute_command(
+        "prepare_gui_handoff", "", {"_sender_is_host": True, "target_gui": True, "shutdown": False}
+    )
+    _assert(res.ok, f"Host prepare_gui_handoff failed: {res!r}")
+    _assert(len(eng._undo_stack) == undo_len, "prepare_gui_handoff must not pollute the undo stack")
+    _assert(isinstance(res.data, dict), f"Expected dict data, got {res.data!r}")
+
+    handoff_path = str(res.data.get("handoff_path") or "")
+    _assert(bool(handoff_path) and os.path.isfile(handoff_path), f"handoff_path must exist: {handoff_path!r}")
+    norm_hp = os.path.normcase(os.path.realpath(handoff_path))
+    norm_dir = os.path.normcase(os.path.realpath(file_ops.HANDOFF_DIR))
+    _assert(norm_hp.startswith(norm_dir.rstrip(os.sep) + os.sep), f"handoff_path {handoff_path!r} must live inside {file_ops.HANDOFF_DIR!r}")
+    _assert(handoff_path.lower().endswith(".blend"), f"handoff_path must end with .blend: {handoff_path!r}")
+
+    ready_events = [ev for ev in (res.extra_events or []) if isinstance(ev, dict) and ev.get("type") == "gui_handoff_ready"]
+    _assert(len(ready_events) == 1 and ready_events[0].get("handoff_path") == handoff_path, f"Missing gui_handoff_ready event: {res.extra_events!r}")
+    _assert(os.path.normcase(os.path.realpath(bpy.data.filepath or "")) != norm_hp, "copy=True must preserve active bpy.data.filepath")
+
+    outside_path = os.path.join(file_ops.SAVES_DIR, "_sb_handoff_outside_dummy.blend")
+    try:
+        bpy.ops.wm.open_mainfile(filepath=handoff_path, use_scripts=False)
+        _assert("HandoffCube" in bpy.data.objects, "HandoffCube must exist in reloaded handoff .blend")
+        obj = bpy.data.objects["HandoffCube"]
+        _assert(obj.data.shape_keys is not None and len(obj.data.shape_keys.key_blocks) >= 2, "HandoffCube shape keys must survive handoff round-trip")
+
+        os.makedirs(file_ops.SAVES_DIR, exist_ok=True)
+        with open(outside_path, "wb") as fh:
+            fh.write(b"dummy")
+        _assert(file_ops.cleanup_handoff_blend(outside_path) is False, "cleanup_handoff_blend must refuse files outside HANDOFF_DIR")
+        _assert(os.path.exists(outside_path), "cleanup_handoff_blend must not delete files outside HANDOFF_DIR")
+        _assert(file_ops.cleanup_handoff_blend(handoff_path) is True, "cleanup_handoff_blend must delete valid handoff file")
+        _assert(not os.path.exists(handoff_path), "handoff file must be removed after cleanup")
+    finally:
+        if os.path.exists(outside_path):
+            os.remove(outside_path)
+        if os.path.exists(handoff_path):
+            os.remove(handoff_path)
+
+
 def main() -> None:
     runner = TestRunner()
     runner.run("W1: Object & Scene Management", test_w1_object_and_scene_management)
@@ -3019,6 +3429,9 @@ def main() -> None:
     runner.run("Overnight-W4: Keying Sets (K) Obj/Pose/VSE, Rigging, Graph/Nodes & Image Slots (B13-B17)", test_overnight_wave4_keying_sets_rigging_graph_nodes_image)
     runner.run("Overnight-W5: Sculpt 34 Brushes/Masks/FS, Paint, GP3 & Physics/QuickEffects (B18-B21)", test_overnight_wave5_sculpt_paint_gp3_physics)
     runner.run("Overnight-W6: VSE/Mask, Render Passes/AOVs/Compositor & Projects/Assets/SysInfo (B22-B23)", test_overnight_wave6_vse_clip_mask_render_projects)
+    runner.run("Audit-Contract: Payload Contract, Radial Coverage & Duplicate Arms (SB-37)", test_audit_payload_contract_and_radial_coverage)
+    runner.run("Audit-Sec5: Undo/Security/Selection/VSE/Payloads/NLA/Image/Revert Regressions", test_audit_section5_regressions)
+    runner.run("PostAudit-F7: Headless Default, GUI Handoff .blend Round-Trip & Cleanup", test_post_audit_headless_gui_handoff)
     sys.exit(runner.summary())
 
 

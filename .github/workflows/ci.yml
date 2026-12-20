@@ -52,3 +52,38 @@ jobs:
           GODOT="/tmp/godot-bin/Godot_v${GODOT_VERSION}_linux.x86_64"
           "$GODOT" --headless --path spatial_client --import
           "$GODOT" --headless --xr-mode off --path spatial_client --fixed-fps 60 --script res://tests/test_godot_headless.gd
+
+  blender-workflows:
+    name: Blender 5.3 Headless Workflow Suite
+    runs-on: ubuntu-latest
+    env:
+      BLENDER_MAJOR_MINOR: "5.3"
+      BLENDER_VERSION: "5.3.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blender runtime system libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 libgl1 libglu1-mesa libgomp1
+
+      - name: Cache Blender ${{ env.BLENDER_VERSION }} Linux binary
+        id: cache-blender
+        uses: actions/cache@v4
+        with:
+          path: /tmp/blender-bin
+          key: blender-linux-${{ env.BLENDER_VERSION }}
+
+      - name: Download Blender ${{ env.BLENDER_VERSION }} Linux binary
+        if: steps.cache-blender.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/blender-bin
+          curl -fSL -o /tmp/blender.tar.xz \
+            "https://download.blender.org/release/Blender${BLENDER_MAJOR_MINOR}/blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          tar -xf /tmp/blender.tar.xz -C /tmp/blender-bin --strip-components=1
+          rm -f /tmp/blender.tar.xz
+
+      - name: Run Blender workflow & payload contract suite
+        run: |
+          /tmp/blender-bin/blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_workflows.py

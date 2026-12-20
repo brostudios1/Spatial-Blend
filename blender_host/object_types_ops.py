@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import bpy  # type: ignore
@@ -260,8 +261,9 @@ class ObjectTypesOpsHandler:
         vol = bpy.data.volumes.new(name)
         fp = params.get("filepath")
         if fp:
-            vol.filepath = str(fp)
-        vol.display_density = float(params.get("display_density", 1.0))
+            from file_ops import EXPORTS_DIR, safe_host_path
+            vol.filepath = safe_host_path(fp, base_dir=EXPORTS_DIR)
+        vol.display.density = float(params.get("display_density", 1.0))
         return bpy.data.objects.new(name, vol)
 
     def _make_lattice(self, name: str, params: Dict[str, Any]) -> Any:
@@ -307,7 +309,9 @@ class ObjectTypesOpsHandler:
         spk.muted = bool(params.get("muted", False))
         fp = params.get("sound_filepath")
         if fp:
-            snd = bpy.data.sounds.get(str(fp)) or bpy.data.sounds.load(str(fp))
+            from file_ops import REFERENCES_DIR, safe_host_path
+            safe_fp = safe_host_path(fp, base_dir=REFERENCES_DIR, must_exist=True)
+            snd = bpy.data.sounds.get(os.path.basename(safe_fp)) or bpy.data.sounds.load(safe_fp)
             spk.sound = snd
         return bpy.data.objects.new(name, spk)
 
@@ -595,7 +599,8 @@ class ObjectTypesOpsHandler:
             if not positions:
                 return OpResult(False, "edit_point_cloud", obj.name, "No positions provided", self.engine.revision, [], [])
             start = len(pts)
-            pts.add(len(positions))
+            obj.data.resize(start + len(positions))
+            pts = obj.data.points
             for i, pos in enumerate(positions):
                 pts[start + i].co = Vector((float(pos[0]), float(pos[1]), float(pos[2])))
                 if i < len(radii):
@@ -605,13 +610,12 @@ class ObjectTypesOpsHandler:
             for p in pts:
                 p.radius = rad
         elif action == "clear":
-            if hasattr(pts, "clear"):
-                pts.clear()
+            obj.data.resize(0)
         else:
             return OpResult(False, "edit_point_cloud", obj.name, f"Unknown action '{action}'", self.engine.revision, [], [])
-        obj.data.update()
+        obj.data.update_tag()
         self.engine.revision += 1
-        return OpResult(True, "edit_point_cloud", obj.name, f"PointCloud {action} ({len(pts)} pts)", self.engine.revision, [], [])
+        return OpResult(True, "edit_point_cloud", obj.name, f"PointCloud {action} ({len(pts)} pts)", self.engine.revision, [obj.name], [])
 
     def serialize_non_mesh_geometry(self, obj: Any) -> dict[str, Any]:
         out: dict[str, Any] = {"type": obj.type}

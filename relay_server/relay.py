@@ -317,6 +317,44 @@ LEASE_GUARDED_OPS = frozenset({
     "viewport_action_op",
     "insert_keyframe_keyingset",
     "clear_keyframes",
+    # Audit B-17: remaining object-scoped mutators
+    "rip_selected",
+    "separate_selected",
+    "curve_bridge_loft",
+    "curve_spin_lathe",
+    "enable_mirror_clip",
+    "gp3_layer_op",
+    "move_to_collection",
+    "reorder_outliner",
+    "sculpt_mask_clear",
+    "set_lock",
+    "set_node_props",
+    "snap_to_floor",
+    "unpack_node_tree",
+    "uv_set_image_props",
+})
+
+# Multi-object mutators whose extra target lists must also be checked for foreign leases.
+MULTI_OBJECT_LEASE_OPS = frozenset({
+    "transform_multi",
+    "join_objects",
+    "curve_bridge_loft",
+    "copy_modifier_to_selected",
+    "constraint_copy_to_selected",
+})
+
+# File-wide destructive ops restricted to the session host (and blocked while others hold leases).
+HOST_ONLY_FILE_OPS = frozenset({
+    "open_blend",
+    "new_scene",
+    "prepare_gui_handoff",
+})
+
+# Room-wide history/redo ops blocked while another peer holds an active object lease.
+ROOM_HISTORY_OPS = frozenset({
+    "undo",
+    "redo",
+    "adjust_last_op",
 })
 
 HOST_BROADCAST_EVENTS = frozenset({
@@ -380,6 +418,9 @@ HOST_BROADCAST_EVENTS = frozenset({
     "recovery_files_state",
     "pose_assets_state",
     "bone_collections_state",
+    "timeline_markers",
+    "reload_strips",
+    "gui_handoff_ready",
 })
 
 # High-contrast, color-blind-friendly collaborator palette (hex strings).
@@ -655,6 +696,14 @@ class WebSocketConnection:
                 self._send_queue.put_nowait(frame)
             except (asyncio.QueueEmpty, asyncio.QueueFull):
                 pass
+
+    async def wait_for_queue_space(self, timeout: float = 30.0) -> None:
+        """Let the writer catch up so bulk replay never evicts queued frames."""
+        deadline = time.monotonic() + timeout
+        while not self.closed and self._send_queue.qsize() >= SEND_QUEUE_LIMIT // 2:
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError("Peer too slow during join replay")
+            await asyncio.sleep(0.005)
 
     def send_json(self, obj: dict[str, Any], drop_if_full: bool = False) -> None:
         raw = _safe_json_bytes(obj)
@@ -1169,6 +1218,18 @@ class SpatialBlendRelay:
                     return
 
             room = self.get_or_create_room(room_name)
+
+            # Once a host token exists, only its holder may claim the host role or configure room secrets.
+            required_host_tok = self._host_token_bytes or room.host_token_bytes
+            if role == "host" and required_host_tok:
+                offered_tok = str(hello.get("host_token") or "").strip().encode("utf-8")
+                if not hmac.compare_digest(required_host_tok, offered_tok):
+                    logger.warning("Rejected host without valid token (room='%s')", room_name)
+                    self.cleanup_room_if_empty(room_name)
+                    conn.send_json({"type": "error", "code": "host_forbidden", "message": "Valid host token required"})
+                    await conn.close(4003, "Valid host token required")
+                    return
+
             if role == "host" and not self._password_bytes and not room.password_bytes:
                 req_room_pw = str(hello.get("room_password") or "").strip()
                 if req_room_pw:
@@ -1196,7 +1257,9 @@ class SpatialBlendRelay:
                         "code": "host_replaced",
                         "message": "Another Blender host connected to this room",
                     })
-                    await old_host.conn.close(4000, "Replaced by newer host")
+                    # Do not await here: the old session's cleanup could delete the room
+                    # before the new host is registered in it.
+                    asyncio.create_task(old_host.conn.close(4000, "Replaced by newer host"))
                     room.peers.pop(old_host.peer_id, None)
                     room.host = None
 
@@ -1280,14 +1343,18 @@ class SpatialBlendRelay:
             if role == "client":
                 if room.last_scene_state is not None:
                     conn.send_json(room.last_scene_state)
-                for cached_mesh in list(room.mesh_cache.values()):
-                    conn.send_binary(cached_mesh)
-                for cached_topo in list(room.topology_cache.values()):
-                    conn.send_binary(cached_topo)
-                for meta_msg in list(room.texture_meta_cache.values()):
-                    conn.send_json(meta_msg)
-                for cached_tex in list(room.texture_cache.values()):
-                    conn.send_binary(cached_tex)
+                # Look each entry up at send time so a replay never sends a stale or removed packet.
+                for cache, send in (
+                    (room.mesh_cache, conn.send_binary),
+                    (room.topology_cache, conn.send_binary),
+                    (room.texture_meta_cache, conn.send_json),
+                    (room.texture_cache, conn.send_binary),
+                ):
+                    for cache_key in list(cache):
+                        await conn.wait_for_queue_space()
+                        cached_item = cache.get(cache_key)
+                        if cached_item is not None:
+                            send(cached_item)
                 if room.host is not None and (not room.mesh_cache or room.dirty_texture_hashes):
                     room.host.conn.send_json({
                         "type": "sync_request",
@@ -1390,6 +1457,13 @@ class SpatialBlendRelay:
                         room.dirty_texture_hashes.discard(asset_hash)
                     elif flags & SBTX_FLAG_DIRTY_TILE:
                         room.dirty_texture_hashes.add(asset_hash)
+
+        # Live window frames show the host's desktop Blender UI: session host only.
+        if payload.startswith(b"SBVP"):
+            for viewer in list(room.peers.values()):
+                if viewer.role == "client" and viewer.is_host:
+                    viewer.conn.enqueue_frame(OP_BINARY, payload, drop_if_full=True)
+            return
 
         # Fan out directly to all connected Godot clients in the room.
         room.broadcast_binary(payload, exclude_id=sender.peer_id, only_role="client")
@@ -1633,28 +1707,74 @@ class SpatialBlendRelay:
             })
             return
 
-        # Soft-lock check on object-mutating operations (single object or transform_multi batch).
+        # The host lowercases op names, so compare the same way here.
+        op = op.lower()
+        if op.startswith("portal_") and not sender.is_host:
+            sender.conn.send_json({
+                "type": "cmd_ack",
+                "req_id": req_id,
+                "sender_id": sender.peer_id,
+                "ok": False,
+                "op": op,
+                "object_id": object_id,
+                "message": "Only the session host can use the live Blender window",
+            })
+            return
+
+        raw_params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        op_action = str(raw_params.get("action") or "").strip().lower()
+        is_revert = (op == "blend_data_ops" and op_action == "revert")
+        if op in HOST_ONLY_FILE_OPS or is_revert:
+            if not sender.is_host:
+                sender.conn.send_json({
+                    "type": "cmd_ack",
+                    "req_id": req_id,
+                    "sender_id": sender.peer_id,
+                    "ok": False,
+                    "op": op,
+                    "object_id": object_id,
+                    "message": f"Only the session host can execute '{op}'",
+                })
+                return
+
+        now_l = time.time()
+        # Room-level guard: global file/history ops cannot run while another peer holds an active lease.
+        if op in HOST_ONLY_FILE_OPS or op in ROOM_HISTORY_OPS or is_revert:
+            for l_oid, cur_lease in list(room.leases.items()):
+                if cur_lease.expires_at <= now_l:
+                    room.release_lease("", l_oid, force=True)
+                elif cur_lease.owner_id != sender.peer_id:
+                    sender.conn.send_json({
+                        "type": "cmd_ack",
+                        "req_id": req_id,
+                        "sender_id": sender.peer_id,
+                        "ok": False,
+                        "op": op,
+                        "object_id": l_oid,
+                        "message": f"Cannot run '{op}' while '{l_oid}' is currently leased by {cur_lease.owner_name}",
+                    })
+                    return
+
+        # Soft-lock check on object-mutating operations (single object or multi-object batch).
         if op in LEASE_GUARDED_OPS:
             lease_targets: list[str] = []
             if object_id:
                 lease_targets.append(object_id)
-            if op == "transform_multi":
-                params_d = msg.get("params")
-                if isinstance(params_d, dict):
-                    t_items = params_d.get("transforms")
-                    if isinstance(t_items, list):
-                        for rec in t_items:
-                            if isinstance(rec, dict):
-                                tid = str(rec.get("object_id") or "").strip()
-                                if tid and tid not in lease_targets:
-                                    lease_targets.append(tid)
-                    oid_list = params_d.get("object_ids")
+            if op in MULTI_OBJECT_LEASE_OPS:
+                t_items = raw_params.get("transforms")
+                if isinstance(t_items, list):
+                    for rec in t_items:
+                        if isinstance(rec, dict):
+                            tid = str(rec.get("object_id") or "").strip()
+                            if tid and tid not in lease_targets:
+                                lease_targets.append(tid)
+                for list_key in ("object_ids", "source_ids", "selected_objects"):
+                    oid_list = raw_params.get(list_key)
                     if isinstance(oid_list, list):
                         for tid_raw in oid_list:
                             tid = str(tid_raw or "").strip()
                             if tid and tid not in lease_targets:
                                 lease_targets.append(tid)
-            now_l = time.time()
             for l_oid in lease_targets:
                 cur_lease = room.leases.get(l_oid)
                 if cur_lease is not None:
@@ -1685,14 +1805,19 @@ class SpatialBlendRelay:
                     })
                     return
 
+        clean_params = {
+            k: v for k, v in raw_params.items()
+            if k not in ("_sender_id", "_sender_is_host", "sender_is_host")
+        }
         forwarded = {
             "type": "cmd",
             "req_id": req_id,
             "sender_id": sender.peer_id,
             "sender_name": sender.name,
+            "sender_is_host": bool(sender.is_host),
             "op": op,
             "object_id": object_id,
-            "params": msg.get("params") if isinstance(msg.get("params"), dict) else {},
+            "params": clean_params,
         }
         room.host.conn.send_json(forwarded)
 

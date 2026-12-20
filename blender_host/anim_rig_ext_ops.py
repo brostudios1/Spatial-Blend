@@ -80,7 +80,7 @@ class AnimRigExtOpsHandler:
                 return self._ok(
                     "armature_ext", object_id, f"Collection '{coll.name}' created",
                     data={"collection_id": coll.name, "collections": items}, dirty=True,
-                    extra_events=[{"event": "bone_collections_state", "object_id": object_id, "collections": items}],
+                    extra_events=[{"type": "bone_collections_state", "object_id": object_id, "collections": items}],
                 )
 
             if coll_op == "list":
@@ -88,7 +88,7 @@ class AnimRigExtOpsHandler:
                 return self._ok(
                     "armature_ext", object_id, f"{len(items)} collections",
                     data={"collections": items},
-                    extra_events=[{"event": "bone_collections_state", "object_id": object_id, "collections": items}],
+                    extra_events=[{"type": "bone_collections_state", "object_id": object_id, "collections": items}],
                 )
 
             coll = arm.collections.get(coll_name)
@@ -383,7 +383,7 @@ class AnimRigExtOpsHandler:
             return self._ok(
                 "pose_ext", object_id, f"{len(assets)} pose assets",
                 data={"pose_assets": assets},
-                extra_events=[{"event": "pose_assets_state", "object_id": object_id, "pose_assets": assets}],
+                extra_events=[{"type": "pose_assets_state", "object_id": object_id, "pose_assets": assets}],
             )
 
         return self._err("pose_ext", object_id, f"Unknown pose operation: {op_type}")
@@ -448,7 +448,7 @@ class AnimRigExtOpsHandler:
             return self._ok(
                 "timeline_markers_keysets", object_id, f"{len(sets)} keying sets",
                 data={"keying_sets": sets, "active": active_name},
-                extra_events=[{"event": "keying_sets_state", "keying_sets": sets, "active": active_name}],
+                extra_events=[{"type": "keying_sets_state", "keying_sets": sets, "active": active_name}],
             )
         
         elif op_type == "keyingset_set_active":
@@ -576,7 +576,7 @@ class AnimRigExtOpsHandler:
                 f"Inserted {inserted} keyframes on strip '{strip_name}' ({ks_name})",
                 data={"keying_set": ks_name, "frame": frame, "inserted": inserted, "strip_name": strip_name},
                 dirty=True,
-                extra_events=[{"event": "keying_sets_state", "active": ks_name, "frame": frame, "inserted": inserted}],
+                extra_events=[{"type": "keying_sets_state", "active": ks_name, "frame": frame, "inserted": inserted}],
             )
 
         obj = bpy.data.objects.get(object_id) or bpy.context.active_object
@@ -593,7 +593,7 @@ class AnimRigExtOpsHandler:
                 f"Inserted {inserted} keyframes via custom keying set '{ks_name}'",
                 data={"keying_set": ks_name, "frame": frame, "inserted": inserted},
                 dirty=True,
-                extra_events=[{"event": "keying_sets_state", "active": ks_name, "frame": frame, "inserted": inserted}],
+                extra_events=[{"type": "keying_sets_state", "active": ks_name, "frame": frame, "inserted": inserted}],
             )
 
         kl = ks_name.lower()
@@ -629,7 +629,7 @@ class AnimRigExtOpsHandler:
             f"Inserted {inserted} keyframes ({ks_name}) at frame {frame}",
             data={"keying_set": ks_name, "frame": frame, "inserted": inserted},
             dirty=True,
-            extra_events=[{"event": "keying_sets_state", "active": ks_name, "frame": frame, "inserted": inserted}],
+            extra_events=[{"type": "keying_sets_state", "active": ks_name, "frame": frame, "inserted": inserted}],
         )
 
     def op_clear_keyframes(self, object_id, params):

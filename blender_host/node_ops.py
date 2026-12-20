@@ -464,8 +464,7 @@ class NodeOpsHandler:
         try:
             node = nt.nodes.new(idname)
         except Exception as exc:
-            if self.engine._undo_stack:
-                self.engine._undo_stack.pop()
+            self.engine._discard_last_undo()
             return OpResult(False, "add_node", object_id, f"Unknown node '{idname}': {exc}", self.engine.revision, [], [])
 
         pos3d = params.get("pos3d")
@@ -476,8 +475,7 @@ class NodeOpsHandler:
                 px, py, pz = float("nan"), 0.0, 0.0
             if not (math.isfinite(px) and math.isfinite(py) and math.isfinite(pz)):
                 nt.nodes.remove(node)
-                if self.engine._undo_stack:
-                    self.engine._undo_stack.pop()
+                self.engine._discard_last_undo()
                 return OpResult(False, "add_node", object_id, "Non-finite pos3d coordinates", self.engine.revision, [], [])
             node["sb_pos3d"] = [px, py, pz]
             node.location = (px * 420.0, py * 420.0)

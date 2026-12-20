@@ -864,6 +864,99 @@ class PanelIntrospectorHandler:
             return slots[0] if slots else None
         return None
 
+    _ALLOWED_STATIC_RNA_PATHS: frozenset[str] = frozenset({
+        "scene", "scene.render", "scene.render.image_settings", "scene.eevee", "scene.cycles",
+        "scene.view_settings", "scene.unit_settings", "scene.tool_settings",
+        "scene.tool_settings.sculpt", "scene.cursor", "scene.rigidbody_world",
+        "view_layer", "view_layer.freestyle_settings", "world", "world.mist_settings",
+        "object", "object.data", "object.data.dof", "object.rigid_body",
+        "object.rigid_body_constraint", "object.collision", "object.field",
+        "material", "outliner_filter", "orientation_slot",
+    })
+    _ALLOWED_DYNAMIC_RNA_PREFIXES: tuple[str, ...] = (
+        "collection:", "texture:", "modifier:", "particle:", "bone:", "pose_bone:",
+        "vse_strip:", "vse_mod:", "clip:", "mask:", "fmodifier:", "nla_strip:", "asset_meta:",
+    )
+    _ALLOWED_STATIC_PROPS: frozenset[str] = frozenset({
+        "adaptive_threshold", "air_damping", "align_x", "align_y", "angular_damping",
+        "aperture_blades", "aperture_fstop", "aperture_rotation", "audio_volume",
+        "author", "bevel_depth", "bevel_mode", "bevel_resolution", "blend_alpha", "blend_type",
+        "breaking_threshold", "caustics_reflective", "caustics_refractive", "cfl_condition",
+        "channel", "clamp_surface_direct", "clamp_surface_indirect", "clip_end", "clip_start",
+        "cloth_friction", "collision_margin", "collision_shape", "color", "color_depth",
+        "color_mode", "color_multiply", "color_saturation", "color_tag", "compression",
+        "compression_stiffness", "contrast", "copyright", "count", "crease_angle",
+        "damping_factor", "damping_random", "delta_location", "delta_rotation_euler",
+        "delta_scale", "density", "depth", "description", "detail_size", "detail_type_method",
+        "device", "diffuse_bounces", "diffuse_color", "dimensions", "disable_collisions",
+        "display_size", "display_type", "distance_max", "distance_min", "domain_type",
+        "double_threshold", "effector_type", "emit_from", "empty_display_size",
+        "empty_display_type", "enabled", "energy", "engine", "envelope_distance",
+        "envelope_weight", "exposure", "extrude", "falloff", "falloff_power", "falloff_type",
+        "file_format", "fill_mode", "film_transparent", "filter", "filter_size", "flow",
+        "flow_behavior", "flow_type", "fluid_type", "focal_length", "focus_distance", "fps",
+        "fps_base", "frame_current", "frame_end", "frame_final_duration", "frame_start",
+        "frame_step", "friction", "friction_factor", "friction_random", "gamma",
+        "ghost_after_range", "ghost_before_range", "glossy_bounces", "goal_default", "gravity",
+        "hair_length", "hair_step", "hide_render", "hide_select", "hide_viewport", "influence",
+        "instance_offset", "intensity", "is_holdout", "is_shadow_catcher", "k1", "k2", "k3",
+        "kinematic", "length_unit", "lens", "license", "lifetime", "line_thickness",
+        "linear_damping", "location", "look", "mass", "mass_unit", "max_bounces", "metallic",
+        "mode", "motion_blur_shutter", "mute", "name", "noise", "noise_depth", "noise_scale",
+        "offset", "offset_x", "offset_y", "onion_factor", "onion_mode", "ortho_scale",
+        "parent_type", "particle_size", "pass_index", "passepartout_alpha", "physics_type",
+        "pixel_aspect_x", "pixel_aspect_y", "pose_position", "preview_samples",
+        "proportional_edit_falloff", "proportional_size", "pull", "push", "quality",
+        "radial_symmetry", "remesh_mode", "remesh_voxel_adaptivity", "remesh_voxel_size",
+        "render_resolution_u", "render_type", "repeat", "resolution_max",
+        "resolution_percentage", "resolution_u", "resolution_x", "resolution_y", "restitution",
+        "rotation", "rotation_euler", "rotation_mode", "roughness", "samples", "saturation",
+        "scale", "scale_length", "scale_x", "scale_y", "self_distance_min", "self_friction",
+        "sensor_width", "shadow_soft_size", "shape", "shear", "shear_stiffness", "shift_x",
+        "shift_y", "show_all_edges", "show_axes", "show_axis", "show_bone_colors",
+        "show_bone_custom_shapes", "show_bounds", "show_in_front", "show_limits", "show_mist",
+        "show_name", "show_names", "show_passepartout", "show_sensor", "show_texture_space",
+        "show_wire", "simplify_subdivision", "simplify_subdivision_render", "size",
+        "snap_elements_base", "snap_target", "solver_iterations", "space_character",
+        "space_line", "space_word", "speed", "sphere_radius", "spot_blend", "spot_size",
+        "start", "stickiness", "strength", "stroke_depth_order", "subframes",
+        "substeps_per_frame", "surface_distance", "system", "system_rotation",
+        "taa_render_samples", "taa_samples", "temperature", "tension_damping",
+        "tension_stiffness", "thickness_inner", "thickness_outer", "time_scale", "time_unit",
+        "track_axis", "transform_pivot_point", "transmission_bounces",
+        "transparent_max_bounces", "twist_mode", "type", "ui_type", "uniform_pressure_force",
+        "up_axis", "use", "use_adaptive_domain", "use_adaptive_sampling", "use_audio",
+        "use_autolock_layers", "use_backface_culling", "use_breaking", "use_collision",
+        "use_color_ramp", "use_compositing", "use_culling", "use_curve_mapping", "use_deform",
+        "use_denoising", "use_dof", "use_edges", "use_file_extension", "use_fill_caps",
+        "use_freestyle", "use_goal", "use_gravity", "use_grease_pencil", "use_inflow",
+        "use_limit_ang_z", "use_limit_lin_x", "use_margin", "use_max_distance", "use_mesh",
+        "use_mesh_automerge", "use_mist", "use_motion_blur", "use_multiview",
+        "use_negative_frames", "use_nodes", "use_overwrite", "use_pass_ambient_occlusion",
+        "use_pass_combined", "use_pass_cryptomatte_material", "use_pass_cryptomatte_object",
+        "use_pass_diffuse_direct", "use_pass_emit", "use_pass_environment",
+        "use_pass_glossy_direct", "use_pass_mist", "use_pass_normal", "use_pass_z",
+        "use_plane_init", "use_pressure", "use_proportional_connected",
+        "use_proportional_edit", "use_proportional_projected", "use_raytracing",
+        "use_remesh_fix_poles", "use_remesh_preserve_attributes",
+        "use_remesh_preserve_volume", "use_self_collision", "use_separate", "use_sequencer",
+        "use_shadow", "use_shadows", "use_simplify", "use_sky", "use_smoothness", "use_snap",
+        "use_snap_align_rotation", "use_snap_backface_culling", "use_snap_peel_object",
+        "use_snap_rotate", "use_snap_scale", "use_snap_translate", "use_solid",
+        "use_split_impulse", "use_spring_x", "use_symmetry_x", "use_symmetry_y",
+        "use_symmetry_z", "use_taa_reprojection", "use_transform_correct_face_attributes",
+        "use_transform_data_origin", "use_transform_pivot_point_align", "use_volumes",
+        "view_transform", "volume_bounces", "volumetric_end", "volumetric_samples",
+        "volumetric_start", "volumetric_tile_size", "lock_object_mode",
+    })
+    _BLOCKED_RNA_PROPS: frozenset[str] = frozenset({
+        "filepath", "filepath_raw", "directory", "render_output", "cache_directory",
+        "filename", "expression", "script", "use_scripts_auto_execute", "library",
+        "override_library", "text", "command",
+    })
+    _SAFE_RNA_SCALAR_TYPES: frozenset[str] = frozenset({"BOOLEAN", "INT", "FLOAT", "ENUM", "STRING"})
+    _BLOCKED_RNA_SUBTYPES: frozenset[str] = frozenset({"FILE_PATH", "DIR_PATH"})
+
     def op_set_panel_rna_prop(self, object_id: str, params: dict[str, Any]) -> OpResult:
         rna_path = str(params.get("rna_path") or "").strip()
         prop = str(params.get("prop") or "").strip()
@@ -871,8 +964,15 @@ class PanelIntrospectorHandler:
         obj = self._resolve_obj(object_id)
         oid = obj.name if obj is not None else str(object_id or "")
 
-        if not rna_path or not prop or prop.startswith("_"):
+        if not rna_path or not prop or prop.startswith("_") or "__" in rna_path or ".." in rna_path:
             return OpResult(False, "set_panel_rna_prop", oid, "Missing or invalid rna_path/prop", self._rev())
+        if rna_path.startswith("prefs."):
+            return OpResult(False, "set_panel_rna_prop", oid, "Writing preferences via set_panel_rna_prop is disabled; use preferences_and_addons", self._rev())
+
+        is_static = rna_path in self._ALLOWED_STATIC_RNA_PATHS
+        is_dynamic = rna_path.startswith(self._ALLOWED_DYNAMIC_RNA_PREFIXES)
+        if not is_static and not is_dynamic and rna_path != "material_bsdf":
+            return OpResult(False, "set_panel_rna_prop", oid, f"RNA path '{rna_path}' is not allowlisted for writing", self._rev())
 
         target = self._resolve_rna_target(obj, rna_path)
         if target is None:
@@ -895,37 +995,45 @@ class PanelIntrospectorHandler:
                 return OpResult(True, "set_panel_rna_prop", oid, f"Set {sname}", self._rev(), [oid] if oid else [])
             except Exception as exc:
                 return OpResult(False, "set_panel_rna_prop", oid, f"BSDF write failed: {exc}", self._rev())
+        if rna_path == "material_bsdf":
+            return OpResult(False, "set_panel_rna_prop", oid, "material_bsdf requires a 'bsdf:' socket prefix", self._rev())
+
+        prop_low = prop.lower()
+        if prop_low in self._BLOCKED_RNA_PROPS or "script" in prop_low or "filepath" in prop_low:
+            return OpResult(False, "set_panel_rna_prop", oid, f"Property '{prop}' is blocked from remote writing", self._rev())
+        if is_static and prop not in self._ALLOWED_STATIC_PROPS:
+            return OpResult(False, "set_panel_rna_prop", oid, f"Property '{rna_path}.{prop}' is not allowlisted for writing", self._rev())
 
         if not hasattr(target, prop):
             return OpResult(False, "set_panel_rna_prop", oid, f"Property '{prop}' not found on {rna_path}", self._rev())
 
+        pdef = target.bl_rna.properties.get(prop) if hasattr(target, "bl_rna") else None
+        if pdef is None or getattr(pdef, "is_readonly", False) or pdef.type not in self._SAFE_RNA_SCALAR_TYPES:
+            return OpResult(False, "set_panel_rna_prop", oid, f"Property '{rna_path}.{prop}' is not a writable scalar RNA property", self._rev())
+        if getattr(pdef, "subtype", "NONE") in self._BLOCKED_RNA_SUBTYPES:
+            return OpResult(False, "set_panel_rna_prop", oid, f"File/directory path property '{rna_path}.{prop}' is blocked", self._rev())
+
         try:
-            pdef = target.bl_rna.properties.get(prop) if hasattr(target, "bl_rna") else None
-            if pdef is not None:
-                pt = pdef.type
-                if pt == "BOOLEAN":
-                    if getattr(pdef, "array_length", 0) > 0 and isinstance(value, (list, tuple)):
-                        setattr(target, prop, tuple(bool(x) for x in value))
-                    else:
-                        setattr(target, prop, bool(value))
-                elif pt == "INT":
-                    setattr(target, prop, int(round(float(value))))
-                elif pt == "FLOAT":
-                    if getattr(pdef, "array_length", 0) > 0 and isinstance(value, (list, tuple)):
-                        setattr(target, prop, tuple(float(x) for x in value))
-                    else:
-                        setattr(target, prop, float(value))
-                elif pt == "ENUM":
-                    if getattr(pdef, "is_enum_flag", False) and isinstance(value, (list, tuple, set)):
-                        setattr(target, prop, set(str(x) for x in value))
-                    else:
-                        setattr(target, prop, str(value))
-                elif pt == "STRING":
-                    setattr(target, prop, str(value))
+            pt = pdef.type
+            if pt == "BOOLEAN":
+                if getattr(pdef, "array_length", 0) > 0 and isinstance(value, (list, tuple)):
+                    setattr(target, prop, tuple(bool(x) for x in value))
                 else:
-                    setattr(target, prop, value)
-            else:
-                setattr(target, prop, value)
+                    setattr(target, prop, bool(value))
+            elif pt == "INT":
+                setattr(target, prop, int(round(float(value))))
+            elif pt == "FLOAT":
+                if getattr(pdef, "array_length", 0) > 0 and isinstance(value, (list, tuple)):
+                    setattr(target, prop, tuple(float(x) for x in value))
+                else:
+                    setattr(target, prop, float(value))
+            elif pt == "ENUM":
+                if getattr(pdef, "is_enum_flag", False) and isinstance(value, (list, tuple, set)):
+                    setattr(target, prop, set(str(x) for x in value))
+                else:
+                    setattr(target, prop, str(value))
+            elif pt == "STRING":
+                setattr(target, prop, str(value))
         except Exception as exc:
             return OpResult(False, "set_panel_rna_prop", oid, f"Failed writing {rna_path}.{prop}: {exc}", self._rev())
 

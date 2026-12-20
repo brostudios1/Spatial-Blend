@@ -127,8 +127,8 @@ class SculptPaintExtOpsHandler:
                         stroke=[{"location": location, "pressure": strength}],
                         mode='NORMAL'
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    return OpResult(False, "sculpt_extended", object_id, f"Sculpt brush stroke failed: {exc}", self.engine.revision if self.engine else 0, [], [], error=str(exc))
             
             return OpResult(True, "sculpt_extended", object_id, f"Sculpt operation '{brush_type}' applied", dirty_objects=[obj.name])
             

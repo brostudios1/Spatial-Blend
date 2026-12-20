@@ -75,6 +75,11 @@ var _canvas: VSEStripCanvas = null
 var _strip_list: VBoxContainer = null
 var _status_lbl: Label = null
 var _strips: Array = []
+var _selected_strip_name: String = ""
+
+
+func get_selected_strip_name() -> String:
+	return _selected_strip_name
 
 
 func setup(window_mgr: SpatialWindowManager) -> void:
@@ -124,6 +129,14 @@ func toggle_visible(anchor_xform: Transform3D) -> void:
 func apply_vse_state(state: Dictionary) -> void:
 	var sv: Variant = state.get("strips", [])
 	_strips = sv if sv is Array else []
+	if not _selected_strip_name.is_empty():
+		var found: bool = false
+		for s_v in _strips:
+			if s_v is Dictionary and str((s_v as Dictionary).get("name", "")) == _selected_strip_name:
+				found = true
+				break
+		if not found:
+			_selected_strip_name = ""
 	if _canvas != null:
 		_canvas.strips = _strips
 		_canvas.frame_current = int(state.get("frame_current", 1))
@@ -165,9 +178,11 @@ func _build_ui(root: Control) -> void:
 		command_requested.emit("vse_op", "", {"action": "add_strip", "strip_type": "SCENE", "channel": 3})
 	))
 	bar.add_child(_make_btn("Split", "mod_explode", func() -> void:
-		var sn: String = str((_strips[0] as Dictionary).get("name", "")) if not _strips.is_empty() and _strips[0] is Dictionary else ""
-		if not sn.is_empty():
-			command_requested.emit("vse_op", "", {"action": "split_strip", "strip_name": sn})
+		if _selected_strip_name.is_empty():
+			if _status_lbl != null:
+				_status_lbl.text = "Select a strip first"
+			return
+		command_requested.emit("vse_op", "", {"action": "split_strip", "strip_name": _selected_strip_name})
 	))
 	bar.add_child(_make_btn("Refresh", "file_refresh", func() -> void:
 		command_requested.emit("vse_op", "", {"action": "list"})
@@ -222,6 +237,13 @@ func _rebuild_strip_list() -> void:
 		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		lbl.add_theme_font_size_override(&"font_size", 11)
 		row.add_child(lbl)
+		var sel_txt: String = "* %s" % sname if sname == _selected_strip_name else "Sel"
+		row.add_child(_make_btn(sel_txt, "", func() -> void:
+			_selected_strip_name = sname
+			if _status_lbl != null:
+				_status_lbl.text = "Selected: %s" % sname
+			_rebuild_strip_list()
+		))
 		row.add_child(_make_btn("Unmute" if muted else "Mute", "", func() -> void:
 			command_requested.emit("vse_op", "", {"action": "edit_strip", "strip_name": sname, "mute": not muted})
 		))

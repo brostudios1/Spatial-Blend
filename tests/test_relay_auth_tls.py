@@ -173,7 +173,7 @@ async def _run_avatar_and_kick_tests() -> None:
         # 1. Connect Blender host (role='host')
         blender_host = AsyncWebSocketClient(url)
         await blender_host.connect()
-        await blender_host.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "collab", "name": "BlenderHost"})
+        await blender_host.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "collab", "name": "BlenderHost", "host_token": host_token})
         w_bh = await _recv_until_type(blender_host, "welcome")
         assert w_bh.get("is_host") is True
 
@@ -572,12 +572,200 @@ async def _run_p5_th8_fuzz_and_sanitization() -> None:
         await srv.stop()
 
 
+async def _run_audit_section5_relay_tests() -> None:
+    """Section 5 audit regressions: B-05 ordering, B-03 sender_is_host anti-spoofing, B-12 events, B-17 leases & room guards."""
+    port = _free_port()
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port, lease_ttl=30.0, password="", host_token="srv-tok")
+    await srv.start()
+    url = f"ws://127.0.0.1:{port}"
+    c1 = AsyncWebSocketClient(url)
+    c2 = AsyncWebSocketClient(url)
+    spoof = AsyncWebSocketClient(url)
+    real_host = AsyncWebSocketClient(url)
+    try:
+        # 1. B-05 ordering: unauthenticated role="host" cannot poison room.password_bytes on non-empty room
+        await c1.connect()
+        await c1.send_json({
+            "type": "hello", "protocol_version": 1, "role": "client", "room": "sec5",
+            "name": "HostPeer", "host_token": "srv-tok",
+        })
+        w1 = await _recv_until_type(c1, "welcome")
+        assert w1.get("is_host") is True, w1
+
+        await spoof.connect()
+        await spoof.send_json({
+            "type": "hello", "protocol_version": 1, "role": "host", "room": "sec5",
+            "name": "SpoofHost", "room_password": "poison",
+        })
+        err = await _recv_until_type(spoof, "error")
+        assert err.get("code") == "host_forbidden", err
+        assert srv.rooms["sec5"].password_bytes == b"", srv.rooms["sec5"].password_bytes
+        await spoof.close()
+
+        # 2. Real Blender host with valid token + guest client
+        await real_host.connect()
+        await real_host.send_json({
+            "type": "hello", "protocol_version": 1, "role": "host", "room": "sec5",
+            "name": "RealHost", "host_token": "srv-tok",
+        })
+        wh = await _recv_until_type(real_host, "welcome")
+        assert wh.get("role") == "host", wh
+
+        await c2.connect()
+        await c2.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "sec5", "name": "GuestPeer"})
+        w2 = await _recv_until_type(c2, "welcome")
+        assert w2.get("is_host") is False, w2
+
+        # 3. B-03 anti-spoofing: guest cannot forge sender_is_host / _sender_is_host
+        await c2.send_json({
+            "type": "cmd", "req_id": "sp1", "op": "select_objects", "object_id": "Cube",
+            "params": {"_sender_is_host": True, "sender_is_host": True, "_sender_id": "fake", "x": 1},
+        })
+        cmd = await _recv_until_type(real_host, "cmd")
+        assert cmd.get("sender_is_host") is False, cmd
+        assert "_sender_is_host" not in cmd.get("params", {}) and "sender_is_host" not in cmd.get("params", {}), cmd
+        assert "_sender_id" not in cmd.get("params", {}) and cmd["params"]["x"] == 1, cmd
+
+        # 4. B-12 cmd_ack data/error passthrough & newly registered broadcast events
+        await real_host.send_json({
+            "type": "cmd_ack", "req_id": "sp1", "ok": False, "op": "select_objects",
+            "object_id": "Cube", "message": "boom", "error": "boom", "data": {"k": 7},
+        })
+        ack2 = await _recv_until_type(c2, "cmd_ack")
+        assert ack2.get("data") == {"k": 7} and ack2.get("error") == "boom", ack2
+        await _recv_until_type(c1, "cmd_ack")  # drain broadcast
+
+        await real_host.send_json({"type": "timeline_markers", "count": 0, "markers": []})
+        tm = await _recv_until_type(c2, "timeline_markers")
+        assert tm.get("count") == 0, tm
+
+        await real_host.send_json({"type": "reload_strips", "reloaded": 2})
+        rs = await _recv_until_type(c2, "reload_strips")
+        assert rs.get("reloaded") == 2, rs
+
+        # 5. B-17 leases, multi-object source_ids, and room-level guards
+        await c2.send_json({"type": "lease_acquire", "object_id": "Cube"})
+        lu = await _recv_until_type(c1, "lease_update")
+        assert lu.get("object_id") == "Cube" and lu.get("owner_id") == w2.get("peer_id"), lu
+
+        for op_name in ("rip_selected", "separate_selected", "set_lock", "move_to_collection"):
+            await c1.send_json({"type": "cmd", "req_id": f"g_{op_name}", "op": op_name, "object_id": "Cube"})
+            gack = await _recv_until_type(c1, "cmd_ack")
+            assert gack.get("ok") is False and "leased" in str(gack.get("message", "")).lower(), (op_name, gack)
+
+        await c1.send_json({
+            "type": "cmd", "req_id": "g_join", "op": "join_objects", "object_id": "Other",
+            "params": {"source_ids": ["Other", "Cube"]},
+        })
+        jack = await _recv_until_type(c1, "cmd_ack")
+        assert jack.get("ok") is False and "leased" in str(jack.get("message", "")).lower(), jack
+        assert "Other" not in srv.rooms["sec5"].leases, srv.rooms["sec5"].leases
+
+        for op_name in ("undo", "redo", "adjust_last_op", "open_blend"):
+            await c1.send_json({"type": "cmd", "req_id": f"h_{op_name}", "op": op_name})
+            hack = await _recv_until_type(c1, "cmd_ack")
+            assert hack.get("ok") is False and "leased" in str(hack.get("message", "")).lower(), (op_name, hack)
+
+        await c2.send_json({"type": "lease_release", "object_id": "Cube"})
+        lu_rel = await _recv_until_type(c1, "lease_update")
+        assert lu_rel.get("object_id") == "Cube" and lu_rel.get("owner_id") is None, lu_rel
+
+        for op_name, prm in (("open_blend", {}), ("new_scene", {}), ("blend_data_ops", {"action": "revert"})):
+            await c2.send_json({"type": "cmd", "req_id": f"gf_{op_name}", "op": op_name, "params": prm})
+            fack = await _recv_until_type(c2, "cmd_ack")
+            assert fack.get("ok") is False and "host" in str(fack.get("message", "")).lower(), (op_name, fack)
+
+        await c1.send_json({"type": "cmd", "req_id": "h_open_ok", "op": "open_blend", "params": {"filename": "a.blend"}})
+        open_cmd = await _recv_until_type(real_host, "cmd")
+        assert open_cmd.get("op") == "open_blend" and open_cmd.get("sender_is_host") is True, open_cmd
+    finally:
+        for cli in (c1, c2, spoof, real_host):
+            try:
+                await cli.close()
+            except Exception:
+                pass
+        await srv.stop()
+
+
+async def _run_gui_handoff_relay_tests() -> None:
+    """Post-audit F7 hot-swap relay tests: host-only guard, lease guard, broadcast, and host takeover without kicking clients."""
+    port = _free_port()
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port, lease_ttl=30.0, password="", host_token="handoff-tok")
+    await srv.start()
+    url = f"ws://127.0.0.1:{port}"
+    host1 = AsyncWebSocketClient(url)
+    host2 = AsyncWebSocketClient(url)
+    c1 = AsyncWebSocketClient(url)
+    c2 = AsyncWebSocketClient(url)
+    try:
+        await host1.connect()
+        await host1.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "f7", "name": "BlenderHeadless", "host_token": "handoff-tok"})
+        await _recv_until_type(host1, "welcome")
+
+        await c1.connect()
+        await c1.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "f7", "name": "HostPeer", "host_token": "handoff-tok"})
+        w1 = await _recv_until_type(c1, "welcome")
+        assert w1.get("is_host") is True, w1
+
+        await c2.connect()
+        await c2.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "f7", "name": "GuestPeer"})
+        w2 = await _recv_until_type(c2, "welcome")
+        assert w2.get("is_host") is False, w2
+
+        # 1. Non-host cannot trigger prepare_gui_handoff
+        await c2.send_json({"type": "cmd", "req_id": "g_f7", "op": "prepare_gui_handoff", "params": {"target_gui": True}})
+        gack = await _recv_until_type(c2, "cmd_ack")
+        assert gack.get("ok") is False and "host" in str(gack.get("message", "")).lower(), gack
+
+        # 2. Foreign object lease blocks prepare_gui_handoff
+        await c2.send_json({"type": "lease_acquire", "object_id": "Cube"})
+        await _recv_until_type(c1, "lease_update")
+        await c1.send_json({"type": "cmd", "req_id": "h_f7_blk", "op": "prepare_gui_handoff", "params": {"target_gui": True}})
+        back = await _recv_until_type(c1, "cmd_ack")
+        assert back.get("ok") is False and "leased" in str(back.get("message", "")).lower(), back
+
+        # 3. After lease release, prepare_gui_handoff forwards cleanly to host
+        await c2.send_json({"type": "lease_release", "object_id": "Cube"})
+        await _recv_until_type(c1, "lease_update")
+        await c1.send_json({"type": "cmd", "req_id": "h_f7_ok", "op": "prepare_gui_handoff", "params": {"target_gui": True}})
+        hcmd = await _recv_until_type(host1, "cmd")
+        assert hcmd.get("op") == "prepare_gui_handoff" and hcmd.get("sender_is_host") is True, hcmd
+
+        # 4. gui_handoff_ready host event passes through relay
+        await host1.send_json({"type": "gui_handoff_ready", "handoff_path": "saves/.handoff/test.blend", "target_gui": True})
+        ev = await _recv_until_type(c1, "gui_handoff_ready")
+        assert ev.get("target_gui") is True, ev
+
+        # 5. Relaunched GUI host connects to same room without disconnecting c1 or c2
+        await host2.connect()
+        await host2.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "f7", "name": "BlenderGUI", "host_token": "handoff-tok"})
+        wh2 = await _recv_until_type(host2, "welcome")
+        assert wh2.get("host_connected") is True, wh2
+        pj1 = await _recv_until_type(c1, "peer_joined")
+        assert pj1.get("peer", {}).get("role") == "host", pj1
+        pj2 = await _recv_until_type(c2, "peer_joined")
+        assert pj2.get("peer", {}).get("role") == "host", pj2
+        await c1.send_json({"type": "ping", "t": 1.0})
+        await _recv_until_type(c1, "pong")
+        await c2.send_json({"type": "ping", "t": 2.0})
+        await _recv_until_type(c2, "pong")
+    finally:
+        for cli in (c1, c2, host1, host2):
+            try:
+                await cli.close()
+            except Exception:
+                pass
+        await srv.stop()
+
+
 def main() -> int:
     asyncio.run(_run_auth_tests())
     asyncio.run(_run_avatar_and_kick_tests())
     asyncio.run(_run_cloud_multi_room_tests())
     asyncio.run(_run_p5_te_atomic_lease_and_sbva())
     asyncio.run(_run_p5_th8_fuzz_and_sanitization())
+    asyncio.run(_run_audit_section5_relay_tests())
+    asyncio.run(_run_gui_handoff_relay_tests())
     print("RELAY AUTH TEST: ALL PASSED")
     return 0
 

@@ -351,7 +351,17 @@ class BlenderHostBridge:
                     "name": self.name,
                 }
                 if self.password:
-                    hello_payload["room_password"] = self.password
+                    from urllib.parse import urlparse
+                    parsed_url = urlparse(self.relay_url)
+                    host_name = (parsed_url.hostname or "").lower()
+                    if parsed_url.scheme == "wss" or host_name in ("127.0.0.1", "localhost", "::1"):
+                        hello_payload["room_password"] = self.password
+                    else:
+                        logger.warning(
+                            "Omitting room_password in hello over non-loopback ws://; "
+                            "HMAC auth challenge will still answer existing passworded rooms "
+                            "(use wss:// to configure a new per-room password)."
+                        )
                 if self.host_token:
                     hello_payload["host_token"] = self.host_token
                 await client.send_json(hello_payload)
@@ -614,8 +624,9 @@ class BlenderHostBridge:
 
         self._applying_remote_cmd = True
         try:
-            cmd_params = dict(params)
+            cmd_params = {k: v for k, v in params.items() if k not in ("_sender_id", "_sender_is_host", "sender_is_host")}
             cmd_params["_sender_id"] = sender_id
+            cmd_params["_sender_is_host"] = bool(msg.get("sender_is_host", False))
             result = self.engine.execute_command(op, object_id, cmd_params)
         except Exception as exc:
             logger.exception("Unhandled exception executing op=%s obj='%s': %s", op, object_id, exc)
@@ -633,16 +644,26 @@ class BlenderHostBridge:
         finally:
             self._applying_remote_cmd = False
 
-        self.send_json({
+        err_str = result.error if isinstance(result.error, str) else ""
+        ack_msg = result.message or err_str
+        ack_payload: dict[str, Any] = {
             "type": "cmd_ack",
             "req_id": req_id,
             "sender_id": sender_id,
             "ok": result.ok,
-            "op": result.op,
+            "op": result.op or op,
             "object_id": result.object_id,
-            "message": result.message,
+            "message": ack_msg,
             "revision": result.revision,
-        })
+        }
+        if err_str:
+            ack_payload["error"] = err_str
+        if result.data is not None:
+            try:
+                ack_payload["data"] = json.loads(json.dumps(result.data, default=str))
+            except Exception:
+                ack_payload["data"] = str(result.data)
+        self.send_json(ack_payload)
 
         if not result.ok:
             logger.warning("Command '%s' on '%s' rejected: %s", op, object_id, result.message)
@@ -652,6 +673,13 @@ class BlenderHostBridge:
             extra_msg = dict(extra)
             extra_msg.setdefault("sender_id", sender_id)
             self.send_json(extra_msg)
+
+        if op == "prepare_gui_handoff":
+            hdata = result.data if isinstance(result.data, dict) else {}
+            if bool(hdata.get("shutdown", True)):
+                logger.info("GUI handoff prepared; scheduling clean host shutdown.")
+                self._schedule_handoff_shutdown(0.25)
+            return
 
         if result.full_sync:
             self._publish_full_scene(removed=result.removed_objects, sender_id=sender_id)
@@ -677,6 +705,37 @@ class BlenderHostBridge:
 
         dt_ms = (time.perf_counter() - t0) * 1000.0
         logger.info("Executed op=%s obj='%s' rev=%d in %.2f ms -> %s", result.op, result.object_id, result.revision, dt_ms, result.message)
+
+    def _schedule_handoff_shutdown(self, delay_sec: float = 0.25) -> None:
+        """Flush queued WebSocket frames, then stop the bridge and exit GUI Blender cleanly."""
+        self._portal_active = False
+
+        def _delayed_stop() -> None:
+            time.sleep(delay_sec)
+            self.stop()
+
+        threading.Thread(
+            target=_delayed_stop,
+            name="SpatialBlendHandoffShutdown",
+            daemon=True,
+        ).start()
+
+        if HAS_BPY and not bpy.app.background:
+            def _quit_blender() -> None:
+                try:
+                    bpy.ops.wm.quit_blender()
+                except Exception as exc:
+                    logger.warning("quit_blender failed during handoff: %s", exc)
+                return None
+
+            try:
+                bpy.app.timers.register(
+                    _quit_blender,
+                    first_interval=delay_sec + 0.05,
+                    persistent=False,
+                )
+            except Exception as exc:
+                logger.warning("Failed to register handoff quit timer: %s", exc)
 
     def _portal_capture_loop(self) -> None:
         while self._portal_active and not self._stop_event.is_set():
@@ -778,6 +837,7 @@ def _parse_args() -> argparse.Namespace:
         default=os.environ.get("SPATIALBLEND_TLS_INSECURE", "").strip().lower() in ("1", "true", "yes"),
     )
     parser.add_argument("--keep-scene", action="store_true")
+    parser.add_argument("--handoff-cleanup", default="")
     parser.add_argument("--log-level", default=os.environ.get("SPATIALBLEND_LOG_LEVEL", "INFO"), choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return parser.parse_args(user_argv)
 
@@ -805,6 +865,11 @@ def main() -> None:
         host_token=args.host_token,
     )
     _ACTIVE_BRIDGE = bridge
+    if args.handoff_cleanup:
+        from file_ops import cleanup_handoff_blend
+
+        if cleanup_handoff_blend(args.handoff_cleanup):
+            logger.info("Cleaned up temporary handoff blend file: %s", args.handoff_cleanup)
     bridge.start_network_thread()
 
     if bpy.app.background:

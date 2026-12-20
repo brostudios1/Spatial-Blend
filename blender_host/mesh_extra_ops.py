@@ -323,6 +323,8 @@ class MeshExtraOpsHandler:
                                         edges_sel.add(e.index)
                                         break
                             node = nxt
+            else:
+                return OpResult(False, "mesh_select_ext", object_id, f"Unknown selection action: '{action}'", self.engine.revision, [], [])
             
             # Update selection store
             self.engine._selection_store[object_id] = {
@@ -361,6 +363,43 @@ class MeshExtraOpsHandler:
         
         bm = bmesh.new()
         bm.from_mesh(obj.data)
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        bm.verts.index_update()
+        bm.edges.index_update()
+        bm.faces.index_update()
+
+        sel_key = obj.name if obj.name in self.engine._selection_store else (object_id if object_id in self.engine._selection_store else None)
+        if sel_key is not None:
+            sel_store = self.engine._selection_store[sel_key] or {}
+            store_v = {int(i) for i in sel_store.get("verts", ()) if 0 <= int(i) < len(bm.verts)}
+            store_e = {int(i) for i in sel_store.get("edges", ()) if 0 <= int(i) < len(bm.edges)}
+            store_f = {int(i) for i in sel_store.get("faces", ()) if 0 <= int(i) < len(bm.faces)}
+            for v in bm.verts:
+                v.select = False
+            for e in bm.edges:
+                e.select = False
+            for f in bm.faces:
+                f.select = False
+            for fi in store_f:
+                f = bm.faces[fi]
+                f.select = True
+                for e in f.edges:
+                    e.select = True
+                for v in f.verts:
+                    v.select = True
+            for ei in store_e:
+                e = bm.edges[ei]
+                e.select = True
+                for v in e.verts:
+                    v.select = True
+            for vi in store_v:
+                bm.verts[vi].select = True
+        bm.select_flush(True)
+
+        def _no_sel() -> OpResult:
+            return OpResult(False, "mesh_edit_ext", obj.name, f"No geometry selected for '{action}'", self.engine.revision, [], [])
         
         try:
             if action == "clean_up":
@@ -370,13 +409,12 @@ class MeshExtraOpsHandler:
                 bmesh.ops.delete(bm, geom=loose_geom, context='VERTS')
                 
             elif action == "convex_hull":
-                # Create convex hull from selected vertices
                 selected_verts = [v for v in bm.verts if v.select]
-                if selected_verts:
-                    hull = bmesh.ops.convex_hull(bm, input=selected_verts)
-                    # Remove original selected verts inside hull
-                    if 'geom_unused' in hull:
-                        bmesh.ops.delete(bm, geom=hull['geom_unused'], context='VERTS')
+                if not selected_verts:
+                    return _no_sel()
+                hull = bmesh.ops.convex_hull(bm, input=selected_verts)
+                if 'geom_unused' in hull:
+                    bmesh.ops.delete(bm, geom=hull['geom_unused'], context='VERTS')
                 
             elif action == "symmetrize":
                 # Symmetrize mesh
@@ -392,79 +430,82 @@ class MeshExtraOpsHandler:
                 
             elif action == "normals":
                 # Recalculate normals
-                op = params.get("op", "recalc")
-                if op == "recalc":
+                op = str(params.get("op") or params.get("sub") or "recalc")
+                if op in ("recalc", "recalc_outside"):
                     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
                 elif op == "flip":
                     for face in bm.faces:
                         face.normal_flip()
+                else:
+                    return OpResult(False, "mesh_edit_ext", obj.name, f"Unknown normals op: '{op}'", self.engine.revision, [], [])
                 
             elif action == "grid_fill":
-                # Grid fill selected edges
                 selected_edges = [e for e in bm.edges if e.select]
-                if len(selected_edges) >= 4:
-                    bmesh.ops.grid_fill(bm, edges=selected_edges, use_interp_simple=True)
+                if len(selected_edges) < 4:
+                    return _no_sel()
+                bmesh.ops.grid_fill(bm, edges=selected_edges, use_interp_simple=True)
                 
             elif action == "beautify_faces":
-                # Beautify faces
                 selected_faces = [f for f in bm.faces if f.select]
-                if selected_faces:
-                    bmesh.ops.beautify_fill(bm, faces=selected_faces, edges=[])
+                if not selected_faces:
+                    return _no_sel()
+                bmesh.ops.beautify_fill(bm, faces=selected_faces, edges=[])
                 
             elif action == "poke_faces":
-                # Poke selected faces
                 selected_faces = [f for f in bm.faces if f.select]
+                if not selected_faces:
+                    return _no_sel()
                 offset = params.get("offset", 0.0)
-                if selected_faces:
-                    bmesh.ops.poke(bm, faces=selected_faces, offset=offset, center_mode='MEAN_WEIGHTED')
+                bmesh.ops.poke(bm, faces=selected_faces, offset=offset, center_mode='MEAN_WEIGHTED')
                 
             elif action == "triangulate":
-                # Triangulate selected faces
-                selected_faces = [f for f in bm.faces if f.select] or bm.faces[:]
+                selected_faces = [f for f in bm.faces if f.select]
+                if not selected_faces:
+                    return _no_sel()
                 quad_method = params.get("quad_method", "BEAUTY")
                 ngon_method = params.get("ngon_method", "BEAUTY")
                 bmesh.ops.triangulate(bm, faces=selected_faces, quad_method=quad_method, ngon_method=ngon_method)
                 
             elif action == "tris_to_quads":
-                # Convert triangles to quads
                 selected_faces = [f for f in bm.faces if f.select]
-                if selected_faces:
-                    bmesh.ops.join_triangles(
-                        bm,
-                        faces=selected_faces,
-                        angle_face_threshold=math.radians(30.0),
-                        angle_shape_threshold=math.radians(30.0)
-                    )
+                if not selected_faces:
+                    return _no_sel()
+                bmesh.ops.join_triangles(
+                    bm,
+                    faces=selected_faces,
+                    angle_face_threshold=math.radians(30.0),
+                    angle_shape_threshold=math.radians(30.0)
+                )
                 
             elif action == "solidify_faces":
-                # Solidify selected faces
                 thickness = params.get("thickness", 0.1)
                 selected_faces = [f for f in bm.faces if f.select]
-                if selected_faces:
-                    # Create solid geometry
-                    extruded = bmesh.ops.extrude_face_region(bm, geom=selected_faces)
-                    if extruded and 'geom' in extruded:
-                        verts = [e for e in extruded['geom'] if isinstance(e, bmesh.types.BMVert)]
-                        move_vec = Vector((0, 0, thickness))
-                        bmesh.ops.translate(bm, vec=move_vec, verts=verts)
+                if not selected_faces:
+                    return _no_sel()
+                extruded = bmesh.ops.extrude_face_region(bm, geom=selected_faces)
+                if extruded and 'geom' in extruded:
+                    verts = [e for e in extruded['geom'] if isinstance(e, bmesh.types.BMVert)]
+                    move_vec = Vector((0, 0, thickness))
+                    bmesh.ops.translate(bm, vec=move_vec, verts=verts)
                 
             elif action == "wireframe_faces":
-                # Create wireframe from faces
                 thickness = params.get("thickness", 0.01)
-                selected_faces = [f for f in bm.faces if f.select] or bm.faces[:]
-                if selected_faces:
-                    bmesh.ops.wireframe(
-                        bm,
-                        faces=selected_faces,
-                        thickness=thickness,
-                        offset=0.0,
-                        replace_faces=True
-                    )
+                selected_faces = [f for f in bm.faces if f.select]
+                if not selected_faces:
+                    return _no_sel()
+                bmesh.ops.wireframe(
+                    bm,
+                    faces=selected_faces,
+                    thickness=thickness,
+                    offset=0.0,
+                    replace_faces=True
+                )
                 
             elif action == "randomize_verts":
-                # Randomize vertex positions
                 amount = params.get("amount", 0.1)
-                selected_verts = [v for v in bm.verts if v.select] or bm.verts[:]
+                selected_verts = [v for v in bm.verts if v.select]
+                if not selected_verts:
+                    return _no_sel()
                 for vert in selected_verts:
                     vert.co += Vector((
                         random.uniform(-amount, amount),
@@ -473,11 +514,11 @@ class MeshExtraOpsHandler:
                     ))
                 
             elif action == "subdivide_edge_ring":
-                # Subdivide edge rings
                 selected_edges = [e for e in bm.edges if e.select]
+                if not selected_edges:
+                    return _no_sel()
                 cuts = params.get("cuts", 1)
-                if selected_edges:
-                    bmesh.ops.subdivide_edges(bm, edges=selected_edges, cuts=cuts)
+                bmesh.ops.subdivide_edges(bm, edges=selected_edges, cuts=cuts)
                 
             elif action == "unsubdivide":
                 # Unsubdivide (simplify)
@@ -492,7 +533,7 @@ class MeshExtraOpsHandler:
                 selected_verts = [v for v in bm.verts if v.select]
                 selected_edges = [e for e in bm.edges if e.select]
                 if not selected_verts and not selected_edges:
-                    selected_edges = list(bm.edges)
+                    return _no_sel()
                 for vert in selected_verts:
                     vert[vlayer] = value
                 crease_edges = set(selected_edges)
@@ -504,28 +545,35 @@ class MeshExtraOpsHandler:
             elif action == "bevel_weight":
                 val = float(params.get("value", 1.0))
                 blayer = bm.edges.layers.float.get("bevel_weight_edge") or bm.edges.layers.float.new("bevel_weight_edge")
-                sel_e = [e for e in bm.edges if e.select] or list(bm.edges)
+                sel_e = [e for e in bm.edges if e.select]
+                if not sel_e:
+                    return _no_sel()
                 for edge in sel_e:
                     edge[blayer] = val
 
             elif action in ("mark_sharp", "clear_sharp"):
                 smooth_val = (action == "clear_sharp")
-                sel_e = [e for e in bm.edges if e.select] or list(bm.edges)
+                sel_e = [e for e in bm.edges if e.select]
+                if not sel_e:
+                    return _no_sel()
                 for edge in sel_e:
                     edge.smooth = smooth_val
 
             elif action == "extrude_along_normals":
                 offset = float(params.get("offset", 0.1))
-                sel_f = [f for f in bm.faces if f.select] or (list(bm.faces)[:1] if bm.faces else [])
-                if sel_f:
-                    res = bmesh.ops.extrude_face_region(bm, geom=sel_f)
-                    for g in res.get("geom", []):
-                        if isinstance(g, bmesh.types.BMVert):
-                            g.co += g.normal * offset
+                sel_f = [f for f in bm.faces if f.select]
+                if not sel_f:
+                    return _no_sel()
+                res = bmesh.ops.extrude_face_region(bm, geom=sel_f)
+                for g in res.get("geom", []):
+                    if isinstance(g, bmesh.types.BMVert):
+                        g.co += g.normal * offset
 
             elif action == "extrude_individual":
                 offset = float(params.get("offset", 0.1))
-                sel_f = [f for f in bm.faces if f.select] or (list(bm.faces)[:1] if bm.faces else [])
+                sel_f = [f for f in bm.faces if f.select]
+                if not sel_f:
+                    return _no_sel()
                 for f in sel_f:
                     n = f.normal.copy()
                     res = bmesh.ops.extrude_face_region(bm, geom=[f])
@@ -535,33 +583,36 @@ class MeshExtraOpsHandler:
 
             elif action == "extrude_to_cursor":
                 target = Vector(params.get("target", tuple(bpy.context.scene.cursor.location)))
-                sel_f = [f for f in bm.faces if f.select] or (list(bm.faces)[:1] if bm.faces else [])
-                if sel_f:
-                    res = bmesh.ops.extrude_face_region(bm, geom=sel_f)
-                    verts = [g for g in res.get("geom", []) if isinstance(g, bmesh.types.BMVert)]
-                    if verts:
-                        c = sum((v.co for v in verts), Vector()) / len(verts)
-                        delta = (obj.matrix_world.inverted_safe() @ target) - c
-                        for v in verts:
-                            v.co += delta
+                sel_f = [f for f in bm.faces if f.select]
+                if not sel_f:
+                    return _no_sel()
+                res = bmesh.ops.extrude_face_region(bm, geom=sel_f)
+                verts = [g for g in res.get("geom", []) if isinstance(g, bmesh.types.BMVert)]
+                if verts:
+                    c = sum((v.co for v in verts), Vector()) / len(verts)
+                    delta = (obj.matrix_world.inverted_safe() @ target) - c
+                    for v in verts:
+                        v.co += delta
 
             elif action == "connect_vertex_path":
                 sel_v = [v for v in bm.verts if v.select]
-                if len(sel_v) >= 2:
-                    bmesh.ops.connect_vert_pair(bm, verts=sel_v[:2])
+                if len(sel_v) < 2:
+                    return _no_sel()
+                bmesh.ops.connect_vert_pair(bm, verts=sel_v[:2])
 
             elif action == "hook_to_new_object":
-                sel_v = [v for v in bm.verts if v.select] or (list(bm.verts)[:1] if bm.verts else [])
-                if sel_v:
-                    sel_idx = [v.index for v in sel_v]
-                    empty = bpy.data.objects.new(f"{obj.name}_Hook", None)
-                    empty.location = obj.matrix_world @ (sum((v.co for v in sel_v), Vector()) / len(sel_v))
-                    bpy.context.scene.collection.objects.link(empty)
-                    vg = obj.vertex_groups.new(name="HookGroup")
-                    vg.add(sel_idx, 1.0, "REPLACE")
-                    mod = obj.modifiers.new(name="Hook", type="HOOK")
-                    mod.object = empty
-                    mod.vertex_group = vg.name
+                sel_v = [v for v in bm.verts if v.select]
+                if not sel_v:
+                    return _no_sel()
+                sel_idx = [v.index for v in sel_v]
+                empty = bpy.data.objects.new(f"{obj.name}_Hook", None)
+                empty.location = obj.matrix_world @ (sum((v.co for v in sel_v), Vector()) / len(sel_v))
+                bpy.context.scene.collection.objects.link(empty)
+                vg = obj.vertex_groups.new(name="HookGroup")
+                vg.add(sel_idx, 1.0, "REPLACE")
+                mod = obj.modifiers.new(name="Hook", type="HOOK")
+                mod.object = empty
+                mod.vertex_group = vg.name
 
             elif action == "bisect":
                 plane_co = Vector(params.get("plane_co", (0.0, 0.0, 0.0)))
@@ -583,30 +634,36 @@ class MeshExtraOpsHandler:
                 cent = Vector(params.get("cent", (0.0, 0.0, 0.0)))
                 axis = Vector(params.get("axis", (0.0, 0.0, 1.0)))
                 dvec = axis.normalized() * float(params.get("screw_offset", 0.25 if action == "screw" else 0.0))
-                sel_g = [g for g in (bm.verts[:] + bm.edges[:] + bm.faces[:]) if g.select] or (bm.verts[:] + bm.edges[:] + bm.faces[:])
-                if sel_g:
-                    bmesh.ops.spin(bm, geom=sel_g, cent=cent, axis=axis, dvec=dvec, angle=angle, steps=steps, use_merge=False)
+                sel_g = [g for g in (bm.verts[:] + bm.edges[:] + bm.faces[:]) if g.select]
+                if not sel_g:
+                    return _no_sel()
+                bmesh.ops.spin(bm, geom=sel_g, cent=cent, axis=axis, dvec=dvec, angle=angle, steps=steps, use_merge=False)
 
             elif action == "shrink_fatten":
                 offset = float(params.get("offset", 0.05))
-                sel_v = [v for v in bm.verts if v.select] or list(bm.verts)
+                sel_v = [v for v in bm.verts if v.select]
+                if not sel_v:
+                    return _no_sel()
                 for v in sel_v:
                     v.co += v.normal * offset
 
             elif action == "push_pull":
                 dist = float(params.get("distance", 0.1))
-                sel_v = [v for v in bm.verts if v.select] or list(bm.verts)
-                if sel_v:
-                    c = sum((v.co for v in sel_v), Vector()) / len(sel_v)
-                    for v in sel_v:
-                        d = v.co - c
-                        if d.length > 1e-8:
-                            v.co += d.normalized() * dist
+                sel_v = [v for v in bm.verts if v.select]
+                if not sel_v:
+                    return _no_sel()
+                c = sum((v.co for v in sel_v), Vector()) / len(sel_v)
+                for v in sel_v:
+                    d = v.co - c
+                    if d.length > 1e-8:
+                        v.co += d.normalized() * dist
 
             elif action == "shear":
                 factor = float(params.get("factor", 0.25))
                 axis = str(params.get("axis", "x")).lower()
-                sel_v = [v for v in bm.verts if v.select] or list(bm.verts)
+                sel_v = [v for v in bm.verts if v.select]
+                if not sel_v:
+                    return _no_sel()
                 for v in sel_v:
                     if axis == "x":
                         v.co.x += v.co.y * factor
@@ -617,20 +674,23 @@ class MeshExtraOpsHandler:
 
             elif action == "to_sphere":
                 factor = float(params.get("factor", 1.0))
-                sel_v = [v for v in bm.verts if v.select] or list(bm.verts)
-                if sel_v:
-                    c = sum((v.co for v in sel_v), Vector()) / len(sel_v)
-                    rad = max((v.co - c).length for v in sel_v)
-                    if rad > 1e-8:
-                        for v in sel_v:
-                            d = v.co - c
-                            if d.length > 1e-8:
-                                v.co = v.co.lerp(c + d.normalized() * rad, factor)
+                sel_v = [v for v in bm.verts if v.select]
+                if not sel_v:
+                    return _no_sel()
+                c = sum((v.co for v in sel_v), Vector()) / len(sel_v)
+                rad = max((v.co - c).length for v in sel_v)
+                if rad > 1e-8:
+                    for v in sel_v:
+                        d = v.co - c
+                        if d.length > 1e-8:
+                            v.co = v.co.lerp(c + d.normalized() * rad, factor)
 
             elif action == "bend":
                 angle = float(params.get("angle", math.pi * 0.5))
-                sel_v = [v for v in bm.verts if v.select] or list(bm.verts)
-                if sel_v and abs(angle) > 1e-5:
+                sel_v = [v for v in bm.verts if v.select]
+                if not sel_v:
+                    return _no_sel()
+                if abs(angle) > 1e-5:
                     xs = [v.co.x for v in sel_v]
                     span = max(xs) - min(xs)
                     if span > 1e-5:
@@ -644,7 +704,9 @@ class MeshExtraOpsHandler:
 
             elif action in ("vertex_slide", "edge_slide"):
                 factor = float(params.get("factor", 0.2))
-                sel_v = [v for v in bm.verts if v.select] or list(bm.verts)
+                sel_v = [v for v in bm.verts if v.select]
+                if not sel_v:
+                    return _no_sel()
                 for v in sel_v:
                     if v.link_edges:
                         other = v.link_edges[0].other_vert(v)
@@ -653,6 +715,9 @@ class MeshExtraOpsHandler:
             elif action == "auto_merge_toggle":
                 ts = bpy.context.scene.tool_settings
                 ts.use_mesh_automerge = bool(params.get("enabled", not ts.use_mesh_automerge))
+
+            else:
+                return OpResult(False, "mesh_edit_ext", object_id, f"Unknown mesh edit action: '{action}'", self.engine.revision, [], [])
 
             bm.to_mesh(obj.data)
             self.engine.revision += 1
@@ -670,7 +735,7 @@ class MeshExtraOpsHandler:
     def op_mesh_data_layers(self, object_id: str, params: Dict) -> OpResult:
         """Manage mesh data layers (UV maps, color attributes, attributes)"""
         action = params.get("action", "")
-        layer_type = params.get("layer_type", "")
+        layer_type = params.get("layer_type") or params.get("layer_kind") or ""
         obj = bpy.data.objects.get(object_id)
         if not obj or obj.type != 'MESH':
             return OpResult(False, "mesh_data_layers", object_id, f"Invalid mesh object: {object_id}", self.engine.revision, [], [])
@@ -696,6 +761,8 @@ class MeshExtraOpsHandler:
                 elif action == "list":
                     uv_names = [uv.name for uv in mesh.uv_layers]
                     return OpResult(True, "mesh_data_layers", obj.name, "Listed UV maps", self.engine.revision, [], [], data={"uv_maps": uv_names})
+                else:
+                    return OpResult(False, "mesh_data_layers", obj.name, f"Unknown uv_maps action: '{action}'", self.engine.revision, [], [])
             
             elif layer_type == "color_attributes":
                 if action == "add":
@@ -723,6 +790,8 @@ class MeshExtraOpsHandler:
                             "data_type": attr.data_type
                         })
                     return OpResult(True, "mesh_data_layers", obj.name, "Listed color attributes", self.engine.revision, [], [], data={"color_attributes": colors})
+                else:
+                    return OpResult(False, "mesh_data_layers", obj.name, f"Unknown color_attributes action: '{action}'", self.engine.revision, [], [])
             
             elif layer_type == "attributes":
                 if action == "list":
@@ -745,6 +814,10 @@ class MeshExtraOpsHandler:
                     name = params.get("name", "")
                     if name in mesh.attributes:
                         mesh.attributes.remove(mesh.attributes[name])
+                else:
+                    return OpResult(False, "mesh_data_layers", obj.name, f"Unknown attributes action: '{action}'", self.engine.revision, [], [])
+            else:
+                return OpResult(False, "mesh_data_layers", obj.name, f"Unknown layer_type: '{layer_type}'", self.engine.revision, [], [])
 
             self.engine.revision += 1
             return OpResult(True, "mesh_data_layers", obj.name, f"Updated mesh data layer '{layer_type}'", self.engine.revision, [obj.name], [], topology_objects=[obj.name])
@@ -781,6 +854,7 @@ class MeshExtraOpsHandler:
                     return OpResult(True, "uv_ext", obj.name, f"{action} {tile_num} on '{img.name}'", self.engine.revision, [obj.name], [], data={"tiles": [t.number for t in img.tiles]})
                 except Exception as exc:
                     return OpResult(False, "uv_ext", object_id, str(exc), self.engine.revision, [], [])
+            return OpResult(False, "uv_ext", object_id, f"Image '{img_name}' not found for {action}", self.engine.revision, [], [])
 
         bm = bmesh.new()
         bm.from_mesh(obj.data)
@@ -949,6 +1023,9 @@ class MeshExtraOpsHandler:
             elif action == "uv_sync_selection":
                 ts = bpy.context.scene.tool_settings
                 ts.use_uv_select_sync = bool(params.get("enabled", not ts.use_uv_select_sync))
+
+            else:
+                return OpResult(False, "uv_ext", object_id, f"Unknown UV action: '{action}'", self.engine.revision, [], [])
 
             bm.to_mesh(obj.data)
             self.engine.revision += 1

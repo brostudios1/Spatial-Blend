@@ -121,7 +121,6 @@ class RigOpsHandler:
         for obj in scene.objects:
             if obj.type != "ARMATURE" or obj.hide_viewport:
                 continue
-            self.engine._ensure_quaternion_rotation(obj)
             mw = obj.matrix_world
             sel_st = self._get_sel_state(obj)
             sel_set = set(sel_st["selected"])
@@ -144,8 +143,7 @@ class RigOpsHandler:
                     t_local = pbone.tail
                     head_w = mw @ pbone.head
                     tail_w = mw @ pbone.tail
-                self.engine._ensure_quaternion_rotation(pbone)
-                q = pbone.rotation_quaternion
+                q = self.engine._read_rotation_quaternion(pbone)
                 pl = pbone.location
                 bones_out.append({
                     "name": pbone.name,
@@ -1019,7 +1017,7 @@ class RigOpsHandler:
         st["cleared"] = False
 
         space = str(params.get("space", "local")).lower().strip()
-        self.engine._ensure_quaternion_rotation(pbone)
+        cur_pbone_q = self.engine._read_rotation_quaternion(pbone)
 
         # Compute bone world-to-local rotation matrix for world-space VR gizmo/grip deltas
         bone_world_rot3 = (arm.matrix_world @ pbone.bone.matrix_local).to_3x3().normalized()
@@ -1035,15 +1033,18 @@ class RigOpsHandler:
             dq_b = Quaternion(godot_quat_to_blender(params["delta_rot"])).normalized()
             if space == "world":
                 dq_local = (bone_frame_q.inverted() @ dq_b @ bone_frame_q).normalized()
-                pbone.rotation_quaternion = (dq_local @ pbone.rotation_quaternion).normalized()
+                new_q = (dq_local @ cur_pbone_q).normalized()
             else:
-                pbone.rotation_quaternion = (dq_b @ pbone.rotation_quaternion).normalized()
+                new_q = (dq_b @ cur_pbone_q).normalized()
+            self.engine._write_rotation_quaternion_preserving_mode(pbone, new_q)
         elif "rot" in params and isinstance(params["rot"], list) and len(params["rot"]) == 4:
-            pbone.rotation_quaternion = Quaternion(godot_quat_to_blender(params["rot"])).normalized()
+            self.engine._write_rotation_quaternion_preserving_mode(pbone, Quaternion(godot_quat_to_blender(params["rot"])).normalized())
         elif "rotation_euler" in params and isinstance(params["rotation_euler"], list) and len(params["rotation_euler"]) == 3:
             from mathutils import Euler
             re = params["rotation_euler"]
-            pbone.rotation_quaternion = Euler((float(re[0]), float(re[1]), float(re[2])), "XYZ").to_quaternion().normalized()
+            self.engine._write_rotation_quaternion_preserving_mode(
+                pbone, Euler((float(re[0]), float(re[1]), float(re[2])), "XYZ").to_quaternion().normalized()
+            )
 
         if "delta_pos" in params and isinstance(params["delta_pos"], list) and len(params["delta_pos"]) == 3:
             dp_b = Vector(godot_vec_to_blender(params["delta_pos"]))
@@ -1066,7 +1067,7 @@ class RigOpsHandler:
             scale_space = str(params.get("scale_space", space)).lower().strip()
             is_nonuniform = (abs(ds_b[0] - ds_b[1]) > 1e-4) or (abs(ds_b[1] - ds_b[2]) > 1e-4)
             if scale_space == "world" and is_nonuniform:
-                r_b = (bone_frame_q @ pbone.rotation_quaternion).to_matrix()
+                r_b = (bone_frame_q @ self.engine._read_rotation_quaternion(pbone)).to_matrix()
                 ds_local = (
                     r_b[0][0] * r_b[0][0] * ds_b[0] + r_b[1][0] * r_b[1][0] * ds_b[1] + r_b[2][0] * r_b[2][0] * ds_b[2],
                     r_b[0][1] * r_b[0][1] * ds_b[0] + r_b[1][1] * r_b[1][1] * ds_b[1] + r_b[2][1] * r_b[2][1] * ds_b[2],

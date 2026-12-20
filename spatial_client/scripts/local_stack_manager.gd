@@ -18,7 +18,7 @@ signal stack_status_changed(status_text: String, is_running: bool)
 const CONFIG_PATH: String = "user://spatialblend_launcher.cfg"
 const TLS_DIR_USER: String = "user://tls"
 const BLENDER_DOWNLOAD_URL: String = "https://www.blender.org/download/"
-const APP_VERSION: String = "0.1.0-alpha.10"
+const APP_VERSION: String = "0.1.0-alpha.14"
 const PASSWORD_ALPHABET: String = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%"
 
 var _relay_pid: int = -1
@@ -27,6 +27,13 @@ var _session_host_token: String = ""
 var _preserve_on_exit: bool = false
 var _last_deps: Dictionary = {}
 var _custom_blender_path: String = ""
+var _last_show_blender_gui: bool = false
+var _last_relay_url: String = ""
+var _last_room: String = "studio-1"
+var _last_password: String = ""
+var _last_tls_cert: String = ""
+var _last_tls_insecure: bool = false
+var _last_is_remote_host: bool = false
 
 
 func _ready() -> void:
@@ -66,6 +73,104 @@ func adopt_existing_pids(relay_pid: int, blender_pid: int) -> void:
 
 func is_stack_running() -> bool:
 	return _is_pid_alive(_relay_pid) or _is_pid_alive(_blender_pid)
+
+
+func is_blender_running() -> bool:
+	return _is_pid_alive(_blender_pid)
+
+
+func is_blender_gui_active() -> bool:
+	return is_blender_running() and _last_show_blender_gui
+
+
+func has_blender_launch_config() -> bool:
+	return not _last_relay_url.strip_edges().is_empty()
+
+
+func get_launch_config() -> Dictionary:
+	return {
+		"show_gui": _last_show_blender_gui,
+		"relay_url": _last_relay_url,
+		"room": _last_room,
+		"host_token": _session_host_token,
+		"password": _last_password,
+		"tls_cert": _last_tls_cert,
+		"tls_insecure": _last_tls_insecure,
+		"is_remote_host": _last_is_remote_host,
+	}
+
+
+func adopt_launch_config(cfg: Dictionary) -> void:
+	if cfg.has("show_gui"):
+		_last_show_blender_gui = bool(cfg.get("show_gui", _last_show_blender_gui))
+	var r_url: String = str(cfg.get("relay_url", "")).strip_edges()
+	if not r_url.is_empty():
+		_last_relay_url = r_url
+	var r_room: String = str(cfg.get("room", "")).strip_edges()
+	if not r_room.is_empty():
+		_last_room = r_room
+	var r_token: String = str(cfg.get("host_token", "")).strip_edges()
+	if not r_token.is_empty():
+		_session_host_token = r_token
+	var r_pw: String = str(cfg.get("password", "")).strip_edges()
+	if not r_pw.is_empty():
+		_last_password = r_pw
+	var r_cert: String = str(cfg.get("tls_cert", "")).strip_edges()
+	if not r_cert.is_empty():
+		_last_tls_cert = r_cert
+	if cfg.has("tls_insecure"):
+		_last_tls_insecure = bool(cfg.get("tls_insecure", _last_tls_insecure))
+	if cfg.has("is_remote_host"):
+		_last_is_remote_host = bool(cfg.get("is_remote_host", _last_is_remote_host))
+
+
+static func build_blender_launch_args(
+	blender_path: String,
+	is_flatpak: bool,
+	host_script: String,
+	relay_url: String,
+	room: String,
+	show_gui: bool,
+	handoff_blend_path: String = "",
+	host_token: String = "",
+	password: String = "",
+	tls_cert: String = "",
+	tls_insecure: bool = false
+) -> Dictionary:
+	var b_exec: String = blender_path
+	var b_args := PackedStringArray()
+	if is_flatpak:
+		b_exec = "flatpak"
+		b_args.append("run")
+		b_args.append("org.blender.Blender")
+	if not show_gui:
+		b_args.append("--background")
+	var clean_handoff: String = handoff_blend_path.strip_edges()
+	if not clean_handoff.is_empty():
+		b_args.append(clean_handoff)
+	b_args.append("--python")
+	b_args.append(host_script)
+	b_args.append("--")
+	b_args.append("--relay")
+	b_args.append(relay_url)
+	b_args.append("--room")
+	b_args.append(room)
+	if not clean_handoff.is_empty():
+		b_args.append("--keep-scene")
+		b_args.append("--handoff-cleanup")
+		b_args.append(clean_handoff)
+	if not host_token.is_empty():
+		b_args.append("--host-token")
+		b_args.append(host_token)
+	if not password.is_empty():
+		b_args.append("--password")
+		b_args.append(password)
+	if not tls_cert.is_empty():
+		b_args.append("--tls-cert")
+		b_args.append(tls_cert)
+	if tls_insecure:
+		b_args.append("--tls-insecure")
+	return {"exec": b_exec, "args": b_args}
 
 
 func get_last_dependencies() -> Dictionary:
@@ -258,7 +363,7 @@ func parse_port_from_url(relay_url: String) -> int:
 func start_local_stack(
 	relay_url: String,
 	room: String,
-	show_blender_gui: bool = true,
+	show_blender_gui: bool = false,
 	password: String = "",
 	use_tls: bool = true,
 	local_only: bool = false
@@ -299,10 +404,10 @@ func start_local_stack(
 
 	# 1. Start relay_server/relay.py if port is free (skip if already running externally).
 	var bind_host: String = "127.0.0.1" if local_only else "0.0.0.0"
-	_session_host_token = generate_random_password(24)
 	var relay_msg: String = "Relay reused on :%d" % port
 	if not _is_pid_alive(_relay_pid):
 		if not is_local_port_in_use(port):
+			_session_host_token = generate_random_password(24)
 			var py_args := PackedStringArray([
 				str(deps["relay_script"]),
 				"--host", bind_host,
@@ -326,33 +431,34 @@ func start_local_stack(
 
 	# 2. Start Blender host worker (GUI or headless background).
 	if not _is_pid_alive(_blender_pid):
-		var b_exec: String = str(deps["blender_path"])
-		var b_args := PackedStringArray()
-		if bool(deps.get("blender_is_flatpak", false)):
-			b_exec = "flatpak"
-			b_args.append("run")
-			b_args.append("org.blender.Blender")
-		if not show_blender_gui:
-			b_args.append("--background")
-		b_args.append("--python")
-		b_args.append(str(deps["host_script"]))
-		b_args.append("--")
-		b_args.append("--relay")
-		b_args.append(local_ws)
-		b_args.append("--room")
-		b_args.append(clean_room)
-		if not clean_pw.is_empty():
-			b_args.append("--password")
-			b_args.append(clean_pw)
-		if tls_active:
-			b_args.append("--tls-cert")
-			b_args.append(tls_cert)
-
+		var launch: Dictionary = build_blender_launch_args(
+			str(deps["blender_path"]),
+			bool(deps.get("blender_is_flatpak", false)),
+			str(deps["host_script"]),
+			local_ws,
+			clean_room,
+			show_blender_gui,
+			"",
+			_session_host_token,
+			clean_pw,
+			tls_cert,
+			false
+		)
+		var b_exec: String = str(launch.get("exec", ""))
+		var b_args: PackedStringArray = launch.get("args", PackedStringArray())
 		_blender_pid = OS.create_process(b_exec, b_args, false)
 		if _blender_pid <= 0:
 			var err_b: String = "Failed to launch Blender Host (%s)" % b_exec
 			stack_status_changed.emit(err_b, is_stack_running())
 			return {"ok": false, "message": err_b}
+
+	_last_show_blender_gui = show_blender_gui
+	_last_relay_url = local_ws
+	_last_room = clean_room
+	_last_password = clean_pw
+	_last_tls_cert = tls_cert
+	_last_tls_insecure = false
+	_last_is_remote_host = false
 
 	var mode_tag: String = "GUI" if show_blender_gui else "Headless"
 	var sec_tag: String = "TLS" if tls_active else "Plain"
@@ -375,7 +481,7 @@ func start_local_stack(
 func start_remote_host_blender(
 	relay_url: String,
 	room: String,
-	show_blender_gui: bool = true,
+	show_blender_gui: bool = false,
 	password: String = "",
 	tls_insecure: bool = false
 ) -> Dictionary:
@@ -404,34 +510,34 @@ func start_remote_host_blender(
 	_session_host_token = generate_random_password(24)
 
 	if not _is_pid_alive(_blender_pid):
-		var b_exec: String = str(deps["blender_path"])
-		var b_args := PackedStringArray()
-		if bool(deps.get("blender_is_flatpak", false)):
-			b_exec = "flatpak"
-			b_args.append("run")
-			b_args.append("org.blender.Blender")
-		if not show_blender_gui:
-			b_args.append("--background")
-		b_args.append("--python")
-		b_args.append(str(deps["host_script"]))
-		b_args.append("--")
-		b_args.append("--relay")
-		b_args.append(target_url)
-		b_args.append("--room")
-		b_args.append(clean_room)
-		b_args.append("--host-token")
-		b_args.append(_session_host_token)
-		if not clean_pw.is_empty():
-			b_args.append("--password")
-			b_args.append(clean_pw)
-		if tls_insecure:
-			b_args.append("--tls-insecure")
-
+		var launch: Dictionary = build_blender_launch_args(
+			str(deps["blender_path"]),
+			bool(deps.get("blender_is_flatpak", false)),
+			str(deps["host_script"]),
+			target_url,
+			clean_room,
+			show_blender_gui,
+			"",
+			_session_host_token,
+			clean_pw,
+			"",
+			tls_insecure
+		)
+		var b_exec: String = str(launch.get("exec", ""))
+		var b_args: PackedStringArray = launch.get("args", PackedStringArray())
 		_blender_pid = OS.create_process(b_exec, b_args, false)
 		if _blender_pid <= 0:
 			var err_b: String = "Failed to launch Blender Host (%s)" % b_exec
 			stack_status_changed.emit(err_b, is_stack_running())
 			return {"ok": false, "message": err_b}
+
+	_last_show_blender_gui = show_blender_gui
+	_last_relay_url = target_url
+	_last_room = clean_room
+	_last_password = clean_pw
+	_last_tls_cert = ""
+	_last_tls_insecure = tls_insecure
+	_last_is_remote_host = true
 
 	var mode_tag: String = "GUI" if show_blender_gui else "Headless"
 	var ok_msg: String = "Cloud Host Active (Blender %s -> %s)" % [mode_tag, target_url]
@@ -445,6 +551,67 @@ func start_remote_host_blender(
 		"tls_enabled": target_url.begins_with("wss://"),
 		"password": clean_pw,
 		"remote_relay": true,
+	}
+
+
+func swap_blender_gui_mode(show_gui: bool, handoff_blend_path: String = "") -> Dictionary:
+	if is_standalone_vr_client():
+		return {"ok": false, "message": "Standalone VR builds are Client-only (join a PC Host)."}
+	var deps: Dictionary = detect_dependencies()
+	if not bool(deps.get("scripts_found", false)):
+		var msg_s: String = "Backend scripts (blender_host/) not found beside SpatialBlend."
+		stack_status_changed.emit(msg_s, is_stack_running())
+		return {"ok": false, "message": msg_s}
+	if not bool(deps.get("blender_found", false)):
+		var msg_b: String = "Blender 5.3+ not found — click 'Install Blender' or 'Locate Blender...'."
+		stack_status_changed.emit(msg_b, is_stack_running())
+		return {"ok": false, "message": msg_b}
+	if _last_relay_url.strip_edges().is_empty():
+		var msg_c: String = "No active Local Studio Blender config — start Local Studio first."
+		stack_status_changed.emit(msg_c, is_stack_running())
+		return {"ok": false, "message": msg_c}
+
+	var eff_handoff: String = ""
+	var clean_handoff: String = handoff_blend_path.strip_edges()
+	if not clean_handoff.is_empty() and FileAccess.file_exists(clean_handoff):
+		eff_handoff = clean_handoff
+
+	# Do NOT stop _relay_pid so connected peers stay in the room across the swap.
+	if _blender_pid > 0:
+		if _is_pid_alive(_blender_pid):
+			OS.kill(_blender_pid)
+		_blender_pid = -1
+
+	var launch: Dictionary = build_blender_launch_args(
+		str(deps["blender_path"]),
+		bool(deps.get("blender_is_flatpak", false)),
+		str(deps["host_script"]),
+		_last_relay_url,
+		_last_room,
+		show_gui,
+		eff_handoff,
+		_session_host_token,
+		_last_password,
+		_last_tls_cert,
+		_last_tls_insecure
+	)
+	var b_exec: String = str(launch.get("exec", ""))
+	var b_args: PackedStringArray = launch.get("args", PackedStringArray())
+	_blender_pid = OS.create_process(b_exec, b_args, false)
+	if _blender_pid <= 0:
+		var err_b: String = "Failed to relaunch Blender Host (%s)" % b_exec
+		stack_status_changed.emit(err_b, is_stack_running())
+		return {"ok": false, "message": err_b}
+
+	_last_show_blender_gui = show_gui
+	var ok_msg: String = "Swapped Blender to Desktop GUI" if show_gui else "Swapped Blender to Headless (VRAM Saver)"
+	stack_status_changed.emit(ok_msg, true)
+	return {
+		"ok": true,
+		"show_gui": show_gui,
+		"blender_pid": _blender_pid,
+		"handoff_blend": eff_handoff,
+		"message": ok_msg,
 	}
 
 

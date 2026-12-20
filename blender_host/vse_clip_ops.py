@@ -32,22 +32,8 @@ _CLIP_ACTIONS = ("list", "load_clip", "add_track", "set_marker", "delete_track",
 
 
 def _safe_media_path(filepath: str) -> str:
-    if not isinstance(filepath, str) or not filepath.strip():
-        raise ValueError("filepath must be a non-empty string")
-    raw = filepath.strip()
-    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
-        raise ValueError("Invalid media filepath")
-    norm = os.path.normpath(os.path.abspath(raw))
-    allowed = []
-    for candidate in (os.getcwd(), os.path.expanduser("~"), tempfile.gettempdir()):
-        try:
-            allowed.append(os.path.realpath(candidate))
-        except OSError:
-            pass
-    real = os.path.realpath(norm)
-    if not any(real == r or real.startswith(r + os.sep) for r in allowed):
-        raise ValueError("Media filepath outside allowed directories")
-    return norm
+    from file_ops import REFERENCES_DIR, safe_host_path
+    return safe_host_path(filepath, base_dir=REFERENCES_DIR)
 
 
 def _write_synthetic_png() -> str:
@@ -155,7 +141,9 @@ class VSEClipOpsHandler:
             return OpResult(True, "vse_op", "", f"Added VSE {stype} strip '{strip.name}'", self.engine.revision, [], [], extra_events=[self._build_vse_state(scene)])
 
         strip_name = str(params.get("strip_name", "")).strip()
-        target = next((s for s in seq.strips if (not strip_name) or s.name == strip_name), None)
+        if not strip_name:
+            return OpResult(False, "vse_op", "", f"Missing strip_name for '{action}'", self.engine.revision, [], [])
+        target = seq.strips.get(strip_name)
         if target is None:
             return OpResult(False, "vse_op", "", f"VSE strip '{strip_name}' not found", self.engine.revision, [], [])
 
@@ -181,21 +169,15 @@ class VSEClipOpsHandler:
             f0, f1 = int(target.frame_final_start), int(target.frame_final_end)
             if not (f0 < split_fr < f1):
                 return OpResult(False, "vse_op", "", f"Split frame {split_fr} outside [{f0}, {f1}]", self.engine.revision, [], [])
-            right_len = max(1, f1 - split_fr)
-            left_len = max(1, split_fr - f0)
-            target.frame_final_duration = left_len
-            if target.type in ("COLOR", "TEXT"):
-                right_s = seq.strips.new_effect(
-                    name=f"{target.name}_R",
-                    type=target.type,
-                    channel=int(target.channel),
-                    frame_start=split_fr,
-                    length=right_len,
-                )
-                if target.type == "COLOR":
-                    right_s.color = tuple(target.color)
-                elif target.type == "TEXT":
-                    right_s.text = str(target.text)
+            split_method = str(params.get("split_method", "SOFT")).upper()
+            if split_method not in ("SOFT", "HARD"):
+                split_method = "SOFT"
+            try:
+                right_s = target.split(frame=split_fr, split_method=split_method)
+            except Exception as exc:
+                return OpResult(False, "vse_op", "", f"Split failed: {exc}", self.engine.revision, [], [])
+            if right_s is None:
+                return OpResult(False, "vse_op", "", f"Split produced no right strip for '{target.name}'", self.engine.revision, [], [])
             msg = f"Split VSE strip '{target.name}' at frame {split_fr}"
         else:  # delete_strip
             sname = target.name

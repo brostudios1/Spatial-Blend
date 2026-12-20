@@ -11,6 +11,8 @@ extends Node3D
 ##
 ## Viewport Shading [Z] lives in the dedicated 8-Way Shading Radial Menu (Support B Hold / Stick Click).
 
+const MenuCatalog = preload("res://scripts/menu_catalog.gd")
+
 signal workspace_selected(workspace_name: String)
 signal tool_selected(tool_name: String)
 signal action_requested(action_id: String)
@@ -64,6 +66,9 @@ var _mode_switch_btn: Button = null
 var _pose_mode_btn: Button = null
 var _vr_mode_header_btn: Button = null
 var _is_vr_mode_active: bool = false
+var _blender_gui_quick_btn: Button = null
+var _is_blender_gui_active: bool = false
+var _is_blender_gui_swapping: bool = false
 var _selection_target_badge: Label = null
 var _bottom_status_bar: PanelContainer = null
 var _bottom_status_hbox: HBoxContainer = null
@@ -261,6 +266,17 @@ func set_vr_mode_active(is_vr: bool) -> void:
 	_is_vr_mode_active = is_vr
 	if _vr_mode_header_btn != null:
 		_vr_mode_header_btn.text = "Flat [F9]" if is_vr else "VR [F9]"
+
+
+func set_blender_gui_state(is_gui: bool, swap_pending: bool = false) -> void:
+	_is_blender_gui_active = is_gui
+	_is_blender_gui_swapping = swap_pending
+	if _blender_gui_quick_btn != null and is_instance_valid(_blender_gui_quick_btn):
+		_blender_gui_quick_btn.disabled = swap_pending
+		if swap_pending:
+			_blender_gui_quick_btn.text = "Swapping Blender..."
+		else:
+			_blender_gui_quick_btn.text = "Return to Headless [F7]" if is_gui else "Show Blender [F7]"
 
 
 func update_selection_availability(
@@ -1705,149 +1721,7 @@ func _rebuild_action_tiles(ws_name: String) -> void:
 	_tool_buttons.clear()
 	_selection_guarded_buttons.clear()
 
-	var tiles: Array[Array] = []
-	match ws_name:
-		"Simple":
-			tiles = [
-				["page:add_primitives", "+ Add 3D Shape", "(Primitives)"],
-				["tool:move", "Move / Grab", "[G]"],
-				["tool:rotate", "Rotate", "[R]"],
-				["tool:scale", "Scale", "[S]"],
-				["act:duplicate", "Duplicate", "[Shift+D]"],
-				["act:extrude", "Extrude", "[E]"],
-				["act:bevel", "Bevel", "[Ctrl+B]"],
-				["act:delete", "Delete", "[X]"],
-			]
-		"Layout":
-			tiles = [
-				["page:add_primitives", "+ Add 3D Shape", "(Primitives)"],
-				["act:add_bool_cyl", "+ Bool Cutter", "[Live Cut]"],
-				["act:parent_selected", "Parent Objs", "[2+ Sel]"],
-				["act:clear_parent", "Unparent", "[Alt+P]"],
-				["act:join_objects", "Join Meshes", "[2+ Sel]"],
-				["act:toggle_snap", "Grid Snap", "[Snap]"],
-				["act:select_all", "Select All", "[A]"],
-				["act:hide_selected", "Hide Sel", "[H]"],
-				["act:unhide_all", "Unhide All", "[Show]"],
-				["act:toggle_measure", "Tape Measure", "[3D Dist]"],
-				["act:add_single_bone", "+ Single Bone", "[Armature]"],
-				["act:add_armature", "+ Humanoid Rig", "[Rig]"],
-				["act:bind_auto_weights", "Bind Auto-Wts", "[2+ Sel]"],
-				["act:mode:pose", "Pose Bones", "[Pose]"],
-				["act:add_area_light", "+ Area Light", "[Area]"],
-				["act:place_camera", "+ Camera", "[Cam]"],
-			]
-		"Modeling":
-			tiles = [
-				["act:extrude", "Extrude", "[E]"],
-				["act:inset", "Inset", "[I]"],
-				["act:bevel", "Bevel", "[Ctrl+B]"],
-				["act:subdivide", "Subdivide", "[Sub]"],
-				["act:loop_cut", "Loop Cut", "[Ctrl+R]"],
-				["act:smooth", "Smooth Verts", "[Smooth]"],
-				["act:add_bool_cyl", "+ Bool Cutter", "[Live Cut]"],
-				["act:duplicate_elements", "Dup Elements", "[Shift+D]"],
-				["act:separate_selection", "Separate", "[P]"],
-				["act:knife_bisect", "Knife Bisect", "[K]"],
-				["act:bridge_loops", "Bridge Loops", "[Brdg]"],
-				["act:merge_verts", "Merge Verts", "[M]"],
-				["act:fill_face", "Fill Face", "[F]"],
-				["act:select_edge_loop", "Loop Select", "[Alt+Clk]"],
-				["act:select_linked", "Select Linked", "[L]"],
-				["act:relax_loops", "Relax Loops", "[Relax]"],
-				["act:select_non_manifold", "Non-Manifold", "[Sel]"],
-				["act:select_checker", "Checker Desel", "[Sel]"],
-				["act:add_uv_layer", "+ UV Map", "[Data]"],
-				["act:add_color_attr", "+ Color Attr", "[Data]"],
-				["act:delete_elements_faces", "Del Faces", "[X]"],
-				["act:edit_text_bold", "3D Text Edit", "[Font]"],
-				["act:edit_lattice_subdiv", "Lattice Subdiv", "[Lat]"],
-				["act:edit_metaball_add", "+ Metaball El", "[Meta]"],
-				["act:edit_point_cloud_add", "+ Point Cloud", "[Pts]"],
-				["act:move_curve_pt", "Nudge Curve Pt", "[Crv]"],
-				["act:hide_selected", "Hide Sel", "[H]"],
-				["act:unhide_all", "Unhide All", "[Show]"],
-			]
-		"Sculpt & Draw":
-			tiles = [
-				["tool:sculpt_draw", "Draw Brush", "[D]"],
-				["tool:sculpt_clay", "Clay Strips", "[C]"],
-				["tool:sculpt_inflate", "Inflate", "[Inf]"],
-				["tool:sculpt_grab", "Grab Brush", "[G]"],
-				["tool:sculpt_smooth", "Smooth", "[Sm]"],
-				["tool:sculpt_crease", "Crease", "[Cr]"],
-				["tool:sculpt_pinch", "Pinch", "[Pn]"],
-				["tool:gp3_draw", "Grease Pencil 3", "[GP3]"],
-				["act:gp3_vertex_paint", "GP3 Vert Paint", "[GP3]"],
-				["act:add_ribbon_stroke", "+ 3D Ribbon", "[Stroke]"],
-				["tool:curve_draw", "3D Curve Tube", "[Curve]"],
-				["act:mode:paint", "Texture Paint", "[Tex]"],
-				["act:mode:weight_paint", "Weight Paint", "[Wts]"],
-				["act:voxel_remesh", "Voxel Remesh", "[Ctrl+R]"],
-				["act:toggle_sym_x", "Symmetry X", "[Sym X]"],
-				["act:toggle_sym_y", "Symmetry Y", "[Sym Y]"],
-				["act:toggle_sym_z", "Symmetry Z", "[Sym Z]"],
-			]
-		"Shading":
-			tiles = [
-				["swatch:clay", "Clay Matte", "[Mat]"],
-				["swatch:chrome", "Chrome", "[Met]"],
-				["swatch:gold", "Gold", "[Met]"],
-				["swatch:plastic_cyan", "Cyan Gloss", "[PBR]"],
-				["swatch:emerald", "Emerald", "[PBR]"],
-				["swatch:neon_glow", "Neon Glow", "[Emit]"],
-				["swatch:glass", "Glass", "[Trans]"],
-				["act:mode:paint", "Texture Paint", "[Paint]"],
-				["act:open_uv_editor", "UV Editor", "[UV]"],
-				["act:unpack_shader", "3D Shader Nodes", "[Nodes]"],
-				["act:open_texture_nodes", "Texture Nodes", "[Tex]"],
-				["act:nw_texture_setup", "Tex Setup", "[Ctrl+T]"],
-				["act:nw_swap_links", "Swap Links", "[Alt+S]"],
-				["act:nw_delete_reconnect", "Del+Reconn", "[Ctrl+X]"],
-				["act:render_workbench", "Workbench", "[Render]"],
-				["act:cycles_bake_diffuse", "Cycles Bake", "[Bake]"],
-				["act:toggle_freestyle", "Freestyle NPR", "[Lines]"],
-				["act:light_link_receiver", "Light Linking", "[Light]"],
-				["act:view_layer_crypto", "Cryptomatte/AOV", "[Passes]"],
-			]
-		"GeoNodes":
-			tiles = [
-				["act:toggle_nodes_view", "Show / Hide Nodes", "[Toggle]"],
-				["act:unpack_geonodes", "Unpack GeoNodes", "[3D]"],
-				["act:pack_geonodes", "Pack Node Orb", "[Orb]"],
-				["act:add_gn_distribute", "+ Distribute Pts", "[Pts]"],
-				["act:add_gn_instance", "+ Instance Pts", "[Inst]"],
-				["act:add_gn_join", "+ Join Geo", "[Join]"],
-				["act:add_gn_objinfo", "+ Object Info", "[Slot]"],
-				["act:add_gn_subsurf", "+ Subdiv Node", "[Mesh]"],
-				["act:node_group_wrap", "Group Wrap", "[Ctrl+G]"],
-				["act:node_group_enter", "Enter Group", "[Tab]"],
-				["act:node_frame_sel", "Frame Nodes", "[Ctrl+J]"],
-				["act:refresh_node_catalogs", "Node Catalog", "[400+]"],
-			]
-		"Animation":
-			tiles = [
-				["act:toggle_timeline", "Spatial Timeline", "[Timeline]"],
-				["act:toggle_camera_monitor", "Camera Monitor", "[Live 2D]"],
-				["act:play_pause", "Play / Pause", "[Space]"],
-				["act:insert_keyframe", "Insert Key", "[I]"],
-				["act:insert_keyframe_keyingset", "Key w/ Set", "[K]"],
-				["act:toggle_autokey", "Auto-Key Puppet", "[Rec]"],
-				["act:toggle_onion", "Onion Skin +/-1", "[Ghost]"],
-				["act:mode:weight_paint", "Weight Paint", "[Wts]"],
-				["act:add_armature", "+ Avatar Rig", "[Rig]"],
-				["act:armature_auto_ik", "Auto-IK", "[Rig]"],
-				["act:bone_roll_step", "Roll Bone", "[Ctrl+R]"],
-				["act:bone_rename_active", "Rename Bone", "[F2]"],
-				["act:pose_bone_nudge", "Pose Bone", "[Pose]"],
-				["act:shapekey_manage", "ShapeKey Ops", "[Keys]"],
-				["act:driver_add_var", "Driver Var", "[Ctrl+D]"],
-				["act:nla_slide_clip", "Slide NLA Clip", "[NLA]"],
-				["act:reset_pose", "Reset Pose", "[Alt+R]"],
-				["act:render_still", "Render Frame", "[F12]"],
-			]
-
-	_populate_tile_grid(tiles)
+	_populate_tile_grid(MenuCatalog.get_workspace_tiles(ws_name))
 
 
 func _rebuild_primitives_tiles() -> void:
@@ -1858,35 +1732,7 @@ func _rebuild_primitives_tiles() -> void:
 	_tool_buttons.clear()
 	_selection_guarded_buttons.clear()
 
-	var prim_tiles: Array[Array] = [
-		["prim:cube", "+ Cube", "[Mesh]"],
-		["prim:quad_sphere", "+ Quad-Sphere", "[Mesh]"],
-		["prim:sphere", "+ UV Sphere", "[Mesh]"],
-		["prim:cylinder", "+ Cylinder", "[Mesh]"],
-		["prim:cone", "+ Cone", "[Mesh]"],
-		["prim:torus", "+ Torus", "[Mesh]"],
-		["prim:plane", "+ Plane", "[Mesh]"],
-		["prim:monkey", "+ Suzanne", "[Mesh]"],
-		["act:add_single_bone", "+ Single Bone", "[Armature]"],
-		["act:add_armature", "+ Humanoid Rig", "[Rig]"],
-		["act:add_area_light", "+ Area Light", "[Light]"],
-		["act:add_point_light", "+ Point Light", "[Light]"],
-		["act:add_sun_light", "+ Sun Light", "[Light]"],
-		["act:place_camera", "+ Camera", "[Cam]"],
-		["prim:gaussian_splat", "+ 3DGS Splat", "[Splat]"],
-		["act:add_obj_curve", "+ Bezier Curve", "[Curve]"],
-		["act:add_obj_curves", "+ Hair Curves", "[Hair]"],
-		["act:add_obj_surface", "+ NURBS Surf", "[Surf]"],
-		["act:add_obj_font", "+ 3D Text", "[Font]"],
-		["act:add_obj_meta", "+ Metaball", "[Meta]"],
-		["act:add_obj_pointcloud", "+ Point Cloud", "[Pts]"],
-		["act:add_obj_lattice", "+ Lattice", "[Lat]"],
-		["act:add_obj_volume", "+ Volume", "[Vol]"],
-		["act:add_obj_empty", "+ Empty", "[Empty]"],
-		["act:add_obj_lightprobe", "+ Light Probe", "[Probe]"],
-		["act:add_obj_speaker", "+ Speaker", "[Audio]"],
-	]
-	_populate_tile_grid(prim_tiles)
+	_populate_tile_grid(MenuCatalog.get_primitive_tiles())
 
 
 func _rebuild_windows_tiles() -> void:
@@ -1897,34 +1743,7 @@ func _rebuild_windows_tiles() -> void:
 	_tool_buttons.clear()
 	_selection_guarded_buttons.clear()
 
-	var win_tiles: Array[Array] = [
-		["act:open_network", "Network / Host", "[TLS/Auth]"],
-		["act:toggle_vr_mode", "VR <-> Desktop", "[F8]"],
-		["act:toggle_properties", "Properties", "[Panel]"],
-		["act:toggle_outliner", "Outliner", "[Panel]"],
-		["act:open_uv_editor", "UV Editor", "[Panel]"],
-		["act:open_lookdev", "LookDev", "[Panel]"],
-		["act:toggle_camera_monitor", "Camera Monitor", "[Live 2D]"],
-		["act:open_files", "Files / I/O", "[F4]"],
-		["act:open_search", "Command Search", "[F3]"],
-		["act:open_spreadsheet", "Spreadsheet", "[Data]"],
-		["act:open_image_editor", "Image Editor", "[Scopes]"],
-		["act:open_asset_browser", "Asset Browser", "[Catalog]"],
-		["act:open_preferences", "Preferences", "[Add-ons]"],
-		["act:open_viewport_popovers", "Popovers", "[Snap/Ov]"],
-		["act:open_viewport_sidebar", "N-Sidebar", "[Item/Vw]"],
-		["act:open_editor_inspector", "Inspector", "[F-Mod]"],
-		["act:open_vse", "Sequencer VSE", "[Strips]"],
-		["act:open_motion_track", "Clip / Track", "[Mask]"],
-		["act:open_quick_favorites", "Favorites", "[Q]"],
-		["act:repeat_last", "Repeat Last", "[Shift+R]"],
-		["act:toggle_lock_object_modes", "Lock Modes", "[Edit]"],
-		["act:arrange_cockpit", "Arrange Cockpit", "[Arc]"],
-		["act:toggle_nodes_view", "3D Nodes", "[Graph]"],
-		["act:toggle_portal", "Blender Portal", "[Live]"],
-		["page:settings", "Settings", "[Ergonomics]"],
-	]
-	_populate_tile_grid(win_tiles)
+	_populate_tile_grid(MenuCatalog.get_window_tiles())
 
 
 func _rebuild_settings_controls() -> void:
@@ -2096,6 +1915,26 @@ func _rebuild_settings_controls() -> void:
 		var eact: String = str(ex[0])
 		eb.pressed.connect(func() -> void: action_requested.emit(eact))
 		extra_row.add_child(eb)
+
+	var blender_row := HBoxContainer.new()
+	blender_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	blender_row.add_theme_constant_override(&"separation", 8)
+	_settings_box.add_child(blender_row)
+
+	var bgui_lbl: String = "Swapping Blender..." if _is_blender_gui_swapping else ("Return to Headless [F7]" if _is_blender_gui_active else "Show Blender [F7]")
+	_blender_gui_quick_btn = _make_animated_button(bgui_lbl, false)
+	_blender_gui_quick_btn.name = "VRBlenderGuiToggleBtn"
+	_blender_gui_quick_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_blender_gui_quick_btn.custom_minimum_size = Vector2(0, 36)
+	_blender_gui_quick_btn.disabled = _is_blender_gui_swapping
+	_blender_gui_quick_btn.pressed.connect(func() -> void: action_requested.emit("toggle_blender_gui"))
+	blender_row.add_child(_blender_gui_quick_btn)
+
+	var portal_quick := _make_animated_button("Live Blender Portal", false)
+	portal_quick.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	portal_quick.custom_minimum_size = Vector2(0, 36)
+	portal_quick.pressed.connect(func() -> void: action_requested.emit("toggle_portal"))
+	blender_row.add_child(portal_quick)
 
 
 func _rebuild_paint_color_picker() -> void:

@@ -15,6 +15,8 @@ extends Node3D
 ##   - Numpad 1 / 3 / 7 : Front / Right / Top orthographic-style viewpoints
 ##   - Ctrl+Z / Ctrl+Shift+Z : Undo / Redo
 
+const MenuCatalog = preload("res://scripts/menu_catalog.gd")
+
 signal object_selected(object_id: String)
 signal object_multi_selected(object_id: String, additive: bool)
 signal bone_selected(armature_id: String, bone_name: String, part: String, additive: bool)
@@ -517,100 +519,9 @@ func _input(event: InputEvent) -> void:
 func _open_context_pie(kind: String) -> void:
 	_pie_context = kind
 	_pie_menu.center_label = kind.to_upper()
-	match kind:
-		"mode":
-			_pie_menu.slices = [
-				{"id": "mode:object", "label": "Object Mode", "color": Color(0.32, 0.78, 1.0)},
-				{"id": "mode:edit", "label": "Edit Mode", "color": Color(1.0, 0.64, 0.18)},
-				{"id": "mode:sculpt", "label": "Sculpt Mode", "color": Color(0.96, 0.36, 0.48)},
-				{"id": "mode:vertex_paint", "label": "Vertex Paint", "color": Color(0.95, 0.52, 0.82)},
-				{"id": "mode:weight_paint", "label": "Weight Paint", "color": Color(0.28, 0.62, 1.0)},
-				{"id": "mode:texture_paint", "label": "Texture Paint", "color": Color(0.98, 0.78, 0.25)},
-				{"id": "mode:pose", "label": "Pose Mode", "color": Color(0.24, 0.90, 0.64)},
-				{"id": "mode:draw", "label": "Draw GP3", "color": Color(0.76, 0.56, 1.0)},
-			]
-		"shading":
-			_pie_menu.slices = [
-				{"id": "shade:material", "label": "Material (Tex)", "color": Color(0.28, 0.90, 0.62)},
-				{"id": "shade:solid", "label": "Clay (No Tex)", "color": Color(0.76, 0.72, 0.68)},
-				{"id": "shade:solid_wire", "label": "Faces + Wire", "color": Color(0.96, 0.72, 0.24)},
-				{"id": "shade:wireframe", "label": "Wireframe", "color": Color(0.32, 0.84, 1.0)},
-				{"id": "shade:xray", "label": "X-Ray [Alt+Z]", "color": Color(0.68, 0.56, 1.0)},
-				{"id": "shade:face_orientation", "label": "Face Normals", "color": Color(0.96, 0.32, 0.36)},
-				{"id": "shade:uv_grid", "label": "UV Map Grid", "color": Color(0.94, 0.44, 0.78)},
-			]
-		"snap":
-			_pie_menu.slices = [
-				{"id": "snap:selection_to_cursor", "label": "Sel -> Cursor", "color": Color(0.28, 0.90, 1.0)},
-				{"id": "snap:selection_to_grid", "label": "Sel -> Grid", "color": Color(0.26, 0.94, 0.78)},
-				{"id": "snap:selection_to_active", "label": "Sel -> Active", "color": Color(0.36, 0.76, 1.0)},
-				{"id": "snap:selection_to_cursor_offset", "label": "Sel->Cur Off", "color": Color(0.45, 0.88, 1.0)},
-				{"id": "snap:cursor_to_world_origin", "label": "Cur -> Origin", "color": Color(1.0, 0.42, 0.34)},
-				{"id": "snap:cursor_to_selected", "label": "Cur -> Sel", "color": Color(1.0, 0.72, 0.24)},
-				{"id": "snap:cursor_to_grid", "label": "Cur -> Grid", "color": Color(0.76, 0.56, 1.0)},
-				{"id": "snap:cursor_to_active", "label": "Cur -> Active", "color": Color(0.36, 0.96, 0.68)},
-			]
-		"orientation":
-			_pie_menu.slices = [
-				{"id": "orient:GLOBAL", "label": "Global", "color": Color(0.28, 0.90, 1.0)},
-				{"id": "orient:LOCAL", "label": "Local", "color": Color(0.26, 0.94, 0.78)},
-				{"id": "orient:NORMAL", "label": "Normal", "color": Color(0.36, 0.76, 1.0)},
-				{"id": "orient:GIMBAL", "label": "Gimbal", "color": Color(1.0, 0.72, 0.24)},
-				{"id": "orient:VIEW", "label": "View", "color": Color(0.76, 0.56, 1.0)},
-				{"id": "orient:CURSOR", "label": "Cursor", "color": Color(0.36, 0.96, 0.68)},
-			]
-		"pivot":
-			_pie_menu.slices = [
-				{"id": "pivot:MEDIAN_POINT", "label": "Median Point", "color": Color(0.28, 0.90, 1.0)},
-				{"id": "pivot:CURSOR", "label": "3D Cursor", "color": Color(1.0, 0.72, 0.24)},
-				{"id": "pivot:INDIVIDUAL_ORIGINS", "label": "Indiv Origins", "color": Color(0.26, 0.94, 0.78)},
-				{"id": "pivot:ACTIVE_ELEMENT", "label": "Active Elem", "color": Color(0.76, 0.56, 1.0)},
-				{"id": "pivot:BOUNDING_BOX_CENTER", "label": "BBox Center", "color": Color(0.36, 0.76, 1.0)},
-			]
-		"proportional":
-			_pie_menu.slices = [
-				{"id": "prop_falloff:SMOOTH", "label": "Smooth", "color": Color(0.28, 0.90, 1.0)},
-				{"id": "prop_falloff:SPHERE", "label": "Sphere", "color": Color(0.26, 0.94, 0.78)},
-				{"id": "prop_falloff:ROOT", "label": "Root", "color": Color(0.36, 0.76, 1.0)},
-				{"id": "prop_falloff:INVERSE_SQUARE", "label": "Inv Square", "color": Color(1.0, 0.72, 0.24)},
-				{"id": "prop_falloff:SHARP", "label": "Sharp", "color": Color(1.0, 0.42, 0.34)},
-				{"id": "prop_falloff:LINEAR", "label": "Linear", "color": Color(0.76, 0.56, 1.0)},
-				{"id": "prop_falloff:CONSTANT", "label": "Constant", "color": Color(0.45, 0.88, 1.0)},
-				{"id": "prop_falloff:RANDOM", "label": "Random", "color": Color(0.36, 0.96, 0.68)},
-			]
-		"view":
-			_pie_menu.slices = [
-				{"id": "view:top", "label": "Top [7]", "color": Color(0.28, 0.90, 1.0)},
-				{"id": "view:right", "label": "Right [3]", "color": Color(0.26, 0.94, 0.78)},
-				{"id": "view:front", "label": "Front [1]", "color": Color(0.36, 0.76, 1.0)},
-				{"id": "view:camera", "label": "Camera [0]", "color": Color(1.0, 0.72, 0.24)},
-				{"id": "view:bottom", "label": "Bottom", "color": Color(1.0, 0.42, 0.34)},
-				{"id": "view:left", "label": "Left", "color": Color(0.76, 0.56, 1.0)},
-				{"id": "view:back", "label": "Back", "color": Color(0.45, 0.88, 1.0)},
-				{"id": "view:frame_selected", "label": "Frame Sel", "color": Color(0.36, 0.96, 0.68)},
-			]
-		"popup_toolbar":
-			_pie_menu.slices = [
-				{"id": "tool:select_box", "label": "Select Box", "color": Color(0.28, 0.90, 1.0)},
-				{"id": "tool:cursor", "label": "3D Cursor", "color": Color(1.0, 0.72, 0.24)},
-				{"id": "tool:move", "label": "Move [G]", "color": Color(0.26, 0.94, 0.78)},
-				{"id": "tool:rotate", "label": "Rotate [R]", "color": Color(0.36, 0.76, 1.0)},
-				{"id": "tool:scale", "label": "Scale [S]", "color": Color(0.76, 0.56, 1.0)},
-				{"id": "tool:annotate", "label": "Annotate [D]", "color": Color(0.95, 0.52, 0.82)},
-				{"id": "tool:measure", "label": "Measure", "color": Color(0.45, 0.88, 1.0)},
-				{"id": "tool:add_cube", "label": "Add Cube", "color": Color(0.36, 0.96, 0.68)},
-			]
-		"add":
-			_pie_menu.slices = [
-				{"id": "prim:cube", "label": "+ Cube", "color": Color(0.32, 0.78, 1.0)},
-				{"id": "prim:quad_sphere", "label": "+ QuadSphere", "color": Color(0.24, 0.90, 0.68)},
-				{"id": "prim:cylinder", "label": "+ Cylinder", "color": Color(1.0, 0.68, 0.22)},
-				{"id": "prim:torus", "label": "+ Torus", "color": Color(0.96, 0.44, 0.62)},
-				{"id": "prim:monkey", "label": "+ Suzanne", "color": Color(0.74, 0.54, 1.0)},
-				{"id": "prim:gaussian_splat", "label": "+ 3DGS Splat", "color": Color(0.36, 0.92, 0.98)},
-				{"id": "act:add_area_light", "label": "+ Area Light", "color": Color(1.0, 0.90, 0.42)},
-				{"id": "act:add_armature", "label": "+ Armature", "color": Color(0.42, 0.94, 0.56)},
-			]
+	var slices: Array[Dictionary] = MenuCatalog.get_desktop_pie_slices(kind)
+	if not slices.is_empty():
+		_pie_menu.slices = slices
 	var pie_pos: Vector2 = _last_mouse_pos if _has_mouse_pos else get_viewport().get_mouse_position()
 	_pie_menu.open_at(pie_pos)
 

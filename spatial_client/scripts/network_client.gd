@@ -64,6 +64,17 @@ signal viewport_popover_state_received(data: Dictionary)
 signal viewport_sidebar_state_received(data: Dictionary)
 signal editor_inspector_state_received(data: Dictionary)
 signal last_op_schema_state_received(data: Dictionary)
+signal gp3_layers_state_received(data: Dictionary)
+signal mask_list_received(data: Dictionary)
+signal light_linking_state_received(data: Dictionary)
+signal bake_result_received(data: Dictionary)
+signal blend_contents_state_received(data: Dictionary)
+signal bone_collections_state_received(data: Dictionary)
+signal pose_assets_state_received(data: Dictionary)
+signal keying_sets_state_received(data: Dictionary)
+signal timeline_markers_received(data: Dictionary)
+signal reload_strips_received(data: Dictionary)
+signal host_event_received(event_type: String, data: Dictionary)
 signal error_received(code: String, message: String)
 
 const PROTOCOL_VERSION: int = 1
@@ -520,6 +531,49 @@ func _handle_text_packet(raw_text: String) -> void:
 
 		"last_op_schema_state":
 			last_op_schema_state_received.emit(msg)
+
+		"gp3_layers_state":
+			gp3_layers_state_received.emit(msg)
+			host_event_received.emit(mtype, msg)
+
+		"mask_list":
+			mask_list_received.emit(msg)
+			host_event_received.emit(mtype, msg)
+
+		"light_linking_state":
+			light_linking_state_received.emit(msg)
+			host_event_received.emit(mtype, msg)
+
+		"bake_result":
+			bake_result_received.emit(msg)
+			host_event_received.emit(mtype, msg)
+
+		"blend_contents_state":
+			blend_contents_state_received.emit(msg)
+			host_event_received.emit(mtype, msg)
+
+		"bone_collections_state":
+			bone_collections_state_received.emit(msg)
+			host_event_received.emit(mtype, msg)
+
+		"pose_assets_state":
+			pose_assets_state_received.emit(msg)
+			host_event_received.emit(mtype, msg)
+
+		"keying_sets_state":
+			keying_sets_state_received.emit(msg)
+			host_event_received.emit(mtype, msg)
+
+		"timeline_markers":
+			timeline_markers_received.emit(msg)
+			host_event_received.emit(mtype, msg)
+
+		"reload_strips":
+			reload_strips_received.emit(msg)
+			host_event_received.emit(mtype, msg)
+
+		"mask_state", "markers_state", "view_layer_state", "asset_catalogs_state", "recovery_files_state":
+			host_event_received.emit(mtype, msg)
 
 		"error":
 			var ecode: String = str(msg.get("code", "error"))

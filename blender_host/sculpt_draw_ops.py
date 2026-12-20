@@ -377,7 +377,14 @@ class SculptDrawHandler:
         except (TypeError, ValueError, OverflowError):
             return OpResult(False, "move_curve_point", object_id, "Invalid spline/point index", self.engine.revision, [], [])
         pos_g = params.get("pos")
-        if self._parse_finite_points([pos_g]) is None:
+        delta_g = params.get("delta") if pos_g is None else None
+        if pos_g is not None:
+            if self._parse_finite_points([pos_g]) is None:
+                return OpResult(False, "move_curve_point", object_id, "Invalid or non-finite target 'pos'", self.engine.revision, [], [])
+        elif delta_g is not None:
+            if self._parse_finite_points([delta_g]) is None:
+                return OpResult(False, "move_curve_point", object_id, "Invalid or non-finite 'delta'", self.engine.revision, [], [])
+        else:
             return OpResult(False, "move_curve_point", object_id, "Invalid or non-finite target 'pos'", self.engine.revision, [], [])
         rad_override: float | None = None
         if "radius" in params:
@@ -396,7 +403,12 @@ class SculptDrawHandler:
             return OpResult(False, "move_curve_point", object_id, "Invalid spline point index", self.engine.revision, [], [])
 
         inv_mw = obj.matrix_world.inverted()
-        local_co = inv_mw @ Vector(godot_vec_to_blender(pos_g))
+        if delta_g is not None:
+            local_delta = inv_mw.to_3x3() @ Vector(godot_vec_to_blender(delta_g))
+            cur_co = spline.bezier_points[pt_idx].co if spline.type == "BEZIER" else Vector(spline.points[pt_idx].co[:3])
+            local_co = cur_co + local_delta
+        else:
+            local_co = inv_mw @ Vector(godot_vec_to_blender(pos_g))
 
         self.engine._record_drag_undo("move_curve_point", obj.name, bool(params.get("record_undo", True)))
 
@@ -407,7 +419,8 @@ class SculptDrawHandler:
             bp.handle_left += delta
             bp.handle_right += delta
         else:
-            spline.points[pt_idx].co = (local_co.x, local_co.y, local_co.z, 1.0)
+            w = float(spline.points[pt_idx].co[3])
+            spline.points[pt_idx].co = (local_co.x, local_co.y, local_co.z, w)
             if rad_override is not None:
                 spline.points[pt_idx].radius = max(0.05, min(3.0, rad_override))
 

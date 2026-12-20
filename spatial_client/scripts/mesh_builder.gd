@@ -116,6 +116,16 @@ func _ready() -> void:
 # Binary SBMS Mesh Ingestion
 # ---------------------------------------------------------------------------
 
+static func _safe_scale_axis(v: float) -> float:
+	if not is_finite(v):
+		return 1.0
+	var sign_v: float = -1.0 if v < 0.0 else 1.0
+	var mag: float = absf(v)
+	if mag < 0.001:
+		mag = 0.001
+	return sign_v * mag
+
+
 func apply_binary_mesh(packet: PackedByteArray) -> String:
 	if packet.size() < SBMS_HEADER_SIZE:
 		return ""
@@ -177,10 +187,10 @@ func apply_binary_mesh(packet: PackedByteArray) -> String:
 	if not is_actively_grabbed(object_id):
 		entry.root.position = pos
 		entry.root.quaternion = rot
-		entry.root.scale = Vector3(maxf(scl.x, 0.001), maxf(scl.y, 0.001), maxf(scl.z, 0.001))
+		entry.root.scale = Vector3(_safe_scale_axis(scl.x), _safe_scale_axis(scl.y), _safe_scale_axis(scl.z))
 	entry.solid_material.albedo_color = Color.WHITE if entry.texture_type != "solid" else base_color.linear_to_srgb()
 
-	if v_count == 0 or i_count == 0:
+	if v_count == 0 or (i_count == 0 and edge_bytes < 8):
 		entry.mesh_instance.mesh = null
 		entry.wire_instance.mesh = null
 		entry.collider.shape = null
@@ -228,7 +238,19 @@ func apply_binary_mesh(packet: PackedByteArray) -> String:
 	for ii_chk in range(indices.size()):
 		if indices[ii_chk] < 0 or indices[ii_chk] >= v_count:
 			indices[ii_chk] = 0
-	if indices.is_empty() or v_count <= 0:
+	if edge_indices.size() > 0:
+		var even_len: int = (edge_indices.size() / 2) * 2
+		if even_len != edge_indices.size():
+			edge_indices.resize(even_len)
+		var max_idx: int = maxi(0, v_count - 1)
+		for ei: int in range(edge_indices.size()):
+			var ev: int = edge_indices[ei]
+			if ev < 0:
+				edge_indices[ei] = 0
+			elif ev > max_idx:
+				edge_indices[ei] = max_idx
+
+	if v_count <= 0 or (indices.is_empty() and edge_indices.size() < 2):
 		entry.mesh_instance.mesh = null
 		entry.wire_instance.mesh = null
 		entry.collider.shape = null
@@ -251,10 +273,13 @@ func apply_binary_mesh(packet: PackedByteArray) -> String:
 		arrays[Mesh.ARRAY_COLOR] = colors
 	arrays[Mesh.ARRAY_INDEX] = indices
 
-	var solid_mesh := ArrayMesh.new()
-	solid_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-	solid_mesh.surface_set_material(0, entry.solid_material)
-	entry.mesh_instance.mesh = solid_mesh
+	if indices.is_empty():
+		entry.mesh_instance.mesh = null
+	else:
+		var solid_mesh := ArrayMesh.new()
+		solid_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		solid_mesh.surface_set_material(0, entry.solid_material)
+		entry.mesh_instance.mesh = solid_mesh
 
 	if edge_indices.size() >= 2:
 		var wire_arrays: Array = []
@@ -268,7 +293,10 @@ func apply_binary_mesh(packet: PackedByteArray) -> String:
 	else:
 		entry.wire_instance.mesh = null
 
-	_rebuild_collider(entry, vertices, indices)
+	if indices.is_empty():
+		entry.collider.shape = null
+	else:
+		_rebuild_collider(entry, vertices, indices)
 	_update_entry_visual_state(entry)
 
 	if object_id == _selected_id:
@@ -383,9 +411,9 @@ func apply_scene_state(state: Dictionary) -> void:
 					var scl_arr: Variant = item.get("scale", null)
 					if scl_arr is Array and scl_arr.size() == 3:
 						entry.root.scale = Vector3(
-							maxf(float(scl_arr[0]), 0.001),
-							maxf(float(scl_arr[1]), 0.001),
-							maxf(float(scl_arr[2]), 0.001)
+							_safe_scale_axis(float(scl_arr[0])),
+							_safe_scale_axis(float(scl_arr[1])),
+							_safe_scale_axis(float(scl_arr[2]))
 						)
 				var mat_meta: Variant = item.get("material", null)
 				if mat_meta is Dictionary:
@@ -3190,6 +3218,6 @@ func _update_entry_visual_state(entry: MeshEntry) -> void:
 			)
 		entry.lease_label.visible = false
 	else:
-		entry.wire_instance.visible = (_v2_shading_mode == "solid_wire")
+		entry.wire_instance.visible = (_v2_shading_mode == "solid_wire") or (entry.mesh_instance.mesh == null and entry.wire_instance.mesh != null)
 		entry.wire_material.albedo_color = Color(0.118, 0.133, 0.161, 0.92)
 		entry.lease_label.visible = false

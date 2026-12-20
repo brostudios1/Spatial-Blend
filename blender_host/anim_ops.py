@@ -124,10 +124,9 @@ class AnimOpsHandler:
         channels: list[str] | None = None,
         interpolation: str = "BEZIER",
     ) -> int:
-        """Write location / rotation_quaternion / scale keys into Blender 5.3 Slotted Action."""
+        """Write location / rotation (preserving rotation_mode) / scale keys into Blender 5.3 Slotted Action."""
         interp = interpolation.upper() if interpolation.upper() in INTERP_MODES else "BEZIER"
         wanted = set(channels or ["location", "rotation", "scale"])
-        self.engine._ensure_quaternion_rotation(obj)
         _, _, cbag = _ensure_slotted_channelbag(obj)
 
         inserted = 0
@@ -140,10 +139,11 @@ class AnimOpsHandler:
                 fc.update()
                 inserted += 1
         if "rotation" in wanted:
-            q = obj.rotation_quaternion
-            for idx in range(4):
-                fc = _ensure_fcurve(cbag, "rotation_quaternion", idx)
-                kp = fc.keyframe_points.insert(float(frame), float(q[idx]))
+            dp_rot = self.engine._rotation_keyframe_data_path(obj)
+            _, rvals = self.engine._read_native_rotation(obj)
+            for idx, rval in enumerate(rvals):
+                fc = _ensure_fcurve(cbag, dp_rot, idx)
+                kp = fc.keyframe_points.insert(float(frame), float(rval))
                 if kp is not None:
                     kp.interpolation = interp
                 fc.update()
@@ -165,20 +165,21 @@ class AnimOpsHandler:
         frame: int,
         interpolation: str = "BEZIER",
     ) -> int:
-        """Write PoseBone quaternion/location keys into Blender 5.3 Slotted Action."""
+        """Write PoseBone rotation (preserving rotation_mode) and location keys into Blender 5.3 Slotted Action."""
         pbone = arm_obj.pose.bones.get(bone_name)
         if pbone is None:
             return 0
         interp = interpolation.upper() if interpolation.upper() in INTERP_MODES else "BEZIER"
-        self.engine._ensure_quaternion_rotation(pbone)
         _, _, cbag = _ensure_slotted_channelbag(arm_obj)
-        dp_rot = f'pose.bones["{bone_name}"].rotation_quaternion'
+        rot_attr = self.engine._rotation_keyframe_data_path(pbone)
+        _, rvals = self.engine._read_native_rotation(pbone)
+        dp_rot = f'pose.bones["{bone_name}"].{rot_attr}'
         dp_loc = f'pose.bones["{bone_name}"].location'
 
         inserted = 0
-        for idx in range(4):
+        for idx, rval in enumerate(rvals):
             fc = _ensure_fcurve(cbag, dp_rot, idx)
-            kp = fc.keyframe_points.insert(float(frame), float(pbone.rotation_quaternion[idx]))
+            kp = fc.keyframe_points.insert(float(frame), float(rval))
             if kp is not None:
                 kp.interpolation = interp
             fc.update()
@@ -731,10 +732,10 @@ class AnimOpsHandler:
             ordered_pbs = sorted(obj.pose.bones, key=_depth)
             bone_order: list[str] = []
             for pb in ordered_pbs:
-                self.engine._ensure_quaternion_rotation(pb)
+                pb_q = self.engine._read_rotation_quaternion(pb)
                 bones_data[pb.name] = {
                     "loc": list(pb.location),
-                    "rot": list(pb.rotation_quaternion),
+                    "rot": [float(pb_q.w), float(pb_q.x), float(pb_q.y), float(pb_q.z)],
                     "scl": list(pb.scale),
                 }
                 wmat = obj.matrix_world @ pb.matrix
@@ -748,11 +749,11 @@ class AnimOpsHandler:
             }
             return OpResult(True, "copy_pose", obj.name, f"Copied pose ({len(bones_data)} bones) from '{obj.name}'", self.engine.revision, [], [])
         self.engine._view_layer().update()
-        self.engine._ensure_quaternion_rotation(obj)
+        obj_q = self.engine._read_rotation_quaternion(obj)
         self._pose_clipboard = {
             "kind": "object",
             "loc": list(obj.location),
-            "rot": list(obj.rotation_quaternion),
+            "rot": [float(obj_q.w), float(obj_q.x), float(obj_q.y), float(obj_q.z)],
             "scl": list(obj.scale),
             "matrix_world": [list(row) for row in obj.matrix_world],
         }
@@ -783,12 +784,11 @@ class AnimOpsHandler:
                     pb = obj.pose.bones.get(bname)
                     w_rows = bones_world.get(bname)
                     if pb is not None and w_rows is not None:
-                        self.engine._ensure_quaternion_rotation(pb)
                         pb.matrix = inv_mw @ Matrix(w_rows)
                         self.engine._view_layer().update()
-                        self.engine._ensure_quaternion_rotation(pb)
                         applied += 1
             else:
+                from mathutils import Quaternion
                 for bname in bone_order:
                     bval = bones_map.get(bname)
                     if bval is None:
@@ -796,15 +796,16 @@ class AnimOpsHandler:
                     target_name = (_mirror_bone_name(bname) or bname) if mirror else bname
                     pb = obj.pose.bones.get(target_name)
                     if pb is not None:
-                        pb.rotation_mode = "QUATERNION"
                         loc = bval["loc"]
                         rot = bval["rot"]
                         if mirror:
                             pb.location = (-float(loc[0]), float(loc[1]), float(loc[2]))
-                            pb.rotation_quaternion = (float(rot[0]), float(rot[1]), -float(rot[2]), -float(rot[3]))
+                            self.engine._write_rotation_quaternion_preserving_mode(
+                                pb, Quaternion((float(rot[0]), float(rot[1]), -float(rot[2]), -float(rot[3])))
+                            )
                         else:
                             pb.location = tuple(loc)
-                            pb.rotation_quaternion = tuple(rot)
+                            self.engine._write_rotation_quaternion_preserving_mode(pb, Quaternion(tuple(rot)))
                         pb.scale = tuple(bval["scl"])
                         applied += 1
             self.engine._view_layer().update()
@@ -817,13 +818,12 @@ class AnimOpsHandler:
             mode_lbl = "world-space" if (world_space and bones_world) else "local"
             return OpResult(True, "paste_pose", obj.name, f"Pasted {mode_lbl} pose onto {applied} bone(s) of '{obj.name}'", self.engine.revision, dirty, [])
         if self._pose_clipboard.get("kind") == "object":
-            self.engine._ensure_quaternion_rotation(obj)
             if world_space and "matrix_world" in self._pose_clipboard:
                 obj.matrix_world = Matrix(self._pose_clipboard["matrix_world"])
-                self.engine._ensure_quaternion_rotation(obj)
             else:
+                from mathutils import Quaternion
                 obj.location = tuple(self._pose_clipboard["loc"])
-                obj.rotation_quaternion = tuple(self._pose_clipboard["rot"])
+                self.engine._write_rotation_quaternion_preserving_mode(obj, Quaternion(tuple(self._pose_clipboard["rot"])))
                 obj.scale = tuple(self._pose_clipboard["scl"])
             self.engine._view_layer().update()
             dirty = [obj.name] if obj.type in ("MESH", "CURVE") else []
@@ -990,7 +990,11 @@ class AnimOpsHandler:
         if obj is None:
             return OpResult(False, "nla_op", object_id, f"Object '{object_id}' not found", self.engine.revision, [], [])
         action = str(params.get("action", "list")).lower()
-        if action not in ("list", "push_down", "edit_strip", "delete_strip"):
+        if action not in (
+            "list", "push_down", "edit_strip", "delete_strip",
+            "add_track", "toggle_tweak", "bake_action",
+            "sync_len", "split_strip", "add_transition",
+        ):
             return OpResult(False, "nla_op", obj.name, f"Invalid NLA action '{action}'", self.engine.revision, [], [])
         if obj.animation_data is None:
             if action == "list":
@@ -1021,21 +1025,110 @@ class AnimOpsHandler:
             self.engine.revision += 1
             return OpResult(True, "nla_op", obj.name, f"Pushed down '{act.name}' to NLA", self.engine.revision, [], [], extra_events=[self._build_nla_state(obj)])
 
+        if action == "add_track":
+            self.engine._push_undo()
+            tr = ad.nla_tracks.new()
+            track_name = str(params.get("track_name", "")).strip()
+            if track_name:
+                tr.name = track_name
+            bpy.context.view_layer.update()
+            self.engine.revision += 1
+            return OpResult(True, "nla_op", obj.name, f"Added NLA track '{tr.name}'", self.engine.revision, [], [], extra_events=[self._build_nla_state(obj)])
+
+        if action == "toggle_tweak":
+            try:
+                ad.use_tweak_mode = bool(params["enabled"]) if "enabled" in params else (not bool(ad.use_tweak_mode))
+            except Exception as exc:
+                return OpResult(False, "nla_op", obj.name, f"Tweak mode toggle failed: {exc}", self.engine.revision, [], [])
+            bpy.context.view_layer.update()
+            self.engine.revision += 1
+            return OpResult(True, "nla_op", obj.name, f"NLA tweak mode: {ad.use_tweak_mode}", self.engine.revision, [], [], extra_events=[self._build_nla_state(obj)])
+
+        if action == "bake_action":
+            from mesh_ops import BlenderMeshEngine
+            scene = self.engine._scene()
+            frame_start = int(params.get("frame_start", int(scene.frame_start)))
+            frame_end = int(params.get("frame_end", min(int(scene.frame_end), frame_start + 250)))
+            step = max(1, int(params.get("step", 1)))
+            rot_path = BlenderMeshEngine._rotation_keyframe_data_path(obj)
+            orig = int(scene.frame_current)
+            self.engine._push_undo()
+            try:
+                for f in range(frame_start, frame_end + 1, step):
+                    scene.frame_set(f)
+                    for path in ("location", rot_path, "scale"):
+                        obj.keyframe_insert(data_path=path, frame=f)
+            finally:
+                scene.frame_set(orig)
+            self.engine.revision += 1
+            return OpResult(True, "nla_op", obj.name, f"Baked frames {frame_start}..{frame_end}", self.engine.revision, [], [], extra_events=[self._build_nla_state(obj)])
+
         strip_name = str(params.get("strip_name", "")).strip()
         target_track = None
         target_strip = None
         for tr in ad.nla_tracks:
             for st in tr.strips:
-                if not strip_name or st.name == strip_name:
+                if (strip_name and st.name == strip_name) or (not strip_name and getattr(st, "active", False)):
                     target_track, target_strip = tr, st
                     break
             if target_strip is not None:
                 break
+        if target_strip is None and not strip_name:
+            for tr in ad.nla_tracks:
+                if len(tr.strips) > 0:
+                    target_track, target_strip = tr, tr.strips[0]
+                    break
         if target_strip is None:
             return OpResult(False, "nla_op", obj.name, f"NLA strip '{strip_name}' not found", self.engine.revision, [], [])
 
-        self.engine._push_undo()
-        if action == "edit_strip":
+        if action == "sync_len":
+            if target_strip.action is None:
+                return OpResult(False, "nla_op", obj.name, "NLA strip has no action", self.engine.revision, [], [])
+            self.engine._push_undo()
+            target_strip.use_sync_length = True
+            fr0, fr1 = target_strip.action.frame_range
+            target_strip.action_frame_start = float(fr0)
+            target_strip.action_frame_end = max(float(fr0) + 1.0, float(fr1))
+            msg = f"Synced length on '{target_strip.name}'"
+        elif action == "split_strip":
+            if target_strip.type != "CLIP" or target_strip.action is None:
+                return OpResult(False, "nla_op", obj.name, "Split requires a CLIP strip with an action", self.engine.revision, [], [])
+            split_f = float(params.get("frame", self.engine._scene().frame_current))
+            if not (target_strip.frame_start < split_f < target_strip.frame_end):
+                return OpResult(False, "nla_op", obj.name, f"Split frame {split_f} outside strip range", self.engine.revision, [], [])
+            self.engine._push_undo()
+            orig_end = float(target_strip.frame_end)
+            orig_act_start = float(target_strip.action_frame_start)
+            orig_act_end = float(target_strip.action_frame_end)
+            scale = max(1e-4, float(target_strip.scale))
+            mid_act = orig_act_start + (split_f - float(target_strip.frame_start)) / scale
+            act_ref = target_strip.action
+            slot_ref = getattr(target_strip, "action_slot", None)
+            target_strip.action_frame_end = mid_act
+            target_strip.frame_end = split_f
+            right = target_track.strips.new(f"{target_strip.name}.R", int(round(split_f)), act_ref)
+            right.action_frame_start = mid_act
+            right.action_frame_end = orig_act_end
+            right.scale = scale
+            right.frame_end = orig_end
+            if hasattr(right, "action_slot") and slot_ref is not None:
+                try:
+                    right.action_slot = slot_ref
+                except Exception:
+                    pass
+            msg = f"Split NLA strip '{target_strip.name}' at {split_f:.1f}"
+        elif action == "add_transition":
+            self.engine._push_undo()
+            target_strip.use_auto_blend = True
+            if "blend_in" in params:
+                target_strip.blend_in = max(0.0, float(params["blend_in"]))
+            if "blend_out" in params:
+                target_strip.blend_out = max(0.0, float(params["blend_out"]))
+            for st in target_track.strips:
+                st.use_auto_blend = True
+            msg = f"Enabled NLA transition blend on '{target_strip.name}'"
+        elif action == "edit_strip":
+            self.engine._push_undo()
             if "frame_start" in params:
                 target_strip.frame_start = float(params["frame_start"])
             if "scale" in params:
@@ -1050,6 +1143,7 @@ class AnimOpsHandler:
                 target_strip.mute = bool(params["mute"])
             msg = f"Updated NLA strip '{target_strip.name}'"
         else:
+            self.engine._push_undo()
             sname = target_strip.name
             target_track.strips.remove(target_strip)
             if len(target_track.strips) == 0:

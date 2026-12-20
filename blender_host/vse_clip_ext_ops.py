@@ -22,14 +22,29 @@ class VSEClipExtOpsHandler:
             return s
         return getattr(sed, "sequences", None)
 
-    def _get_strip(self, strip_name: str) -> Any:
+    def _get_strip(self, strip_name: str, *, require_name: bool = False) -> Any:
         sed = bpy.context.scene.sequence_editor
         strips = self._strips_of(sed)
         if strips is None:
             return None
-        if strip_name:
-            return strips.get(strip_name)
-        return strips[0] if len(strips) else None
+        name = str(strip_name or "").strip()
+        if name:
+            return strips.get(name)
+        if require_name:
+            return None
+        active = getattr(sed, "active_strip", None)
+        if active is not None:
+            return active
+        return None
+
+    def _require_strip(self, params: dict[str, Any], op: str, object_id: str) -> tuple[Any, OpResult | None]:
+        sname = str(params.get("strip_name", "")).strip()
+        if not sname:
+            return None, OpResult(False, op, object_id, f"Missing strip_name for {op}", self.engine.revision, [], [])
+        strip = self._get_strip(sname, require_name=True)
+        if strip is None:
+            return None, OpResult(False, op, object_id, f"Strip '{sname}' not found", self.engine.revision, [], [])
+        return strip, None
 
     def op_vse_ext(self, object_id: str, params: dict[str, Any]) -> OpResult:
         op = str(params.get("action") or params.get("op") or "")
@@ -54,6 +69,9 @@ class VSEClipExtOpsHandler:
                 if strips is None:
                     return OpResult(False, op, object_id, "No sequence strips API available", self.engine.revision, [], [])
 
+                if strip_type in ("SOUND", "MOVIE"):
+                    from file_ops import REFERENCES_DIR, safe_host_path
+                    filepath = safe_host_path(filepath, base_dir=REFERENCES_DIR, must_exist=True)
                 created = None
                 if strip_type == "SOUND":
                     created = strips.new_sound(name=strip_name or "SoundStrip", filepath=filepath, channel=channel, frame_start=frame_start)
@@ -62,11 +80,12 @@ class VSEClipExtOpsHandler:
                 elif strip_type in ("CROSS", "GAMMA_CROSS", "WIPE"):
                     s1 = self._get_strip(str(params.get("strip1", "")))
                     s2 = self._get_strip(str(params.get("strip2", "")))
-                    if s1 and s2:
-                        try:
-                            created = strips.new_effect(name=strip_name or f"{strip_type}Transition", type=strip_type, channel=channel, frame_start=frame_start, length=length, input1=s1, input2=s2)
-                        except TypeError:
-                            created = strips.new_effect(name=strip_name or f"{strip_type}Transition", type=strip_type, channel=channel, frame_start=frame_start, frame_end=frame_start + length, seq1=s1, seq2=s2)
+                    if not (s1 and s2):
+                        return OpResult(False, op, object_id, "Two valid strips (strip1, strip2) are required", self.engine.revision, [], [])
+                    try:
+                        created = strips.new_effect(name=strip_name or f"{strip_type}Transition", type=strip_type, channel=channel, frame_start=frame_start, length=length, input1=s1, input2=s2)
+                    except TypeError:
+                        created = strips.new_effect(name=strip_name or f"{strip_type}Transition", type=strip_type, channel=channel, frame_start=frame_start, frame_end=frame_start + length, seq1=s1, seq2=s2)
                 elif strip_type in ("GAUSSIAN_BLUR", "COLORMIX", "GLOW", "ADJUSTMENT", "SPEED", "MULTICAM", "COLOR", "TEXT"):
                     try:
                         created = strips.new_effect(name=strip_name or f"{strip_type}Effect", type=strip_type, channel=channel, frame_start=frame_start, length=length)
@@ -79,33 +98,47 @@ class VSEClipExtOpsHandler:
                 self.engine.revision += 1
 
             elif op == "blade_split":
-                strip = self._get_strip(str(params.get("strip_name", "")))
+                sname = str(params.get("strip_name", "")).strip()
+                if not sname:
+                    return OpResult(False, op, object_id, "Missing strip_name for blade_split", self.engine.revision, [], [])
+                strip = self._get_strip(sname, require_name=True)
+                if strip is None:
+                    return OpResult(False, op, object_id, f"Strip '{sname}' not found", self.engine.revision, [], [])
                 split_frame = int(params.get("frame", bpy.context.scene.frame_current))
-                if strip:
-                    self._blade_split_headless_safe(strip, split_frame)
-                    self.engine.revision += 1
+                split_method = str(params.get("split_method", "SOFT")).upper()
+                if not self._blade_split_headless_safe(strip, split_frame, split_method=split_method):
+                    return OpResult(False, op, object_id, f"Cannot split '{sname}' at frame {split_frame}", self.engine.revision, [], [])
+                self.engine.revision += 1
 
             elif op == "set_strip_props":
-                strip = self._get_strip(str(params.get("strip_name", "")))
-                if strip:
-                    if "opacity" in params:
-                        strip.blend_alpha = float(params["opacity"])
-                    if "blend_type" in params:
-                        strip.blend_type = str(params["blend_type"])
-                    if "mute" in params:
-                        strip.mute = bool(params["mute"])
-                    if "lock" in params and hasattr(strip, "lock"):
-                        strip.lock = bool(params["lock"])
-                    if "volume" in params and hasattr(strip, "volume"):
-                        strip.volume = float(params["volume"])
-                    self.engine.revision += 1
+                sname = str(params.get("strip_name", "")).strip()
+                if not sname:
+                    return OpResult(False, op, object_id, "Missing strip_name for set_strip_props", self.engine.revision, [], [])
+                strip = self._get_strip(sname, require_name=True)
+                if strip is None:
+                    return OpResult(False, op, object_id, f"Strip '{sname}' not found", self.engine.revision, [], [])
+                if "opacity" in params:
+                    strip.blend_alpha = float(params["opacity"])
+                if "blend_type" in params:
+                    strip.blend_type = str(params["blend_type"])
+                if "mute" in params:
+                    strip.mute = bool(params["mute"])
+                if "lock" in params and hasattr(strip, "lock"):
+                    strip.lock = bool(params["lock"])
+                if "volume" in params and hasattr(strip, "volume"):
+                    strip.volume = float(params["volume"])
+                self.engine.revision += 1
 
             elif op.startswith("add_strip_modifier"):
-                strip = self._get_strip(str(params.get("strip_name", "")))
+                sname = str(params.get("strip_name", "")).strip()
+                if not sname:
+                    return OpResult(False, op, object_id, f"Missing strip_name for {op}", self.engine.revision, [], [])
+                strip = self._get_strip(sname, require_name=True)
+                if strip is None:
+                    return OpResult(False, op, object_id, f"Strip '{sname}' not found", self.engine.revision, [], [])
                 mod_type = str(params.get("mod_type") or params.get("modifier_type") or "COLOR_BALANCE").upper()
-                if strip:
-                    strip.modifiers.new(name=mod_type, type=mod_type)
-                    self.engine.revision += 1
+                strip.modifiers.new(name=mod_type, type=mod_type)
+                self.engine.revision += 1
 
             elif op == "render_vse_preview":
                 frame = int(params.get("frame", bpy.context.scene.frame_current))
@@ -123,9 +156,9 @@ class VSEClipExtOpsHandler:
                 extra_events.append({"type": "vse_preview", "frame": frame, "jpeg_base64": jpeg_data})
 
             elif op == "slip":
-                strip = self._get_strip(str(params.get("strip_name", "")))
-                if strip is None:
-                    return OpResult(False, op, object_id, "Strip not found", self.engine.revision, [], [])
+                strip, err = self._require_strip(params, op, object_id)
+                if err is not None:
+                    return err
                 offset = int(params.get("offset", 5))
                 if hasattr(strip, "frame_offset_start"):
                     strip.frame_offset_start = max(0, int(strip.frame_offset_start) + offset)
@@ -182,8 +215,10 @@ class VSEClipExtOpsHandler:
                 extra_events.append({"type": "reload_strips", "reloaded": reloaded})
 
             elif op == "lock_toggle":
-                strip = self._get_strip(str(params.get("strip_name", "")))
-                if strip is None or not hasattr(strip, "lock"):
+                strip, err = self._require_strip(params, op, object_id)
+                if err is not None:
+                    return err
+                if not hasattr(strip, "lock"):
                     return OpResult(False, op, object_id, "Strip lock unavailable", self.engine.revision, [], [])
                 strip.lock = bool(params["locked"]) if "locked" in params else (not bool(strip.lock))
                 self.engine.revision += 1
@@ -207,14 +242,14 @@ class VSEClipExtOpsHandler:
                     try:
                         with bpy.context.temp_override(sequence_editor=se):
                             bpy.ops.sequencer.meta_make()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        return OpResult(False, op, object_id, f"Failed to create meta strip: {exc}", self.engine.revision, [], [], error=str(exc))
                 self.engine.revision += 1
 
             elif op == "retiming_add":
-                strip = self._get_strip(str(params.get("strip_name", "")))
-                if strip is None:
-                    return OpResult(False, op, object_id, "Strip not found", self.engine.revision, [], [])
+                strip, err = self._require_strip(params, op, object_id)
+                if err is not None:
+                    return err
                 frame = int(params.get("frame", bpy.context.scene.frame_current))
                 speed = float(params.get("speed", 1.0))
                 if hasattr(strip, "retiming_keys"):
@@ -229,8 +264,10 @@ class VSEClipExtOpsHandler:
                 self.engine.revision += 1
 
             elif op == "strip_transform":
-                strip = self._get_strip(str(params.get("strip_name", "")))
-                if strip is None or getattr(strip, "transform", None) is None:
+                strip, err = self._require_strip(params, op, object_id)
+                if err is not None:
+                    return err
+                if getattr(strip, "transform", None) is None:
                     return OpResult(False, op, object_id, "Strip transform unavailable", self.engine.revision, [], [])
                 tr = strip.transform
                 for key in ("offset_x", "offset_y", "scale_x", "scale_y", "rotation"):
@@ -239,8 +276,10 @@ class VSEClipExtOpsHandler:
                 self.engine.revision += 1
 
             elif op == "strip_crop":
-                strip = self._get_strip(str(params.get("strip_name", "")))
-                if strip is None or getattr(strip, "crop", None) is None:
+                strip, err = self._require_strip(params, op, object_id)
+                if err is not None:
+                    return err
+                if getattr(strip, "crop", None) is None:
                     return OpResult(False, op, object_id, "Strip crop unavailable", self.engine.revision, [], [])
                 cr = strip.crop
                 for key in ("min_x", "max_x", "min_y", "max_y"):
@@ -249,8 +288,10 @@ class VSEClipExtOpsHandler:
                 self.engine.revision += 1
 
             elif op == "text_edit":
-                strip = self._get_strip(str(params.get("strip_name", "")))
-                if strip is None or str(getattr(strip, "type", "")).upper() != "TEXT":
+                strip, err = self._require_strip(params, op, object_id)
+                if err is not None:
+                    return err
+                if str(getattr(strip, "type", "")).upper() != "TEXT":
                     return OpResult(False, op, object_id, "TEXT strip not found", self.engine.revision, [], [])
                 if "text" in params:
                     strip.text = str(params["text"])
@@ -261,15 +302,20 @@ class VSEClipExtOpsHandler:
             elif op == "delete_strip":
                 se = bpy.context.scene.sequence_editor
                 strips = self._strips_of(se)
-                strip = self._get_strip(str(params.get("strip_name", "")))
+                sname = str(params.get("strip_name", "")).strip()
+                if not sname:
+                    return OpResult(False, op, object_id, "Missing strip_name for delete_strip", self.engine.revision, [], [])
+                strip = self._get_strip(sname, require_name=True)
                 if strips is None or strip is None:
-                    return OpResult(False, op, object_id, "Strip not found", self.engine.revision, [], [])
+                    return OpResult(False, op, object_id, f"Strip '{sname}' not found", self.engine.revision, [], [])
                 strips.remove(strip)
                 self.engine.revision += 1
 
             elif op == "add_fade":
-                strip = self._get_strip(str(params.get("strip_name", "")))
-                if strip is None or not hasattr(strip, "blend_alpha"):
+                strip, err = self._require_strip(params, op, object_id)
+                if err is not None:
+                    return err
+                if not hasattr(strip, "blend_alpha"):
                     return OpResult(False, op, object_id, "Strip blend_alpha unavailable", self.engine.revision, [], [])
                 duration = max(1, int(params.get("duration", 25)))
                 start = int(params.get("frame_start", strip.frame_start))
@@ -279,43 +325,20 @@ class VSEClipExtOpsHandler:
                 strip.keyframe_insert(data_path="blend_alpha", frame=start + duration)
                 self.engine.revision += 1
 
+            else:
+                return OpResult(False, op, object_id, f"Unsupported VSE op: '{op}'", self.engine.revision, [], [])
+
             return OpResult(True, op, object_id, f"VSE op {op} completed", self.engine.revision, [], [], extra_events=extra_events)
         except Exception as e:
             return OpResult(False, op, object_id, str(e), self.engine.revision, [], [], error=str(e))
 
-    def _blade_split_headless_safe(self, strip: Any, split_frame: int) -> None:
-        se = bpy.context.scene.sequence_editor
-        strips = self._strips_of(se)
-        if strips is None:
-            return
-        try:
-            with bpy.context.temp_override(sequence_editor=se):
-                res = bpy.ops.sequencer.split(frame=split_frame, channel=strip.channel, type='SOFT')
-            if res == {'FINISHED'}:
-                return
-        except Exception:
-            pass
-        if split_frame <= strip.frame_final_start or split_frame >= strip.frame_final_end:
-            return
-        orig_end = int(strip.frame_final_end)
-        right_len = max(1, orig_end - split_frame)
-        strip.frame_final_end = split_frame
-        stype = str(getattr(strip, "type", "COLOR")).upper()
-        try:
-            if stype in ("COLOR", "TEXT", "ADJUSTMENT"):
-                ns = strips.new_effect(name=f"{strip.name}_R", type=stype, channel=strip.channel, frame_start=split_frame, length=right_len)
-                if stype == "COLOR" and hasattr(strip, "color"):
-                    ns.color = strip.color
-                elif stype == "TEXT" and hasattr(strip, "text"):
-                    ns.text = strip.text
-            elif stype == "SCENE" and getattr(strip, "scene", None):
-                ns = strips.new_scene(name=f"{strip.name}_R", scene=strip.scene, channel=strip.channel, frame_start=split_frame)
-                ns.frame_final_end = orig_end
-            elif stype == "MOVIE" and getattr(strip, "filepath", ""):
-                ns = strips.new_movie(name=f"{strip.name}_R", filepath=strip.filepath, channel=strip.channel, frame_start=split_frame)
-                ns.frame_final_end = orig_end
-        except Exception:
-            pass
+    def _blade_split_headless_safe(self, strip: Any, split_frame: int, *, split_method: str = "SOFT") -> bool:
+        f0, f1 = int(strip.frame_final_start), int(strip.frame_final_end)
+        if not (f0 < split_frame < f1):
+            return False
+        method = split_method if split_method in ("SOFT", "HARD") else "SOFT"
+        right = strip.split(frame=split_frame, split_method=method)
+        return right is not None
 
     def op_clip_ext(self, object_id: str, params: dict[str, Any]) -> OpResult:
         op = str(params.get("action") or params.get("op") or "")
@@ -336,19 +359,21 @@ class VSEClipExtOpsHandler:
 
             elif op == "set_camera_intrinsics":
                 clip = bpy.data.movieclips.get(str(params.get("clip_name", "")))
-                if clip:
-                    clip.tracking.camera.focal_length = float(params.get("focal_length", 35.0))
-                    clip.tracking.camera.sensor_width = float(params.get("sensor_width", 36.0))
-                    self.engine.revision += 1
-                    return OpResult(True, op, object_id, "Camera intrinsics set", self.engine.revision, [], [])
+                if clip is None:
+                    return OpResult(False, op, object_id, "MovieClip not found", self.engine.revision, [], [])
+                clip.tracking.camera.focal_length = float(params.get("focal_length", 35.0))
+                clip.tracking.camera.sensor_width = float(params.get("sensor_width", 36.0))
+                self.engine.revision += 1
+                return OpResult(True, op, object_id, "Camera intrinsics set", self.engine.revision, [], [])
 
             elif op == "track_markers":
                 clip = bpy.data.movieclips.get(str(params.get("clip_name", "")))
-                if clip:
-                    forward = bool(params.get("forward", True))
-                    self._track_markers_headless_safe(clip, forward)
-                    self.engine.revision += 1
-                    return OpResult(True, op, object_id, "Markers tracked", self.engine.revision, [], [])
+                if clip is None:
+                    return OpResult(False, op, object_id, "MovieClip not found", self.engine.revision, [], [])
+                forward = bool(params.get("forward", True))
+                self._track_markers_headless_safe(clip, forward)
+                self.engine.revision += 1
+                return OpResult(True, op, object_id, "Markers tracked", self.engine.revision, [], [])
 
             elif op == "add_marker":
                 clip = bpy.data.movieclips.get(str(params.get("clip_name", ""))) or (bpy.data.movieclips[0] if len(bpy.data.movieclips) else None)
@@ -389,11 +414,12 @@ class VSEClipExtOpsHandler:
                 if clip is None:
                     return OpResult(False, op, object_id, "MovieClip not found", self.engine.revision, [], [])
                 obj_tr = clip.tracking.objects.active
-                if obj_tr is not None and hasattr(obj_tr, "plane_tracks"):
-                    try:
-                        obj_tr.plane_tracks.new(name=str(params.get("name") or "PlaneTrack"))
-                    except Exception:
-                        pass
+                if obj_tr is None or not hasattr(obj_tr, "plane_tracks"):
+                    return OpResult(False, op, object_id, "Plane tracks unavailable", self.engine.revision, [], [])
+                try:
+                    obj_tr.plane_tracks.new(name=str(params.get("name") or "PlaneTrack"))
+                except Exception as exc:
+                    return OpResult(False, op, object_id, f"Failed to add plane track: {exc}", self.engine.revision, [], [], error=str(exc))
                 self.engine.revision += 1
                 return OpResult(True, op, object_id, "Plane track processed", self.engine.revision, [], [])
 
@@ -415,8 +441,8 @@ class VSEClipExtOpsHandler:
                             bpy.ops.clip.solve_camera()
                         else:
                             bpy.ops.clip.reconstruct_scene()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    return OpResult(False, op, object_id, f"Clip {op} failed: {exc}", self.engine.revision, [], [], error=str(exc))
                 self.engine.revision += 1
                 return OpResult(True, op, object_id, f"Clip {op} executed", self.engine.revision, [], [])
 
@@ -425,10 +451,13 @@ class VSEClipExtOpsHandler:
                 if clip is None:
                     return OpResult(False, op, object_id, "MovieClip not found", self.engine.revision, [], [])
                 tracks = clip.tracking.tracks
-                tname = str(params.get("track_name", ""))
-                tr = tracks.get(tname) if tname else (tracks[-1] if len(tracks) else None)
-                if tr is not None:
-                    tracks.remove(tr)
+                tname = str(params.get("track_name", "")).strip()
+                if not tname:
+                    return OpResult(False, op, object_id, "Missing track_name for delete_track", self.engine.revision, [], [])
+                tr = tracks.get(tname)
+                if tr is None:
+                    return OpResult(False, op, object_id, f"Track '{tname}' not found", self.engine.revision, [], [])
+                tracks.remove(tr)
                 self.engine.revision += 1
                 return OpResult(True, op, object_id, "Track deleted", self.engine.revision, [], [])
 
@@ -437,8 +466,13 @@ class VSEClipExtOpsHandler:
             return OpResult(False, op, object_id, str(e), self.engine.revision, [], [], error=str(e))
 
     def _render_clip_frame_to_base64(self, clip: Any, frame: int) -> str | None:
-        filepath = bpy.path.abspath(str(getattr(clip, "filepath", "")))
-        if not filepath or not os.path.exists(filepath):
+        from file_ops import REFERENCES_DIR, safe_host_path
+        raw_fp = bpy.path.abspath(str(getattr(clip, "filepath", "")))
+        if not raw_fp:
+            return None
+        try:
+            filepath = safe_host_path(raw_fp, base_dir=REFERENCES_DIR, must_exist=True)
+        except (ValueError, FileNotFoundError):
             return None
         img = None
         try:
@@ -462,11 +496,8 @@ class VSEClipExtOpsHandler:
                     pass
 
     def _track_markers_headless_safe(self, clip: Any, forward: bool) -> None:
-        try:
-            with bpy.context.temp_override(edit_movieclip=clip):
-                bpy.ops.clip.track_markers(backwards=not forward, sequence=True)
-        except Exception:
-            pass
+        with bpy.context.temp_override(edit_movieclip=clip):
+            bpy.ops.clip.track_markers(backwards=not forward, sequence=True)
 
     def op_mask_op(self, object_id: str, params: dict[str, Any]) -> OpResult:
         op = str(params.get("action") or params.get("op") or "")

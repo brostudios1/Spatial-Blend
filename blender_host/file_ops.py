@@ -30,6 +30,7 @@ SAVES_DIR = os.path.join(PROJECT_ROOT, "saves")
 EXPORTS_DIR = os.path.join(PROJECT_ROOT, "exports")
 REFERENCES_DIR = os.path.join(PROJECT_ROOT, "references")
 RENDERS_DIR = os.path.join(PROJECT_ROOT, "renders")
+HANDOFF_DIR = os.path.join(SAVES_DIR, ".handoff")
 
 
 def _ensure_dirs() -> None:
@@ -46,23 +47,145 @@ def _safe_filename(name: str, default_stem: str, ext: str) -> str:
     return cleaned
 
 
+ALLOWED_ROOTS_ENV = "SPATIALBLEND_ALLOWED_ROOTS"
+SAFE_IO_OPTIONS: frozenset[str] = frozenset({
+    "use_selection", "use_active_collection", "global_scale", "scale",
+    "export_format", "export_materials", "export_animations", "export_yup",
+    "export_apply", "export_texcoords", "export_normals", "apply_modifiers",
+    "check_existing", "forward_axis", "up_axis", "frame_start", "frame_end",
+    "use_mesh_modifiers",
+})
+
+
+def get_allowed_roots() -> list[str]:
+    """Return deduplicated, normalized real paths allowed for host file operations."""
+    _ensure_dirs()
+    roots: list[str] = [SAVES_DIR, EXPORTS_DIR, REFERENCES_DIR, RENDERS_DIR]
+    extra = os.environ.get(ALLOWED_ROOTS_ENV, "")
+    if extra:
+        roots.extend(entry.strip() for entry in extra.split(os.pathsep) if entry.strip())
+    seen: set[str] = set()
+    out: list[str] = []
+    for root in roots:
+        norm = os.path.normcase(os.path.realpath(root))
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def safe_host_path(
+    raw_path: Any,
+    *,
+    base_dir: str | None = None,
+    default_stem: str = "",
+    default_ext: str = "",
+    must_exist: bool = False,
+    is_dir: bool = False,
+    create_parent: bool = False,
+) -> str:
+    """Resolve a host path and require its real path to stay inside an allowed root."""
+    raw = str(raw_path or "").strip()
+    if "\x00" in raw:
+        raise ValueError("Invalid path: null byte is not allowed")
+    if not raw:
+        if is_dir and base_dir:
+            candidate = base_dir
+        elif base_dir and default_stem:
+            candidate = os.path.join(base_dir, _safe_filename("", default_stem, default_ext))
+        else:
+            raise ValueError("Path must be non-empty")
+    else:
+        if ".." in raw.replace("\\", "/").split("/"):
+            raise ValueError("Path traversal ('..') is not allowed")
+        if os.path.isabs(raw):
+            candidate = raw
+        else:
+            root = base_dir if base_dir else SAVES_DIR
+            if default_ext and not is_dir and not raw.lower().endswith(default_ext.lower()):
+                raw = f"{raw}{default_ext}"
+            candidate = os.path.join(root, raw)
+    real = os.path.realpath(os.path.abspath(candidate))
+    norm = os.path.normcase(real)
+    allowed = get_allowed_roots()
+    if not any(norm == r or norm.startswith(r.rstrip(os.sep) + os.sep) for r in allowed):
+        raise ValueError("Path is outside allowed host directories")
+    if create_parent and not is_dir:
+        parent = os.path.dirname(real)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    if must_exist:
+        ok = os.path.isdir(real) if is_dir else os.path.isfile(real)
+        if not ok:
+            raise FileNotFoundError(f"Path not found: {real}")
+    return real
+
+
+def safe_blend_subpath(raw_path: Any, *, must_exist: bool = False) -> str:
+    """Validate a path or a Blender library subpath like 'foo.blend/Object/'."""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        raise ValueError("Path must be non-empty")
+    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
+        raise ValueError("Path traversal ('..') is not allowed")
+    lower = raw.replace("\\", "/").lower()
+    marker = ".blend/"
+    idx = lower.find(marker)
+    if idx != -1:
+        blend_part = raw[: idx + 6]
+        sub_part = raw[idx + 6 :]
+        safe_blend = safe_host_path(blend_part, base_dir=SAVES_DIR, must_exist=must_exist)
+        return safe_blend + sub_part.replace("\\", "/")
+    return safe_host_path(raw, base_dir=SAVES_DIR, must_exist=must_exist)
+
+
+def cleanup_handoff_blend(raw_path: str) -> bool:
+    """Delete a handoff .blend only if it resolves inside HANDOFF_DIR and is a regular file."""
+    raw = str(raw_path or "").strip()
+    if not raw or not raw.lower().endswith(".blend"):
+        return False
+    try:
+        real = os.path.realpath(os.path.abspath(raw))
+        norm = os.path.normcase(real)
+        root = os.path.normcase(os.path.realpath(os.path.abspath(HANDOFF_DIR)))
+        if not norm.startswith(root.rstrip(os.sep) + os.sep):
+            return False
+        if not os.path.isfile(real):
+            return False
+        os.remove(real)
+        return True
+    except OSError:
+        return False
+
+
+def filter_io_options(raw_options: Any) -> dict[str, Any]:
+    """Keep only allowlisted scalar options for Blender import/export operators."""
+    if not isinstance(raw_options, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in raw_options.items():
+        if isinstance(k, str) and k in SAFE_IO_OPTIONS and isinstance(v, (bool, int, float, str)):
+            out[k] = v
+    return out
+
+
 def _is_relative_escape(raw_path: str) -> bool:
-    """Reject relative paths attempting parent directory traversal ('..')."""
-    if not raw_path or os.path.isabs(raw_path):
+    """Reject paths attempting parent directory traversal ('..')."""
+    if not raw_path:
         return False
     parts = raw_path.replace("\\", "/").split("/")
     return ".." in parts
+
+
 def _resolve_path(raw_path: str, default_dir: str, default_stem: str, default_ext: str) -> str:
-    _ensure_dirs()
     raw = str(raw_path or "").strip()
     if not raw:
-        return os.path.join(default_dir, _safe_filename("", default_stem, default_ext))
+        return safe_host_path("", base_dir=default_dir, default_stem=default_stem, default_ext=default_ext, create_parent=True)
     if os.path.isabs(raw):
-        parent = os.path.dirname(raw)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        return raw
-    return os.path.join(default_dir, _safe_filename(raw, default_stem, default_ext))
+        return safe_host_path(raw, base_dir=default_dir, default_ext=default_ext, create_parent=True)
+    if _is_relative_escape(raw):
+        raise ValueError("Path traversal ('..') is not allowed")
+    return safe_host_path(_safe_filename(raw, default_stem, default_ext), base_dir=default_dir, create_parent=True)
 
 
 def _probe_image_size(data: bytes) -> tuple[int, int]:
@@ -119,10 +242,10 @@ class FileOpsHandler:
     def op_new_scene(self, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
 
-        self.engine._push_undo()
         add_starter = bool(params.get("add_starter_cube", True))
         bpy.ops.wm.read_factory_settings(use_empty=True)
         self._reset_engine_caches()
+        self.engine.clear_undo_stacks()
         if add_starter:
             self.engine._create_primitive_internal("cube", name="Cube", pos_godot=[0.0, 0.5, 0.0], size=1.0)
         self.engine.revision += 1
@@ -142,7 +265,12 @@ class FileOpsHandler:
 
         _ensure_dirs()
         req_dir = str(params.get("directory", "")).strip()
-        base_dir = req_dir if (req_dir and os.path.isdir(req_dir)) else SAVES_DIR
+        try:
+            base_dir = safe_host_path(req_dir, base_dir=SAVES_DIR, is_dir=True) if req_dir else SAVES_DIR
+        except ValueError as exc:
+            return OpResult(False, "open_blend", "", str(exc), self.engine.revision, [], [])
+        if not os.path.isdir(base_dir):
+            return OpResult(False, "open_blend", "", f"Directory not found: {base_dir}", self.engine.revision, [], [])
         raw_path = str(params.get("path", "")).strip()
         if not raw_path:
             blends = sorted(
@@ -154,11 +282,10 @@ class FileOpsHandler:
                 return OpResult(False, "open_blend", "", f"No .blend files found in {base_dir}", self.engine.revision, [], [])
             path = blends[0]
         else:
-            if _is_relative_escape(raw_path):
-                return OpResult(False, "open_blend", "", "Path traversal ('..') is not allowed", self.engine.revision, [], [])
-            path = raw_path if os.path.isabs(raw_path) else os.path.join(base_dir, raw_path)
-            if not path.lower().endswith(".blend"):
-                path += ".blend"
+            try:
+                path = safe_host_path(raw_path, base_dir=base_dir, default_ext=".blend")
+            except ValueError as exc:
+                return OpResult(False, "open_blend", "", str(exc), self.engine.revision, [], [])
 
         if not os.path.isfile(path):
             return OpResult(False, "open_blend", "", f"File not found: {path}", self.engine.revision, [], [])
@@ -168,8 +295,7 @@ class FileOpsHandler:
         except Exception as exc:
             return OpResult(False, "open_blend", "", f"Failed to open .blend '{os.path.basename(path)}': {exc}", self.engine.revision, [], [])
         self._reset_engine_caches()
-        self.engine._undo_stack.clear()
-        self.engine._redo_stack.clear()
+        self.engine.clear_undo_stacks()
         self.engine.revision += 1
         return OpResult(
             True,
@@ -186,15 +312,21 @@ class FileOpsHandler:
         from mesh_ops import OpResult
 
         _ensure_dirs()
+        op_name = "save_as" if save_as else "save_blend"
         req_dir = str(params.get("directory", "")).strip()
-        target_dir = req_dir if (req_dir and os.path.isdir(req_dir)) else SAVES_DIR
         raw_name = str(params.get("path") or params.get("filename") or "").strip()
-        if _is_relative_escape(raw_name):
-            return OpResult(False, "save_as" if save_as else "save_blend", "", "Path traversal ('..') is not allowed", self.engine.revision, [], [])
-        if not save_as and not raw_name and bpy.data.filepath:
-            out_path = bpy.data.filepath
-        else:
-            out_path = _resolve_path(raw_name, target_dir, "spatialblend_scene", ".blend")
+        try:
+            target_dir = safe_host_path(req_dir, base_dir=SAVES_DIR, is_dir=True) if req_dir else SAVES_DIR
+            if not os.path.isdir(target_dir):
+                target_dir = SAVES_DIR
+            if _is_relative_escape(raw_name):
+                raise ValueError("Path traversal ('..') is not allowed")
+            if not save_as and not raw_name and bpy.data.filepath:
+                out_path = safe_host_path(bpy.data.filepath, base_dir=SAVES_DIR, default_ext=".blend", create_parent=True)
+            else:
+                out_path = _resolve_path(raw_name, target_dir, "spatialblend_scene", ".blend")
+        except ValueError as exc:
+            return OpResult(False, op_name, "", str(exc), self.engine.revision, [], [])
 
         for img in bpy.data.images:
             if getattr(img, "type", "") == "IMAGE" and getattr(img, "has_data", False):
@@ -217,16 +349,105 @@ class FileOpsHandler:
             extra_events=[{"type": "file_saved", "path": out_path, "filename": os.path.basename(out_path)}],
         )
 
+    def op_prepare_gui_handoff(self, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        if not self.engine.is_sender_host(params):
+            return OpResult(
+                False,
+                "prepare_gui_handoff",
+                "",
+                "Only the session host can toggle Blender GUI mode.",
+                self.engine.revision,
+                [],
+                [],
+            )
+
+        os.makedirs(HANDOFF_DIR, exist_ok=True)
+        raw_name = str(params.get("path") or params.get("filename") or "").strip()
+        try:
+            handoff_path = safe_host_path(
+                raw_name,
+                base_dir=HANDOFF_DIR,
+                default_stem="spatialblend_handoff",
+                default_ext=".blend",
+                create_parent=True,
+            )
+        except ValueError as exc:
+            return OpResult(False, "prepare_gui_handoff", "", str(exc), self.engine.revision, [], [])
+
+        for img in bpy.data.images:
+            if getattr(img, "type", "") == "IMAGE" and getattr(img, "has_data", False):
+                if (
+                    getattr(img, "is_dirty", False)
+                    or getattr(img, "source", "") == "GENERATED"
+                    or (getattr(img, "packed_file", None) is None and not getattr(img, "filepath", ""))
+                ):
+                    try:
+                        img.pack()
+                    except Exception:
+                        pass
+
+        try:
+            with self.engine._ctx_override():
+                bpy.ops.wm.save_as_mainfile(
+                    filepath=handoff_path,
+                    copy=True,
+                    check_existing=False,
+                    relative_remap=True,
+                )
+        except Exception as exc:
+            return OpResult(
+                False,
+                "prepare_gui_handoff",
+                "",
+                f"Failed to save handoff scene: {exc}",
+                self.engine.revision,
+                [],
+                [],
+            )
+
+        was_background = bool(getattr(bpy.app, "background", True))
+        target_gui = bool(params.get("target_gui", was_background))
+        original_filepath = str(getattr(bpy.data, "filepath", "") or "")
+        return OpResult(
+            True,
+            "prepare_gui_handoff",
+            "",
+            f"Prepared handoff scene ({'GUI' if target_gui else 'Headless'})",
+            self.engine.revision,
+            [],
+            [],
+            data={
+                "handoff_path": handoff_path,
+                "original_filepath": original_filepath,
+                "was_background": was_background,
+                "target_gui": target_gui,
+                "shutdown": bool(params.get("shutdown", True)),
+            },
+            extra_events=[{
+                "type": "gui_handoff_ready",
+                "handoff_path": handoff_path,
+                "original_filepath": original_filepath,
+                "was_background": was_background,
+                "target_gui": target_gui,
+            }],
+        )
+
     def op_import_asset(self, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
 
         _ensure_dirs()
         req_dir = str(params.get("directory", "")).strip()
+        try:
+            safe_req_dir = safe_host_path(req_dir, base_dir=EXPORTS_DIR, is_dir=True) if req_dir else ""
+        except ValueError as exc:
+            return OpResult(False, "import_asset", "", str(exc), self.engine.revision, [], [])
         raw_path = str(params.get("path") or params.get("filename") or "").strip()
         if not raw_path:
             supported = (".glb", ".gltf", ".obj", ".fbx", ".usd", ".usdc", ".usda", ".stl")
             candidates: list[str] = []
-            search_dirs = [d for d in (req_dir, EXPORTS_DIR, SAVES_DIR) if d and os.path.isdir(d)]
+            search_dirs = [d for d in (safe_req_dir, EXPORTS_DIR, SAVES_DIR) if d and os.path.isdir(d)]
             for d in search_dirs:
                 for fn in os.listdir(d):
                     if fn.lower().endswith(supported):
@@ -237,17 +458,18 @@ class FileOpsHandler:
                     False,
                     "import_asset",
                     "",
-                    f"No .glb/.obj/.fbx/.usd/.stl files found in {req_dir or EXPORTS_DIR}",
+                    f"No .glb/.obj/.fbx/.usd/.stl files found in {safe_req_dir or EXPORTS_DIR}",
                     self.engine.revision,
                     [],
                     [],
                 )
             path = candidates[0]
         else:
-            if _is_relative_escape(raw_path):
-                return OpResult(False, "import_asset", "", "Path traversal ('..') is not allowed", self.engine.revision, [], [])
-            base_imp = req_dir if (req_dir and os.path.isdir(req_dir)) else EXPORTS_DIR
-            path = raw_path if os.path.isabs(raw_path) else os.path.join(base_imp, raw_path)
+            base_imp = safe_req_dir if (safe_req_dir and os.path.isdir(safe_req_dir)) else EXPORTS_DIR
+            try:
+                path = safe_host_path(raw_path, base_dir=base_imp)
+            except ValueError as exc:
+                return OpResult(False, "import_asset", "", str(exc), self.engine.revision, [], [])
 
         if not os.path.isfile(path):
             return OpResult(False, "import_asset", "", f"Import file not found: {path}", self.engine.revision, [], [])
@@ -305,16 +527,16 @@ class FileOpsHandler:
         }
         ext = ext_map.get(fmt, ".glb")
         req_dir = str(params.get("directory", "")).strip()
-        target_exp = req_dir if (req_dir and os.path.isdir(req_dir)) else EXPORTS_DIR
         raw_out_name = str(params.get("path") or params.get("filename") or "").strip()
-        if _is_relative_escape(raw_out_name):
-            return OpResult(False, "export_asset", "", "Path traversal ('..') is not allowed", self.engine.revision, [], [])
-        out_path = _resolve_path(
-            raw_out_name,
-            target_exp,
-            "spatialblend_export",
-            ext,
-        )
+        try:
+            target_exp = safe_host_path(req_dir, base_dir=EXPORTS_DIR, is_dir=True) if req_dir else EXPORTS_DIR
+            if not os.path.isdir(target_exp):
+                target_exp = EXPORTS_DIR
+            if _is_relative_escape(raw_out_name):
+                raise ValueError("Path traversal ('..') is not allowed")
+            out_path = _resolve_path(raw_out_name, target_exp, "spatialblend_export", ext)
+        except ValueError as exc:
+            return OpResult(False, "export_asset", "", str(exc), self.engine.revision, [], [])
 
         try:
             with self.engine._ctx_override():
@@ -350,7 +572,13 @@ class FileOpsHandler:
         _ensure_dirs()
         category = str(params.get("category", "all")).lower()
         req_dir = str(params.get("directory", "")).strip()
-        custom_dir = req_dir if (req_dir and os.path.isdir(req_dir)) else ""
+        custom_dir = ""
+        if req_dir:
+            try:
+                cand_dir = safe_host_path(req_dir, base_dir=SAVES_DIR, is_dir=True)
+                custom_dir = cand_dir if os.path.isdir(cand_dir) else ""
+            except ValueError as exc:
+                return OpResult(False, "list_files", "", str(exc), self.engine.revision, [], [])
         dir_map = {
             "saves": (custom_dir or SAVES_DIR, (".blend",)),
             "exports": (custom_dir or EXPORTS_DIR, (".glb", ".gltf", ".obj", ".fbx", ".usd", ".usdc", ".usda", ".stl")),
@@ -401,7 +629,12 @@ class FileOpsHandler:
 
         _ensure_dirs()
         req_dir = str(params.get("directory", "")).strip()
-        ref_dir = req_dir if (req_dir and os.path.isdir(req_dir)) else REFERENCES_DIR
+        try:
+            ref_dir = safe_host_path(req_dir, base_dir=REFERENCES_DIR, is_dir=True) if req_dir else REFERENCES_DIR
+        except ValueError as exc:
+            return OpResult(False, "load_reference_image", "", str(exc), self.engine.revision, [], [])
+        if not os.path.isdir(ref_dir):
+            ref_dir = REFERENCES_DIR
         raw_path = str(params.get("path") or params.get("filename") or "").strip()
         if not raw_path:
             imgs = sorted(
@@ -425,9 +658,10 @@ class FileOpsHandler:
                 )
             path = imgs[0]
         else:
-            if _is_relative_escape(raw_path):
-                return OpResult(False, "load_reference_image", "", "Path traversal ('..') is not allowed", self.engine.revision, [], [])
-            path = raw_path if os.path.isabs(raw_path) else os.path.join(ref_dir, raw_path)
+            try:
+                path = safe_host_path(raw_path, base_dir=ref_dir)
+            except ValueError as exc:
+                return OpResult(False, "load_reference_image", "", str(exc), self.engine.revision, [], [])
 
         if not os.path.isfile(path):
             return OpResult(False, "load_reference_image", "", f"Reference image not found: {path}", self.engine.revision, [], [])
