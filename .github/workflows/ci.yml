@@ -66,7 +66,12 @@ jobs:
       - name: Install Blender runtime system libraries
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxkbcommon0 libsm6 libgl1 libglu1-mesa libgomp1
+          sudo apt-get install -y -qq --no-install-recommends \
+            xvfb xauth mesa-utils \
+            libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libxcursor1 \
+            libxrandr2 libxinerama1 libxkbcommon0 libsm6 libice6 \
+            libgl1 libgl1-mesa-dri libglx-mesa0 libegl1 libegl-mesa0 libgbm1 \
+            libglu1-mesa libvulkan1 mesa-vulkan-drivers libgomp1
 
       - name: Cache Blender ${{ env.BLENDER_VERSION }} Linux binary
         id: cache-blender
@@ -85,5 +90,81 @@ jobs:
           rm -f /tmp/blender.tar.xz
 
       - name: Run Blender workflow & payload contract suite
+        shell: bash
         run: |
-          /tmp/blender-bin/blender --background --factory-startup --python-exit-code 1 --python tests/test_blender_workflows.py
+          export PYTHONUNBUFFERED=1
+          export XDG_RUNTIME_DIR=/tmp/xdg-runtime
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+
+          echo "::group::OpenGL software renderer info"
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" \
+            env LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe glxinfo -B || true
+          echo "::endgroup::"
+
+          PROBE_EXPR='import bpy; bpy.context.scene.render.engine="BLENDER_EEVEE"; bpy.context.scene.render.resolution_x=64; bpy.context.scene.render.resolution_y=64; bpy.context.scene.render.filepath="/tmp/eevee_probe.png"; bpy.ops.render.render(write_still=True)'
+
+          BACKEND=""
+          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)"
+
+          echo "::group::BLENDER_EEVEE pre-flight probe (OpenGL / llvmpipe)"
+          rm -f /tmp/eevee_probe.png
+          if xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" \
+              env LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
+              /tmp/blender-bin/blender --background --factory-startup \
+                --gpu-backend opengl --python-exit-code 1 \
+                --python-expr "$PROBE_EXPR" 2>&1 | tee /tmp/probe_gl.log && test -s /tmp/eevee_probe.png; then
+            BACKEND="opengl"
+            echo "OpenGL software rendering probe passed."
+          else
+            echo "OpenGL software rendering probe failed; trying Vulkan (Lavapipe)."
+          fi
+          echo "::endgroup::"
+
+          if [ -z "$BACKEND" ] && [ -n "$LVP_ICD" ]; then
+            echo "::group::BLENDER_EEVEE pre-flight probe (Vulkan / Lavapipe)"
+            rm -f /tmp/eevee_probe.png
+            if xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" \
+                env VK_ICD_FILENAMES="$LVP_ICD" \
+                /tmp/blender-bin/blender --background --factory-startup \
+                  --gpu-backend vulkan --python-exit-code 1 \
+                  --python-expr "$PROBE_EXPR" 2>&1 | tee /tmp/probe_vk.log && test -s /tmp/eevee_probe.png; then
+              BACKEND="vulkan"
+              echo "Vulkan software rendering probe passed."
+            else
+              echo "Vulkan software rendering probe failed."
+            fi
+            echo "::endgroup::"
+          fi
+
+          if [ -z "$BACKEND" ]; then
+            GL_TAIL="$(tail -n 15 /tmp/probe_gl.log 2>/dev/null | tr '\n' ' ' | cut -c1-600)"
+            VK_TAIL="$(tail -n 15 /tmp/probe_vk.log 2>/dev/null | tr '\n' ' ' | cut -c1-600)"
+            echo "::error::BLENDER_EEVEE probe failed on OpenGL (${GL_TAIL}) and Vulkan (${VK_TAIL})"
+            exit 1
+          fi
+
+          rm -f /tmp/eevee_probe.png
+
+          echo "Running Blender workflow suite with --gpu-backend ${BACKEND}"
+          set +e
+          if [ "$BACKEND" = "vulkan" ]; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" \
+              env VK_ICD_FILENAMES="$LVP_ICD" PYTHONUNBUFFERED=1 \
+              /tmp/blender-bin/blender --background --factory-startup \
+                --gpu-backend vulkan --python-exit-code 1 \
+                --python tests/test_blender_workflows.py 2>&1 | tee /tmp/blender_suite.log
+            SUITE_RC=${PIPESTATUS[0]}
+          else
+            xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" \
+              env LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe PYTHONUNBUFFERED=1 \
+              /tmp/blender-bin/blender --background --factory-startup \
+                --gpu-backend opengl --python-exit-code 1 \
+                --python tests/test_blender_workflows.py 2>&1 | tee /tmp/blender_suite.log
+            SUITE_RC=${PIPESTATUS[0]}
+          fi
+          set -e
+          if [ "$SUITE_RC" -ne 0 ]; then
+            TAIL_MSG="$(tail -n 30 /tmp/blender_suite.log | tr '\n' ' ' | cut -c1-1200)"
+            echo "::error::Blender suite exited with code ${SUITE_RC} (backend=${BACKEND}): ${TAIL_MSG}"
+            exit "$SUITE_RC"
+          fi

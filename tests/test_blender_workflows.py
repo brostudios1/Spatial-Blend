@@ -11,6 +11,7 @@ deformation. Exits with code 1 on any failure.
 
 from __future__ import annotations
 
+import faulthandler
 import math
 import os
 import struct
@@ -18,6 +19,8 @@ import sys
 import tempfile
 import traceback
 
+if sys.platform != "win32":
+    faulthandler.enable()
 os.environ.setdefault("SPATIALBLEND_ALLOWED_ROOTS", tempfile.gettempdir())
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,18 +49,18 @@ class TestRunner:
         try:
             fn()
             self.passed.append(name)
-            print(f"  [PASS] {name}")
+            print(f"  [PASS] {name}", flush=True)
         except Exception as exc:
             tb = traceback.format_exc()
             self.failed.append((name, f"{exc}\n{tb}"))
-            print(f"  [FAIL] {name}: {exc}")
+            print(f"  [FAIL] {name}: {exc}", flush=True)
 
     def summary(self) -> int:
-        print("\n" + "=" * 68)
-        print(f"BLENDER 5.3 WORKFLOW SUITE: {len(self.passed)} PASSED, {len(self.failed)} FAILED")
-        print("=" * 68)
+        print("\n" + "=" * 68, flush=True)
+        print(f"BLENDER 5.3 WORKFLOW SUITE: {len(self.passed)} PASSED, {len(self.failed)} FAILED", flush=True)
+        print("=" * 68, flush=True)
         for name, err in self.failed:
-            print(f"\n--- FAILURE: {name} ---\n{err}")
+            print(f"\n--- FAILURE: {name} ---\n{err}", flush=True)
         return 0 if not self.failed else 1
 
 
