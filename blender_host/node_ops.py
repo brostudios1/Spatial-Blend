@@ -257,7 +257,10 @@ class NodeOpsHandler:
                 out_n.location = (220.0, 0.0)
                 if hasattr(nt, "interface"):
                     try:
-                        if not any(it.in_out == "OUTPUT" for it in nt.interface.items_tree):
+                        if not any(
+                            getattr(it, "item_type", "") == "SOCKET" and it.in_out == "OUTPUT"
+                            for it in nt.interface.items_tree
+                        ):
                             nt.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
                     except Exception:
                         pass
@@ -609,8 +612,43 @@ class NodeOpsHandler:
         if src_sock is None or dst_sock is None:
             return OpResult(False, "link_sockets", object_id, "Socket not found", self.engine.revision, [], [])
 
-        self.engine._push_undo()
-        nt.links.new(src_sock, dst_sock)
+        pre_snap = None
+        took_central = False
+        if not getattr(self.engine, "_in_adjust_last_op", False):
+            if getattr(self.engine, "_pending_central_snap", None) is not None:
+                pre_snap = self.engine._pending_central_snap
+                self.engine._pending_central_snap = None
+                took_central = True
+            elif hasattr(self.engine, "_capture_snapshot"):
+                pre_snap = self.engine._capture_snapshot()
+
+        prev_links = [(lk.from_socket, lk.to_socket) for lk in nt.links if lk.to_socket == dst_sock] if not getattr(dst_sock, "is_multi_input", False) else []
+        lnk = nt.links.new(src_sock, dst_sock)
+        if lnk is None or not lnk.is_valid:
+            if lnk is not None:
+                nt.links.remove(lnk)
+            for pf, pt in prev_links:
+                try:
+                    nt.links.new(pf, pt)
+                except Exception:
+                    pass
+            if pre_snap is not None:
+                if took_central:
+                    self.engine._pending_central_snap = pre_snap
+                elif hasattr(self.engine, "_free_snapshot"):
+                    self.engine._free_snapshot(pre_snap)
+            return OpResult(
+                False,
+                "link_sockets",
+                obj.name if obj else object_id,
+                f"Incompatible socket link: {fn}.{src_sock.name} ({src_sock.type}) -> {tn}.{dst_sock.name} ({dst_sock.type})",
+                self.engine.revision,
+                [],
+                [],
+            )
+        if pre_snap is not None:
+            self.engine._handler_pushed_undo = True
+            self.engine._commit_undo_snapshot(pre_snap)
         self.engine.revision += 1
         dirty = [obj.name] if obj is not None and obj.type in ("MESH", "CURVE") else []
         return OpResult(
@@ -638,17 +676,18 @@ class NodeOpsHandler:
         tn = str(params.get("to_node", ""))
         ts = str(params.get("to_socket", ""))
 
-        removed = 0
-        self.engine._push_undo()
-        for link in list(nt.links):
-            match_to = (link.to_node.name == tn) and (not ts or link.to_socket.identifier == ts or link.to_socket.name == ts)
-            match_from = (not fn or link.from_node.name == fn) and (not fs or link.from_socket.identifier == fs or link.from_socket.name == fs)
-            if match_to and match_from:
-                nt.links.remove(link)
-                removed += 1
-
-        if removed == 0:
+        matching = [
+            link for link in list(nt.links)
+            if ((link.to_node.name == tn) and (not ts or link.to_socket.identifier == ts or link.to_socket.name == ts))
+            and ((not fn or link.from_node.name == fn) and (not fs or link.from_socket.identifier == fs or link.from_socket.name == fs))
+        ]
+        if not matching:
             return OpResult(False, "unlink_sockets", object_id, "No matching node wire found to slice", self.engine.revision, [], [])
+
+        self.engine._push_undo()
+        for link in matching:
+            nt.links.remove(link)
+        removed = len(matching)
 
         self.engine.revision += 1
         dirty = [obj.name] if obj is not None and obj.type in ("MESH", "CURVE") else []

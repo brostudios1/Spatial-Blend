@@ -29,6 +29,9 @@ signal paint_color_selected(col: Color)
 signal keyboard_requested(purpose: String, prompt: String, initial_text: String)
 signal settings_changed(setting_key: String, value: Variant)
 signal button_hovered()
+signal context_radial_closed(executed_action: String, was_aborted: bool)
+
+enum StatusStripState { IDLE, MODAL_ACTIVE, TRANSIENT_FEEDBACK }
 
 const RADIAL_COLLISION_LAYER: int = ContextRadialMenu.RADIAL_COLLISION_LAYER
 const WORKSPACES: Array[String] = ["Simple", "Layout", "Modeling", "Sculpt & Draw", "Shading", "GeoNodes", "Animation"]
@@ -111,6 +114,9 @@ var _subpage_back_btn: Button = null
 var _subpage_title: Label = null
 var _context_strip: HBoxContainer = null
 var _status_text_cache: String = ""
+var _status_state: int = StatusStripState.IDLE
+var _status_idle_timer: Timer = null
+var _modal_prompt_text: String = ""
 var _active_workspace: String = "Simple"
 var _subpage: String = ""
 var _active_tool: String = "select"
@@ -166,6 +172,12 @@ func setup(window_mgr: SpatialWindowManager) -> void:
 	_swatch_hold_timer.wait_time = 0.35
 	_swatch_hold_timer.timeout.connect(_on_paint_swatch_hold_timeout)
 	add_child(_swatch_hold_timer)
+	_status_idle_timer = Timer.new()
+	_status_idle_timer.name = "StatusIdleTimer"
+	_status_idle_timer.one_shot = true
+	_status_idle_timer.wait_time = 3.5
+	_status_idle_timer.timeout.connect(_on_status_idle_timeout)
+	add_child(_status_idle_timer)
 	var panel := _window_mgr.create_panel(_panel_id, "SpatialBlend Studio", PANEL_SIZE_M, PANEL_RES_PX, true)
 	_build_palette_ui(panel.root_control)
 
@@ -186,11 +198,71 @@ func setup(window_mgr: SpatialWindowManager) -> void:
 	context_radial.radial_slice_hovered.connect(func(idx: int) -> void:
 		radial_slice_hovered.emit(idx)
 	)
+	context_radial.radial_closed.connect(func(act_id: String, was_aborted: bool) -> void:
+		if _window_mgr != null and _window_mgr.has_method(&"set_3d_overlay_active"):
+			_window_mgr.call(&"set_3d_overlay_active", false)
+		context_radial_closed.emit(act_id, was_aborted)
+	)
 
 
-func set_status_text(txt: String) -> void:
-	_status_text_cache = txt.strip_edges()
+func get_status_state() -> int:
+	return _status_state
+
+
+func is_status_idle() -> bool:
+	return _status_state == StatusStripState.IDLE and _status_text_cache.is_empty()
+
+
+func is_modal_prompt_active() -> bool:
+	return _status_state == StatusStripState.MODAL_ACTIVE
+
+
+func set_status_idle() -> void:
+	if _status_idle_timer != null:
+		_status_idle_timer.stop()
+	_modal_prompt_text = ""
+	_status_text_cache = ""
+	_status_state = StatusStripState.IDLE
 	_refresh_bottom_status_line()
+
+
+func set_modal_prompt(prompt_txt: String) -> void:
+	var clean: String = prompt_txt.strip_edges()
+	if clean.is_empty():
+		clear_modal_prompt()
+		return
+	if _status_idle_timer != null:
+		_status_idle_timer.stop()
+	_status_state = StatusStripState.MODAL_ACTIVE
+	_modal_prompt_text = clean
+	_status_text_cache = clean
+	_refresh_bottom_status_line()
+
+
+func clear_modal_prompt(feedback_txt: String = "", transient_sec: float = 3.5) -> void:
+	_modal_prompt_text = ""
+	if not feedback_txt.strip_edges().is_empty():
+		set_status_text(feedback_txt, transient_sec)
+	else:
+		set_status_idle()
+
+
+func set_status_text(txt: String, auto_idle_sec: float = 3.5) -> void:
+	var clean: String = txt.strip_edges()
+	if clean.is_empty():
+		set_status_idle()
+		return
+	_status_text_cache = clean
+	_modal_prompt_text = ""
+	_status_state = StatusStripState.TRANSIENT_FEEDBACK
+	_refresh_bottom_status_line()
+	if auto_idle_sec > 0.0 and _status_idle_timer != null and _status_idle_timer.is_inside_tree():
+		_status_idle_timer.start(auto_idle_sec)
+
+
+func _on_status_idle_timeout() -> void:
+	if _status_state == StatusStripState.TRANSIENT_FEEDBACK:
+		set_status_idle()
 
 
 func get_bottom_status_line_text() -> String:
@@ -222,6 +294,19 @@ func _refresh_bottom_status_line() -> void:
 	if _bottom_status_label != null:
 		_bottom_status_label.visible = has_status
 		_bottom_status_label.text = _status_text_cache
+		if _status_state == StatusStripState.MODAL_ACTIVE:
+			_bottom_status_label.add_theme_color_override(&"font_color", Color(0.55, 0.98, 1.0))
+		else:
+			_bottom_status_label.add_theme_color_override(&"font_color", Color(0.76, 0.90, 1.0))
+	if _bottom_status_bar != null:
+		var sb_st: StyleBoxFlat = _bottom_status_bar.get_theme_stylebox(&"panel") as StyleBoxFlat
+		if sb_st != null:
+			if _status_state == StatusStripState.MODAL_ACTIVE:
+				sb_st.border_color = Color(0.35, 0.95, 1.0, 1.0)
+				sb_st.bg_color = Color(0.06, 0.12, 0.20, 0.98)
+			else:
+				sb_st.border_color = Color(0.22, 0.38, 0.56, 0.85)
+				sb_st.bg_color = Color(0.05, 0.08, 0.14, 0.96)
 
 
 func set_scene_budget_text(budget_txt: String) -> void:
@@ -265,7 +350,7 @@ func set_nodes_view_active(vis: bool) -> void:
 func set_vr_mode_active(is_vr: bool) -> void:
 	_is_vr_mode_active = is_vr
 	if _vr_mode_header_btn != null:
-		_vr_mode_header_btn.text = "Flat [F9]" if is_vr else "VR [F9]"
+		_vr_mode_header_btn.text = "Flat [F8]" if is_vr else "VR [F8]"
 
 
 func set_blender_gui_state(is_gui: bool, swap_pending: bool = false) -> void:
@@ -782,7 +867,7 @@ func _build_f9_adjust_window() -> void:
 	undo_btn.custom_minimum_size = Vector2(104, 48)
 	undo_btn.add_theme_font_size_override(&"font_size", 16)
 	undo_btn.pressed.connect(func() -> void:
-		tool_selected.emit("undo")
+		action_requested.emit("undo")
 		close_f9_window()
 	)
 	act_row.add_child(undo_btn)
@@ -805,7 +890,7 @@ func _build_f9_adjust_window() -> void:
 
 
 func is_radial_puppet_open() -> bool:
-	return is_f9_window_open() or (radial_puppet != null and radial_puppet.is_open())
+	return radial_puppet != null and radial_puppet.is_open()
 
 
 func open_radial_puppet(anchor: Transform3D, cam_pos: Vector3 = Vector3.ZERO) -> void:
@@ -837,6 +922,8 @@ func open_context_radial(anchor: Transform3D, target_kind: String, cam_pos: Vect
 		resolved_kind = _active_context_mode
 	context_radial.set_context_metadata(_active_selection_type, _active_edit_comp)
 	context_radial.open_radial(anchor, resolved_kind, cam_pos)
+	if _window_mgr != null and _window_mgr.has_method(&"set_3d_overlay_active"):
+		_window_mgr.call(&"set_3d_overlay_active", true)
 
 
 func resolve_eyes_free_flick(
@@ -987,7 +1074,7 @@ func _build_palette_ui(root: Control) -> void:
 	net_hdr_btn.pressed.connect(func() -> void: action_requested.emit("open_network"))
 	band1.add_child(net_hdr_btn)
 
-	_vr_mode_header_btn = _make_animated_button("Flat [F9]" if _is_vr_mode_active else "VR [F9]", false)
+	_vr_mode_header_btn = _make_animated_button("Flat [F8]" if _is_vr_mode_active else "VR [F8]", false)
 	_vr_mode_header_btn.name = "VRModeHeaderBtn"
 	_vr_mode_header_btn.tooltip_text = "Switch between OpenXR VR and Desktop Flatscreen mode"
 	_vr_mode_header_btn.custom_minimum_size = Vector2(64, 26)
@@ -1903,7 +1990,7 @@ func _rebuild_settings_controls() -> void:
 	_settings_box.add_child(extra_row)
 	for ex in [
 		["open_network", "Network / Host"],
-		["toggle_vr_mode", "VR <-> Desktop [F9]"],
+		["toggle_vr_mode", "VR <-> Desktop [F8]"],
 		["toggle_tex_paint", "3D Tex Paint"],
 		["toggle_weight_paint", "Weight Paint"],
 		["toggle_timeline", "3D Timeline"],

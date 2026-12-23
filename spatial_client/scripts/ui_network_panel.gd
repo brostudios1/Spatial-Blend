@@ -156,7 +156,7 @@ func sync_state(state: Dictionary) -> void:
 			Color(0.32, 0.96, 0.72) if connected else Color(1.0, 0.78, 0.34)
 		)
 	if _vr_toggle_btn != null:
-		_vr_toggle_btn.text = "Exit VR -> Desktop [F9]" if _is_vr_mode else "Enter VR (OpenXR) [F9]"
+		_vr_toggle_btn.text = "Exit VR -> Desktop [F8]" if _is_vr_mode else "Enter VR (OpenXR) [F8]"
 	if _host_role_btn != null:
 		_host_role_btn.visible = not _client_only
 		_host_role_btn.set_pressed_no_signal((not _client_only) and _role_mode == 0)
@@ -280,7 +280,7 @@ func _build_ui(root: Control) -> void:
 
 	_vr_toggle_btn = Button.new()
 	_vr_toggle_btn.name = "VRDesktopModeToggleBtn"
-	_vr_toggle_btn.text = "Exit VR -> Desktop [F9]"
+	_vr_toggle_btn.text = "Exit VR -> Desktop [F8]"
 	_vr_toggle_btn.custom_minimum_size = Vector2(150, 30)
 	_vr_toggle_btn.add_theme_font_size_override(&"font_size", 11)
 	var st_vr := StyleBoxFlat.new()

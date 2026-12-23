@@ -17,8 +17,11 @@ Features:
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 try:
     import bpy
@@ -165,7 +168,7 @@ class AnimOpsHandler:
         frame: int,
         interpolation: str = "BEZIER",
     ) -> int:
-        """Write PoseBone rotation (preserving rotation_mode) and location keys into Blender 5.3 Slotted Action."""
+        """Write PoseBone rotation (preserving rotation_mode), location, and scale keys into Blender 5.3 Slotted Action."""
         pbone = arm_obj.pose.bones.get(bone_name)
         if pbone is None:
             return 0
@@ -175,6 +178,7 @@ class AnimOpsHandler:
         _, rvals = self.engine._read_native_rotation(pbone)
         dp_rot = f'pose.bones["{bone_name}"].{rot_attr}'
         dp_loc = f'pose.bones["{bone_name}"].location'
+        dp_scl = f'pose.bones["{bone_name}"].scale'
 
         inserted = 0
         for idx, rval in enumerate(rvals):
@@ -187,6 +191,13 @@ class AnimOpsHandler:
         for idx in range(3):
             fc = _ensure_fcurve(cbag, dp_loc, idx)
             kp = fc.keyframe_points.insert(float(frame), float(pbone.location[idx]))
+            if kp is not None:
+                kp.interpolation = interp
+            fc.update()
+            inserted += 1
+        for idx in range(3):
+            fc = _ensure_fcurve(cbag, dp_scl, idx)
+            kp = fc.keyframe_points.insert(float(frame), float(pbone.scale[idx]))
             if kp is not None:
                 kp.interpolation = interp
             fc.update()
@@ -444,9 +455,13 @@ class AnimOpsHandler:
             return OpResult(False, "delete_keyframe", object_id, f"No animation track on '{object_id}'", self.engine.revision, [], [])
 
         fr = int(params.get("frame", self.engine._scene().frame_current))
+        bone_name = str(params.get("bone_name", "")).strip()
+        bone_prefix = f'pose.bones["{bone_name}"].' if bone_name else ""
         removed = 0
         for cbag in cbags:
             for fc in cbag.fcurves:
+                if bone_prefix and not fc.data_path.startswith(bone_prefix):
+                    continue
                 to_del = [kp for kp in fc.keyframe_points if int(round(kp.co.x)) == fr]
                 for kp in reversed(to_del):
                     fc.keyframe_points.remove(kp)
@@ -475,12 +490,16 @@ class AnimOpsHandler:
             return OpResult(False, "set_keyframe_interpolation", object_id, f"No animation track on '{object_id}'", self.engine.revision, [], [])
 
         fr = int(params.get("frame", self.engine._scene().frame_current))
+        bone_name = str(params.get("bone_name", "")).strip()
+        bone_prefix = f'pose.bones["{bone_name}"].' if bone_name else ""
         req = str(params.get("interpolation", "")).upper()
         chosen = req if req in INTERP_MODES else ""
 
         updated = 0
         for cbag in cbags:
             for fc in cbag.fcurves:
+                if bone_prefix and not fc.data_path.startswith(bone_prefix):
+                    continue
                 for kp in fc.keyframe_points:
                     if int(round(kp.co.x)) == fr:
                         if not chosen:
@@ -631,51 +650,59 @@ class AnimOpsHandler:
             target.rotation_euler = q.to_euler(target_mode)
 
     def op_convert_rotation_mode(self, object_id: str, params: dict[str, Any]) -> Any:
-        """Convert rotation_mode (and existing keyframes) using Blender 5.3 anim.rotation_mode_convert."""
+        """Convert rotation_mode (and existing keyframes) using Blender 5.3 PoseBone.convert_rotation_mode / anim.rotation_mode_convert."""
         from mesh_ops import OpResult
 
         obj = self.engine._find_object(object_id, allow_any=True)
         if obj is None:
             return OpResult(False, "convert_rotation_mode", object_id, f"Object '{object_id}' not found", self.engine.revision, [], [])
-        target_mode = str(params.get("mode", "QUATERNION")).upper()
+        raw_mode = params["mode"] if "mode" in params else params.get("rotation_mode", "QUATERNION")
+        target_mode = str(raw_mode).upper()
         if target_mode not in ROTATION_MODES:
             return OpResult(False, "convert_rotation_mode", obj.name, f"Invalid rotation_mode '{target_mode}'", self.engine.revision, [], [])
         bake = bool(params.get("bake", False))
         bone_name = str(params.get("bone_name", "")).strip()
 
+        pb = None
+        if obj.type == "ARMATURE" and bone_name:
+            pb = obj.pose.bones.get(bone_name) if obj.pose is not None else None
+            if pb is None:
+                return OpResult(False, "convert_rotation_mode", obj.name, f"PoseBone '{bone_name}' not found", self.engine.revision, [], [])
+
         self.engine._push_undo()
         scene = self.engine._scene()
         vl = self.engine._view_layer()
 
-        if obj.type == "ARMATURE" and bone_name and obj.pose is not None:
-            pb = obj.pose.bones.get(bone_name)
-            if pb is None:
-                return OpResult(False, "convert_rotation_mode", obj.name, f"PoseBone '{bone_name}' not found", self.engine.revision, [], [])
-            prev_mode = getattr(obj, "mode", "OBJECT")
-            try:
-                for o in scene.objects:
-                    o.select_set(o == obj)
-                vl.objects.active = obj
-                with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
-                    if prev_mode != "POSE":
-                        bpy.ops.object.mode_set(mode="POSE")
-                    for b in obj.data.bones:
-                        b.select = (b.name == pb.name)
-                    if hasattr(obj.pose, "bones"):
-                        for p in obj.pose.bones:
-                            if hasattr(p, "select"):
-                                p.select = (p.name == pb.name)
-                    obj.data.bones.active = obj.data.bones.get(pb.name)
-                    bpy.ops.anim.rotation_mode_convert(mode=target_mode, bake=bake)
-            except Exception:
-                pass
-            finally:
-                if prev_mode in ("OBJECT", "POSE") and obj.mode != prev_mode:
-                    try:
-                        with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
-                            bpy.ops.object.mode_set(mode=prev_mode)
-                    except Exception:
-                        pass
+        if pb is not None:
+            if hasattr(pb, "convert_rotation_mode") and callable(pb.convert_rotation_mode):
+                try:
+                    pb.convert_rotation_mode(target_mode, bake=bake)
+                except Exception as exc:
+                    logger.warning("PoseBone.convert_rotation_mode failed on '%s:%s': %s", obj.name, pb.name, exc)
+            else:
+                prev_mode = getattr(obj, "mode", "OBJECT")
+                try:
+                    for o in scene.objects:
+                        o.select_set(o == obj)
+                    vl.objects.active = obj
+                    with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
+                        if prev_mode != "POSE":
+                            bpy.ops.object.mode_set(mode="POSE")
+                        if hasattr(obj.pose, "bones"):
+                            for p in obj.pose.bones:
+                                if hasattr(p, "select"):
+                                    p.select = (p.name == pb.name)
+                        obj.data.bones.active = obj.data.bones.get(pb.name)
+                        bpy.ops.anim.rotation_mode_convert(mode=target_mode, bake=bake)
+                except Exception as exc:
+                    logger.warning("anim.rotation_mode_convert fallback failed on '%s:%s': %s", obj.name, pb.name, exc)
+                finally:
+                    if prev_mode in ("OBJECT", "POSE") and obj.mode != prev_mode:
+                        try:
+                            with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
+                                bpy.ops.object.mode_set(mode=prev_mode)
+                        except Exception as exc:
+                            logger.warning("Failed to restore mode '%s' on '%s': %s", prev_mode, obj.name, exc)
             if pb.rotation_mode != target_mode:
                 self._set_target_rotation_preserving_orientation(pb, target_mode)
             vl.update()
@@ -701,8 +728,8 @@ class AnimOpsHandler:
                 with self.engine._ctx_override(active_obj=obj, selected_objs=[obj]):
                     if bpy.ops.anim.rotation_mode_convert.poll():
                         bpy.ops.anim.rotation_mode_convert(mode=target_mode, bake=bake)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("anim.rotation_mode_convert failed on '%s': %s", obj.name, exc)
         if obj.rotation_mode != target_mode:
             self._set_target_rotation_preserving_orientation(obj, target_mode)
         vl.update()
@@ -945,7 +972,12 @@ class AnimOpsHandler:
         if interp and interp not in INTERP_MODES:
             return OpResult(False, "set_fcurve_handle", obj.name, f"Invalid interpolation '{interp}'", self.engine.revision, [], [])
 
-        self.engine._push_undo()
+        self.engine._record_drag_undo(
+            "fcurve_handle",
+            f"{obj.name}:{data_path}:{array_index}",
+            bool(params.get("record_undo", True)),
+        )
+        self.engine._handler_pushed_undo = True
         kp = fc.keyframe_points[key_index]
         if handle_type:
             kp.handle_left_type = handle_type

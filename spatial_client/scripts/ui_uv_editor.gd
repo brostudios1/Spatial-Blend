@@ -477,6 +477,17 @@ func set_canvas_texture(tex: Texture2D) -> void:
 	if _canvas != null:
 		_canvas.bg_texture = tex
 		_canvas.queue_redraw()
+	if tex != null:
+		var tw: int = tex.get_width()
+		var th: int = tex.get_height()
+		if tw > 0 and th > 0:
+			_syncing_ui = true
+			if _img_w_spin != null:
+				_img_w_spin.value = clampf(float(tw), _img_w_spin.min_value, _img_w_spin.max_value)
+			if _img_h_spin != null:
+				_img_h_spin.value = clampf(float(th), _img_h_spin.min_value, _img_h_spin.max_value)
+			_update_metadata_text(_uv_map_badge.text if _uv_map_badge != null else "UVMap")
+			_syncing_ui = false
 
 
 func _build_ui(root: Control) -> void:

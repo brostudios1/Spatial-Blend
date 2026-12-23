@@ -72,7 +72,14 @@ class SculptDrawHandler:
             return OpResult(False, "sculpt_stroke", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
 
         brush = str(params.get("brush", "draw")).lower()
-        points_g = self._parse_finite_points(params.get("points"))
+        raw_pts = params.get("points")
+        if isinstance(raw_pts, (list, tuple)) and len(raw_pts) == 0:
+            if bool(params.get("record_undo", False)):
+                if ("sculpt_stroke", obj.name) in getattr(self.engine, "_open_drag_undo", set()):
+                    self.engine._record_drag_undo("sculpt_stroke", obj.name, True)
+                return OpResult(True, "sculpt_stroke", obj.name, "Sculpt stroke committed", self.engine.revision, [], [])
+            return OpResult(False, "sculpt_stroke", object_id, "Invalid or empty sculpt points", self.engine.revision, [], [])
+        points_g = self._parse_finite_points(raw_pts)
         normals_g = params.get("normals") or []
         if points_g is None:
             return OpResult(False, "sculpt_stroke", object_id, "Invalid or empty sculpt points", self.engine.revision, [], [])
@@ -107,9 +114,9 @@ class SculptDrawHandler:
 
         self.engine._record_drag_undo("sculpt_stroke", obj.name, bool(params.get("record_undo", True)))
 
-        inv_mw = obj.matrix_world.inverted()
+        inv_mw = obj.matrix_world.inverted_safe()
         mw_rot = obj.matrix_world.to_3x3()
-        inv_rot = mw_rot.inverted()
+        inv_rot = mw_rot.inverted_safe()
         normal_to_local = mw_rot.transposed()
         w_scl = obj.matrix_world.to_scale()
         avg_scale = max(0.01, (abs(w_scl.x) + abs(w_scl.y) + abs(w_scl.z)) / 3.0)
@@ -402,7 +409,7 @@ class SculptDrawHandler:
         elif pt_idx < 0 or pt_idx >= len(spline.points):
             return OpResult(False, "move_curve_point", object_id, "Invalid spline point index", self.engine.revision, [], [])
 
-        inv_mw = obj.matrix_world.inverted()
+        inv_mw = obj.matrix_world.inverted_safe()
         if delta_g is not None:
             local_delta = inv_mw.to_3x3() @ Vector(godot_vec_to_blender(delta_g))
             cur_co = spline.bezier_points[pt_idx].co if spline.type == "BEZIER" else Vector(spline.points[pt_idx].co[:3])
@@ -493,7 +500,7 @@ class SculptDrawHandler:
             target_frame = layer.frames.new(frame_num)
 
         drawing = target_frame.drawing
-        inv_mw = gp_obj.matrix_world.inverted()
+        inv_mw = gp_obj.matrix_world.inverted_safe()
 
         sym_x = bool(params.get("symmetry_x", params.get("mirror_x", False)))
         sym_y = bool(params.get("symmetry_y", False))
@@ -900,7 +907,7 @@ class SculptDrawHandler:
                 target_id = 1
                 while target_id in used:
                     target_id += 1
-            inv_mw = obj.matrix_world.inverted()
+            inv_mw = obj.matrix_world.inverted_safe()
             center_l = inv_mw @ Vector(godot_vec_to_blender(center_g))
             w_scl = obj.matrix_world.to_scale()
             avg_scale = max(0.01, (abs(w_scl.x) + abs(w_scl.y) + abs(w_scl.z)) / 3.0)
@@ -1053,7 +1060,7 @@ class SculptDrawHandler:
         self.engine._push_undo()
         mat_idx = self._ensure_gp3_fill_material(gp_obj, color)
         pts_g = self._parse_finite_points(params.get("points"))
-        inv_mw = gp_obj.matrix_world.inverted()
+        inv_mw = gp_obj.matrix_world.inverted_safe()
         created = False
         if pts_g is not None and len(pts_g) >= 3:
             drawing.add_strokes([len(pts_g)])
@@ -1114,7 +1121,7 @@ class SculptDrawHandler:
         radius = max(0.005, min(10.0, float(params.get("radius", 0.35) or 0.35)))
         strength = max(0.0, min(1.0, float(params.get("strength", 0.5) or 0.5)))
         invert = bool(params.get("invert", False))
-        inv_mw = gp_obj.matrix_world.inverted()
+        inv_mw = gp_obj.matrix_world.inverted_safe()
         center_l = inv_mw @ Vector(godot_vec_to_blender(center_pts[0]))
         delta_l = Vector((0.0, 0.0, 0.0))
         if params.get("delta") is not None:
@@ -1189,7 +1196,7 @@ class SculptDrawHandler:
             dg = self._parse_finite_points([params.get("delta") or [0.0, 0.0, 0.0]])
             if dg is None:
                 return OpResult(False, "gp3_edit_points", gp_obj.name, "Invalid delta", self.engine.revision, [], [])
-            delta_l = gp_obj.matrix_world.inverted().to_3x3() @ Vector(godot_vec_to_blender(dg[0]))
+            delta_l = gp_obj.matrix_world.inverted_safe().to_3x3() @ Vector(godot_vec_to_blender(dg[0]))
             for i in p_idxs:
                 v = Vector(stroke.points[i].position) + delta_l
                 stroke.points[i].position = (v.x, v.y, v.z)

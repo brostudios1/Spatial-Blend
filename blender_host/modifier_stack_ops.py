@@ -508,37 +508,65 @@ class ModifierStackOpsHandler:
         mod = obj.modifiers.get(mod_name)
         if not mod:
             return OpResult.make_err(f"Modifier {mod_name} not found")
-        
-        # Store viewport states
+
+        # Store viewport states and ALWAYS restore in finally
         viewport_states = {m.name: m.show_viewport for m in obj.modifiers}
-        # Disable all modifiers after this one
-        for m in obj.modifiers:
-            m.show_viewport = False
-        
-        # Ensure Basis shape key
+        eval_coords: list[float] | None = None
+        eval_vert_count = 0
+        base_vert_count = len(obj.data.vertices)
+        try:
+            for m in obj.modifiers:
+                m.show_viewport = (m.name == mod.name)
+
+            bpy.context.view_layer.update()
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            depsgraph.update()
+
+            eval_obj = obj.evaluated_get(depsgraph)
+            eval_mesh = eval_obj.to_mesh()
+            try:
+                eval_vert_count = len(eval_mesh.vertices)
+                if eval_vert_count == base_vert_count:
+                    eval_coords = [0.0] * (eval_vert_count * 3)
+                    eval_mesh.vertices.foreach_get("co", eval_coords)
+            finally:
+                eval_obj.to_mesh_clear()
+        finally:
+            for m in obj.modifiers:
+                if m.name in viewport_states:
+                    m.show_viewport = viewport_states[m.name]
+            bpy.context.view_layer.update()
+
+        if eval_coords is None:
+            return OpResult(
+                False,
+                "apply_modifier_as_shapekey",
+                obj.name,
+                f"Cannot apply topology-changing modifier '{mod_name}' as shape key "
+                f"(evaluated {eval_vert_count} verts vs base {base_vert_count} verts)",
+                self.engine.revision,
+                [],
+                [],
+            )
+
+        # Ensure Basis shape key only AFTER vertex-count validation succeeds
         if not obj.data.shape_keys:
             obj.shape_key_add(name="Basis", from_mix=False)
-        
-        # Evaluate mesh with only this modifier
-        mod.show_viewport = True
-        depsgraph = bpy.context.evaluated_depsgraph_get()
-        eval_obj = obj.evaluated_get(depsgraph)
-        eval_mesh = eval_obj.data
-        
-        # Create new shape key
+
         sk_name = f"SK_{mod.name}"
         sk = obj.shape_key_add(name=sk_name, from_mix=False)
-        
-        # Copy vertex positions
-        for i, v in enumerate(eval_mesh.vertices):
-            sk.data[i].co = v.co
-        
-        # Restore viewport states and remove modifier
-        for m in obj.modifiers:
-            m.show_viewport = viewport_states[m.name]
+        sk.data.foreach_set("co", eval_coords)
+
         obj.modifiers.remove(mod)
-        
-        return OpResult.make_ok(f"Applied {mod_name} as shape key {sk_name}")
+        self.engine.revision += 1
+
+        return OpResult.make_ok(
+            f"Applied {mod_name} as shape key {sk_name}",
+            op="apply_modifier_as_shapekey",
+            object_id=obj.name,
+            revision=self.engine.revision,
+            dirty=[obj.name],
+        )
 
     def op_move_modifier_ext(self, object_id: str, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
@@ -634,7 +662,9 @@ class ModifierStackOpsHandler:
         else:
             return OpResult.make_err(f"Invalid direction {direction}")
         
-        obj.shader_effects.move(idx, target)
+        if idx != target:
+            with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
+                bpy.ops.object.shaderfx_move_to_index(shaderfx=fx.name, index=target)
         return OpResult.make_ok(f"Moved {fx_name} {direction}")
 
     def op_rename_shader_fx(self, object_id: str, params: dict[str, Any]) -> Any:
@@ -768,17 +798,117 @@ class ModifierStackOpsHandler:
             obj = bpy.data.objects.get(object_id)
             struct = obj.particle_systems.active if obj else None
         elif target_type == "freestyle_linestyle":
-            struct = bpy.context.scene.render.layers.active.freestyle_settings.linestyles.active
+            scene = bpy.context.scene
+            vl = getattr(bpy.context, "view_layer", None) or (
+                scene.view_layers[0] if len(scene.view_layers) > 0 else None
+            )
+            ls = None
+            if vl is not None:
+                fs = getattr(vl, "freestyle_settings", None)
+                if fs is not None:
+                    lineset_name = params.get("lineset_name")
+                    ls = fs.linesets.get(lineset_name) if lineset_name else fs.linesets.active
+            struct = ls.linestyle if ls is not None else None
         elif target_type == "strip_modifier":
-            seq = bpy.context.scene.sequence_editor.active_strip
-            struct = seq.modifiers.get(params.get("modifier_name")) if seq else None
+            se = bpy.context.scene.sequence_editor
+            seq = None
+            if se is not None:
+                strip_name = params.get("strip_name")
+                strips = getattr(se, "strips_all", None) or getattr(se, "strips", None)
+                if strip_name and strips is not None:
+                    seq = strips.get(strip_name)
+                else:
+                    seq = se.active_strip
+            mod_name = params.get("modifier_name")
+            struct = seq.modifiers.get(mod_name) if (seq is not None and mod_name) else None
         elif target_type == "fmodifier":
-            fcurve = bpy.context.active_fcurve
-            struct = fcurve.modifiers.get(params.get("modifier_name")) if fcurve else None
+            fcurve = None
+            owner_obj = bpy.data.objects.get(object_id) if object_id else None
+            dp = params.get("data_path")
+            if owner_obj is not None and dp:
+                arr_idx = params.get("array_index")
+                for fc in ri.iter_action_fcurves(owner_obj):
+                    if fc.data_path != dp:
+                        continue
+                    if arr_idx is not None and fc.array_index != int(arr_idx):
+                        continue
+                    fcurve = fc
+                    break
+            if fcurve is None:
+                fcurve = getattr(bpy.context, "active_fcurve", None)
+            if fcurve is not None:
+                mod_name = params.get("modifier_name")
+                mod_idx = params.get("modifier_index")
+                if mod_name is not None:
+                    for m in fcurve.modifiers:
+                        if m.name == mod_name or m.type == mod_name:
+                            struct = m
+                            break
+                elif mod_idx is not None:
+                    idx_int = int(mod_idx)
+                    if 0 <= idx_int < len(fcurve.modifiers):
+                        struct = fcurve.modifiers[idx_int]
         
         if not struct:
             return OpResult.make_err(f"Target struct {target_type} not found")
-        
+
+        def _has_non_finite(val: Any) -> bool:
+            if isinstance(val, float):
+                return not math.isfinite(val)
+            if isinstance(val, (list, tuple)):
+                return any(_has_non_finite(v) for v in val)
+            if isinstance(val, dict):
+                return any(_has_non_finite(v) for v in val.values())
+            return False
+
+        base_prop = str(prop_name or "").split("[", 1)[0].strip()
+        rprop = struct.bl_rna.properties.get(base_prop) if hasattr(struct, "bl_rna") else None
+
+        # Reject non-finite float writes (NaN / +/-Inf)
+        if _has_non_finite(value):
+            return OpResult.make_err(
+                f"Non-finite value rejected for property '{prop_name}'",
+                op="set_struct_rna_prop",
+                object_id=object_id,
+                revision=self.engine.revision if self.engine is not None else 0,
+            )
+        if rprop is not None and getattr(rprop, "type", "") in ("FLOAT", "INT") and isinstance(value, str):
+            try:
+                if not math.isfinite(float(value)):
+                    return OpResult.make_err(
+                        f"Non-finite value rejected for property '{prop_name}'",
+                        op="set_struct_rna_prop",
+                        object_id=object_id,
+                        revision=self.engine.revision if self.engine is not None else 0,
+                    )
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+        # Guard filesystem path/directory RNA properties for non-host callers
+        base_low = base_prop.lower()
+        is_path_prop = (
+            base_low in {
+                "filepath", "filepath_raw", "file_path", "directory",
+                "render_output", "cache_directory", "filename",
+            }
+            or "filepath" in base_low
+            or "file_path" in base_low
+            or "directory" in base_low
+            or (rprop is not None and getattr(rprop, "subtype", "") in ("FILE_PATH", "DIR_PATH"))
+        )
+        is_host = (
+            self.engine.is_sender_host(params)
+            if (self.engine is not None and hasattr(self.engine, "is_sender_host"))
+            else True
+        )
+        if is_path_prop and not is_host:
+            return OpResult.make_err(
+                f"Path property '{prop_name}' is restricted to the session host",
+                op="set_struct_rna_prop",
+                object_id=object_id,
+                revision=self.engine.revision if self.engine is not None else 0,
+            )
+
         success, msg = ri.apply_rna_prop_value(struct, prop_name, value)
         if success:
             return OpResult.make_ok(f"Set {prop_name} = {value}")
@@ -825,8 +955,11 @@ class ModifierStackOpsHandler:
         elif target_type == "bone":
             obj = bpy.data.objects.get(object_id)
             bone_name = params.get("bone_name")
-            if obj and bone_name and obj.pose:
-                owner_id = obj.pose.bones.get(bone_name)
+            if obj and bone_name and obj.pose and obj.pose.bones.get(bone_name) is not None:
+                owner_id = obj
+                if not str(data_path).startswith("pose.bones["):
+                    safe_bone = str(bone_name).replace("\\", "\\\\").replace('"', '\\"')
+                    data_path = f'pose.bones["{safe_bone}"].{data_path}'
         
         if not owner_id:
             return OpResult.make_err(f"Owner {target_type} not found")

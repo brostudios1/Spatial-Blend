@@ -4,6 +4,7 @@ class_name SpatialSessionHUDController
 ## Manages session connection HUD, invite parsing, role toggles, peer list, and relay lifecycle.
 
 var m: Node = null
+var _last_connected_session_key: String = ""
 
 
 func _init(main_node: Node) -> void:
@@ -324,6 +325,10 @@ func _refresh_logged_in_users_ui(force: bool = false) -> void:
 
 	var sig_parts: Array[String] = []
 	var local_is_host: bool = m.network != null and m.network.is_session_host
+	sig_parts.append("self|%s|%s" % [
+		"1" if self_muted else "0",
+		"1" if self_speaking else "0",
+	])
 	for u in users:
 		sig_parts.append("%s|%s|%s|%s|%s|%s|%s|%s|%s|%.2f" % [
 			str(u.get("peer_id", "")),
@@ -418,7 +423,8 @@ func _refresh_logged_in_users_ui(force: bool = false) -> void:
 					kick_btn.pressed.connect(m._on_desktop_user_kick_pressed.bind(pid, kick_btn))
 					row.add_child(kick_btn)
 
-	m._sync_network_panel_ui()
+	if list_changed:
+		m._sync_network_panel_ui()
 
 
 func _on_desktop_user_ui_toggled(on: bool, target_pid: String) -> void:
@@ -604,7 +610,63 @@ func _on_connection_state_changed(label: String) -> void:
 	m._sync_network_panel_ui()
 
 
+func _cleanup_session_interaction_state() -> void:
+	if m.mesh_builder != null:
+		m.mesh_builder.clear_all_leases()
+	if m.blender_portal != null and m.blender_portal.is_portal_open:
+		m.blender_portal.close_portal()
+	if m.vr_rig != null:
+		if m.vr_rig.has_method(&"cancel_active_interaction"):
+			m.vr_rig.call(&"cancel_active_interaction")
+		if m.vr_rig.has_method(&"cancel_active_grab"):
+			m.vr_rig.cancel_active_grab()
+		if m.vr_rig.has_method(&"cancel_single_shot_modal"):
+			m.vr_rig.cancel_single_shot_modal()
+	if m.desktop_ctrl != null:
+		if m.desktop_ctrl.has_method(&"cancel_active_modal"):
+			m.desktop_ctrl.call(&"cancel_active_modal")
+		if m.desktop_ctrl.has_method(&"_cancel_desktop_gizmo_drag"):
+			m.desktop_ctrl._cancel_desktop_gizmo_drag()
+		if m.desktop_ctrl.has_method(&"_cancel_modal_transform"):
+			m.desktop_ctrl._cancel_modal_transform()
+	if m._modal_banner != null:
+		m._modal_banner.text = ""
+		m._modal_banner.visible = false
+	if m.workspace_palette != null:
+		if m.workspace_palette.has_method(&"clear_modal_prompt"):
+			m.workspace_palette.call(&"clear_modal_prompt")
+		if m.workspace_palette.has_method(&"set_status_idle"):
+			m.workspace_palette.call(&"set_status_idle")
+	if m._blender_gui_swap_pending:
+		m._blender_gui_swap_pending = false
+		m._blender_gui_swap_open_portal = false
+		m._blender_gui_swap_seq += 1
+		_refresh_blender_gui_ui()
+
+
 func _on_connected_to_relay(welcome: Dictionary) -> void:
+	var cur_relay: String = m.network.relay_url.strip_edges() if m.network != null else ""
+	var new_room: String = str(welcome.get("room", m.network.room_name if m.network != null else "")).strip_edges()
+	var session_key: String = "%s|%s" % [cur_relay, new_room]
+	var switched_room: bool = not _last_connected_session_key.is_empty() and not new_room.is_empty() and session_key != _last_connected_session_key
+	if not new_room.is_empty():
+		_last_connected_session_key = session_key
+	if m.mesh_builder != null:
+		m.mesh_builder.clear_all_leases()
+		if switched_room and m.mesh_builder.has_method("clear_all"):
+			m.mesh_builder.clear_all()
+	if switched_room:
+		if m.topo_overlay != null:
+			if m.topo_overlay.has_method("set_active_target"):
+				m.topo_overlay.set_active_target("", null)
+			if m.topo_overlay.has_method("clear_all"):
+				m.topo_overlay.clear_all()
+		m._selected_object_id = ""
+		m._selected_object_ids.clear()
+		if m.transform_gizmo != null:
+			if m.transform_gizmo.has_method("attach_to"):
+				m.transform_gizmo.attach_to(null, "")
+			m.transform_gizmo.visible = false
 	m.peer_presence.clear_all()
 	m._hidden_peer_ui.clear()
 	if m.voice_chat != null:
@@ -651,6 +713,7 @@ func _on_disconnected_from_relay(reason: String) -> void:
 	m.peer_presence.clear_all()
 	m._hidden_peer_ui.clear()
 	m._desktop_kick_confirm_deadline.clear()
+	_cleanup_session_interaction_state()
 	if m.voice_chat != null:
 		m.voice_chat.clear_all()
 	if m.window_mgr != null:
@@ -668,8 +731,7 @@ func _on_kicked_from_session(reason: String) -> void:
 	m.peer_presence.clear_all()
 	m._hidden_peer_ui.clear()
 	m._desktop_kick_confirm_deadline.clear()
-	if m.mesh_builder != null:
-		m.mesh_builder.clear_all_leases()
+	_cleanup_session_interaction_state()
 	if m.voice_chat != null:
 		m.voice_chat.clear_all()
 	if m.window_mgr != null:
@@ -852,6 +914,7 @@ func _on_prepare_gui_handoff_ack(ack: Dictionary) -> void:
 		return
 	var data_v: Variant = ack.get("data", {})
 	var handoff_path: String = str((data_v as Dictionary).get("handoff_path", "")) if data_v is Dictionary else ""
+	var original_filepath: String = str((data_v as Dictionary).get("original_filepath", "")) if data_v is Dictionary else ""
 	m._blender_gui_swap_seq += 1
 	var seq_id: int = m._blender_gui_swap_seq
 	var target_gui: bool = m._blender_gui_swap_target
@@ -859,7 +922,7 @@ func _on_prepare_gui_handoff_ack(ack: Dictionary) -> void:
 	timer.timeout.connect(func() -> void:
 		if seq_id != m._blender_gui_swap_seq or m.local_stack == null:
 			return
-		var swap_res: Dictionary = m.local_stack.swap_blender_gui_mode(target_gui, handoff_path)
+		var swap_res: Dictionary = m.local_stack.swap_blender_gui_mode(target_gui, handoff_path, original_filepath)
 		if not bool(swap_res.get("ok", false)):
 			m._blender_gui_swap_pending = false
 			m._blender_gui_swap_open_portal = false
@@ -876,7 +939,7 @@ func _on_prepare_gui_handoff_ack(ack: Dictionary) -> void:
 				return
 			m._blender_gui_swap_pending = false
 			m._blender_gui_swap_open_portal = false
-			m._blender_host_is_background = not target_gui
 			_refresh_blender_gui_ui()
+			m._show_toast("Blender GUI switch timed out", Color(1.0, 0.44, 0.36))
 		)
 	)

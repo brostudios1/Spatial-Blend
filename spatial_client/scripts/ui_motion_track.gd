@@ -13,6 +13,7 @@ class MotionTrackCanvas extends Control:
 	signal marker_placed(u: float, v: float)
 
 	var tracks: Array = []
+	var background_texture: Texture2D = null
 
 	func _init() -> void:
 		custom_minimum_size = Vector2(420.0, 230.0)
@@ -33,6 +34,8 @@ class MotionTrackCanvas extends Control:
 		if size.x <= 1.0 or size.y <= 1.0:
 			return
 		draw_rect(Rect2(Vector2.ZERO, size), Color(0.06, 0.08, 0.12, 0.98), true)
+		if background_texture != null:
+			draw_texture_rect(background_texture, Rect2(Vector2.ZERO, size), false)
 		for gi in range(1, 8):
 			var gx: float = size.x * (float(gi) / 8.0)
 			var gy: float = size.y * (float(gi) / 8.0)
@@ -61,6 +64,9 @@ var _track_list: VBoxContainer = null
 var _status_lbl: Label = null
 var _active_clip_name: String = ""
 var _tracks: Array = []
+var _last_preview_clip: String = ""
+var _last_preview_frame: int = -1
+var _last_preview_texture: ImageTexture = null
 
 
 func setup(window_mgr: SpatialWindowManager) -> void:
@@ -124,6 +130,41 @@ func apply_clip_tracking_state(state: Dictionary) -> void:
 	if _status_lbl != null:
 		_status_lbl.text = "%s (%d Track(s))" % [_active_clip_name if not _active_clip_name.is_empty() else "No Clip", _tracks.size()]
 	_rebuild_track_list()
+
+
+func apply_clip_preview(st: Dictionary) -> void:
+	var clip_name: String = str(st.get("clip", st.get("clip_name", _active_clip_name)))
+	if not clip_name.is_empty():
+		_active_clip_name = clip_name
+		_last_preview_clip = clip_name
+	var fr: int = int(st.get("frame", _last_preview_frame if _last_preview_frame >= 0 else 1))
+	_last_preview_frame = fr
+	var tv: Variant = st.get("tracks", null)
+	if tv is Array:
+		_tracks = tv as Array
+		if _canvas != null:
+			_canvas.tracks = _tracks
+		_rebuild_track_list()
+	var b64: String = str(st.get("jpeg_base64", st.get("png_base64", st.get("image_base64", ""))))
+	if not b64.is_empty():
+		var raw: PackedByteArray = Marshalls.base64_to_raw(b64)
+		if raw.size() >= 4:
+			var img := Image.new()
+			var is_png: bool = (raw[0] == 0x89 and raw[1] == 0x50 and raw[2] == 0x4E and raw[3] == 0x47)
+			var err: Error = img.load_png_from_buffer(raw) if is_png else img.load_jpg_from_buffer(raw)
+			if err != OK or img.is_empty():
+				err = img.load_jpg_from_buffer(raw) if is_png else img.load_png_from_buffer(raw)
+			if err == OK and not img.is_empty():
+				var iw: int = img.get_width()
+				var ih: int = img.get_height()
+				if iw > 0 and ih > 0 and iw <= 8192 and ih <= 8192:
+					_last_preview_texture = ImageTexture.create_from_image(img)
+					if _canvas != null:
+						_canvas.background_texture = _last_preview_texture
+						_canvas.queue_redraw()
+	if _status_lbl != null:
+		var cname_disp: String = _active_clip_name if not _active_clip_name.is_empty() else "Clip"
+		_status_lbl.text = "%s | Fr %d (%d Track(s))" % [cname_disp, fr, _tracks.size()]
 
 
 func _build_ui(root: Control) -> void:

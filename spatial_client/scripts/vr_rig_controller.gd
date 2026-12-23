@@ -104,6 +104,12 @@ var _gizmo_drag_accum_delta: Vector3 = Vector3.ZERO
 var _gizmo_drag_accum_rot: Quaternion = Quaternion.IDENTITY
 var _gizmo_drag_accum_scale_vec: Vector3 = Vector3.ONE
 var _gizmo_drag_stream_accum: float = 0.0
+var _gizmo_drag_streamed: bool = false
+var _last_subobj_transform_meta: Dictionary = {"space": "world"}
+var _clone_pull_dispatched_this_grip: bool = false
+var _grab_streamed: bool = false
+var _sculpt_streamed: bool = false
+var _subobj_streamed: bool = false
 var _sculpt_radius: float = 0.18
 var _sculpt_strength: float = 0.50
 var _ui_smooth_panel_id: String = ""
@@ -203,11 +209,16 @@ func bind_qol_tools(qol: VRQoLTools) -> void:
 var _pose_accum_rot: Quaternion = Quaternion.IDENTITY
 var _pose_stream_accum: float = 0.0
 
+var _stick_move_active: bool = false
+var _stick_move_accum: float = 0.0
+var _stick_move_pending: Vector3 = Vector3.ZERO
 var _stick_scale_active: bool = false
 var _stick_scale_accum: float = 0.0
+var _stick_scale_pending: Vector3 = Vector3.ONE
 var _stick_rot_active: bool = false
 var _stick_rot_accum: float = 0.0
 var _stick_rot_pending: Quaternion = Quaternion.IDENTITY
+var _stick_leased_ids: Array[String] = []
 var _snap_turn_ready: bool = true
 
 var _prev_dom_trigger: bool = false
@@ -240,6 +251,88 @@ var lap_rest_forward_m: float = 0.16
 
 func _ready() -> void:
 	_build_xr_rig()
+	if not XRServer.is_connected(&"tracker_removed", _on_xr_tracker_removed):
+		XRServer.tracker_removed.connect(_on_xr_tracker_removed)
+
+
+func _exit_tree() -> void:
+	if XRServer.is_connected(&"tracker_removed", _on_xr_tracker_removed):
+		XRServer.tracker_removed.disconnect(_on_xr_tracker_removed)
+
+
+func _is_controller_pose_valid(ctrl: XRController3D) -> bool:
+	if ctrl == null or not is_instance_valid(ctrl):
+		return false
+	if not ctrl.get_has_tracking_data():
+		return false
+	var xf: Transform3D = ctrl.global_transform
+	if not xf.is_finite():
+		return false
+	if absf(xf.basis.determinant()) < 1e-6:
+		return false
+	return true
+
+
+func _on_xr_tracker_removed(tracker_name: StringName, _type: int) -> void:
+	var left_match: bool = (left_controller != null and left_controller.tracker == tracker_name) or tracker_name == &"left_hand"
+	var right_match: bool = (right_controller != null and right_controller.tracker == tracker_name) or tracker_name == &"right_hand"
+	if not (left_match or right_match):
+		return
+	if _is_two_hand_grabbing:
+		_is_two_hand_grabbing = false
+		if _two_hand_tether != null:
+			_two_hand_tether.visible = false
+		if _scale_badge != null:
+			_scale_badge.visible = false
+	var dom: XRController3D = get_dominant_controller()
+	var is_dom_removed: bool = (dom != null and dom.tracker == tracker_name)
+	if is_dom_removed or _gizmo_dragging or not _grabbed_object_id.is_empty() or _sculpting or _posing_bone:
+		cancel_active_interaction(false)
+	if _v2_palette != null and _v2_palette.is_context_radial_open():
+		_v2_palette.abort_context_radial()
+	if input_router != null:
+		input_router.notify_radial_closed()
+		input_router.on_tracker_removed(tracker_name)
+
+
+func _hide_laser_visuals() -> void:
+	if _laser_beam != null:
+		_laser_beam.visible = false
+	if _laser_mesh != null:
+		_laser_mesh.visible = false
+	if _laser_hit_dot != null:
+		_laser_hit_dot.visible = false
+
+
+func get_last_subobject_transform_meta() -> Dictionary:
+	return _last_subobj_transform_meta
+
+
+func _prepare_vr_subobj_scale_meta(axis_id: String, use_gizmo_start_basis: bool = true) -> void:
+	var orient: String = _gizmo.orientation.to_lower() if _gizmo != null else "global"
+	if orient == "global" or axis_id == "free" or axis_id.is_empty():
+		_last_subobj_transform_meta = {"space": "world"}
+	elif orient == "local":
+		_last_subobj_transform_meta = {"space": "local"}
+	else:
+		var b_wr: Basis = _gizmo_drag_start_basis_wr
+		if not use_gizmo_start_basis and _gizmo != null and _world_root != null:
+			b_wr = _world_root.global_transform.basis.inverse() * _gizmo.global_basis
+		var bq: Quaternion = b_wr.orthonormalized().get_rotation_quaternion()
+		_last_subobj_transform_meta = {
+			"space": "world",
+			"basis_rot": [bq.x, bq.y, bq.z, bq.w],
+		}
+
+
+func _prepare_vr_subobj_rotate_quat(dq_wr: Quaternion, axis_id: String, obj_rot_wr: Quaternion) -> Quaternion:
+	var orient: String = _gizmo.orientation.to_lower() if _gizmo != null else "global"
+	if orient == "local" and axis_id in ["x", "y", "z"]:
+		_last_subobj_transform_meta = {"space": "local"}
+		var r_n: Quaternion = obj_rot_wr.normalized()
+		return (r_n.inverse() * dq_wr.normalized() * r_n).normalized()
+	_last_subobj_transform_meta = {"space": "world"}
+	return dq_wr.normalized()
 
 
 func setup(
@@ -323,8 +416,74 @@ func adjust_active_radius(delta_r: float) -> void:
 
 
 func cancel_active_grab() -> void:
+	_finish_or_cancel_gizmo_drag(false)
 	_end_object_grab(false)
 	_end_subobject_grab(false)
+	_finish_stick_transforms(false)
+
+
+## Comprehensive clean cancellation of ALL active VR interactions:
+## releases all active leases, clears active_grab_ids, flushes paint/sculpt/GP3/wire drags,
+## closes Blender open drag-undo transactions, hides badges/previews/laser.
+func cancel_active_interaction(commit_transforms: bool = false, explicit_user_cancel: bool = false) -> void:
+	_finish_or_cancel_gizmo_drag(commit_transforms, explicit_user_cancel)
+	_end_object_grab(commit_transforms)
+	_end_subobject_grab(commit_transforms, explicit_user_cancel)
+	_finish_stick_transforms(commit_transforms)
+	_end_sculpt_stroke(commit_transforms)
+	_end_bone_pose(false)
+	if not _single_shot_op.is_empty():
+		cancel_single_shot_modal()
+	if _drawing_curve:
+		_drawing_curve = false
+		_curve_points_world = PackedVector3Array()
+		if _curve_preview_imm != null:
+			_curve_preview_imm.clear_surfaces()
+		if _curve_preview_mesh != null:
+			_curve_preview_mesh.visible = false
+	if _drawing_gp3:
+		_drawing_gp3 = false
+		_gp3_points_world = PackedVector3Array()
+		_gp3_pressures.clear()
+		if _curve_preview_imm != null:
+			_curve_preview_imm.clear_surfaces()
+		if _curve_preview_mesh != null:
+			_curve_preview_mesh.visible = false
+	if _measuring:
+		_measuring = false
+		if _gizmo != null:
+			_gizmo.set_tape_measure(Vector3.ZERO, Vector3.ZERO, false)
+	if _is_two_hand_grabbing:
+		_is_two_hand_grabbing = false
+		if _two_hand_tether != null:
+			_two_hand_tether.visible = false
+		if _scale_badge != null:
+			_scale_badge.visible = false
+	if _node_graph != null:
+		if _node_graph.has_method(&"cancel_active_wire_drag"):
+			_node_graph.call(&"cancel_active_wire_drag")
+		elif _node_graph._dragging_wire:
+			_node_graph.finish_wire_drag("", "", Vector3.ZERO)
+	if _v2_palette != null and _v2_palette.is_context_radial_open():
+		_v2_palette.abort_context_radial()
+	if input_router != null:
+		input_router.notify_radial_closed()
+		input_router.flush_active_stroke()
+	_grabbed_panel_id = ""
+	_grabbed_ref_board = null
+	_grabbed_timeline = false
+	_grabbed_node_card = ""
+	_kf_drag_area = null
+	_clone_pull_dispatched_this_grip = false
+	if _gizmo != null:
+		_gizmo.set_live_metric_badge("", Vector3.ZERO, false)
+		_gizmo.set_single_shot_preview(false)
+	if _mesh_builder != null:
+		_mesh_builder.set_active_grab_id("")
+	_hide_laser_visuals()
+	hide_orb_select_visual()
+	if _sculpt_brush_sphere != null:
+		_sculpt_brush_sphere.visible = false
 
 
 func swap_hands() -> void:
@@ -353,14 +512,29 @@ func get_proportional_radius() -> float:
 ## Lap-Rest Controller Aim Offset: raises and pitches dominant virtual ray upward/forward
 ## so users can rest their forearms in their lap during precision Edit or SpatialNodeGraph work.
 func get_effective_dominant_aim(dom_ctrl: XRController3D) -> Dictionary:
+	if not _is_controller_pose_valid(dom_ctrl):
+		return {
+			"origin": Vector3.ZERO,
+			"dir": Vector3.FORWARD,
+			"tip": Vector3.FORWARD * 0.055,
+			"valid": false,
+		}
 	var hand_xform: Transform3D = dom_ctrl.global_transform
 	var base_origin: Vector3 = hand_xform.origin
 	var base_dir: Vector3 = (-hand_xform.basis.z).normalized()
+	if not (base_origin.is_finite() and base_dir.is_finite() and base_dir.length_squared() > 1e-8):
+		return {
+			"origin": Vector3.ZERO,
+			"dir": Vector3.FORWARD,
+			"tip": Vector3.FORWARD * 0.055,
+			"valid": false,
+		}
 	if not lap_rest_offset_enabled:
 		return {
 			"origin": base_origin,
 			"dir": base_dir,
 			"tip": base_origin + base_dir * 0.055,
+			"valid": true,
 		}
 	var horiz_fwd := Vector3(base_dir.x, 0.0, base_dir.z)
 	if horiz_fwd.length_squared() < 1e-5:
@@ -370,10 +544,18 @@ func get_effective_dominant_aim(dom_ctrl: XRController3D) -> Dictionary:
 	var eff_origin: Vector3 = base_origin + Vector3.UP * lap_rest_height_m + horiz_fwd * lap_rest_forward_m
 	var pitch_axis: Vector3 = hand_xform.basis.x.normalized()
 	var eff_dir: Vector3 = (Basis(pitch_axis, deg_to_rad(lap_rest_pitch_deg)) * base_dir).normalized()
+	if not (eff_origin.is_finite() and eff_dir.is_finite() and eff_dir.length_squared() > 1e-8):
+		return {
+			"origin": Vector3.ZERO,
+			"dir": Vector3.FORWARD,
+			"tip": Vector3.FORWARD * 0.055,
+			"valid": false,
+		}
 	return {
 		"origin": eff_origin,
 		"dir": eff_dir,
 		"tip": eff_origin + eff_dir * 0.055,
+		"valid": true,
 	}
 
 
@@ -463,6 +645,8 @@ func cancel_single_shot_modal() -> void:
 	_single_shot_op = ""
 	if _gizmo != null:
 		_gizmo.set_single_shot_preview(false)
+	if input_router != null:
+		input_router.consume_dominant_b_press()
 	single_shot_modal_cancelled.emit(op)
 	set_active_tool(restore_t)
 	tool_auto_restored.emit(restore_t)
@@ -511,6 +695,9 @@ func set_active(enabled: bool) -> void:
 			if enabled:
 				ctrl.tracker = tracker_name
 				ctrl.pose = &"aim"
+	if not enabled:
+		cancel_active_interaction(false)
+
 	if input_router != null:
 		input_router.set_active(enabled)
 
@@ -518,27 +705,11 @@ func set_active(enabled: bool) -> void:
 	_prev_pal_ax = false
 	_prev_pal_by = false
 	_prev_dom_by = false
-	_gizmo_dragging = false
-	_quasimodal_grip_active = false
-	_single_shot_op = ""
-	_grabbed_panel_id = ""
-	_grabbed_ref_board = null
-	_grabbed_timeline = false
-	_grabbed_node_card = ""
 
 	if enabled:
 		_apply_handedness()
 	else:
-		_end_object_grab(false)
-		_end_subobject_grab(false)
-		_is_two_hand_grabbing = false
-		_drawing_curve = false
-		_sculpting = false
-		_posing_bone = false
-		if _laser_mesh != null:
-			_laser_mesh.visible = false
-		if _laser_hit_dot != null:
-			_laser_hit_dot.visible = false
+		_hide_laser_visuals()
 		if _proximity_tip != null:
 			_proximity_tip.visible = false
 		if _two_hand_tether != null:
@@ -558,6 +729,7 @@ func is_active() -> bool:
 
 
 func set_active_tool(tool_name: String) -> void:
+	var prev_tool: String = _active_tool
 	_active_tool = tool_name
 	var is_sculpt_t: bool = (tool_name == "sculpt" or tool_name.begins_with("sculpt_"))
 	if tool_name.begins_with("sculpt_"):
@@ -579,11 +751,22 @@ func set_active_tool(tool_name: String) -> void:
 		if tool_name != "measure":
 			_measuring = false
 			_gizmo.set_tape_measure(Vector3.ZERO, Vector3.ZERO, false)
+	if prev_tool != tool_name:
+		if not is_sculpt_t and _sculpting:
+			_end_sculpt_stroke(true)
+		if tool_name != "curve_draw" and _drawing_curve:
+			_commit_curve_stroke()
+		if tool_name != "gp3_draw" and _drawing_gp3:
+			_commit_gp3_stroke()
+		if not _single_shot_op.is_empty():
+			cancel_single_shot_modal()
+		if _stick_move_active or _stick_rot_active or _stick_scale_active:
+			_finish_stick_transforms(true)
 	if not (tool_name in ["move", "rotate", "scale", "pose"]):
-		_gizmo_dragging = false
+		_finish_or_cancel_gizmo_drag(false)
 		_end_object_grab(false)
 		_end_subobject_grab(false)
-		_posing_bone = false
+		_end_bone_pose(false)
 
 
 func set_selected_object(object_id: String) -> void:
@@ -657,7 +840,7 @@ func get_avatar_scale() -> float:
 
 
 func _pointer_dict_for_controller(ctrl: XRController3D, inv_world: Transform3D, is_dominant: bool) -> Dictionary:
-	if ctrl == null:
+	if not _is_controller_pose_valid(ctrl):
 		return {
 			"active": false,
 			"origin": [0.0, 0.0, 0.0],
@@ -668,11 +851,18 @@ func _pointer_dict_for_controller(ctrl: XRController3D, inv_world: Transform3D, 
 	var orig_w: Vector3 = xf.origin
 	var dir_w: Vector3 = (-xf.basis.z).normalized()
 	var end_w: Vector3 = orig_w + dir_w * 2.5
-	if is_dominant and _last_cursor_active:
+	if is_dominant and _last_cursor_active and _last_ray_origin_world.is_finite() and _last_cursor_world.is_finite():
 		orig_w = _last_ray_origin_world
 		end_w = _last_cursor_world
 	var orig_l: Vector3 = inv_world * orig_w
 	var end_l: Vector3 = inv_world * end_w
+	if not orig_l.is_finite() or not end_l.is_finite():
+		return {
+			"active": false,
+			"origin": [0.0, 0.0, 0.0],
+			"end_point": [0.0, 0.0, 0.0],
+			"is_interacting": false,
+		}
 	var interacting: bool = _is_trigger_held(ctrl) or _is_grip_held(ctrl)
 	return {
 		"active": true,
@@ -683,24 +873,56 @@ func _pointer_dict_for_controller(ctrl: XRController3D, inv_world: Transform3D, 
 
 
 func get_presence_snapshot(world_root: Node3D) -> Dictionary:
-	var inv_world: Transform3D = world_root.global_transform.affine_inverse()
-	var cam_xform: Transform3D = inv_world * get_camera_world_transform()
-	var cam_rot: Quaternion = cam_xform.basis.orthonormalized().get_rotation_quaternion()
+	var inv_world: Transform3D = world_root.global_transform.affine_inverse() if (world_root != null and world_root.global_transform.is_finite()) else Transform3D.IDENTITY
+	var cam_w: Transform3D = get_camera_world_transform()
+	if not cam_w.is_finite() or absf(cam_w.basis.determinant()) < 1e-6:
+		cam_w = Transform3D.IDENTITY
+	var cam_xform: Transform3D = inv_world * cam_w
+	var cam_pos: Vector3 = cam_xform.origin if cam_xform.origin.is_finite() else Vector3.ZERO
+	var cam_rot: Quaternion = Quaternion.IDENTITY
+	if cam_xform.basis.is_finite() and absf(cam_xform.basis.determinant()) >= 1e-6:
+		var q_cand: Quaternion = cam_xform.basis.orthonormalized().get_rotation_quaternion()
+		if q_cand.is_finite() and q_cand.length_squared() > 1e-6:
+			cam_rot = q_cand.normalized()
 	var dom_ctrl: XRController3D = get_dominant_controller()
 	var right_is_dom: bool = (right_controller == dom_ctrl)
 	var left_is_dom: bool = (left_controller == dom_ctrl)
+	var c_pos: Vector3 = (inv_world * _last_cursor_world) if _last_cursor_world.is_finite() else Vector3.ZERO
+	var r_orig: Vector3 = (inv_world * _last_ray_origin_world) if _last_ray_origin_world.is_finite() else Vector3.ZERO
+	var r_dir_raw: Vector3 = (inv_world.basis * _last_ray_dir_world) if _last_ray_dir_world.is_finite() else Vector3.FORWARD
+	var r_dir: Vector3 = r_dir_raw.normalized() if (r_dir_raw.is_finite() and r_dir_raw.length_squared() > 1e-8) else Vector3.FORWARD
 	return {
-		"cam_pos": cam_xform.origin,
+		"cam_pos": cam_pos,
 		"cam_rot": cam_rot,
 		"fov": 95.0,
 		"aspect": 1.0,
-		"cursor_pos": inv_world * _last_cursor_world,
-		"ray_origin": inv_world * _last_ray_origin_world,
-		"ray_dir": (inv_world.basis * _last_ray_dir_world).normalized(),
+		"cursor_pos": c_pos if c_pos.is_finite() else Vector3.ZERO,
+		"ray_origin": r_orig if r_orig.is_finite() else Vector3.ZERO,
+		"ray_dir": r_dir if r_dir.is_finite() else Vector3.FORWARD,
 		"cursor_active": _last_cursor_active,
 		"primary_pointer": _pointer_dict_for_controller(right_controller, inv_world, right_is_dom),
 		"secondary_pointer": _pointer_dict_for_controller(left_controller, inv_world, left_is_dom),
 	}
+
+
+func _is_pointing_at_ui_now(ray_origin: Vector3, ray_dir: Vector3, tip_pos: Vector3, radial_open_now: bool, puppet_open_now: bool) -> bool:
+	if radial_open_now or puppet_open_now:
+		return true
+	if not _grabbed_panel_id.is_empty() or (_grabbed_ref_board != null and is_instance_valid(_grabbed_ref_board)):
+		return true
+	if _win_mgr != null:
+		if not _win_mgr.find_direct_touch_panel(tip_pos, PROXIMITY_SWITCH_DIST).is_empty():
+			return true
+		var ui_space: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state
+		if ui_space != null and ray_origin.is_finite() and ray_dir.is_finite():
+			var uq := PhysicsRayQueryParameters3D.create(ray_origin, ray_origin + ray_dir * 6.0, 16)
+			uq.collide_with_areas = true
+			uq.collide_with_bodies = true
+			if not ui_space.intersect_ray(uq).is_empty():
+				return true
+			if not _cast_volumetric_layer_hit(ray_origin, ray_dir, 6.0, 16, 0.015, 1.5).is_empty():
+				return true
+	return false
 
 
 func _process(delta: float) -> void:
@@ -718,33 +940,43 @@ func _process(delta: float) -> void:
 	var dom_trig_just_pressed: bool = dom_trigger and not _prev_dom_trigger
 	var dom_trig_just_released: bool = (not dom_trigger) and _prev_dom_trigger
 
-	# Run conflict-free SpatialBlend v2 VRInputRouter (spring-loaded Hold-Flick-Release radials,
-	# haptics, capacitive tooltips, Shading Radial, F9 RadialPuppet, Scope/Modifier, Undo/Redo & Panel Summon).
+	var eff_aim_pre: Dictionary = get_effective_dominant_aim(dom_ctrl)
+	var pre_pose_ok: bool = bool(eff_aim_pre.get("valid", false))
+	var pre_ray_o: Vector3 = eff_aim_pre["origin"]
+	var pre_ray_d: Vector3 = eff_aim_pre["dir"]
+	var pre_tip: Vector3 = eff_aim_pre["tip"]
+	var radial_open_pre: bool = _v2_palette != null and _v2_palette.is_context_radial_open()
+	var actual_puppet_open_pre: bool = _v2_palette != null and _v2_palette.radial_puppet != null and _v2_palette.radial_puppet.is_open()
+	var single_shot_pre: bool = not _single_shot_op.is_empty()
+
+	# Run conflict-free SpatialBlend v2 VRInputRouter with SAME-FRAME UI/Radial/Single-Shot guards!
 	if input_router != null:
 		input_router.set_left_handed(_palette_on_right)
 		var near_arm: bool = (not _grabbed_object_id.is_empty()) and (_armature_mgr != null and _armature_mgr.is_prop_near_bone())
-		var holding_cam: bool = (not _grabbed_object_id.is_empty()) and ("cam" in _grabbed_object_id.to_lower())
-		var router_aim: Dictionary = get_effective_dominant_aim(dom_ctrl)
-		if router_aim.has("origin") and router_aim.has("dir"):
-			input_router.set_dominant_aim_ray(router_aim["origin"], router_aim["dir"])
-		input_router.process_frame(delta, near_arm, holding_cam)
+		var holding_cam: bool = (not _grabbed_object_id.is_empty()) and (
+			("cam" in _grabbed_object_id.to_lower())
+			or (_mesh_builder != null and str(_mesh_builder.get_object_meta(_grabbed_object_id).get("obj_type", "")).to_upper() == "CAMERA")
+		)
+		if pre_pose_ok:
+			input_router.set_dominant_aim_ray(pre_ray_o, pre_ray_d)
+		var ui_blocked_pre: bool = (not pre_pose_ok) or _is_pointing_at_ui_now(pre_ray_o, pre_ray_d, pre_tip, radial_open_pre, actual_puppet_open_pre)
+		input_router.set_ui_pointer_blocked(ui_blocked_pre)
+		input_router.process_frame(delta, near_arm, holding_cam, radial_open_pre, single_shot_pre)
 		if _v2_palette != null:
 			if _v2_palette.is_context_radial_open():
 				# Priority #0: ContextRadialMenu short-circuits above everything!
-				# Supports BOTH volumetric Area3D wedge hover AND wrist-flick/tilt!
-				var rad_aim: Dictionary = get_effective_dominant_aim(dom_ctrl)
-				var rad_ray_o: Vector3 = rad_aim["origin"]
-				var rad_ray_d: Vector3 = rad_aim["dir"]
-				var rad_hit: Dictionary = _cast_volumetric_layer_hit(rad_ray_o, rad_ray_d, 2.5, UIWorkspacePalette.RADIAL_COLLISION_LAYER, 0.045, 7.5)
+				# Uses Dominant stick (NOT Support pal_stick which is Undo/Redo/Radius!)
+				var rad_hit: Dictionary = _cast_volumetric_layer_hit(pre_ray_o, pre_ray_d, 2.5, UIWorkspacePalette.RADIAL_COLLISION_LAYER, 0.045, 7.5) if pre_pose_ok else {}
 				if not rad_hit.is_empty():
 					var rcol: Object = rad_hit.get("collider", null)
 					if rcol != null and rcol.has_meta(&"sb_radial_slice_idx"):
 						_v2_palette.hover_radial_slice_by_index(int(rcol.get_meta(&"sb_radial_slice_idx")))
-				else:
-					_v2_palette.update_context_radial_hand(dom_ctrl.global_transform, pal_stick)
+				elif pre_pose_ok:
+					_v2_palette.update_context_radial_hand(dom_ctrl.global_transform, dom_stick)
 
 				if pal_ctrl.is_button_pressed("ax_button"):
 					_v2_palette.abort_context_radial()
+					input_router.notify_radial_closed()
 					input_router.trigger_haptic(true, 140.0, 0.22, 0.02)
 				elif dom_trig_just_pressed:
 					if input_router.is_context_radial_spring_held():
@@ -753,31 +985,34 @@ func _process(delta: float) -> void:
 						if not rep_act.is_empty():
 							input_router.trigger_haptic(true, 250.0, 0.36, 0.022)
 					else:
-						# Tap-Toggle mode: Trigger activates hovered wedge and closes, or aborts in center
+						# Tap-Toggle mode: Trigger activates hovered wedge and closes, syncing InputRouter!
 						var act_f: String = _v2_palette.activate_hovered_radial_slice()
+						input_router.notify_radial_closed()
 						if not act_f.is_empty():
 							input_router.trigger_haptic(true, 240.0, 0.36, 0.024)
 						else:
 							input_router.trigger_haptic(true, 140.0, 0.22, 0.02)
-				_laser_mesh.visible = false
-				_laser_hit_dot.visible = false
+				_hide_laser_visuals()
 				_prev_dom_trigger = dom_trigger
 				return
-			if _v2_palette.is_radial_puppet_open():
-				var pnorm: float = _v2_palette.update_radial_puppet_hand(dom_ctrl.global_transform, pal_stick)
-				if pnorm >= 0.0:
-					var pkey: String = input_router._puppet_param_override if not input_router._puppet_param_override.is_empty() else ("weight" if input_router.active_interaction_mode == "weight_paint" else "strength")
-					if pkey != "shapekey":
-						input_router.radial_puppet_changed.emit(pkey, pnorm, input_router.active_interaction_mode)
-				_laser_mesh.visible = false
-				_laser_hit_dot.visible = false
+			# Only block SpatialWindowManager raycast/touch when the actual 3D modal radial_puppet is open —
+			# NEVER when floating F9 Adjust Last Op window (`f9_adjust_panel`) is open!
+			var actual_puppet_open: bool = _v2_palette.radial_puppet != null and _v2_palette.radial_puppet.is_open()
+			if actual_puppet_open:
+				if pre_pose_ok:
+					var pnorm: float = _v2_palette.update_radial_puppet_hand(dom_ctrl.global_transform, dom_stick)
+					if pnorm >= 0.0:
+						var pkey: String = input_router._puppet_param_override if not input_router._puppet_param_override.is_empty() else ("weight" if input_router.active_interaction_mode == "weight_paint" else "strength")
+						if pkey != "shapekey":
+							input_router.radial_puppet_changed.emit(pkey, pnorm, input_router.active_interaction_mode)
+				_hide_laser_visuals()
 				_prev_dom_trigger = dom_trigger
 				return
 
 	var multi_select_held: bool = (input_router != null and input_router.is_modifier_held()) or dom_ctrl.is_button_pressed("ax_button")
 
 	# Support Trigger Wire Slicing in 3D Node Graph
-	if input_router != null and input_router.is_axis_lock_held() and _node_graph != null and _node_graph.visible:
+	if input_router != null and input_router.is_axis_lock_held() and _node_graph != null and _node_graph.visible and _is_controller_pose_valid(pal_ctrl):
 		var sup_tip: Vector3 = pal_ctrl.global_position - pal_ctrl.global_transform.basis.z * 0.14
 		if _node_graph.try_slice_wire_near(sup_tip, 0.09):
 			input_router.trigger_haptic(false, 260.0, 0.50, 0.03)
@@ -796,14 +1031,17 @@ func _process(delta: float) -> void:
 
 	# 1. Two-Hand World Grab / Rotate / Pinch-Scale (short-circuits strictly above Direct Touch & Quasimodal Grip!)
 	if pal_grip and dom_grip:
-		_quasimodal_grip_active = false
-		_gizmo_dragging = false
+		if _gizmo_dragging:
+			_finish_or_cancel_gizmo_drag(true)
 		_end_object_grab(true)
 		_end_subobject_grab(true)
-		_posing_bone = false
+		_finish_stick_transforms(true)
+		_end_sculpt_stroke(true)
+		_end_bone_pose(false)
+		if not _single_shot_op.is_empty():
+			cancel_single_shot_modal()
 		_update_two_hand_world_grab()
-		_laser_mesh.visible = false
-		_laser_hit_dot.visible = false
+		_hide_laser_visuals()
 		_sculpt_brush_sphere.visible = false
 		_last_cursor_active = false
 		_prev_dom_trigger = dom_trigger
@@ -815,19 +1053,22 @@ func _process(delta: float) -> void:
 
 	# 1b. Single-Shot Modal Auto-Return (transient hand-drag for Extrude / Inset / Bevel from ContextRadialMenu)
 	if not _single_shot_op.is_empty():
-		var cur_h: Vector3 = dom_ctrl.global_position
-		var cam_r: Vector3 = xr_camera.global_transform.basis.x.normalized() if xr_camera != null else Vector3.RIGHT
-		var hand_disp: Vector3 = cur_h - _single_shot_start_hand
-		var signed_d: float = hand_disp.dot(_single_shot_pull_dir) + hand_disp.dot(cam_r) * 0.55
-		if _single_shot_op == "extrude":
-			_single_shot_amount = clampf(0.15 + signed_d * 1.4, -1.20, 1.50)
-		elif _single_shot_op == "inset":
-			_single_shot_amount = clampf(0.06 + signed_d * 0.65, 0.005, 0.45)
-		else:
-			_single_shot_amount = clampf(0.05 + signed_d * 0.55, 0.005, 0.35)
-		if _gizmo != null:
-			var badge_ss: String = "%s: %+.2f m • Trig=Confirm • B/SupTrig=Cancel" % [_single_shot_op.capitalize(), _single_shot_amount]
-			_gizmo.set_single_shot_preview(true, _single_shot_pivot_world, _single_shot_pull_dir, _single_shot_amount, badge_ss, cur_h)
+		_hide_laser_visuals()
+		if _is_controller_pose_valid(dom_ctrl):
+			var cur_h: Vector3 = dom_ctrl.global_position
+			var cam_r: Vector3 = xr_camera.global_transform.basis.x.normalized() if (xr_camera != null and xr_camera.global_transform.is_finite()) else Vector3.RIGHT
+			var w_scale_ss: float = maxf(_world_root.global_basis.get_scale().x, 0.001)
+			var hand_disp: Vector3 = cur_h - _single_shot_start_hand
+			var signed_d: float = (hand_disp.dot(_single_shot_pull_dir) + hand_disp.dot(cam_r) * 0.55) / w_scale_ss
+			if _single_shot_op == "extrude":
+				_single_shot_amount = clampf(0.15 + signed_d * 1.4, -1.20, 1.50)
+			elif _single_shot_op == "inset":
+				_single_shot_amount = clampf(0.06 + signed_d * 0.65, 0.005, 0.45)
+			else:
+				_single_shot_amount = clampf(0.05 + signed_d * 0.55, 0.005, 0.35)
+			if _gizmo != null:
+				var badge_ss: String = "%s: %+.2f m • Trig=Confirm • B/SupTrig=Cancel" % [_single_shot_op.capitalize(), _single_shot_amount]
+				_gizmo.set_single_shot_preview(true, _single_shot_pivot_world, _single_shot_pull_dir, _single_shot_amount, badge_ss, cur_h)
 		if _single_shot_wait_trig_release:
 			if not dom_trigger:
 				_single_shot_wait_trig_release = false
@@ -844,9 +1085,20 @@ func _process(delta: float) -> void:
 	_prev_dom_by = dom_ctrl.is_button_pressed("by_button")
 
 	var eff_aim: Dictionary = get_effective_dominant_aim(dom_ctrl)
+	var dom_pose_ok: bool = bool(eff_aim.get("valid", false))
 	var ray_origin: Vector3 = eff_aim["origin"]
 	var ray_dir: Vector3 = eff_aim["dir"]
 	var tip_pos: Vector3 = eff_aim["tip"]
+	if not dom_pose_ok:
+		if not dom_grip:
+			_grabbed_ref_board = null
+			_grabbed_panel_id = ""
+			_grabbed_timeline = false
+			_grabbed_node_card = ""
+		_hide_laser_visuals()
+		_last_cursor_active = false
+		_prev_dom_trigger = dom_trigger
+		return
 	_last_ray_origin_world = ray_origin
 	_last_ray_dir_world = ray_dir
 
@@ -859,7 +1111,9 @@ func _process(delta: float) -> void:
 			if dom_grip:
 				if input_router != null:
 					input_router.set_ui_pointer_blocked(true)
-				_grabbed_ref_board.global_transform = dom_ctrl.global_transform * _grabbed_ref_offset
+				var ref_xf: Transform3D = dom_ctrl.global_transform * _grabbed_ref_offset
+				if ref_xf.is_finite():
+					_grabbed_ref_board.global_transform = ref_xf
 				_prev_dom_trigger = dom_trigger
 				return
 			else:
@@ -869,13 +1123,15 @@ func _process(delta: float) -> void:
 			if dom_grip:
 				if input_router != null:
 					input_router.set_ui_pointer_blocked(true)
-				_win_mgr.pin_panel_in_world(_grabbed_panel_id, dom_ctrl.global_transform * _grabbed_panel_offset)
+				var panel_xf: Transform3D = dom_ctrl.global_transform * _grabbed_panel_offset
+				if panel_xf.is_finite():
+					_win_mgr.pin_panel_in_world(_grabbed_panel_id, panel_xf)
 				_prev_dom_trigger = dom_trigger
 				return
 			else:
 				_grabbed_panel_id = ""
 
-		var dtouch: Dictionary = _win_mgr.find_direct_touch_panel(tip_pos, PROXIMITY_SWITCH_DIST)
+		var dtouch: Dictionary = _win_mgr.find_direct_touch_panel(tip_pos, PROXIMITY_SWITCH_DIST) if tip_pos.is_finite() else {}
 		if not dtouch.is_empty():
 			if input_router != null:
 				input_router.set_ui_pointer_blocked(true)
@@ -893,12 +1149,12 @@ func _process(delta: float) -> void:
 		# with a tiny 1.5cm edge fallback and smooth per-panel hit interpolation.
 		var ui_hit: Dictionary = {}
 		var ui_space: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state
-		if ui_space != null:
+		if ui_space != null and ray_origin.is_finite() and ray_dir.is_finite() and ray_dir.length_squared() > 1e-8:
 			var uq := PhysicsRayQueryParameters3D.create(ray_origin, ray_origin + ray_dir * 6.0, 16)
 			uq.collide_with_areas = true
 			uq.collide_with_bodies = true
 			ui_hit = ui_space.intersect_ray(uq)
-		if ui_hit.is_empty():
+		if ui_hit.is_empty() and ray_origin.is_finite() and ray_dir.is_finite() and ray_dir.length_squared() > 1e-8:
 			ui_hit = _cast_volumetric_layer_hit(ray_origin, ray_dir, 6.0, 16, 0.015, 1.5)
 		if not ui_hit.is_empty():
 			if input_router != null:
@@ -960,10 +1216,10 @@ func _process(delta: float) -> void:
 		_prev_dom_trigger = dom_trigger
 		return
 
-	# 2c. Strict Pointer Priority #3: Unified 3D Transform Gizmo (blocked during Weight Paint so mesh stays locked to armature!)
+	# 2c. Strict Pointer Priority #3: Unified 3D Transform Gizmo (blocked during Weight Paint or active direct Object Grab!)
 	var wp_transform_locked: bool = (_active_tool == "weight_paint") or (_uv_paint != null and _uv_paint.active_mode == "weight_paint")
 	var gizmo_interact: bool = dom_grip if _quasimodal_grip_active else (dom_grip or dom_trigger)
-	if not wp_transform_locked and _process_v2_gizmo_handles(dom_ctrl, ray_origin, ray_dir, tip_pos, gizmo_interact, dom_stick, delta):
+	if not wp_transform_locked and _grabbed_object_id.is_empty() and _process_v2_gizmo_handles(dom_ctrl, ray_origin, ray_dir, tip_pos, gizmo_interact, dom_stick, delta):
 		_prev_dom_trigger = dom_trigger
 		return
 
@@ -1054,7 +1310,9 @@ func _process(delta: float) -> void:
 			_select_orb_label.visible = false
 
 	# 5. Discreet Transform Mode (`move`/`rotate`/`scale`/`pose`):
-	#    Off-handle Grip cleanly starts FREE mode for the active transform tool (never accidentally moves during Scale/Rotate!)
+	#    In Object Mode `move`, off-handle direct grip enters `_try_begin_object_grab()` (enabling Clone-Pull,
+	#    Stamp Duplicate, Hand-Lock wrist rotation, Stick Reel, Drag-to-Slot, Bone Snap & Camera Shutter),
+	#    while gizmo handle hits already entered `_begin_gizmo_drag()` in Priority #3 above!
 	var sel_mode: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
 	var transform_tool_active: bool = _active_tool in ["move", "rotate", "scale", "pose"]
 	if dom_grip and not pal_grip and transform_tool_active:
@@ -1064,8 +1322,21 @@ func _process(delta: float) -> void:
 			_update_bone_pose(dom_ctrl, multi_select_held, delta)
 		elif arm_pose_grip and (not arm_edit_grip) and _try_begin_bone_pose(dom_ctrl, ray_origin, ray_dir):
 			pass
+		elif sel_mode == "object" and _active_tool == "move" and not arm_edit_grip and not arm_pose_grip:
+			if _grabbed_object_id.is_empty():
+				if not _clone_pull_dispatched_this_grip:
+					_try_begin_object_grab(dom_ctrl, ray_origin, ray_dir, tip_pos)
+			else:
+				_update_object_grab(dom_ctrl, ray_dir, dom_stick, delta)
+				if dom_trigger and not _prev_dom_trigger:
+					stamp_duplicate_requested.emit(_grabbed_object_id)
+					if input_router != null:
+						input_router.trigger_haptic(true, 220.0, 0.45, 0.03)
+				_hide_laser_visuals()
+				_prev_dom_trigger = dom_trigger
+				return
 		elif _active_tool in ["move", "rotate", "scale"] and not _selected_object_id.is_empty():
-			# Off-handle Grip initiates clean FREE transform for the active tool (Move=free 3D, Rotate=follow controller, Scale=uniform!)
+			# Off-handle Grip initiates clean FREE transform for Rotate/Scale or Edit/Armature modes!
 			var tnode: Node3D = _mesh_builder.get_object_node(_selected_object_id) if _mesh_builder != null else null
 			var arm_bone_ok: bool = (not arm_edit_grip) or (_armature_mgr != null and not _armature_mgr.active_bone_name.is_empty())
 			var has_sub_sel: bool = _mesh_builder.get_subobject_selection_count() > 0 or (_topo_overlay != null and _topo_overlay.get_selected_count(_selected_object_id, sel_mode) > 0)
@@ -1073,16 +1344,8 @@ func _process(delta: float) -> void:
 				_begin_gizmo_drag(_active_tool, "free", Vector3.ZERO, dom_ctrl, tnode, sel_mode)
 				_prev_dom_trigger = dom_trigger
 				return
-		elif sel_mode == "object" and _active_tool == "move" and not arm_edit_grip:
-			if _grabbed_object_id.is_empty():
-				_try_begin_object_grab(dom_ctrl, ray_origin, ray_dir, tip_pos)
-			else:
-				_update_object_grab(dom_ctrl, ray_dir, dom_stick, delta)
-				if dom_trigger and not _prev_dom_trigger:
-					stamp_duplicate_requested.emit(_grabbed_object_id)
-					if input_router != null:
-						input_router.trigger_haptic(true, 220.0, 0.45, 0.03)
 	else:
+		_clone_pull_dispatched_this_grip = false
 		if _posing_bone:
 			_end_bone_pose(multi_select_held)
 		if not _grabbed_object_id.is_empty():
@@ -1109,9 +1372,7 @@ func _process(delta: float) -> void:
 		_prev_dom_trigger = dom_trigger
 		return
 	elif _sculpting:
-		_flush_sculpt_stroke(true)
-		_sculpting = false
-		_sculpt_brush_sphere.visible = false
+		_end_sculpt_stroke(true)
 	if _qol_tools != null:
 		_qol_tools.update_surface_brush_ring(false, Vector3.ZERO, Vector3.UP, 0.1)
 
@@ -1240,8 +1501,7 @@ func _process(delta: float) -> void:
 func _handle_3d_curve_drawing(tip_pos: Vector3, trigger: bool, dom_stick: Vector2, delta: float) -> void:
 	_in_proximity_mode = true
 	_proximity_tip.visible = true
-	_laser_mesh.visible = false
-	_laser_hit_dot.visible = false
+	_hide_laser_visuals()
 	_last_cursor_world = tip_pos
 	_last_cursor_active = true
 
@@ -1289,8 +1549,7 @@ func _commit_curve_stroke() -> void:
 func _handle_gp3_drawing(tip_pos: Vector3, trigger: bool, dom_stick: Vector2, delta: float) -> void:
 	_in_proximity_mode = true
 	_proximity_tip.visible = true
-	_laser_mesh.visible = false
-	_laser_hit_dot.visible = false
+	_hide_laser_visuals()
 	_last_cursor_world = tip_pos
 	_last_cursor_active = true
 
@@ -1393,6 +1652,7 @@ func _handle_sculpt_brush(hit: Dictionary, has_hit: bool, hit_point: Vector3, hi
 				_sculpt_pts_local.clear()
 				_sculpt_norms_local.clear()
 				_sculpt_stream_accum = 0.0
+				_sculpt_streamed = false
 				object_selected.emit(oid)
 				object_lease_requested.emit(oid)
 
@@ -1405,12 +1665,33 @@ func _handle_sculpt_brush(hit: Dictionary, has_hit: bool, hit_point: Vector3, hi
 			_sculpt_stream_accum += delta
 			if _sculpt_stream_accum >= 0.08 and not _sculpt_pts_local.is_empty():
 				_sculpt_stream_accum = 0.0
+				_sculpt_streamed = true
 				_flush_sculpt_stroke(false, strength, invert)
 	elif _sculpting:
-		_flush_sculpt_stroke(true, strength, invert)
-		object_lease_released.emit(_sculpt_target_id)
-		_sculpting = false
-		_sculpt_target_id = ""
+		_end_sculpt_stroke(true, strength, invert)
+
+
+func _end_sculpt_stroke(commit: bool, eff_strength: float = -1.0, invert_override: bool = false) -> void:
+	if not _sculpting:
+		return
+	var target_oid: String = _sculpt_target_id
+	if commit and not _sculpt_pts_local.is_empty():
+		_flush_sculpt_stroke(true, eff_strength, invert_override)
+	elif _sculpt_streamed and not target_oid.is_empty():
+		# Close Blender open drag-undo transaction with an empty final marker when prior packets streamed
+		var brush: String = _active_sculpt_brush_name()
+		var w_scale: float = maxf(0.01, _world_root.global_basis.get_scale().x) if _world_root != null else 1.0
+		var sym_x: bool = (_gizmo != null and _gizmo.symmetry_x) or (_palette != null and _palette.is_symmetry_x_enabled())
+		sculpt_stroke_requested.emit(target_oid, brush, [], [], _sculpt_radius / w_scale, _sculpt_strength, sym_x, invert_override, true)
+	if not target_oid.is_empty():
+		object_lease_released.emit(target_oid)
+	_sculpting = false
+	_sculpt_target_id = ""
+	_sculpt_streamed = false
+	_sculpt_pts_local.clear()
+	_sculpt_norms_local.clear()
+	if _sculpt_brush_sphere != null:
+		_sculpt_brush_sphere.visible = false
 
 
 func _flush_sculpt_stroke(record_undo: bool, eff_strength: float = -1.0, invert_override: bool = false) -> void:
@@ -1468,6 +1749,8 @@ func _try_begin_bone_pose(dom_ctrl: XRController3D, ray_origin: Vector3, ray_dir
 
 
 func _update_bone_pose(dom_ctrl: XRController3D, keyframe_btn: bool, delta: float) -> void:
+	if not _is_controller_pose_valid(dom_ctrl):
+		return
 	var cur_pos: Vector3 = dom_ctrl.global_position
 	var cur_rot: Quaternion = dom_ctrl.global_transform.basis.orthonormalized().get_rotation_quaternion()
 	var inv_w_basis: Basis = _world_root.global_transform.basis.inverse()
@@ -1503,6 +1786,89 @@ func _end_bone_pose(keyframe_btn: bool) -> void:
 # Context-Aware Dominant Thumbstick, Sub-Object Grab, Object Grab, World Scale
 # ---------------------------------------------------------------------------
 
+func _acquire_stick_leases(ids: Array[String]) -> void:
+	for id in ids:
+		if not id.is_empty() and not (id in _stick_leased_ids):
+			_stick_leased_ids.append(id)
+			object_lease_requested.emit(id)
+	if _mesh_builder != null and _mesh_builder.get_selection_mode() == "object" and not _is_editing_armature_bones() and not _is_posing_armature():
+		_mesh_builder.set_active_grab_ids(ids)
+
+
+func _release_stick_leases() -> void:
+	for id in _stick_leased_ids:
+		if not id.is_empty():
+			object_lease_released.emit(id)
+	_stick_leased_ids.clear()
+	if _mesh_builder != null and not _gizmo_dragging and _grabbed_object_id.is_empty():
+		_mesh_builder.set_active_grab_id("")
+
+
+func _finish_stick_transforms(commit: bool) -> void:
+	var had_any: bool = _stick_move_active or _stick_rot_active or _stick_scale_active or not _stick_leased_ids.is_empty()
+	if not had_any:
+		return
+	var sel_m: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
+	if _stick_move_active:
+		_stick_move_active = false
+		if commit and not _selected_object_id.is_empty():
+			if _is_editing_armature_bones():
+				var bn_st: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+				var bp_st: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
+				if not bn_st.is_empty():
+					bone_joint_moved.emit(_selected_object_id, bn_st, bp_st, _stick_move_pending, true)
+			elif _is_posing_armature():
+				var bn_pm: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+				if not bn_pm.is_empty():
+					bone_pose_transform_requested.emit(_selected_object_id, bn_pm, _stick_move_pending, Quaternion.IDENTITY, Vector3.ONE, false, true)
+			elif sel_m == "object":
+				_emit_current_selected_objects_transforms(true)
+			else:
+				subobject_move_requested.emit(_selected_object_id, _stick_move_pending, true)
+		_stick_move_pending = Vector3.ZERO
+		_stick_move_accum = 0.0
+
+	if _stick_rot_active:
+		_stick_rot_active = false
+		if commit and not _selected_object_id.is_empty():
+			if _is_posing_armature():
+				var bn_pr2: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+				if not bn_pr2.is_empty():
+					bone_pose_transform_requested.emit(_selected_object_id, bn_pr2, Vector3.ZERO, _stick_rot_pending, Vector3.ONE, false, true)
+			elif _is_editing_armature_bones():
+				pass
+			elif sel_m == "object":
+				_emit_current_selected_objects_transforms(true)
+			else:
+				var locked_rf: String = _gizmo_selected_axis_id if _gizmo_selected_axis_id in ["x", "y", "z"] else ""
+				var tn_rf: Node3D = _mesh_builder.get_object_node(_selected_object_id) if _mesh_builder != null else null
+				var obj_rq: Quaternion = tn_rf.quaternion if tn_rf != null else Quaternion.IDENTITY
+				var dq_rf: Quaternion = _prepare_vr_subobj_rotate_quat(_stick_rot_pending, locked_rf, obj_rq)
+				subobject_rotate_requested.emit(_selected_object_id, dq_rf, true)
+		_stick_rot_pending = Quaternion.IDENTITY
+		_stick_rot_accum = 0.0
+
+	if _stick_scale_active:
+		_stick_scale_active = false
+		if commit and not _selected_object_id.is_empty():
+			if _is_posing_armature():
+				var bn_ps2: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+				if not bn_ps2.is_empty():
+					bone_pose_transform_requested.emit(_selected_object_id, bn_ps2, Vector3.ZERO, Quaternion.IDENTITY, _stick_scale_pending, false, true)
+			elif _is_editing_armature_bones():
+				pass
+			elif sel_m == "object":
+				_emit_current_selected_objects_transforms(true)
+			else:
+				var locked_sf: String = _gizmo_selected_axis_id if _gizmo_selected_axis_id in ["x", "y", "z"] else ""
+				_prepare_vr_subobj_scale_meta(locked_sf, false)
+				subobject_scale_vec_requested.emit(_selected_object_id, _stick_scale_pending, true)
+		_stick_scale_pending = Vector3.ONE
+		_stick_scale_accum = 0.0
+
+	_release_stick_leases()
+
+
 func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 	# Proportional editing active -> Thumbstick Y resizes 3D falloff sphere live!
 	if _palette != null and _palette.is_proportional_enabled() and _mesh_builder != null and _mesh_builder.get_selection_mode() != "object":
@@ -1515,35 +1881,61 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 	if _active_tool == "move" and not _selected_object_id.is_empty():
 		var locked_m: String = _gizmo_selected_axis_id if _gizmo_selected_axis_id in ["x", "y", "z"] else ""
 		if absf(stick.x) > 0.20:
+			var sel_m: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
+			var is_arm_edit_m: bool = _is_editing_armature_bones()
+			var is_arm_pose_m: bool = _is_posing_armature()
+			if not _stick_move_active:
+				_stick_move_active = true
+				_stick_move_accum = 0.0
+				_stick_move_pending = Vector3.ZERO
+				var m_ids: Array[String] = _get_active_object_selection_ids() if (sel_m == "object" and not is_arm_edit_m and not is_arm_pose_m) else [_selected_object_id]
+				_acquire_stick_leases(m_ids)
 			var ax_w: Vector3 = _gizmo.get_axis_world_direction(locked_m) if (not locked_m.is_empty() and _gizmo != null) else xr_camera.global_transform.basis.x.normalized()
 			var d_wr: Vector3 = (_world_root.global_transform.basis.inverse() * (ax_w * stick.x * 1.15 * delta))
-			var sel_m: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
-			if _is_editing_armature_bones():
-				var bn_st: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
-				var bp_st: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
-				if not bn_st.is_empty():
-					bone_joint_moved.emit(_selected_object_id, bn_st, bp_st, d_wr, false)
-			elif _is_posing_armature():
-				var bn_pm: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
-				if not bn_pm.is_empty():
-					bone_pose_transform_requested.emit(_selected_object_id, bn_pm, d_wr, Quaternion.IDENTITY, Vector3.ONE, false, false)
-			elif sel_m == "object":
-				var move_ids: Array[String] = _get_active_object_selection_ids()
-				var batch_m: Array = []
-				for mid in move_ids:
+			_stick_move_pending += d_wr
+			if sel_m == "object" and not is_arm_edit_m and not is_arm_pose_m and _mesh_builder != null:
+				for mid in _get_active_object_selection_ids():
 					var obj_n: Node3D = _mesh_builder.get_object_node(mid)
 					if obj_n != null:
 						obj_n.position += d_wr
-						batch_m.append({"object_id": mid, "pos": obj_n.position, "rot": obj_n.quaternion, "scale": obj_n.scale})
-				_emit_object_transforms_batch(batch_m, false)
-			else:
-				subobject_move_requested.emit(_selected_object_id, d_wr, false)
+			_stick_move_accum += delta
+			var min_dt_m: float = 0.04 if sel_m == "object" else 0.08
+			if _stick_move_accum >= min_dt_m:
+				_stick_move_accum = 0.0
+				if is_arm_edit_m:
+					var bn_st: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+					var bp_st: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
+					if not bn_st.is_empty() and _stick_move_pending.length_squared() > 1e-8:
+						bone_joint_moved.emit(_selected_object_id, bn_st, bp_st, _stick_move_pending, false)
+					_stick_move_pending = Vector3.ZERO
+				elif is_arm_pose_m:
+					var bn_pm: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+					if not bn_pm.is_empty() and _stick_move_pending.length_squared() > 1e-8:
+						bone_pose_transform_requested.emit(_selected_object_id, bn_pm, _stick_move_pending, Quaternion.IDENTITY, Vector3.ONE, false, false)
+					_stick_move_pending = Vector3.ZERO
+				elif sel_m == "object":
+					_emit_current_selected_objects_transforms(false)
+					_stick_move_pending = Vector3.ZERO
+				else:
+					if _stick_move_pending.length_squared() > 1e-8:
+						subobject_move_requested.emit(_selected_object_id, _stick_move_pending, false)
+					_stick_move_pending = Vector3.ZERO
+		elif _stick_move_active:
+			_finish_stick_transforms(true)
 		return
 
 	if _active_tool == "rotate" and not _selected_object_id.is_empty():
 		var locked_r: String = _gizmo_selected_axis_id if _gizmo_selected_axis_id in ["x", "y", "z"] else ""
 		if stick.length() > 0.20:
-			_stick_rot_active = true
+			var is_pose_r: bool = _is_posing_armature()
+			var is_edit_arm_r: bool = _is_editing_armature_bones()
+			var sel_r: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
+			if not _stick_rot_active:
+				_stick_rot_active = true
+				_stick_rot_accum = 0.0
+				_stick_rot_pending = Quaternion.IDENTITY
+				var r_ids: Array[String] = _get_active_object_selection_ids() if (sel_r == "object" and not is_pose_r and not is_edit_arm_r) else [_selected_object_id]
+				_acquire_stick_leases(r_ids)
 			var frame_dq: Quaternion = Quaternion.IDENTITY
 			if not locked_r.is_empty() and _gizmo != null:
 				# Locked X/Y/Z axis -> Left/Right thumbstick spins cleanly around that selected axis!
@@ -1561,8 +1953,7 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 			_stick_rot_pending = (frame_dq * _stick_rot_pending).normalized()
 
 			# Instant 90Hz local preview when rotating Object(s)!
-			var is_pose_r: bool = _is_posing_armature()
-			if not is_pose_r and not _is_editing_armature_bones() and _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
+			if not is_pose_r and not is_edit_arm_r and _mesh_builder != null and sel_r == "object":
 				var rot_ids: Array[String] = _get_active_object_selection_ids()
 				var piv_wr_r: Vector3 = _compute_selection_pivot_wr(rot_ids)
 				for rid in rot_ids:
@@ -1573,55 +1964,55 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 						obj_n.quaternion = (frame_dq * obj_n.quaternion).normalized()
 
 			_stick_rot_accum += delta
-			if _stick_rot_accum >= 0.04:
+			var min_dt_r: float = 0.04 if sel_r == "object" else 0.08
+			if _stick_rot_accum >= min_dt_r:
 				_stick_rot_accum = 0.0
 				if is_pose_r:
 					var bn_pr: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 					if not bn_pr.is_empty():
 						bone_pose_transform_requested.emit(_selected_object_id, bn_pr, Vector3.ZERO, _stick_rot_pending, Vector3.ONE, false, false)
-				elif _is_editing_armature_bones():
+				elif is_edit_arm_r:
 					pass
-				elif _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
+				elif sel_r == "object":
 					_emit_current_selected_objects_transforms(false)
 				else:
-					subobject_rotate_requested.emit(_selected_object_id, _stick_rot_pending, false)
+					var tn_rs: Node3D = _mesh_builder.get_object_node(_selected_object_id) if _mesh_builder != null else null
+					var obj_rq_s: Quaternion = tn_rs.quaternion if tn_rs != null else Quaternion.IDENTITY
+					var dq_rs: Quaternion = _prepare_vr_subobj_rotate_quat(_stick_rot_pending, locked_r, obj_rq_s)
+					subobject_rotate_requested.emit(_selected_object_id, dq_rs, false)
 				_stick_rot_pending = Quaternion.IDENTITY
 		elif _stick_rot_active:
-			_stick_rot_active = false
-			if _is_posing_armature():
-				var bn_pr2: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
-				if not bn_pr2.is_empty():
-					bone_pose_transform_requested.emit(_selected_object_id, bn_pr2, Vector3.ZERO, _stick_rot_pending, Vector3.ONE, false, true)
-			elif _is_editing_armature_bones():
-				pass
-			elif _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
-				_emit_current_selected_objects_transforms(true)
-			else:
-				subobject_rotate_requested.emit(_selected_object_id, _stick_rot_pending, true)
-			_stick_rot_pending = Quaternion.IDENTITY
+			_finish_stick_transforms(true)
 		return
 
 	if _active_tool == "scale" and not _selected_object_id.is_empty():
 		var locked_s: String = _gizmo_selected_axis_id if _gizmo_selected_axis_id in ["x", "y", "z"] else ""
 		var axis_val: float = stick.x if absf(stick.x) >= absf(stick.y) else stick.y
 		if absf(axis_val) > 0.20:
-			var was_stick_scaling: bool = _stick_scale_active
-			_stick_scale_active = true
+			var is_pose_s: bool = _is_posing_armature()
+			var is_edit_arm_s: bool = _is_editing_armature_bones()
+			var sel_s: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
+			if not _stick_scale_active:
+				_stick_scale_active = true
+				_stick_scale_accum = 0.0
+				_stick_scale_pending = Vector3.ONE
+				var s_ids: Array[String] = _get_active_object_selection_ids() if (sel_s == "object" and not is_pose_s and not is_edit_arm_s) else [_selected_object_id]
+				_acquire_stick_leases(s_ids)
 			var sf_step: float = clampf(1.0 + axis_val * 1.45 * delta, 0.70, 1.40)
 			var sv: Vector3 = _axis_scale_vector(locked_s, sf_step)
-			if _is_posing_armature():
+			if is_pose_s:
+				_stick_scale_pending = Vector3(_stick_scale_pending.x * sv.x, _stick_scale_pending.y * sv.y, _stick_scale_pending.z * sv.z)
 				_stick_scale_accum += delta
 				if _stick_scale_accum >= 0.04:
 					_stick_scale_accum = 0.0
 					var bn_ps: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 					if not bn_ps.is_empty():
-						bone_pose_transform_requested.emit(_selected_object_id, bn_ps, Vector3.ZERO, Quaternion.IDENTITY, sv, false, false)
-			elif _is_editing_armature_bones():
+						bone_pose_transform_requested.emit(_selected_object_id, bn_ps, Vector3.ZERO, Quaternion.IDENTITY, _stick_scale_pending, false, false)
+					_stick_scale_pending = Vector3.ONE
+			elif is_edit_arm_s:
 				pass
-			elif _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
+			elif _mesh_builder != null and sel_s == "object":
 				var scl_ids: Array[String] = _get_active_object_selection_ids()
-				if not was_stick_scaling:
-					_mesh_builder.set_active_grab_ids(scl_ids)
 				var piv_wr_s: Vector3 = _compute_selection_pivot_wr(scl_ids)
 				var axis_wr_ts: Vector3 = Vector3.ZERO if (locked_s.is_empty() or _gizmo == null) else (_world_root.global_transform.basis.inverse() * _gizmo.get_axis_world_direction(locked_s)).normalized()
 				for sid in scl_ids:
@@ -1641,23 +2032,15 @@ func _process_dominant_thumbstick_tools(stick: Vector2, delta: float) -> void:
 					_stick_scale_accum = 0.0
 					_emit_current_selected_objects_transforms(false)
 			else:
+				_stick_scale_pending = Vector3(_stick_scale_pending.x * sv.x, _stick_scale_pending.y * sv.y, _stick_scale_pending.z * sv.z)
 				_stick_scale_accum += delta
 				if _stick_scale_accum >= 0.08:
 					_stick_scale_accum = 0.0
-					subobject_scale_vec_requested.emit(_selected_object_id, _axis_scale_vector(locked_s, clampf(1.0 + axis_val * 0.14, 0.72, 1.35)), false)
+					_prepare_vr_subobj_scale_meta(locked_s, false)
+					subobject_scale_vec_requested.emit(_selected_object_id, _stick_scale_pending, false)
+					_stick_scale_pending = Vector3.ONE
 		elif _stick_scale_active:
-			_stick_scale_active = false
-			if _is_posing_armature():
-				var bn_ps2: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
-				if not bn_ps2.is_empty():
-					bone_pose_transform_requested.emit(_selected_object_id, bn_ps2, Vector3.ZERO, Quaternion.IDENTITY, Vector3.ONE, false, true)
-			elif _is_editing_armature_bones():
-				pass
-			elif _mesh_builder != null and _mesh_builder.get_selection_mode() == "object":
-				_emit_current_selected_objects_transforms(true)
-				_mesh_builder.set_active_grab_id("")
-			else:
-				subobject_scale_vec_requested.emit(_selected_object_id, Vector3.ONE, true)
+			_finish_stick_transforms(true)
 		return
 
 	if _active_tool == "sculpt" and _palette != null:
@@ -1716,8 +2099,7 @@ func _handle_orb_select(
 			_select_orb_label.global_position = orb_center + Vector3(0.0, _drag_sphere_radius + 0.04, 0.0)
 			_select_orb_label.text = "%s (%.2fm)" % ["REMOVE (-)" if effective_remove else "ADD (+)", _drag_sphere_radius]
 			_select_orb_label.modulate = Color(1.0, 0.45, 0.38) if effective_remove else Color(0.32, 0.94, 1.0)
-	_laser_mesh.visible = false
-	_laser_hit_dot.visible = false
+	_hide_laser_visuals()
 	_proximity_tip.visible = true
 	_last_cursor_world = orb_center
 	_last_cursor_active = true
@@ -1841,14 +2223,19 @@ func _handle_snap_turn(stick_x: float, delta: float = 0.016) -> void:
 
 
 func _begin_subobject_grab(dom_ctrl: XRController3D) -> void:
+	if not _is_controller_pose_valid(dom_ctrl):
+		return
 	_subobj_grabbing = true
 	_subobj_last_hand_pos = dom_ctrl.global_position
 	_subobj_accum_delta = Vector3.ZERO
 	_subobj_stream_accum = 0.0
+	_subobj_streamed = false
 	object_lease_requested.emit(_selected_object_id)
 
 
 func _update_subobject_grab(dom_ctrl: XRController3D, ray_dir: Vector3, dom_stick: Vector2, delta: float) -> void:
+	if not _is_controller_pose_valid(dom_ctrl):
+		return
 	var cur_pos: Vector3 = dom_ctrl.global_position
 	var world_delta: Vector3 = cur_pos - _subobj_last_hand_pos
 	_subobj_last_hand_pos = cur_pos
@@ -1861,21 +2248,28 @@ func _update_subobject_grab(dom_ctrl: XRController3D, ray_dir: Vector3, dom_stic
 	if _subobj_stream_accum >= 0.09:
 		_subobj_stream_accum = 0.0
 		if _subobj_accum_delta.length_squared() > 0.00001:
+			_subobj_streamed = true
 			subobject_move_requested.emit(_selected_object_id, _subobj_accum_delta, false)
 			_subobj_accum_delta = Vector3.ZERO
 		if absf(dom_stick.x) > 0.25:
+			_subobj_streamed = true
 			subobject_scale_requested.emit(_selected_object_id, clampf(1.0 + dom_stick.x * 0.14, 0.72, 1.35), false)
 
 
-func _end_subobject_grab(commit: bool) -> void:
+func _end_subobject_grab(commit: bool, explicit_user_cancel: bool = false) -> void:
 	if not _subobj_grabbing:
 		return
 	_subobj_grabbing = false
-	if commit and not _selected_object_id.is_empty():
-		subobject_move_requested.emit(_selected_object_id, _subobj_accum_delta, true)
 	if not _selected_object_id.is_empty():
+		if commit:
+			subobject_move_requested.emit(_selected_object_id, _subobj_accum_delta, true)
+		elif _subobj_streamed:
+			subobject_move_requested.emit(_selected_object_id, Vector3.ZERO, true)
+			if explicit_user_cancel and input_router != null:
+				input_router.undo_requested.emit()
 		object_lease_released.emit(_selected_object_id)
 	_subobj_accum_delta = Vector3.ZERO
+	_subobj_streamed = false
 
 
 func _try_begin_object_grab(dom_ctrl: XRController3D, _ray_origin: Vector3, _ray_dir: Vector3, _tip_pos: Vector3) -> void:
@@ -1891,15 +2285,21 @@ func _try_begin_object_grab(dom_ctrl: XRController3D, _ray_origin: Vector3, _ray
 	if node == null:
 		return
 
-	# Spatial Clone-Pull: Support X (Hold) + Dominant Grip duplicates/instances the selected object
-	if input_router != null and input_router.is_modifier_held():
+	# Spatial Clone-Pull: Support X (Hold/Chord) + Dominant Grip duplicates/instances the selected object
+	if input_router != null and (input_router.is_modifier_held() or input_router.is_x_pressed_or_held()):
+		_clone_pull_dispatched_this_grip = true
+		input_router.consume_x_as_modifier()
 		input_router.trigger_haptic(true, 240.0, 0.45, 0.035)
 		clone_pull_requested.emit(oid, input_router.is_axis_lock_held(), node.position + Vector3(0.18, 0.0, 0.0))
+		return
+
+	if not _is_controller_pose_valid(dom_ctrl):
 		return
 
 	_grabbed_object_id = oid
 	_grabbed_node = node
 	_grab_primary_start_scale = node.scale
+	_grab_streamed = false
 	_grab_multi_rel.clear()
 	var grab_ids: Array[String] = _get_active_object_selection_ids()
 	var primary_inv: Transform3D = node.transform.affine_inverse()
@@ -1912,6 +2312,8 @@ func _try_begin_object_grab(dom_ctrl: XRController3D, _ray_origin: Vector3, _ray
 				"node": gn,
 				"rel_xform": primary_inv * gn.transform,
 				"start_scale": gn.scale,
+				"start_pos": gn.position,
+				"start_rot": gn.quaternion,
 			}
 	_mesh_builder.set_active_grab_ids(grab_ids)
 	_grab_hand_inv_start = dom_ctrl.global_transform.affine_inverse()
@@ -1935,6 +2337,8 @@ func _update_object_grab(dom_ctrl: XRController3D, ray_dir: Vector3, dom_stick: 
 		_grabbed_object_id = ""
 		if _mesh_builder != null:
 			_mesh_builder.set_active_grab_id("")
+		return
+	if not _is_controller_pose_valid(dom_ctrl):
 		return
 
 	# Thumbstick Left/Right: Uniformly scale grabbed object in both free-grab AND hand-locked modes!
@@ -1966,6 +2370,8 @@ func _update_object_grab(dom_ctrl: XRController3D, ray_dir: Vector3, dom_stick: 
 		desired_global = Transform3D(base_xform.basis.orthonormalized(), target_pos)
 
 	var local_xform: Transform3D = _world_root.global_transform.affine_inverse() * desired_global
+	if not local_xform.is_finite():
+		return
 	if _gizmo != null and _gizmo.snap_enabled:
 		local_xform.origin = _gizmo.snap_position(local_xform.origin)
 	_grabbed_node.position = local_xform.origin
@@ -1987,8 +2393,9 @@ func _update_object_grab(dom_ctrl: XRController3D, ray_dir: Vector3, dom_stick: 
 	# Drag-to-Slot highlight on Properties panel + Drop-to-Snap Bone Proximity + Mid-Grab Axis Guide
 	if _props_panel != null:
 		_props_panel.set_drag_target_highlighted(true, _grabbed_object_id)
-	if _armature_mgr != null:
-		_armature_mgr.update_prop_snap_proximity(_grabbed_node.global_position)
+	if _armature_mgr != null and _grabbed_node.global_position.is_finite():
+		var snap_pos: Vector3 = _grabbed_node.global_position if _armature_mgr.has_method(&"_bone_local_to_world") else (_world_root.global_transform.affine_inverse() * _grabbed_node.global_position)
+		_armature_mgr.update_prop_snap_proximity(snap_pos)
 	if _qol_tools != null:
 		var grab_disp: Vector3 = _grabbed_node.global_position - _grab_obj_global_start.origin
 		if grab_disp.length() > 0.06:
@@ -2011,6 +2418,7 @@ func _update_object_grab(dom_ctrl: XRController3D, ray_dir: Vector3, dom_stick: 
 	_grab_stream_accum += delta
 	if _grab_stream_accum >= 0.04:
 		_grab_stream_accum = 0.0
+		_grab_streamed = true
 		_emit_grabbed_objects_transforms(false)
 
 
@@ -2019,7 +2427,7 @@ func _end_object_grab(commit: bool) -> void:
 		return
 	var oid: String = _grabbed_object_id
 	var dom_ctrl: XRController3D = get_dominant_controller()
-	var drop_pos: Vector3 = dom_ctrl.global_position if dom_ctrl != null else Vector3.ZERO
+	var drop_pos: Vector3 = dom_ctrl.global_position if (dom_ctrl != null and dom_ctrl.global_position.is_finite()) else Vector3.ZERO
 
 	if commit:
 		# Check Drag-to-Slot drop via VRInputRouter semantic signal
@@ -2045,6 +2453,23 @@ func _end_object_grab(commit: bool) -> void:
 			_props_panel.set_drag_target_highlighted(false, "")
 		if _armature_mgr != null:
 			_armature_mgr.clear_snap_highlight()
+		if _grab_streamed and is_instance_valid(_grabbed_node) and _world_root != null:
+			var start_local: Transform3D = _world_root.global_transform.affine_inverse() * _grab_obj_global_start
+			if start_local.is_finite():
+				_grabbed_node.position = start_local.origin
+				_grabbed_node.quaternion = start_local.basis.orthonormalized().get_rotation_quaternion()
+				_grabbed_node.scale = _grab_primary_start_scale
+			for sec_id_r in _grab_multi_rel.keys():
+				var rec_r: Dictionary = _grab_multi_rel[sec_id_r]
+				var sn_r: Node3D = rec_r.get("node") as Node3D
+				if sn_r != null and is_instance_valid(sn_r):
+					if rec_r.has("start_pos"):
+						sn_r.position = rec_r["start_pos"] as Vector3
+					if rec_r.has("start_rot"):
+						sn_r.quaternion = rec_r["start_rot"] as Quaternion
+					if rec_r.has("start_scale"):
+						sn_r.scale = rec_r["start_scale"] as Vector3
+			_emit_grabbed_objects_transforms(true)
 
 	object_lease_released.emit(oid)
 	for sec_id in _grab_multi_rel.keys():
@@ -2058,9 +2483,18 @@ func _end_object_grab(commit: bool) -> void:
 	_grabbed_node = null
 	_grab_hand_locked = false
 	_grab_reel_offset = 0.0
+	_grab_streamed = false
 
 
 func _update_two_hand_world_grab() -> void:
+	if not _is_controller_pose_valid(left_controller) or not _is_controller_pose_valid(right_controller):
+		if _is_two_hand_grabbing:
+			_is_two_hand_grabbing = false
+			if _two_hand_tether != null:
+				_two_hand_tether.visible = false
+			if _scale_badge != null:
+				_scale_badge.visible = false
+		return
 	var l_pos: Vector3 = left_controller.global_position
 	var r_pos: Vector3 = right_controller.global_position
 	var midpoint: Vector3 = (l_pos + r_pos) * 0.5
@@ -2089,7 +2523,10 @@ func _update_two_hand_world_grab() -> void:
 	_prev_two_hand_scale = clamped_scale
 	var eff_ratio: float = clamped_scale / maxf(start_scale, 0.0001)
 	var delta_basis: Basis = Basis(Vector3.UP, yaw - _grab_start_yaw) * Basis.from_scale(Vector3.ONE * eff_ratio)
-	_world_root.global_transform = Transform3D(delta_basis * _grab_start_world_xform.basis, midpoint + delta_basis * (_grab_start_world_xform.origin - _grab_start_midpoint))
+	var next_world_xf := Transform3D(delta_basis * _grab_start_world_xform.basis, midpoint + delta_basis * (_grab_start_world_xform.origin - _grab_start_midpoint))
+	if not next_world_xf.is_finite():
+		return
+	_world_root.global_transform = next_world_xf
 
 	_two_hand_immediate.clear_surfaces()
 	_two_hand_immediate.surface_begin(Mesh.PRIMITIVE_LINES)
@@ -2103,7 +2540,11 @@ func _update_two_hand_world_grab() -> void:
 
 
 func _cast_layer_ray(origin: Vector3, dir: Vector3, max_len: float, mask: int) -> Dictionary:
+	if not (origin.is_finite() and dir.is_finite() and dir.length_squared() > 1e-8 and is_finite(max_len) and max_len > 0.0):
+		return {}
 	var space_state: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state
+	if space_state == null:
+		return {}
 	var q := PhysicsRayQueryParameters3D.create(origin, origin + dir * max_len, mask)
 	q.collide_with_areas = true
 	q.collide_with_bodies = true
@@ -2122,6 +2563,8 @@ func _cast_volumetric_layer_hit(
 	sphere_radius: float = 0.045,
 	cone_deg: float = 6.0
 ) -> Dictionary:
+	if not (origin.is_finite() and dir.is_finite() and dir.length_squared() > 1e-8 and is_finite(max_len) and max_len > 0.0):
+		return {}
 	var direct: Dictionary = _cast_layer_ray(origin, dir, max_len, mask)
 	if not direct.is_empty():
 		return direct
@@ -2190,14 +2633,18 @@ func _process_v2_node_and_timeline(
 	# Active 3D Timeline drag via top handle bar
 	if _grabbed_timeline and _timeline != null and _timeline.visible:
 		if dom_grip:
-			_timeline.global_transform = dom_ctrl.global_transform * _grabbed_timeline_offset
+			if _is_controller_pose_valid(dom_ctrl):
+				var tl_xf: Transform3D = dom_ctrl.global_transform * _grabbed_timeline_offset
+				if tl_xf.is_finite():
+					_timeline.global_transform = tl_xf
 			return true
 		_grabbed_timeline = false
 
 	# Active 3D Node Card drag
 	if not _grabbed_node_card.is_empty() and _node_graph != null:
 		if dom_grip:
-			_node_graph.move_node_card(_grabbed_node_card, tip_pos)
+			if _is_controller_pose_valid(dom_ctrl) and tip_pos.is_finite():
+				_node_graph.move_node_card(_grabbed_node_card, tip_pos)
 			return true
 		_grabbed_node_card = ""
 
@@ -2413,7 +2860,10 @@ func _begin_gizmo_drag(
 	target_node: Node3D,
 	sel_mode: String
 ) -> void:
+	if not _is_controller_pose_valid(dom_ctrl) or target_node == null:
+		return
 	_gizmo_dragging = true
+	_gizmo_drag_streamed = false
 	_gizmo_drag_mode = gmode
 	_gizmo_drag_axis_id = axis_id
 	_gizmo_selected_axis_id = axis_id if axis_id in ["x", "y", "z"] else ""
@@ -2499,6 +2949,108 @@ func _is_posing_armature() -> bool:
 	return str(meta.get("mode", "")).to_upper() == "POSE"
 
 
+func _finish_or_cancel_gizmo_drag(commit: bool, explicit_user_cancel: bool = false) -> void:
+	if not _gizmo_dragging:
+		_quasimodal_grip_active = false
+		return
+	var was_quasimodal: bool = _quasimodal_grip_active
+	var was_streamed: bool = _gizmo_drag_streamed
+	_gizmo_dragging = false
+	_gizmo_drag_streamed = false
+	_quasimodal_grip_active = false
+	if _gizmo != null:
+		_gizmo.set_live_metric_badge("", Vector3.ZERO, false)
+		_gizmo.set_hover_and_active_axis("", _gizmo_selected_axis_id if commit else "")
+	var sel_mode: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
+	var arm_edit_rel: bool = _is_editing_armature_bones()
+	var arm_pose_rel: bool = _is_posing_armature()
+	if commit:
+		if arm_edit_rel and _gizmo_drag_mode == "move":
+			if _gizmo_drag_accum_delta.length_squared() > 1e-6:
+				var bname_r: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+				var bpart_r: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
+				bone_joint_moved.emit(_selected_object_id, bname_r, bpart_r, _gizmo_drag_accum_delta, true)
+		elif arm_pose_rel:
+			var bname_p: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+			if not bname_p.is_empty():
+				bone_pose_transform_requested.emit(
+					_selected_object_id,
+					bname_p,
+					_gizmo_drag_accum_delta,
+					_gizmo_drag_accum_rot,
+					_gizmo_drag_accum_scale_vec,
+					false,
+					true
+				)
+		elif arm_edit_rel:
+			pass
+		elif sel_mode == "object":
+			_emit_gizmo_multi_transforms(true)
+		elif _gizmo_drag_mode == "extrude_pull" and absf(_gizmo_drag_total_move) > 0.002:
+			extrude_pull_committed.emit(_selected_object_id, _gizmo_drag_total_move)
+		elif _gizmo_drag_mode == "move" and _gizmo_drag_accum_delta.length_squared() > 1e-6:
+			subobject_move_requested.emit(_selected_object_id, _gizmo_drag_accum_delta, true)
+		elif _gizmo_drag_mode == "scale":
+			_prepare_vr_subobj_scale_meta(_gizmo_drag_axis_id, true)
+			subobject_scale_vec_requested.emit(_selected_object_id, _gizmo_drag_accum_scale_vec, true)
+		elif _gizmo_drag_mode == "rotate":
+			var dq_c: Quaternion = _prepare_vr_subobj_rotate_quat(_gizmo_drag_accum_rot, _gizmo_drag_axis_id, _gizmo_drag_start_obj_rot)
+			subobject_rotate_requested.emit(_selected_object_id, dq_c, true)
+	else:
+		# Cancel path: revert local transforms and close any open Blender drag-undo transaction!
+		if sel_mode == "object" and not arm_edit_rel and not arm_pose_rel:
+			if _gizmo_multi_start.size() > 1:
+				for cid in _gizmo_multi_start.keys():
+					var crec: Dictionary = _gizmo_multi_start[cid]
+					var cn: Node3D = crec["node"] as Node3D
+					if cn != null and is_instance_valid(cn):
+						cn.position = crec["pos"] as Vector3
+						cn.quaternion = crec["rot"] as Quaternion
+						cn.scale = crec["scale"] as Vector3
+			elif _mesh_builder != null and not _selected_object_id.is_empty():
+				var tn_c: Node3D = _mesh_builder.get_object_node(_selected_object_id)
+				if tn_c != null and is_instance_valid(tn_c):
+					tn_c.position = _gizmo_drag_start_obj_pos
+					tn_c.quaternion = _gizmo_drag_start_obj_rot
+					tn_c.scale = _gizmo_drag_start_obj_scale
+			if was_streamed:
+				_emit_gizmo_multi_transforms(true)
+		elif was_streamed and not _selected_object_id.is_empty():
+			if arm_edit_rel and _gizmo_drag_mode == "move":
+				var bn_ce: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+				var bp_ce: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
+				if not bn_ce.is_empty():
+					bone_joint_moved.emit(_selected_object_id, bn_ce, bp_ce, Vector3.ZERO, true)
+			elif arm_pose_rel:
+				var bn_cp: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+				if not bn_cp.is_empty():
+					bone_pose_transform_requested.emit(_selected_object_id, bn_cp, Vector3.ZERO, Quaternion.IDENTITY, Vector3.ONE, false, true)
+			elif _gizmo_drag_mode == "move":
+				subobject_move_requested.emit(_selected_object_id, Vector3.ZERO, true)
+			elif _gizmo_drag_mode == "scale":
+				_prepare_vr_subobj_scale_meta(_gizmo_drag_axis_id, true)
+				subobject_scale_vec_requested.emit(_selected_object_id, Vector3.ONE, true)
+			elif _gizmo_drag_mode == "rotate":
+				_last_subobj_transform_meta = {"space": "world"}
+				subobject_rotate_requested.emit(_selected_object_id, Quaternion.IDENTITY, true)
+			if explicit_user_cancel and input_router != null:
+				input_router.undo_requested.emit()
+
+	_gizmo_drag_accum_delta = Vector3.ZERO
+	_gizmo_drag_accum_rot = Quaternion.IDENTITY
+	_gizmo_drag_accum_scale_vec = Vector3.ONE
+	if _mesh_builder != null:
+		_mesh_builder.set_active_grab_id("")
+	for rel_oid in _gizmo_multi_start.keys():
+		object_lease_released.emit(str(rel_oid))
+	if not _selected_object_id.is_empty() and not _gizmo_multi_start.has(_selected_object_id):
+		object_lease_released.emit(_selected_object_id)
+	_gizmo_multi_start.clear()
+	if was_quasimodal and not _quasimodal_return_tool.is_empty():
+		_active_tool = _quasimodal_return_tool
+		tool_auto_restored.emit(_quasimodal_return_tool)
+
+
 func _process_v2_gizmo_handles(
 	dom_ctrl: XRController3D,
 	ray_origin: Vector3,
@@ -2509,7 +3061,8 @@ func _process_v2_gizmo_handles(
 	delta: float
 ) -> bool:
 	if _gizmo == null or _selected_object_id.is_empty():
-		_gizmo_dragging = false
+		if _gizmo_dragging:
+			_finish_or_cancel_gizmo_drag(false)
 		_quasimodal_grip_active = false
 		return false
 	var sel_mode: String = _mesh_builder.get_selection_mode() if _mesh_builder != null else "object"
@@ -2517,73 +3070,29 @@ func _process_v2_gizmo_handles(
 	# Gizmo handles ONLY intercept Point Select / Orb Select clicks when Move / Rotate / Scale is active,
 	# OR while an active Quasimodal Grip drag is in progress!
 	if not (_active_tool in ["move", "rotate", "scale"]) and not _quasimodal_grip_active:
-		_gizmo_dragging = false
+		if _gizmo_dragging:
+			_finish_or_cancel_gizmo_drag(false)
 		return false
 	if sel_mode != "object":
 		var has_sub_for_giz: bool = (_mesh_builder != null and _mesh_builder.get_subobject_selection_count() > 0) or (_topo_overlay != null and _topo_overlay.get_selected_count(_selected_object_id, sel_mode) > 0)
 		if not has_sub_for_giz:
-			_gizmo_dragging = false
+			if _gizmo_dragging:
+				_finish_or_cancel_gizmo_drag(false)
 			_quasimodal_grip_active = false
 			return false
 
 	var target_node: Node3D = _mesh_builder.get_object_node(_selected_object_id) if _mesh_builder != null else null
 	if target_node == null:
-		_gizmo_dragging = false
+		if _gizmo_dragging:
+			_finish_or_cancel_gizmo_drag(false)
 		_quasimodal_grip_active = false
 		return false
 
 	if _gizmo_dragging:
 		if not interact_held:
-			var was_quasimodal: bool = _quasimodal_grip_active
-			_gizmo_dragging = false
-			_quasimodal_grip_active = false
-			if _gizmo != null:
-				_gizmo.set_live_metric_badge("", Vector3.ZERO, false)
-				_gizmo.set_hover_and_active_axis("", _gizmo_selected_axis_id)
-			var arm_edit_rel: bool = _is_editing_armature_bones()
-			var arm_pose_rel: bool = _is_posing_armature()
-			if arm_edit_rel and _gizmo_drag_mode == "move":
-				if _gizmo_drag_accum_delta.length_squared() > 1e-6:
-					var bname_r: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
-					var bpart_r: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
-					bone_joint_moved.emit(_selected_object_id, bname_r, bpart_r, _gizmo_drag_accum_delta, true)
-			elif arm_pose_rel:
-				var bname_p: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
-				if not bname_p.is_empty():
-					bone_pose_transform_requested.emit(
-						_selected_object_id,
-						bname_p,
-						_gizmo_drag_accum_delta,
-						_gizmo_drag_accum_rot,
-						_gizmo_drag_accum_scale_vec,
-						false,
-						true
-					)
-			elif arm_edit_rel:
-				pass # Never accidentally emit object_transform_committed while in Armature Edit Mode!
-			elif sel_mode == "object":
-				_emit_gizmo_multi_transforms(true)
-			elif _gizmo_drag_mode == "extrude_pull" and absf(_gizmo_drag_total_move) > 0.002:
-				extrude_pull_committed.emit(_selected_object_id, _gizmo_drag_total_move)
-			elif _gizmo_drag_mode == "move" and _gizmo_drag_accum_delta.length_squared() > 1e-6:
-				subobject_move_requested.emit(_selected_object_id, _gizmo_drag_accum_delta, true)
-			elif _gizmo_drag_mode == "scale":
-				subobject_scale_vec_requested.emit(_selected_object_id, _gizmo_drag_accum_scale_vec, true)
-			elif _gizmo_drag_mode == "rotate":
-				subobject_rotate_requested.emit(_selected_object_id, _gizmo_drag_accum_rot, true)
-			_gizmo_drag_accum_delta = Vector3.ZERO
-			_gizmo_drag_accum_rot = Quaternion.IDENTITY
-			_gizmo_drag_accum_scale_vec = Vector3.ONE
-			if _mesh_builder != null:
-				_mesh_builder.set_active_grab_id("")
-			for rel_oid in _gizmo_multi_start.keys():
-				object_lease_released.emit(str(rel_oid))
-			if not _gizmo_multi_start.has(_selected_object_id):
-				object_lease_released.emit(_selected_object_id)
-			_gizmo_multi_start.clear()
-			if was_quasimodal and not _quasimodal_return_tool.is_empty():
-				_active_tool = _quasimodal_return_tool
-				tool_auto_restored.emit(_quasimodal_return_tool)
+			_finish_or_cancel_gizmo_drag(true)
+			return true
+		if not _is_controller_pose_valid(dom_ctrl):
 			return true
 
 		var cur_hand: Vector3 = dom_ctrl.global_position
@@ -2601,8 +3110,10 @@ func _process_v2_gizmo_handles(
 		var is_free: bool = (_gizmo_drag_axis_id == "free")
 
 		if _gizmo_drag_mode == "extrude_pull":
-			var axis_d: float = hand_delta_w.dot(_gizmo_drag_axis_world)
-			var d_pull: Vector3 = inv_w_basis * (_gizmo_drag_axis_world * axis_d)
+			var raw_axis_d: float = hand_delta_w.dot(_gizmo_drag_axis_world)
+			var w_scale_ep: float = maxf(_world_root.global_basis.get_scale().x, 0.001)
+			var axis_d: float = raw_axis_d / w_scale_ep
+			var d_pull: Vector3 = inv_w_basis * (_gizmo_drag_axis_world * raw_axis_d)
 			_gizmo_drag_accum_delta += d_pull
 			_gizmo_drag_total_move += axis_d
 			_gizmo.set_live_metric_badge("Extrude: %+.2f m" % _gizmo_drag_total_move, cur_hand, true)
@@ -2627,6 +3138,7 @@ func _process_v2_gizmo_handles(
 				_gizmo_drag_stream_accum += delta
 				if _gizmo_drag_stream_accum >= 0.05 and _gizmo_drag_accum_delta.length_squared() > 1e-6:
 					_gizmo_drag_stream_accum = 0.0
+					_gizmo_drag_streamed = true
 					var bname_m: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 					var bpart_m: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
 					bone_joint_moved.emit(_selected_object_id, bname_m, bpart_m, _gizmo_drag_accum_delta, false)
@@ -2636,6 +3148,7 @@ func _process_v2_gizmo_handles(
 				_gizmo_drag_stream_accum += delta
 				if _gizmo_drag_stream_accum >= 0.03 and _gizmo_drag_accum_delta.length_squared() > 1e-6:
 					_gizmo_drag_stream_accum = 0.0
+					_gizmo_drag_streamed = true
 					var bname_pm: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 					if not bname_pm.is_empty():
 						bone_pose_transform_requested.emit(_selected_object_id, bname_pm, _gizmo_drag_accum_delta, Quaternion.IDENTITY, Vector3.ONE, false, false)
@@ -2655,12 +3168,14 @@ func _process_v2_gizmo_handles(
 				_gizmo_drag_stream_accum += delta
 				if _gizmo_drag_stream_accum >= 0.04:
 					_gizmo_drag_stream_accum = 0.0
+					_gizmo_drag_streamed = true
 					_emit_gizmo_multi_transforms(false)
 			else:
 				_gizmo_drag_accum_delta += d_wr
 				_gizmo_drag_stream_accum += delta
 				if _gizmo_drag_stream_accum >= 0.08 and _gizmo_drag_accum_delta.length_squared() > 1e-6:
 					_gizmo_drag_stream_accum = 0.0
+					_gizmo_drag_streamed = true
 					subobject_move_requested.emit(_selected_object_id, _gizmo_drag_accum_delta, false)
 					_gizmo_drag_accum_delta = Vector3.ZERO
 
@@ -2685,6 +3200,7 @@ func _process_v2_gizmo_handles(
 				_gizmo_drag_stream_accum += delta
 				if _gizmo_drag_stream_accum >= 0.03 and _gizmo_drag_accum_scale_vec.distance_to(Vector3.ONE) > 0.005:
 					_gizmo_drag_stream_accum = 0.0
+					_gizmo_drag_streamed = true
 					var bname_ps: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 					if not bname_ps.is_empty():
 						bone_pose_transform_requested.emit(_selected_object_id, bname_ps, Vector3.ZERO, Quaternion.IDENTITY, _gizmo_drag_accum_scale_vec, false, false)
@@ -2722,6 +3238,7 @@ func _process_v2_gizmo_handles(
 				_gizmo_drag_stream_accum += delta
 				if _gizmo_drag_stream_accum >= 0.04:
 					_gizmo_drag_stream_accum = 0.0
+					_gizmo_drag_streamed = true
 					_emit_gizmo_multi_transforms(false)
 			elif _is_editing_armature_bones():
 				pass
@@ -2734,6 +3251,8 @@ func _process_v2_gizmo_handles(
 				_gizmo_drag_stream_accum += delta
 				if _gizmo_drag_stream_accum >= 0.08 and _gizmo_drag_accum_scale_vec.distance_to(Vector3.ONE) > 0.008:
 					_gizmo_drag_stream_accum = 0.0
+					_gizmo_drag_streamed = true
+					_prepare_vr_subobj_scale_meta(_gizmo_drag_axis_id, true)
 					subobject_scale_vec_requested.emit(_selected_object_id, _gizmo_drag_accum_scale_vec, false)
 					_gizmo_drag_accum_scale_vec = Vector3.ONE
 
@@ -2750,6 +3269,7 @@ func _process_v2_gizmo_handles(
 					_gizmo_drag_stream_accum += delta
 					if _gizmo_drag_stream_accum >= 0.03 and absf(_gizmo_drag_accum_rot.get_angle()) > 0.004:
 						_gizmo_drag_stream_accum = 0.0
+						_gizmo_drag_streamed = true
 						var bp_f: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 						if not bp_f.is_empty():
 							bone_pose_transform_requested.emit(_selected_object_id, bp_f, Vector3.ZERO, _gizmo_drag_accum_rot, Vector3.ONE, false, false)
@@ -2766,12 +3286,15 @@ func _process_v2_gizmo_handles(
 					_gizmo_drag_stream_accum += delta
 					if _gizmo_drag_stream_accum >= 0.04:
 						_gizmo_drag_stream_accum = 0.0
+						_gizmo_drag_streamed = true
 						_emit_gizmo_multi_transforms(false)
 				else:
 					_gizmo_drag_accum_rot = (dq_wr * _gizmo_drag_accum_rot).normalized()
 					_gizmo_drag_stream_accum += delta
 					if _gizmo_drag_stream_accum >= 0.08:
 						_gizmo_drag_stream_accum = 0.0
+						_gizmo_drag_streamed = true
+						_last_subobj_transform_meta = {"space": "world"}
 						subobject_rotate_requested.emit(_selected_object_id, _gizmo_drag_accum_rot, false)
 						_gizmo_drag_accum_rot = Quaternion.IDENTITY
 			else:
@@ -2801,6 +3324,7 @@ func _process_v2_gizmo_handles(
 					_gizmo_drag_stream_accum += delta
 					if _gizmo_drag_stream_accum >= 0.03 and absf(_gizmo_drag_accum_rot.get_angle()) > 0.004:
 						_gizmo_drag_stream_accum = 0.0
+						_gizmo_drag_streamed = true
 						var bp_a: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 						if not bp_a.is_empty():
 							bone_pose_transform_requested.emit(_selected_object_id, bp_a, Vector3.ZERO, _gizmo_drag_accum_rot, Vector3.ONE, false, false)
@@ -2819,6 +3343,7 @@ func _process_v2_gizmo_handles(
 					_gizmo_drag_stream_accum += delta
 					if _gizmo_drag_stream_accum >= 0.04:
 						_gizmo_drag_stream_accum = 0.0
+						_gizmo_drag_streamed = true
 						_emit_gizmo_multi_transforms(false)
 				elif _is_editing_armature_bones():
 					pass
@@ -2829,11 +3354,15 @@ func _process_v2_gizmo_handles(
 					_gizmo_drag_stream_accum += delta
 					if _gizmo_drag_stream_accum >= 0.08 and absf(_gizmo_drag_accum_rot.get_angle()) > 0.004:
 						_gizmo_drag_stream_accum = 0.0
-						subobject_rotate_requested.emit(_selected_object_id, _gizmo_drag_accum_rot, false)
+						_gizmo_drag_streamed = true
+						var dq_emit_a: Quaternion = _prepare_vr_subobj_rotate_quat(_gizmo_drag_accum_rot, _gizmo_drag_axis_id, _gizmo_drag_start_obj_rot)
+						subobject_rotate_requested.emit(_selected_object_id, dq_emit_a, false)
 						_gizmo_drag_accum_rot = Quaternion.IDENTITY
 		return true
 
 	# Zero-Miss Analytical Geometric Ray-Handle Picker (works cleanly on Move, Rotate, Scale & Free Center!)
+	if not _is_controller_pose_valid(dom_ctrl):
+		return false
 	var ghit: Dictionary = _gizmo.pick_handle_by_ray(ray_origin, ray_dir, tip_pos)
 	if ghit.is_empty():
 		if not _gizmo_hovered_axis_id.is_empty():
@@ -2873,8 +3402,13 @@ func _process_palette_thumbstick_locomotion(stick: Vector2, delta: float) -> voi
 
 
 func _cast_scene_ray(origin: Vector3, dir: Vector3, max_dist: float) -> Dictionary:
+	if not (origin.is_finite() and dir.is_finite() and dir.length_squared() > 1e-8 and is_finite(max_dist) and max_dist > 0.0):
+		return {}
+	var space_state: PhysicsDirectSpaceState3D = get_world_3d().direct_space_state
+	if space_state == null:
+		return {}
 	var query := PhysicsRayQueryParameters3D.create(origin, origin + dir * max_dist, 1 | 2)
-	return get_world_3d().direct_space_state.intersect_ray(query)
+	return space_state.intersect_ray(query)
 
 
 func _is_grip_held(ctrl: XRController3D) -> bool:

@@ -128,10 +128,18 @@ func get_selected_node_name() -> String:
 	return _selected_node_name
 
 
+func _can_edit_tree() -> bool:
+	return (not _owner_object_id.is_empty()) or _tree_kind == "COMPOSITOR"
+
+
 func sync_tree_state(state: Dictionary, active_node_name: String = "") -> void:
-	_owner_object_id = str(state.get("object_id", _owner_object_id))
 	_tree_kind = str(state.get("tree_kind", "GEOMETRY")).to_upper()
-	_tree_name = str(state.get("tree_name", "GeoNodes" if _tree_kind == "GEOMETRY" else "Material"))
+	if state.has("object_id"):
+		_owner_object_id = str(state.get("object_id", ""))
+	elif _tree_kind == "COMPOSITOR":
+		_owner_object_id = ""
+	var default_tree_name: String = "Compositor" if _tree_kind == "COMPOSITOR" else ("GeoNodes" if _tree_kind == "GEOMETRY" else ("Texture" if _tree_kind == "TEXTURE" else "Material"))
+	_tree_name = str(state.get("tree_name", default_tree_name))
 	_nodes_data = state.get("nodes", []) if state.get("nodes") is Array else []
 	var links_v: Variant = state.get("links", [])
 	_links_count = (links_v as Array).size() if links_v is Array else 0
@@ -139,7 +147,7 @@ func sync_tree_state(state: Dictionary, active_node_name: String = "") -> void:
 
 	_syncing_ui = true
 	if _tree_kind_opt != null:
-		_tree_kind_opt.selected = 1 if _tree_kind == "SHADER" else 0
+		_tree_kind_opt.selected = 2 if _tree_kind == "COMPOSITOR" else (1 if _tree_kind == "SHADER" else 0)
 	if _tree_name_lbl != null:
 		_tree_name_lbl.text = _tree_name
 	if _use_nodes_chk != null:
@@ -236,10 +244,16 @@ func _build_ui(root: Control) -> void:
 	_tree_kind_opt = OptionButton.new()
 	_tree_kind_opt.add_item("Geo")
 	_tree_kind_opt.add_item("Shader")
+	_tree_kind_opt.add_item("Compositor")
 	_tree_kind_opt.selected = 0
 	_tree_kind_opt.add_theme_font_size_override(&"font_size", 10)
 	_tree_kind_opt.item_selected.connect(func(idx: int) -> void:
-		if _syncing_ui or _owner_object_id.is_empty():
+		if _syncing_ui:
+			return
+		if idx == 2:
+			command_requested.emit("unpack_node_tree", "", {"tree_kind": "COMPOSITOR"})
+			return
+		if _owner_object_id.is_empty():
 			return
 		var next_kind: String = "SHADER" if idx == 1 else "GEOMETRY"
 		command_requested.emit("unpack_node_tree", _owner_object_id, {"tree_kind": next_kind})
@@ -417,7 +431,7 @@ func _build_item_tab() -> VBoxContainer:
 	del_btn.add_theme_font_size_override(&"font_size", 9)
 	BlenderIcons.apply_button_icon(del_btn, "trash", 12)
 	del_btn.pressed.connect(func() -> void:
-		if not _selected_node_name.is_empty() and not _owner_object_id.is_empty():
+		if not _selected_node_name.is_empty() and _can_edit_tree():
 			command_requested.emit("remove_node", _owner_object_id, {
 				"tree_kind": _tree_kind,
 				"node_name": _selected_node_name,
@@ -514,6 +528,9 @@ func _build_options_tab() -> VBoxContainer:
 		if not _owner_object_id.is_empty():
 			command_requested.emit("unpack_node_tree", _owner_object_id, {"tree_kind": "SHADER"})
 	, "node_material")
+	_add_btn(sw_row, "Compositor", func() -> void:
+		command_requested.emit("unpack_node_tree", "", {"tree_kind": "COMPOSITOR"})
+	, "nodetree")
 
 	_options_info_lbl = Label.new()
 	_options_info_lbl.text = "Object: -\nTree: -\nMode: GEOMETRY"
@@ -684,14 +701,15 @@ func _rebuild_quick_add() -> void:
 
 
 func _update_summary_labels() -> void:
+	var owner_display: String = "Scene" if (_owner_object_id.is_empty() and _tree_kind == "COMPOSITOR") else _owner_object_id
 	if _view_stats_lbl != null:
-		_view_stats_lbl.text = "Object: %s\nNodes: %d | Links: %d" % [_owner_object_id, _nodes_data.size(), _links_count]
+		_view_stats_lbl.text = "Object: %s\nNodes: %d | Links: %d" % [owner_display, _nodes_data.size(), _links_count]
 	if _options_info_lbl != null:
-		_options_info_lbl.text = "Object: %s\nTree: %s\nKind: %s" % [_owner_object_id, _tree_name, _tree_kind]
+		_options_info_lbl.text = "Object: %s\nTree: %s\nKind: %s" % [owner_display, _tree_name, _tree_kind]
 
 
 func _emit_node_props(extra: Dictionary) -> void:
-	if _owner_object_id.is_empty() or _selected_node_name.is_empty():
+	if not _can_edit_tree() or _selected_node_name.is_empty():
 		return
 	var payload: Dictionary = {
 		"tree_kind": _tree_kind,
@@ -703,7 +721,7 @@ func _emit_node_props(extra: Dictionary) -> void:
 
 
 func _emit_socket_value(socket_id: String, val: Variant) -> void:
-	if _syncing_ui or _owner_object_id.is_empty() or _selected_node_name.is_empty():
+	if _syncing_ui or not _can_edit_tree() or _selected_node_name.is_empty():
 		return
 	command_requested.emit("set_node_input", _owner_object_id, {
 		"tree_kind": _tree_kind,
@@ -714,7 +732,7 @@ func _emit_socket_value(socket_id: String, val: Variant) -> void:
 
 
 func _emit_tree_op(op: String, extra: Dictionary) -> void:
-	if _owner_object_id.is_empty():
+	if not _can_edit_tree():
 		return
 	var payload: Dictionary = {"tree_kind": _tree_kind}
 	for k in extra.keys():

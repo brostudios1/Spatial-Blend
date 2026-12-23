@@ -24,22 +24,27 @@ EXTRA_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --relay)
+      [[ $# -ge 2 ]] || { echo "Error: Option '$1' requires a value." >&2; exit 1; }
       RELAY_URL="$2"
       shift 2
       ;;
     --room)
+      [[ $# -ge 2 ]] || { echo "Error: Option '$1' requires a value." >&2; exit 1; }
       ROOM="$2"
       shift 2
       ;;
     --name)
+      [[ $# -ge 2 ]] || { echo "Error: Option '$1' requires a value." >&2; exit 1; }
       HOST_NAME="$2"
       shift 2
       ;;
     --blender)
+      [[ $# -ge 2 ]] || { echo "Error: Option '$1' requires a value." >&2; exit 1; }
       BLENDER_BIN="$2"
       shift 2
       ;;
     --file)
+      [[ $# -ge 2 ]] || { echo "Error: Option '$1' requires a value." >&2; exit 1; }
       BLEND_FILE="$2"
       shift 2
       ;;
@@ -52,11 +57,12 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --log-level)
+      [[ $# -ge 2 ]] || { echo "Error: Option '$1' requires a value." >&2; exit 1; }
       EXTRA_ARGS+=("--log-level" "$2")
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--relay URL] [--room NAME] [--name HOST_NAME] [--file PATH.blend] [--gui] [--keep-scene]"
+      echo "Usage: $0 [--relay URL] [--room NAME] [--name HOST_NAME] [--blender PATH] [--file PATH.blend] [--gui] [--keep-scene] [--log-level LEVEL]"
       exit 0
       ;;
     *)
@@ -91,7 +97,7 @@ if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
 fi
 
 echo "Starting SpatialBlend Blender Host..."
-echo "  Blender : $BLENDER_BIN ($($BLENDER_BIN --version | head -n 1))"
+echo "  Blender : $BLENDER_BIN ($("$BLENDER_BIN" --version | sed -n '1p'))"
 echo "  Relay   : $RELAY_URL"
 echo "  Room    : $ROOM"
 echo "  Mode    : $([[ "$GUI_MODE" -eq 1 ]] && echo 'Live GUI Viewport' || echo 'Headless Background')"

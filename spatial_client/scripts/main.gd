@@ -101,6 +101,9 @@ var _xr_interface: XRInterface = null
 var _xr_interface_override: XRInterface = null
 var _vr_handoff_path_override: String = ""
 var _xr_signals_connected: bool = false
+var _xr_signals_iface: XRInterface = null
+var _xr_session_focussed: bool = false
+var _status_toast_gen: int = 0
 var _vr_toggle_queued: bool = false
 var _native_window_size: Vector2i = Vector2i(1440, 900)
 var _is_vr_mode: bool = false
@@ -230,17 +233,17 @@ func _ready() -> void:
 	if xr_ready:
 		vr_rig.reset_to_studio_spawn()
 		_set_vr_mode(true, false, false)
-		print("[SpatialBlend] OpenXR active — booted in VR mode (F9 toggles VR <-> Desktop)")
+		print("[SpatialBlend] OpenXR active — booted in VR mode (F8 toggles VR <-> Desktop)")
 		if has_handoff:
-			_show_toast("OpenXR VR active — preserved live Blender session (F9 toggles Desktop)", Color(0.26, 0.92, 0.72))
+			_show_toast("OpenXR VR active — preserved live Blender session (F8 toggles Desktop)", Color(0.26, 0.92, 0.72))
 		else:
-			_show_toast("OpenXR VR active — F9 toggles Desktop mode • Y/B toggles Hand Menu", Color(0.26, 0.92, 0.72))
+			_show_toast("OpenXR VR active — F8 toggles Desktop mode • Y/B toggles Hand Menu", Color(0.26, 0.92, 0.72))
 	else:
 		_set_vr_mode(false, false, false)
-		print("[SpatialBlend] No OpenXR headset detected — booted in Desktop mode (F9 toggles VR <-> Desktop)")
+		print("[SpatialBlend] No OpenXR headset detected — booted in Desktop mode (F8 toggles VR <-> Desktop)")
 		if has_handoff and bool(_handoff_state.get("requested_vr", false)):
 			var rt_label: String = _detect_active_openxr_runtime_label(true)
-			_show_toast("OpenXR failed on launch (active runtime: %s) — verify headset/runtime and press F9 to retry" % rt_label, Color(1.0, 0.62, 0.25))
+			_show_toast("OpenXR failed on launch (active runtime: %s) — verify headset/runtime and press F8 to retry" % rt_label, Color(1.0, 0.62, 0.25))
 	# Allow environment overrides (useful for LAN deployments & automated UI stress suites)
 	var env_url: String = OS.get_environment("SB_RELAY_URL").strip_edges()
 	if not env_url.is_empty():
@@ -326,13 +329,22 @@ func _resolve_openxr_interface() -> XRInterface:
 
 
 func _connect_xr_interface_signals(iface: XRInterface) -> void:
-	if iface == null or _xr_signals_connected:
+	if iface == null or (_xr_signals_connected and _xr_signals_iface == iface):
 		return
-	if iface.has_signal(&"session_begun") and not iface.is_connected(&"session_begun", _on_xr_session_begun):
-		iface.connect(&"session_begun", _on_xr_session_begun)
-	if iface.has_signal(&"session_stopping") and not iface.is_connected(&"session_stopping", _on_xr_session_stopping):
-		iface.connect(&"session_stopping", _on_xr_session_stopping)
+	var sig_map: Dictionary = {
+		&"session_begun": _on_xr_session_begun,
+		&"session_stopping": _on_xr_session_stopping,
+		&"session_focussed": _on_xr_session_focussed,
+		&"session_visible": _on_xr_session_visible,
+		&"session_loss_pending": _on_xr_session_loss_pending,
+		&"pose_recentered": _on_xr_pose_recentered,
+	}
+	for sig_name in sig_map.keys():
+		var cb: Callable = sig_map[sig_name]
+		if iface.has_signal(sig_name) and not iface.is_connected(sig_name, cb):
+			iface.connect(sig_name, cb)
 	_xr_signals_connected = true
+	_xr_signals_iface = iface
 
 
 func _on_xr_session_begun() -> void:
@@ -341,8 +353,50 @@ func _on_xr_session_begun() -> void:
 	_refresh_vr_recovery_button()
 
 
+func _on_xr_session_focussed() -> void:
+	print("[SpatialBlend] OpenXR session focussed")
+	_xr_runtime_detected = true
+	_xr_session_focussed = true
+	_refresh_vr_recovery_button()
+
+
+func _on_xr_session_visible() -> void:
+	print("[SpatialBlend] OpenXR session visible (input focus lost) — cancelling active VR interactions")
+	_xr_session_focussed = false
+	if vr_rig != null:
+		vr_rig.cancel_active_interaction(false)
+	if window_mgr != null:
+		window_mgr.reset_all_pointers()
+	_set_status_strip_idle()
+
+
 func _on_xr_session_stopping() -> void:
-	print("[SpatialBlend] OpenXR session stopping")
+	print("[SpatialBlend] OpenXR session stopping — restoring Desktop mode")
+	_xr_session_focussed = false
+	if vr_rig != null:
+		vr_rig.cancel_active_interaction(false)
+	if _is_vr_mode or (get_viewport() != null and get_viewport().use_xr):
+		_set_vr_mode(false, false, true)
+		_show_toast("OpenXR session stopped — restored Desktop mode (press F8 to reconnect VR)", Color(1.0, 0.72, 0.28))
+
+
+func _on_xr_session_loss_pending() -> void:
+	print("[SpatialBlend] OpenXR session loss pending — restoring Desktop mode")
+	_xr_session_focussed = false
+	if vr_rig != null:
+		vr_rig.cancel_active_interaction(false)
+	if _is_vr_mode or (get_viewport() != null and get_viewport().use_xr):
+		_set_vr_mode(false, false, true)
+		_show_toast("OpenXR headset disconnected — restored Desktop mode (press F8 to reconnect VR)", Color(1.0, 0.56, 0.28))
+
+
+func _on_xr_pose_recentered() -> void:
+	print("[SpatialBlend] OpenXR pose recentered")
+	if vr_rig != null:
+		vr_rig.level_horizon()
+		if window_mgr != null and _is_vr_mode:
+			window_mgr.set_dock_hand(vr_rig.get_palette_controller(), vr_rig.is_palette_on_right())
+	_publish_local_presence(true)
 
 
 func _detect_active_openxr_runtime_label(force_refresh: bool = false) -> String:
@@ -582,12 +636,12 @@ func _refresh_vr_recovery_button() -> void:
 	st.content_margin_top = 3
 	st.content_margin_bottom = 3
 	if _is_vr_mode:
-		_mode_badge.text = "Flat [F9]"
+		_mode_badge.text = "Flat [F8]"
 		st.bg_color = Color(0.16, 0.24, 0.36, 0.95)
 		st.border_color = Color(0.34, 0.78, 1.0, 0.90)
 		st.set_border_width_all(1)
 	else:
-		_mode_badge.text = "VR Ready [F9]" if _xr_runtime_detected else "VR [F9]"
+		_mode_badge.text = "VR Ready [F8]" if _xr_runtime_detected else "VR [F8]"
 		st.bg_color = Color(0.08, 0.48, 0.36, 0.98) if _xr_runtime_detected else Color(0.10, 0.36, 0.44, 0.96)
 		st.border_color = Color(0.28, 1.0, 0.74, 1.0)
 		st.set_border_width_all(2)
@@ -607,10 +661,6 @@ func _input(event: InputEvent) -> void:
 		var kev: InputEventKey = event
 		if kev.pressed and not kev.echo and (kev.keycode == KEY_F7 or kev.physical_keycode == KEY_F7) and not kev.shift_pressed and not kev.ctrl_pressed and not kev.alt_pressed:
 			_request_toggle_blender_gui()
-			get_viewport().set_input_as_handled()
-			return
-		if kev.pressed and not kev.echo and (kev.keycode == KEY_F8 or kev.physical_keycode == KEY_F8) and not kev.shift_pressed and not kev.ctrl_pressed and not kev.alt_pressed:
-			_toggle_vr_mode()
 			get_viewport().set_input_as_handled()
 			return
 		if kev.pressed and not kev.echo and kev.keycode == KEY_ESCAPE and not _is_vr_mode:
@@ -761,7 +811,7 @@ func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void
 						return
 				if notify:
 					var rt_label: String = _detect_active_openxr_runtime_label(true)
-					_show_toast("OpenXR runtime unavailable (active: %s) — verify headset/runtime and press F9" % rt_label, Color(1.0, 0.65, 0.25))
+					_show_toast("OpenXR runtime unavailable (active: %s) — verify headset/runtime and press F8" % rt_label, Color(1.0, 0.65, 0.25))
 				_is_vr_mode = false
 				_apply_desktop_active_state()
 				return
@@ -769,6 +819,10 @@ func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void
 		_connect_xr_interface_signals(_xr_interface)
 		var prev_cam: Transform3D = desktop_ctrl.get_camera_world_transform()
 		XRServer.primary_interface = _xr_interface
+		desktop_ctrl.cancel_active_modal()
+		if _modal_banner != null:
+			_modal_banner.visible = false
+			_modal_banner.text = ""
 		desktop_ctrl.set_active(false)
 		if DisplayServer.get_name() != "headless":
 			DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
@@ -817,9 +871,11 @@ func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void
 		_refresh_vr_recovery_button()
 		_publish_local_presence(true)
 		if notify:
-			_show_toast("Switched to OpenXR VR mode [F9]", Color(0.26, 0.92, 0.72))
+			_show_toast("Switched to OpenXR VR mode [F8]", Color(0.26, 0.92, 0.72))
 	else:
 		var prev_vr_cam: Transform3D = vr_rig.get_camera_world_transform() if _is_vr_mode else desktop_ctrl.get_camera_world_transform()
+		if vr_rig != null:
+			vr_rig.cancel_active_interaction(false)
 		_is_vr_mode = false
 		var win_exit: Window = get_window()
 		if win_exit != null:
@@ -833,7 +889,7 @@ func _set_vr_mode(enable_vr: bool, notify: bool, sync_pose: bool = true) -> void
 			desktop_ctrl.align_to_camera_transform(prev_vr_cam)
 		_publish_local_presence(true)
 		if notify:
-			_show_toast("Switched to Desktop Mode (press F9 to return to VR)", Color(0.36, 0.84, 1.0))
+			_show_toast("Switched to Desktop Mode (press F8 to return to VR)", Color(0.36, 0.84, 1.0))
 
 
 func _apply_desktop_active_state() -> void:
@@ -1360,8 +1416,8 @@ func _build_hud_overlay() -> void:
 	hbox.add_child(_network_config_btn)
 
 	_mode_badge = Button.new()
-	_mode_badge.text = "VR [F9]"
-	_mode_badge.tooltip_text = "Initialize OpenXR & Enter VR Mode (F9 or Ctrl+Shift+V)"
+	_mode_badge.text = "VR [F8]"
+	_mode_badge.tooltip_text = "Initialize OpenXR & Enter VR Mode (F8 or Ctrl+Shift+V)"
 	_style_top_btn.call(_mode_badge)
 	_mode_badge.pressed.connect(_request_toggle_vr_mode)
 	hbox.add_child(_mode_badge)
@@ -2101,7 +2157,7 @@ func _build_hud_overlay() -> void:
 	_refresh_connection_role_ui()
 
 	var hint := Label.new()
-	hint.text = "F9: VR <-> Desktop • F12: Render Still • 1-4: Obj/Vert/Edge/Face • VR Y/B: Hand Menu"
+	hint.text = "F8: VR <-> Desktop • F9: Adjust Last Op • F12: Render Still • 1-4: Obj/Vert/Edge/Face • VR Y/B: Hand Menu"
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	hint.add_theme_font_size_override(&"font_size", 11)
 	hint.add_theme_color_override(&"font_color", Color(0.62, 0.72, 0.84))
@@ -2241,6 +2297,32 @@ func _build_hud_overlay() -> void:
 
 func _wire_signals() -> void:
 	_get_panel_sync_bridge().wire_signals()
+	if node_graph != null and node_graph.has_signal(&"graph_visibility_changed"):
+		node_graph.graph_visibility_changed.connect(func(vis: bool) -> void:
+			if not vis and _active_blender_ui_mode == "nodes":
+				_active_blender_ui_mode = "edit" if _in_edit_mode else "object"
+				_last_blender_ctx_sig = ""
+				if transform_gizmo != null:
+					transform_gizmo.set_context_mode(_active_blender_ui_mode)
+				if workspace_palette != null:
+					var om: Dictionary = mesh_builder.get_object_meta(_selected_object_id) if (mesh_builder != null and not _selected_object_id.is_empty()) else {}
+					workspace_palette.set_blender_context_mode(_active_blender_ui_mode, str(om.get("obj_type", "MESH")), _selection_mode if _selection_mode != "object" else "vertex")
+		)
+	if vr_rig != null:
+		vr_rig.single_shot_modal_committed.connect(func(_op: String, oid: String, _amt: float) -> void:
+			if _modal_banner != null:
+				_modal_banner.visible = false
+				_modal_banner.text = ""
+			if oid.is_empty() or not network.is_connected_and_ready():
+				_set_status_strip_idle()
+		)
+		vr_rig.single_shot_modal_cancelled.connect(func(_op: String) -> void:
+			if _modal_banner != null:
+				_modal_banner.visible = false
+				_modal_banner.text = ""
+			if not network.is_connected_and_ready():
+				_set_status_strip_idle()
+		)
 
 
 func _wire_v2_signals() -> void:
@@ -2266,6 +2348,11 @@ func _on_v2_scene_state_received(state: Dictionary) -> void:
 	mesh_builder.apply_scene_state(state)
 	if sel_remapped:
 		_apply_local_selection_state(_selected_object_id)
+	# Hide stale non-Compositor node graph if its owner object was deleted from the scene
+	if node_graph != null and node_graph.visible and node_graph.tree_kind.to_upper() != "COMPOSITOR" and not node_graph.owner_object_id.is_empty():
+		if mesh_builder.get_object_node(node_graph.owner_object_id) == null and mesh_builder.get_object_meta(node_graph.owner_object_id).is_empty():
+			node_graph.owner_object_id = ""
+			node_graph.set_graph_visible(false)
 	outliner_panel.refresh(mesh_builder.get_outliner_entries(), mesh_builder.get_collections(), _selected_object_id)
 	if not _selected_object_id.is_empty():
 		properties_panel.refresh_for_object(mesh_builder.get_object_meta(_selected_object_id))
@@ -2305,9 +2392,34 @@ func _on_v2_scene_state_received(state: Dictionary) -> void:
 
 
 func _on_topology_packet_received(packet: PackedByteArray) -> void:
-	var oid: String = topo_overlay.apply_sbtp_packet(packet, mesh_builder.get_object_node(_selected_object_id))
-	if not oid.is_empty():
-		topo_overlay.set_active_target(oid, mesh_builder.get_object_node(oid))
+	var peek_oid: String = EditTopologyOverlay.peek_sbtp_object_id(packet)
+	if peek_oid.is_empty():
+		return
+	var target_node: Node3D = mesh_builder.get_object_node(peek_oid)
+	var oid: String = topo_overlay.apply_sbtp_packet(packet, target_node, false)
+	if oid.is_empty():
+		return
+	var tc: EditTopologyOverlay.TopologyCache = topo_overlay.get_topology(oid)
+	var is_local_wp: bool = (_active_blender_ui_mode == "weight_paint") or (uv_paint != null and uv_paint.active_mode == "weight_paint")
+	var local_wp_oid: String = ""
+	if is_local_wp:
+		local_wp_oid = uv_paint.target_object_id if (uv_paint != null and not uv_paint.target_object_id.is_empty()) else _selected_object_id
+		if local_wp_oid.is_empty() or mesh_builder.is_armature_object(local_wp_oid):
+			var skinned: String = mesh_builder.get_skinned_mesh_for_armature(_selected_object_id)
+			if not skinned.is_empty():
+				local_wp_oid = skinned
+	var is_local_edit: bool = _in_edit_mode or _active_blender_ui_mode == "edit" or _selection_mode != "object"
+	var should_activate: bool = false
+	if is_local_wp and not local_wp_oid.is_empty() and oid == local_wp_oid:
+		should_activate = (tc != null and tc.has_weights)
+	elif is_local_edit and not _selected_object_id.is_empty() and oid == _selected_object_id:
+		should_activate = (tc != null and (tc.edit_active or tc.has_seams))
+	elif (not is_local_edit) and (not is_local_wp) and not _selected_object_id.is_empty() and oid == _selected_object_id:
+		should_activate = (tc != null and tc.has_seams)
+	if should_activate:
+		topo_overlay.set_active_target(oid, target_node)
+	elif oid == topo_overlay._active_object_id and tc != null and (not tc.edit_active) and (not tc.has_seams) and not (is_local_wp and tc.has_weights):
+		topo_overlay.visible = false
 	_refresh_selection_ui_state()
 
 
@@ -2495,29 +2607,85 @@ func _on_bone_selected(arm_id: String, bone_name: String, part: String, additive
 	_show_toast("Bone: %s (%s)" % [bone_name, part.to_upper()], Color(1.0, 0.86, 0.28) if _in_edit_mode else Color(0.28, 0.94, 1.0))
 
 
-func _resolve_active_radial_context_kind() -> String:
+func _resolve_secondary_radial_kind(base_kind: String) -> String:
+	match base_kind:
+		"edit":
+			return "edit_secondary"
+		"sculpt":
+			return "sculpt_secondary"
+		"weight_paint":
+			return "weight_secondary"
+		"pose", "armature_pose":
+			return "pose_secondary"
+		"gp3":
+			return "gp3_secondary"
+		_:
+			return "object_secondary"
+
+
+func _resolve_active_radial_context_kind(include_secondary: bool = true) -> String:
+	var base_kind: String = ""
+	var ui_m: String = _active_blender_ui_mode.to_lower()
+	var t_low: String = _active_tool.to_lower()
 	if node_graph != null and node_graph.visible:
-		return "nodes"
-	if _active_blender_ui_mode == "weight_paint" or (uv_paint != null and uv_paint.active_mode == "weight_paint"):
-		return "weight_paint"
-	if _active_blender_ui_mode == "sculpt" or _active_tool == "sculpt" or _active_tool.begins_with("sculpt_"):
-		return "sculpt"
-	if _active_blender_ui_mode == "texture_paint" or _active_tool == "texture_paint" or (uv_paint != null and uv_paint.active_mode == "texture_paint"):
-		return "paint"
-	# Keep full Edit / Armature radial actions available even while Orb Select is active!
-	if _is_selected_object_armature() and (_in_edit_mode or _active_blender_ui_mode == "edit"):
-		return "armature_edit"
-	if _is_selected_object_armature() and (_active_blender_ui_mode == "pose" or _active_tool == "pose"):
-		return "armature_pose"
-	if _in_edit_mode or _active_blender_ui_mode == "edit":
-		return "edit"
-	if _active_tool == "orb_select":
-		return "orb_select"
-	if _active_blender_ui_mode == "animation" or (spatial_timeline != null and spatial_timeline.visible) or _active_tool == "pose":
-		return "animation"
-	if not _selected_object_id.is_empty():
-		return "object"
-	return vr_rig.get_hovered_context_kind()
+		base_kind = "nodes"
+	elif ui_m in ["gp3_draw", "gp3", "draw", "paint_grease_pencil"] or t_low in ["gp3_draw", "gp3"]:
+		base_kind = "gp3"
+	elif ui_m == "vertex_paint" or t_low == "vertex_paint":
+		base_kind = "vertex_paint"
+	elif ui_m == "weight_paint" or (uv_paint != null and uv_paint.active_mode == "weight_paint"):
+		base_kind = "weight_paint"
+	elif ui_m == "curves_sculpt" or t_low == "curves_sculpt":
+		base_kind = "curves_sculpt"
+	elif ui_m == "particle_edit" or t_low == "particle_edit":
+		base_kind = "particle_edit"
+	elif ui_m == "sculpt" or t_low == "sculpt" or t_low.begins_with("sculpt_"):
+		base_kind = "sculpt"
+	elif ui_m == "texture_paint" or t_low == "texture_paint" or (uv_paint != null and uv_paint.active_mode == "texture_paint"):
+		base_kind = "paint"
+	# Keep full Edit / Armature / Curve radial actions available even while Orb Select is active!
+	elif _is_selected_object_armature() and (_in_edit_mode or ui_m == "edit"):
+		base_kind = "armature_edit"
+	elif _is_selected_object_armature() and (ui_m == "pose" or t_low == "pose"):
+		base_kind = "armature_pose"
+	elif (_in_edit_mode or ui_m == "edit") and not _selected_object_id.is_empty() and mesh_builder != null and str(mesh_builder.get_object_meta(_selected_object_id).get("obj_type", "")).to_upper() in ["CURVE", "SURFACE"]:
+		base_kind = "curve_edit"
+	elif _in_edit_mode or ui_m == "edit":
+		base_kind = "edit"
+	elif window_mgr != null and window_mgr.is_panel_visible("vse_editor"):
+		base_kind = "vse"
+	elif window_mgr != null and window_mgr.is_panel_visible("motion_track"):
+		base_kind = "clip_mask" if (ui_m == "clip_mask" or bool(get_meta(&"clip_mask_mode", false))) else "clip_track"
+	elif window_mgr != null and window_mgr.is_panel_visible("uv_editor"):
+		base_kind = "uv_editor"
+	elif window_mgr != null and window_mgr.is_panel_visible("image_editor"):
+		base_kind = "image_editor"
+	elif spatial_timeline != null and spatial_timeline.visible and spatial_timeline._active_editor_tab == "graph":
+		base_kind = "graph_editor"
+	elif spatial_timeline != null and spatial_timeline.visible and spatial_timeline._active_editor_tab == "nla":
+		base_kind = "nla_editor"
+	elif t_low == "orb_select":
+		base_kind = "orb_select"
+	elif ui_m == "physics":
+		base_kind = "physics_quick"
+	elif ui_m == "animation" or (spatial_timeline != null and spatial_timeline.visible) or t_low == "pose":
+		base_kind = "animation"
+	elif not _selected_object_id.is_empty():
+		base_kind = "object"
+	else:
+		base_kind = vr_rig.get_hovered_context_kind()
+
+	if include_secondary and vr_rig != null and vr_rig.input_router != null and vr_rig.input_router.is_secondary_radial_flick_active():
+		return _resolve_secondary_radial_kind(base_kind)
+	return base_kind
+
+
+func _set_status_strip_idle() -> void:
+	if workspace_palette != null:
+		if workspace_palette.has_method(&"set_status_idle"):
+			workspace_palette.call(&"set_status_idle")
+		else:
+			workspace_palette.set_status_text("")
 
 
 func _apply_blender_context(ctx: Dictionary, originator_id: String = "") -> void:
@@ -2543,6 +2711,20 @@ func _apply_blender_context(ctx: Dictionary, originator_id: String = "") -> void
 	if node_graph != null and node_graph.visible:
 		ui_mode = "nodes"
 
+	var prev_ui_mode: String = _active_blender_ui_mode
+	var mode_changed: bool = (ui_mode != prev_ui_mode)
+
+	# On any mode switch, cleanly cancel active VR/Desktop modals, hide modal banner, and reset status strip to Idle!
+	if mode_changed:
+		if vr_rig != null:
+			vr_rig.cancel_active_interaction(false)
+		if desktop_ctrl != null:
+			desktop_ctrl.cancel_active_modal(false)
+		if _modal_banner != null:
+			_modal_banner.visible = false
+			_modal_banner.text = ""
+		_set_status_strip_idle()
+
 	_active_blender_ui_mode = ui_mode
 	_in_edit_mode = (ui_mode == "edit")
 	if ui_mode == "edit" and sel_type != "ARMATURE":
@@ -2553,8 +2735,52 @@ func _apply_blender_context(ctx: Dictionary, originator_id: String = "") -> void
 		_set_selection_mode("object")
 
 	var is_wp: bool = (ui_mode == "weight_paint")
+	var is_tp: bool = (ui_mode == "texture_paint")
 	topo_overlay.set_weight_overlay_enabled(is_wp)
 	mesh_builder.set_active_bone_highlight(is_wp or ui_mode == "animation")
+	mesh_builder.set_weight_paint_visual_mode(is_wp)
+
+	# Keep SpatialUVPaintController & VRInputRouter synchronized on Weight Paint / Texture Paint transitions!
+	if uv_paint != null:
+		var paint_oid: String = aobj if not aobj.is_empty() else _selected_object_id
+		if is_wp:
+			if not paint_oid.is_empty() and mesh_builder.is_armature_object(paint_oid):
+				var skinned_ctx: String = mesh_builder.get_skinned_mesh_for_armature(paint_oid)
+				if not skinned_ctx.is_empty():
+					paint_oid = skinned_ctx
+			var synced_vg: String = str(ctx.get("active_vgroup", "")).strip_edges()
+			uv_paint.weight_group_name = synced_vg
+			if uv_paint.active_mode != "weight_paint" or uv_paint.target_object_id != paint_oid:
+				uv_paint.set_paint_mode("weight_paint", paint_oid)
+		elif is_tp:
+			if uv_paint.active_mode != "texture_paint" or uv_paint.target_object_id != paint_oid:
+				uv_paint.set_paint_mode("texture_paint", paint_oid)
+		elif not uv_paint.active_mode.is_empty():
+			uv_paint.set_paint_mode("", "")
+
+	if vr_rig != null and vr_rig.input_router != null:
+		if is_wp:
+			vr_rig.input_router.set_active_interaction_mode("weight_paint")
+		elif is_tp:
+			vr_rig.input_router.set_active_interaction_mode("texture_paint")
+		elif ui_mode == "sculpt":
+			vr_rig.input_router.set_active_interaction_mode("sculpt")
+		elif ui_mode == "edit":
+			vr_rig.input_router.set_active_interaction_mode("edit")
+		elif vr_rig.input_router.active_interaction_mode != "object":
+			vr_rig.input_router.set_active_interaction_mode("object")
+
+	# Clean up secondary mode tools & overlays when returning to Object mode
+	if mode_changed and ui_mode == "object":
+		if _active_tool in ["sculpt", "gp3_draw", "texture_paint", "weight_paint"] or _active_tool.begins_with("sculpt_"):
+			_set_active_tool("select")
+		mesh_builder.clear_subobject_selection()
+		mesh_builder.set_proportional_visual(false, 0.0)
+		if topo_overlay != null:
+			topo_overlay.show_drag_sphere(Vector3.ZERO, 0.1, false)
+			topo_overlay.show_proportional_sphere(Vector3.ZERO, 0.1, false)
+		_set_status_strip_idle()
+
 	if transform_gizmo != null:
 		transform_gizmo.set_context_mode(ui_mode)
 	if workspace_palette != null:
@@ -2748,13 +2974,25 @@ func _set_weight_paint_mode(on_wp: bool, oid: String, sync_blender: bool = true)
 		var resolved_mesh: String = mesh_builder.get_skinned_mesh_for_armature(oid)
 		if not resolved_mesh.is_empty():
 			wp_oid = resolved_mesh
+	if on_wp and sync_blender:
+		var wp_type: String = str(mesh_builder.get_object_meta(wp_oid).get("obj_type", "")).to_upper() if (mesh_builder != null and not wp_oid.is_empty()) else ""
+		if wp_oid.is_empty() or (not wp_type.is_empty() and wp_type != "MESH"):
+			_show_toast("Select a Mesh (or rigged Armature) to enter Weight Paint", Color(1.0, 0.72, 0.28))
+			return
 	if uv_paint != null:
+		if on_wp:
+			uv_paint.weight_group_name = ""
 		uv_paint.set_paint_mode("weight_paint" if on_wp else "", wp_oid if on_wp else "")
 	if topo_overlay != null:
 		topo_overlay.set_weight_overlay_enabled(on_wp)
 	if mesh_builder != null:
 		mesh_builder.set_active_bone_highlight(on_wp)
 		mesh_builder.set_weight_paint_visual_mode(on_wp)
+	if vr_rig != null and vr_rig.input_router != null:
+		if on_wp:
+			vr_rig.input_router.set_active_interaction_mode("weight_paint")
+		elif vr_rig.input_router.active_interaction_mode == "weight_paint":
+			vr_rig.input_router.set_active_interaction_mode("object")
 	if not sync_blender:
 		return
 	_in_edit_mode = false
@@ -2869,7 +3107,27 @@ func _apply_local_selection_state(active_id: String) -> void:
 	if uv_editor != null:
 		uv_editor.set_active_object(active_id)
 	if uv_paint != null and not uv_paint.active_mode.is_empty():
-		uv_paint.target_object_id = active_id
+		if uv_paint.active_mode == "weight_paint":
+			var wp_sel_target: String = active_id
+			if not active_id.is_empty() and mesh_builder != null and mesh_builder.is_armature_object(active_id):
+				var skinned_sel: String = mesh_builder.get_skinned_mesh_for_armature(active_id)
+				if not skinned_sel.is_empty():
+					wp_sel_target = skinned_sel
+			var wp_sel_type: String = str(mesh_builder.get_object_meta(wp_sel_target).get("obj_type", "")).to_upper() if (mesh_builder != null and not wp_sel_target.is_empty()) else ""
+			if not wp_sel_target.is_empty() and (wp_sel_type.is_empty() or wp_sel_type == "MESH"):
+				uv_paint.target_object_id = wp_sel_target
+		else:
+			uv_paint.target_object_id = active_id
+	if spatial_timeline != null:
+		spatial_timeline.set_target_object(active_id)
+	if node_graph != null and node_graph.visible and node_graph.tree_kind.to_upper() != "COMPOSITOR":
+		if active_id.is_empty():
+			node_graph.set_graph_visible(false)
+		elif active_id != node_graph.owner_object_id:
+			if network.is_connected_and_ready():
+				network.send_command("unpack_node_tree", active_id, {"tree_kind": node_graph.tree_kind})
+			else:
+				node_graph.owner_object_id = active_id
 	if outliner_panel != null:
 		outliner_panel.refresh(mesh_builder.get_outliner_entries(), mesh_builder.get_collections(), active_id)
 	var sel_meta: Dictionary = mesh_builder.get_object_meta(active_id) if not active_id.is_empty() else {}
@@ -3011,12 +3269,24 @@ func _on_subobject_scale_requested(object_id: String, scale_factor: float, recor
 	network.send_command("scale_elements", object_id, params)
 
 
+func _get_active_subobject_transform_meta() -> Dictionary:
+	if (_is_vr_mode or (vr_rig != null and vr_rig.is_active())) and vr_rig != null:
+		return vr_rig.get_last_subobject_transform_meta()
+	if desktop_ctrl != null:
+		return desktop_ctrl.get_last_subobject_transform_meta()
+	return {"space": "world"}
+
+
 func _on_subobject_scale_vec_requested(object_id: String, scale_vec: Vector3, record_undo: bool) -> void:
 	if not network.is_connected_and_ready():
 		return
+	var xmeta: Dictionary = _get_active_subobject_transform_meta()
 	var params: Dictionary = mesh_builder.get_selection_params()
 	params["scale_vec"] = [scale_vec.x, scale_vec.y, scale_vec.z]
 	params["scale_factor"] = (scale_vec.x + scale_vec.y + scale_vec.z) / 3.0
+	params["space"] = str(xmeta.get("space", "world"))
+	if xmeta.has("basis_rot"):
+		params["basis_rot"] = xmeta["basis_rot"]
 	params["record_undo"] = record_undo
 	_apply_edit_subobject_modifiers(params)
 	network.send_command("scale_elements", object_id, params)
@@ -3025,9 +3295,11 @@ func _on_subobject_scale_vec_requested(object_id: String, scale_vec: Vector3, re
 func _on_subobject_rotate_requested(object_id: String, delta_rot: Quaternion, record_undo: bool) -> void:
 	if not network.is_connected_and_ready():
 		return
+	var xmeta: Dictionary = _get_active_subobject_transform_meta()
 	var q: Quaternion = delta_rot.normalized()
 	var params: Dictionary = mesh_builder.get_selection_params()
 	params["delta_rot"] = [q.x, q.y, q.z, q.w]
+	params["space"] = str(xmeta.get("space", "world"))
 	params["record_undo"] = record_undo
 	_apply_edit_subobject_modifiers(params)
 	network.send_command("rotate_elements", object_id, params)
@@ -3179,8 +3451,8 @@ func _handle_quick_action(action_name: String) -> void:
 			_request_toggle_vr_mode()
 		"toggle_blender_gui":
 			_request_toggle_blender_gui()
-		"open_network":
-			_handle_v2_action("open_network")
+		"open_network", "repeat_last", "open_quick_favorites", "open_viewport_popovers", "open_f9":
+			_handle_v2_action(action_name)
 		"insert_keyframe", "play_pause", "toggle_timeline", "toggle_autokey", "toggle_onion":
 			_handle_v2_action(action_name)
 		"toggle_portal":
@@ -3450,6 +3722,14 @@ func _on_connected_to_relay(welcome: Dictionary) -> void:
 	_get_session_hud()._on_connected_to_relay(welcome)
 
 func _on_disconnected_from_relay(reason: String) -> void:
+	if vr_rig != null:
+		vr_rig.cancel_active_interaction(false)
+	if desktop_ctrl != null:
+		desktop_ctrl.cancel_active_modal()
+	if _modal_banner != null:
+		_modal_banner.visible = false
+		_modal_banner.text = ""
+	_set_status_strip_idle()
 	_get_session_hud()._on_disconnected_from_relay(reason)
 
 func _on_kicked_from_session(reason: String) -> void:
@@ -3485,8 +3765,11 @@ func _on_cmd_ack(ack: Dictionary) -> void:
 		_get_session_hud()._on_prepare_gui_handoff_ack(ack)
 		return
 	var msg: String = str(ack.get("message", ""))
+	var ack_sender: String = str(ack.get("sender_id", ""))
+	var is_local_sender: bool = ack_sender.is_empty() or ack_sender == network.peer_id
 	if not ok:
-		_show_toast(msg, Color(1.0, 0.44, 0.36))
+		if is_local_sender and not msg.is_empty():
+			_show_toast(msg, Color(1.0, 0.44, 0.36))
 	elif str(ack.get("sender_id", "")) == network.peer_id and not msg.is_empty():
 		if op_name == "parent_to_armature":
 			var bound_arm_id: String = str(ack.get("object_id", ""))
@@ -3580,6 +3863,8 @@ func _update_stats_readout() -> void:
 
 
 func _show_toast(message: String, color: Color) -> void:
+	_status_toast_gen += 1
+	var toast_gen: int = _status_toast_gen
 	if workspace_palette != null and not message.is_empty():
 		workspace_palette.set_status_text(message)
 	if spatial_env != null and _is_vr_mode:
@@ -3615,7 +3900,12 @@ func _show_toast(message: String, color: Color) -> void:
 	var tween: Tween = create_tween()
 	tween.tween_interval(3.4)
 	tween.tween_property(panel, "modulate:a", 0.0, 0.45)
-	tween.tween_callback(panel.queue_free)
+	tween.tween_callback(func() -> void:
+		if is_instance_valid(panel):
+			panel.queue_free()
+		if _status_toast_gen == toast_gen and (vr_rig == null or not vr_rig.is_single_shot_modal_active()) and (desktop_ctrl == null or desktop_ctrl._modal_mode.is_empty()):
+			_set_status_strip_idle()
+	)
 
 
 func _apply_local_viewport_option(popover: String, key: String, val: Variant) -> void:

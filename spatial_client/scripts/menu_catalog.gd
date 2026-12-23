@@ -202,7 +202,7 @@ static func get_radial_items(target_kind: String, edit_comp_mode: String = "vert
 				{"id": "insert_keyframe_keyingset", "icon": "◆", "label": "Keying Set", "hotkey": "K", "color": Color(0.45, 0.88, 1.0)},
 				{"id": "pose_motion_paths", "icon": "∿", "label": "Motion Paths", "hotkey": "Paths", "color": Color(0.36, 0.96, 0.68)},
 			]
-		"gp3_secondary", "gp3_primitives":
+		"gp3", "gp3_draw", "gp3_secondary", "gp3_primitives":
 			return [
 				{"id": "gp3_line", "icon": "╱", "label": "GP3 Line", "hotkey": "Line", "color": Color(0.28, 0.90, 1.0)},
 				{"id": "gp3_box", "icon": "▭", "label": "GP3 Box", "hotkey": "Box", "color": Color(0.26, 0.94, 0.78)},
@@ -547,7 +547,7 @@ static func get_workspace_tiles(ws_name: String) -> Array[Array]:
 				["act:gp3_vertex_paint", "GP3 Vert Paint", "[GP3]"],
 				["act:add_ribbon_stroke", "+ 3D Ribbon", "[Stroke]"],
 				["tool:curve_draw", "3D Curve Tube", "[Curve]"],
-				["act:mode:paint", "Texture Paint", "[Tex]"],
+				["act:mode:texture_paint", "Texture Paint", "[Tex]"],
 				["act:mode:weight_paint", "Weight Paint", "[Wts]"],
 				["act:voxel_remesh", "Voxel Remesh", "[Ctrl+R]"],
 				["act:toggle_sym_x", "Symmetry X", "[Sym X]"],
@@ -563,7 +563,7 @@ static func get_workspace_tiles(ws_name: String) -> Array[Array]:
 				["swatch:emerald", "Emerald", "[PBR]"],
 				["swatch:neon_glow", "Neon Glow", "[Emit]"],
 				["swatch:glass", "Glass", "[Trans]"],
-				["act:mode:paint", "Texture Paint", "[Paint]"],
+				["act:mode:texture_paint", "Texture Paint", "[Paint]"],
 				["act:open_uv_editor", "UV Editor", "[UV]"],
 				["act:unpack_shader", "3D Shader Nodes", "[Nodes]"],
 				["act:open_texture_nodes", "Texture Nodes", "[Tex]"],
@@ -651,7 +651,7 @@ static func get_primitive_tiles() -> Array[Array]:
 static func get_window_tiles() -> Array[Array]:
 	return [
 		["act:open_network", "Network / Host", "[TLS/Auth]"],
-		["act:toggle_vr_mode", "VR <-> Desktop", "[F9]"],
+		["act:toggle_vr_mode", "VR <-> Desktop", "[F8]"],
 		["act:toggle_properties", "Properties", "[Panel]"],
 		["act:toggle_outliner", "Outliner", "[Panel]"],
 		["act:open_uv_editor", "UV Editor", "[Panel]"],

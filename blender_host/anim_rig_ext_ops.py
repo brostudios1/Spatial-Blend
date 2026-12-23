@@ -124,37 +124,110 @@ class AnimRigExtOpsHandler:
             return self._err("armature_ext", object_id, f"Unknown collection op: {coll_op}")
 
         elif op_type == "bone_edit":
-            if obj.mode != 'EDIT':
-                return self._err("armature_ext", object_id, "Must be in edit mode")
+            vl = bpy.context.view_layer
+            prev_active = vl.objects.active
+            prev_mode = getattr(obj, "mode", "OBJECT")
+            prev_active_mode = getattr(prev_active, "mode", "OBJECT") if prev_active is not None else "OBJECT"
+            prev_selected = [o for o in bpy.context.scene.objects if o.select_get()]
 
             edit_op = params.get("edit_op")
-            if edit_op == "fill_between_joints":
-                sel = [eb for eb in arm.edit_bones if eb.select]
-                if len(sel) >= 2:
-                    new_bone = arm.edit_bones.new("FillBone")
-                    new_bone.head = sel[0].tail.copy()
-                    new_bone.tail = sel[1].head.copy()
-                    if (new_bone.tail - new_bone.head).length < 1e-5:
-                        new_bone.tail = new_bone.head + Vector((0.0, 0.0, 0.25))
-                    new_bone.parent = sel[0]
-                    return self._ok("armature_ext", object_id, f"Created fill bone '{new_bone.name}'", data={"bone_name": new_bone.name}, dirty=True)
+            try:
+                if prev_active is not None and prev_active != obj and prev_active_mode != "OBJECT":
+                    try:
+                        with bpy.context.temp_override(active_object=prev_active, selected_objects=[prev_active]):
+                            bpy.ops.object.mode_set(mode="OBJECT")
+                    except Exception:
+                        pass
+
+                vl.objects.active = obj
+                obj.select_set(True)
+
+                with bpy.context.temp_override(active_object=obj, selected_objects=[obj], selected_editable_objects=[obj]):
+                    if obj.mode != "EDIT":
+                        bpy.ops.object.mode_set(mode="EDIT")
+
+                    requested = []
+                    if params.get("bone_name"):
+                        requested.append(params["bone_name"])
+                    if params.get("bone_names"):
+                        requested.extend(list(params["bone_names"]))
+                    requested = [n for n in requested if n]
+
+                    if requested:
+                        matched = []
+                        for eb in arm.edit_bones:
+                            if eb.name in requested:
+                                eb.select = True
+                                eb.select_head = True
+                                eb.select_tail = True
+                                matched.append(eb)
+                            else:
+                                eb.select = False
+                                eb.select_head = False
+                                eb.select_tail = False
+                        if matched:
+                            arm.edit_bones.active = matched[0]
+                    elif not any(eb.select for eb in arm.edit_bones):
+                        for eb in arm.edit_bones:
+                            eb.select = True
+                            eb.select_head = True
+                            eb.select_tail = True
+
+                    if edit_op == "fill_between_joints":
+                        sel = [eb for eb in arm.edit_bones if eb.select]
+                        if len(sel) >= 2:
+                            new_bone = arm.edit_bones.new("FillBone")
+                            new_bone.head = sel[0].tail.copy()
+                            new_bone.tail = sel[1].head.copy()
+                            if (new_bone.tail - new_bone.head).length < 1e-5:
+                                new_bone.tail = new_bone.head + Vector((0.0, 0.0, 0.25))
+                            new_bone.parent = sel[0]
+                            return self._ok("armature_ext", object_id, f"Created fill bone '{new_bone.name}'", data={"bone_name": new_bone.name}, dirty=True)
+                        try:
+                            bpy.ops.armature.fill()
+                            return self._ok("armature_ext", object_id, "Filled bone between joints", dirty=True)
+                        except Exception as exc:
+                            return self._err("armature_ext", object_id, f"fill_between_joints requires >=2 selected bones: {exc}")
+                    elif edit_op == "switch_direction":
+                        bpy.ops.armature.switch_direction()
+                    elif edit_op == "split_bones":
+                        bpy.ops.armature.split()
+                    elif edit_op == "separate_bones":
+                        bpy.ops.armature.separate()
+                    elif edit_op == "auto_name_lr":
+                        bpy.ops.armature.autoside_names(type='XAXIS')
+                    elif edit_op == "flip_names":
+                        bpy.ops.armature.flip_names()
+                    else:
+                        return self._err("armature_ext", object_id, f"Unknown edit op: {edit_op}")
+            except Exception as exc:
+                return self._err("armature_ext", object_id, f"bone_edit failed: {exc}")
+            finally:
                 try:
-                    bpy.ops.armature.fill()
-                    return self._ok("armature_ext", object_id, "Filled bone between joints", dirty=True)
-                except Exception as exc:
-                    return self._err("armature_ext", object_id, f"fill_between_joints requires >=2 selected bones: {exc}")
-            elif edit_op == "switch_direction":
-                bpy.ops.armature.switch_direction()
-            elif edit_op == "split_bones":
-                bpy.ops.armature.split()
-            elif edit_op == "separate_bones":
-                bpy.ops.armature.separate()
-            elif edit_op == "auto_name_lr":
-                bpy.ops.armature.autoside_names(type='XAXIS')
-            elif edit_op == "flip_names":
-                bpy.ops.armature.flip_names()
-            else:
-                return self._err("armature_ext", object_id, f"Unknown edit op: {edit_op}")
+                    if prev_mode != "EDIT":
+                        if getattr(obj, "mode", "OBJECT") != "OBJECT":
+                            with bpy.context.temp_override(active_object=obj, selected_objects=[obj], selected_editable_objects=[obj]):
+                                bpy.ops.object.mode_set(mode="OBJECT")
+                        if prev_mode == "POSE":
+                            with bpy.context.temp_override(active_object=obj, selected_objects=[obj], selected_editable_objects=[obj]):
+                                bpy.ops.object.mode_set(mode="POSE")
+                except Exception:
+                    pass
+                try:
+                    if prev_mode != "EDIT":
+                        for o in bpy.context.scene.objects:
+                            try:
+                                o.select_set(o in prev_selected)
+                            except Exception:
+                                pass
+                        if prev_active is not None:
+                            try:
+                                vl.objects.active = prev_active
+                            except Exception:
+                                pass
+                    vl.update()
+                except Exception:
+                    pass
             return self._ok("armature_ext", object_id, f"Edit op {edit_op} done", dirty=True)
 
         elif op_type == "bone_envelope":
@@ -204,10 +277,61 @@ class AnimRigExtOpsHandler:
 
         elif op_type == "bone_settings":
             bname = params.get("bone_name", "")
+            if "use_connect" in params:
+                if obj.mode == 'EDIT':
+                    eb = arm.edit_bones.get(bname)
+                    if eb is None:
+                        return self._err("armature_ext", object_id, f"Bone {bname} not found")
+                    eb.use_connect = bool(params["use_connect"])
+                else:
+                    rig_ops = getattr(self.engine, "rig_ops", None) if self.engine is not None else None
+                    if rig_ops is not None and hasattr(rig_ops, "_edit_armature"):
+                        with rig_ops._edit_armature(obj) as edit_bones:
+                            eb = edit_bones.get(bname)
+                            if eb is None:
+                                return self._err("armature_ext", object_id, f"Bone {bname} not found")
+                            eb.use_connect = bool(params["use_connect"])
+                    else:
+                        vl = bpy.context.view_layer
+                        prev_active = vl.objects.active
+                        prev_mode = getattr(obj, "mode", "OBJECT")
+                        try:
+                            if prev_active is not None and prev_active != obj and getattr(prev_active, "mode", "OBJECT") != "OBJECT":
+                                try:
+                                    with bpy.context.temp_override(active_object=prev_active, selected_objects=[prev_active]):
+                                        bpy.ops.object.mode_set(mode="OBJECT")
+                                except Exception:
+                                    pass
+                            vl.objects.active = obj
+                            obj.select_set(True)
+                            with bpy.context.temp_override(active_object=obj, selected_objects=[obj], selected_editable_objects=[obj]):
+                                if obj.mode != "EDIT":
+                                    bpy.ops.object.mode_set(mode="EDIT")
+                                eb = arm.edit_bones.get(bname)
+                                if eb is None:
+                                    return self._err("armature_ext", object_id, f"Bone {bname} not found")
+                                eb.use_connect = bool(params["use_connect"])
+                        finally:
+                            try:
+                                if getattr(obj, "mode", "OBJECT") != "OBJECT":
+                                    with bpy.context.temp_override(active_object=obj, selected_objects=[obj], selected_editable_objects=[obj]):
+                                        bpy.ops.object.mode_set(mode="OBJECT")
+                                if prev_mode == "POSE":
+                                    with bpy.context.temp_override(active_object=obj, selected_objects=[obj], selected_editable_objects=[obj]):
+                                        bpy.ops.object.mode_set(mode="POSE")
+                            except Exception:
+                                pass
+                            try:
+                                if prev_active is not None:
+                                    vl.objects.active = prev_active
+                                vl.update()
+                            except Exception:
+                                pass
+
             bone = arm.edit_bones.get(bname) if obj.mode == 'EDIT' else arm.bones.get(bname)
             if not bone:
                 return self._err("armature_ext", object_id, f"Bone {bname} not found")
-            for k in ("use_deform", "use_connect", "use_inherit_rotation", "use_local_location", "use_envelope_multiply"):
+            for k in ("use_deform", "use_inherit_rotation", "use_local_location", "use_envelope_multiply"):
                 if k in params and hasattr(bone, k):
                     setattr(bone, k, bool(params[k]))
             return self._ok("armature_ext", object_id, f"Updated bone settings on '{bname}'", dirty=True)

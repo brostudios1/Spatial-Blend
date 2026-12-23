@@ -209,7 +209,7 @@ class SceneTreeHandler:
         mw = child.matrix_world.copy()
         child.parent = parent
         child.parent_type = "OBJECT"
-        child.matrix_parent_inverse = parent.matrix_world.inverted()
+        child.matrix_parent_inverse = parent.matrix_world.inverted_safe()
         child.matrix_world = mw
         self.engine.revision += 1
         return OpResult(

@@ -67,6 +67,7 @@ var _router: VRInputRouter = null
 var _active_editor: String = "graph"
 var _active_object_id: String = "Cube"
 var _active_pref_cat: String = "editing"
+var _active_vse_strip_name: String = ""
 var _tab_buttons: Dictionary = {}
 var _body_box: VBoxContainer = null
 var _cached_panels: Dictionary = {}
@@ -91,6 +92,37 @@ func set_active_object(oid: String) -> void:
 		_active_object_id = oid
 
 
+func set_active_vse_strip(strip_name: String) -> void:
+	_active_vse_strip_name = strip_name
+
+
+func _extract_vse_strip_from_panels(panels: Array) -> String:
+	for p_v in panels:
+		if not (p_v is Dictionary):
+			continue
+		var rpath: String = str((p_v as Dictionary).get("rna_path", ""))
+		if rpath.begins_with("vse_strip:"):
+			var rest: String = rpath.substr(10)
+			var dot_i: int = rest.find(".")
+			return rest.substr(0, dot_i) if dot_i >= 0 else rest
+		elif rpath.begins_with("vse_mod:"):
+			var parts: PackedStringArray = rpath.split(":")
+			if parts.size() >= 2 and not parts[1].is_empty():
+				return parts[1]
+	return ""
+
+
+func _resolve_active_vse_strip_name() -> String:
+	if not _active_vse_strip_name.is_empty():
+		return _active_vse_strip_name
+	var cached_v: Variant = _cached_panels.get("vse", [])
+	if cached_v is Array:
+		var from_cached: String = _extract_vse_strip_from_panels(cached_v as Array)
+		if not from_cached.is_empty():
+			return from_cached
+	return _extract_vse_strip_from_panels(_default_panels("vse"))
+
+
 func open_editor(editor_id: String, cam_xf: Transform3D) -> void:
 	if _window_mgr == null:
 		return
@@ -109,14 +141,27 @@ func open_editor(editor_id: String, cam_xf: Transform3D) -> void:
 	_window_mgr.set_panel_visible(PANEL_ID, true)
 	_window_mgr.bring_panel_to_front(PANEL_ID)
 	_rebuild_body()
-	command_requested.emit("get_editor_inspector", _active_object_id, {"editor": _active_editor, "category": _active_pref_cat})
+	var req_params: Dictionary = {"editor": _active_editor, "category": _active_pref_cat}
+	if _active_editor == "vse" and not _active_vse_strip_name.is_empty():
+		req_params["strip_name"] = _active_vse_strip_name
+	command_requested.emit("get_editor_inspector", _active_object_id, req_params)
 
 
 func apply_editor_inspector_state(data: Dictionary) -> void:
+	if not (data.has("panels") and data.get("panels") is Array):
+		return
 	var ed: String = str(data.get("editor", _active_editor)).to_lower()
 	var panels_v: Variant = data.get("panels", [])
 	if panels_v is Array:
 		_cached_panels[ed] = (panels_v as Array).duplicate(true)
+		if ed == "vse":
+			var explicit_strip: String = str(data.get("strip_name", ""))
+			if not explicit_strip.is_empty():
+				_active_vse_strip_name = explicit_strip
+			else:
+				var inferred: String = _extract_vse_strip_from_panels(panels_v as Array)
+				if not inferred.is_empty():
+					_active_vse_strip_name = inferred
 	if ed == _active_editor:
 		_rebuild_body()
 
@@ -233,7 +278,11 @@ func _rebuild_body() -> void:
 			pop2.add_item(str(VSE_MOD_TYPES_20[i][1]), i)
 		pop2.id_pressed.connect(func(id: int) -> void:
 			if id >= 0 and id < VSE_MOD_TYPES_20.size():
-				command_requested.emit("vse_ext", "", {"action": "add_strip_modifier", "mod_type": str(VSE_MOD_TYPES_20[id][0])})
+				command_requested.emit("vse_ext", "", {
+					"action": "add_strip_modifier",
+					"strip_name": _resolve_active_vse_strip_name(),
+					"mod_type": str(VSE_MOD_TYPES_20[id][0]),
+				})
 		)
 		_body_box.add_child(add_vse)
 	elif _active_editor == "preferences":

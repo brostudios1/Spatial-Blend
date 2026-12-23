@@ -28,6 +28,76 @@ func _get_active_image_or_warn() -> String:
 	return img
 
 
+func _get_object_type(oid: String) -> String:
+	if oid.is_empty() or m == null or m.mesh_builder == null:
+		return ""
+	var meta: Dictionary = m.mesh_builder.get_object_meta(oid)
+	var otype: String = str(meta.get("obj_type", "")).strip_edges().to_upper()
+	if not otype.is_empty():
+		return otype
+	if m.mesh_builder.has_method("is_armature_object") and m.mesh_builder.is_armature_object(oid):
+		return "ARMATURE"
+	return ""
+
+
+func _is_compositor_tree() -> bool:
+	if m == null or m.node_graph == null:
+		return false
+	return str(m.node_graph.tree_kind).strip_edges().to_upper() == "COMPOSITOR"
+
+
+func _has_node_target(oid: String) -> bool:
+	return (not oid.is_empty()) or _is_compositor_tree()
+
+
+func _get_active_mask_name() -> String:
+	if m == null:
+		return "SpatialMask"
+	var meta_name: String = str(m.get_meta(&"active_mask_name", "")).strip_edges()
+	if not meta_name.is_empty():
+		return meta_name
+	var mtp: Variant = m.get("motion_track_panel")
+	if mtp != null and mtp.has_method("get_active_mask_name"):
+		var panel_name: String = str(mtp.call("get_active_mask_name")).strip_edges()
+		if not panel_name.is_empty():
+			return panel_name
+	return "SpatialMask"
+
+
+func _cleanup_before_mode_switch(oid: String, next_mode: String) -> void:
+	if m == null:
+		return
+	if m.vr_rig != null:
+		if m.vr_rig.has_method("cancel_active_interaction"):
+			m.vr_rig.call("cancel_active_interaction")
+		if m.vr_rig.has_method("cancel_single_shot_modal"):
+			m.vr_rig.call("cancel_single_shot_modal")
+		if m.vr_rig.has_method("cancel_active_grab"):
+			m.vr_rig.call("cancel_active_grab")
+	if m.desktop_ctrl != null:
+		if m.desktop_ctrl.has_method("cancel_active_modal"):
+			m.desktop_ctrl.call("cancel_active_modal")
+		elif m.desktop_ctrl.has_method("_cancel_modal_transform"):
+			m.desktop_ctrl.call("_cancel_modal_transform")
+	if m.workspace_palette != null and m.workspace_palette.has_method("set_status_idle"):
+		m.workspace_palette.call("set_status_idle")
+	if next_mode != "weight_paint":
+		m._set_weight_paint_mode(false, oid, false)
+		if m.mesh_builder != null and m.mesh_builder.has_method("set_weight_paint_visual_mode"):
+			m.mesh_builder.set_weight_paint_visual_mode(false)
+	if next_mode != "texture_paint" and next_mode != "weight_paint":
+		if m.uv_paint != null and not m.uv_paint.active_mode.is_empty():
+			m.uv_paint.set_paint_mode("", "")
+	if next_mode != "edit" and m.mesh_builder != null:
+		m.mesh_builder.clear_subobject_selection()
+		if m.mesh_builder.has_method("set_proportional_visual"):
+			m.mesh_builder.set_proportional_visual(false, 0.5, false)
+	if next_mode == "object" or next_mode == "edit":
+		var cur_tool: String = str(m._active_tool)
+		if cur_tool in ["sculpt", "gp3_draw", "texture_paint", "weight_paint", "vertex_paint", "pose"] or cur_tool.begins_with("sculpt_"):
+			m._set_active_tool("select")
+
+
 func dispatch(action_id: String) -> void:
 	var oid: String = m._get_target_object_id()
 	var cam_xf: Transform3D = m.vr_rig.get_camera_world_transform() if m._is_vr_mode else m.desktop_ctrl.get_camera_world_transform()
@@ -53,47 +123,90 @@ func dispatch(action_id: String) -> void:
 		m._show_toast("Viewport View: %s" % lbl, Color(0.36, 0.88, 1.0))
 		return
 	if action_id.begins_with("mode:"):
-		var md: String = action_id.substr(5)
-		var is_arm_sel: bool = m._is_selected_object_armature()
-		if md != "weight_paint" and md != "weight":
-			m._set_weight_paint_mode(false, oid, false)
+		var md: String = action_id.substr(5).strip_edges().to_lower()
+		var otype: String = _get_object_type(oid)
 		if md == "edit":
+			if oid.is_empty() or not (otype in ["MESH", "ARMATURE", "CURVE", "SURFACE", "FONT", "META", "LATTICE", "CURVES", "GREASEPENCIL"]):
+				m._show_toast("Select an editable object (Mesh, Armature, Curve, etc.) to enter Edit Mode", Color(1.0, 0.72, 0.28))
+				return
+			_cleanup_before_mode_switch(oid, "edit")
 			m._in_edit_mode = true
 			m._active_blender_ui_mode = "edit"
-			if is_arm_sel:
+			if otype == "ARMATURE":
 				m._set_selection_mode("object")
 			else:
 				m._set_selection_mode("vertex")
 			if m.transform_gizmo != null:
 				m.transform_gizmo.set_context_mode("edit")
 			if m.workspace_palette != null:
-				m.workspace_palette.set_blender_context_mode("edit", "ARMATURE" if is_arm_sel else "MESH", "vertex")
-			if not oid.is_empty():
-				m.network.send_command("set_edit_mode", oid, {"enabled": true})
+				m.workspace_palette.set_blender_context_mode("edit", otype, "vertex")
+			m.network.send_command("set_edit_mode", oid, {"enabled": true})
 		elif md == "sculpt":
+			if oid.is_empty() or not (otype in ["MESH", "GREASEPENCIL", "CURVES"]):
+				m._show_toast("Select a Mesh, Grease Pencil, or Curves object to enter Sculpt Mode", Color(1.0, 0.72, 0.28))
+				return
+			_cleanup_before_mode_switch(oid, "sculpt")
 			m._in_edit_mode = false
 			m._active_blender_ui_mode = "sculpt"
 			m._set_selection_mode("object")
 			m._set_active_tool("sculpt")
 			if m.workspace_palette != null:
-				m.workspace_palette.set_blender_context_mode("sculpt", "MESH", "object")
-			if not oid.is_empty():
-				m.network.send_command("set_blender_mode", oid, {"mode": "SCULPT"})
-		elif md == "draw":
+				m.workspace_palette.set_blender_context_mode("sculpt", otype, "object")
+			var sculpt_bmode: String = "SCULPT_GREASE_PENCIL" if otype == "GREASEPENCIL" else ("SCULPT_CURVES" if otype == "CURVES" else "SCULPT")
+			m.network.send_command("set_blender_mode", oid, {"mode": sculpt_bmode})
+		elif md == "paint" or md == "texture_paint":
+			if oid.is_empty() or otype != "MESH":
+				m._show_toast("Select a Mesh object to enter Texture Paint Mode", Color(1.0, 0.72, 0.28))
+				return
+			_cleanup_before_mode_switch(oid, "texture_paint")
+			m._in_edit_mode = false
+			m._active_blender_ui_mode = "texture_paint"
+			m._set_selection_mode("object")
+			if m.uv_paint != null:
+				m.uv_paint.set_paint_mode("texture_paint", oid)
+			m._set_active_tool("texture_paint")
+			if m.workspace_palette != null:
+				m.workspace_palette.set_blender_context_mode("texture_paint", "MESH", "object")
+			m.network.send_command("set_blender_mode", oid, {"mode": "TEXTURE_PAINT"})
+		elif md == "vertex_paint":
+			if oid.is_empty() or not (otype in ["MESH", "GREASEPENCIL"]):
+				m._show_toast("Select a Mesh or Grease Pencil object to enter Vertex Paint Mode", Color(1.0, 0.72, 0.28))
+				return
+			_cleanup_before_mode_switch(oid, "vertex_paint")
+			m._in_edit_mode = false
+			m._active_blender_ui_mode = "vertex_paint"
+			m._set_selection_mode("object")
+			m._set_active_tool("select")
+			if m.workspace_palette != null:
+				m.workspace_palette.set_blender_context_mode("vertex_paint", otype, "object")
+			var vp_bmode: String = "VERTEX_GREASE_PENCIL" if otype == "GREASEPENCIL" else "VERTEX_PAINT"
+			m.network.send_command("set_blender_mode", oid, {"mode": vp_bmode})
+		elif md == "draw" or md == "gp3_draw":
+			if otype in ["CAMERA", "LIGHT", "EMPTY", "ARMATURE", "LIGHT_PROBE", "SPEAKER"]:
+				m._show_toast("Cannot enter Grease Pencil Draw Mode on %s" % otype, Color(1.0, 0.72, 0.28))
+				return
+			_cleanup_before_mode_switch(oid, "gp3_draw")
 			m._in_edit_mode = false
 			m._active_blender_ui_mode = "gp3_draw"
 			m._set_selection_mode("object")
 			m._set_active_tool("gp3_draw")
 			if m.workspace_palette != null:
-				m.workspace_palette.set_blender_context_mode("gp3_draw", "GREASEPENCIL", "object")
-			m.network.send_command("set_blender_mode", oid, {"mode": "PAINT_GREASE_PENCIL"})
+				m.workspace_palette.set_blender_context_mode("gp3_draw", otype if not otype.is_empty() else "GREASEPENCIL", "object")
+			if otype == "GREASEPENCIL":
+				m.network.send_command("set_blender_mode", oid, {"mode": "PAINT_GREASE_PENCIL"})
 		elif md == "pose":
-			var arm_target: String = m.mesh_builder.get_bound_armature_id(oid) if m.mesh_builder != null else ""
-			if arm_target.is_empty() and m.mesh_builder != null:
-				arm_target = m.mesh_builder.get_first_armature_id()
+			var arm_target: String = ""
+			if otype == "ARMATURE":
+				arm_target = oid
+			elif otype == "MESH" or oid.is_empty():
+				if m.mesh_builder != null:
+					arm_target = m.mesh_builder.get_bound_armature_id(oid)
+					if arm_target.is_empty():
+						arm_target = m.mesh_builder.get_first_armature_id()
 			if arm_target.is_empty():
 				m._show_toast("Select an Armature or rigged Mesh to enter Pose Mode", Color(1.0, 0.72, 0.28))
 				return
+			_cleanup_before_mode_switch(arm_target, "pose")
 			if arm_target != m._selected_object_id:
 				m._on_local_object_selected(arm_target, false)
 			oid = arm_target
@@ -108,16 +221,25 @@ func dispatch(action_id: String) -> void:
 			m._set_active_tool("rotate")
 			m.network.send_command("set_blender_mode", arm_target, {"mode": "POSE"})
 		elif md == "weight_paint" or md == "weight":
-			m._set_weight_paint_mode(true, oid, true)
+			var wp_target: String = oid
+			if otype == "ARMATURE" and m.mesh_builder != null:
+				wp_target = m.mesh_builder.get_skinned_mesh_for_armature(oid)
+			var wp_type: String = _get_object_type(wp_target)
+			if wp_target.is_empty() or not (wp_type in ["MESH", "GREASEPENCIL"]):
+				m._show_toast("Select a Mesh or rigged Armature to enter Weight Paint Mode", Color(1.0, 0.72, 0.28))
+				return
+			_cleanup_before_mode_switch(wp_target, "weight_paint")
+			m._set_weight_paint_mode(true, wp_target, true)
 			return
 		else:
+			_cleanup_before_mode_switch(oid, "object")
 			m._in_edit_mode = false
 			m._active_blender_ui_mode = "object"
 			m._set_selection_mode("object")
 			if m.transform_gizmo != null:
 				m.transform_gizmo.set_context_mode("object")
 			if m.workspace_palette != null:
-				var om_exit: Dictionary = m.mesh_builder.get_object_meta(oid) if not oid.is_empty() else {}
+				var om_exit: Dictionary = m.mesh_builder.get_object_meta(oid) if (not oid.is_empty() and m.mesh_builder != null) else {}
 				m.workspace_palette.set_blender_context_mode("object", str(om_exit.get("obj_type", "MESH")), "vertex")
 			m.network.send_command("set_edit_mode", oid, {"enabled": false})
 			m.network.send_command("set_blender_mode", oid, {"mode": "OBJECT"})
@@ -147,20 +269,27 @@ func dispatch(action_id: String) -> void:
 		return
 	match action_id:
 		"toggle_edit_mode", "mode_edit", "edit_mode":
+			var entering_edit: bool = not m._in_edit_mode
+			if entering_edit:
+				var otype_ed: String = _get_object_type(oid)
+				if oid.is_empty() or not (otype_ed in ["MESH", "ARMATURE", "CURVE", "SURFACE", "FONT", "META", "LATTICE", "CURVES", "GREASEPENCIL"]):
+					m._show_toast("Select an editable object (Mesh, Armature, Curve, etc.) to enter Edit Mode", Color(1.0, 0.72, 0.28))
+					return
+			_cleanup_before_mode_switch(oid, "edit" if entering_edit else "object")
 			var is_arm_t: bool = m._is_selected_object_armature()
-			m._in_edit_mode = not m._in_edit_mode
-			m._active_blender_ui_mode = "edit" if m._in_edit_mode else "object"
-			m._set_selection_mode("object" if (is_arm_t or not m._in_edit_mode) else "vertex")
+			m._in_edit_mode = entering_edit
+			m._active_blender_ui_mode = "edit" if entering_edit else "object"
+			m._set_selection_mode("object" if (is_arm_t or not entering_edit) else "vertex")
 			if is_arm_t and m._active_tool == "orb_select":
 				m._set_active_tool("select")
 			if m.transform_gizmo != null:
 				m.transform_gizmo.set_context_mode(m._active_blender_ui_mode)
 			if m.workspace_palette != null:
-				var ometa: Dictionary = m.mesh_builder.get_object_meta(oid) if not oid.is_empty() else {}
+				var ometa: Dictionary = m.mesh_builder.get_object_meta(oid) if (not oid.is_empty() and m.mesh_builder != null) else {}
 				m.workspace_palette.set_blender_context_mode(m._active_blender_ui_mode, str(ometa.get("obj_type", "MESH")), "vertex")
 			if not oid.is_empty():
-				m.network.send_command("set_edit_mode", oid, {"enabled": m._in_edit_mode})
-				if not m._in_edit_mode:
+				m.network.send_command("set_edit_mode", oid, {"enabled": entering_edit})
+				if not entering_edit:
 					m.network.send_command("set_blender_mode", oid, {"mode": "OBJECT"})
 		"add_single_bone":
 			m.network.send_command("add_armature", "", {"preset": "single_bone", "name": "Armature"})
@@ -233,32 +362,41 @@ func dispatch(action_id: String) -> void:
 				m.workspace_palette.set_multi_select_active(m._multi_select_mode)
 			m._show_toast("Multi-Select Mode: %s" % ("ON (Tap objects to add/toggle)" if m._multi_select_mode else "OFF"), Color(1.0, 0.78, 0.24) if m._multi_select_mode else Color(0.36, 0.88, 1.0))
 		"sel_vert":
+			if oid.is_empty() or _get_object_type(oid) != "MESH":
+				m._show_toast("Select a Mesh object first for Vertex Edit Mode", Color(1.0, 0.72, 0.28))
+				return
+			_cleanup_before_mode_switch(oid, "edit")
 			m._in_edit_mode = true
 			m._active_blender_ui_mode = "edit"
 			m._set_selection_mode("vertex")
 			m.topo_overlay.set_selection_mode("vertex")
 			if m.workspace_palette != null:
 				m.workspace_palette.set_blender_context_mode("edit", "MESH", "vertex")
-			if not oid.is_empty():
-				m.network.send_command("set_edit_mode", oid, {"enabled": true, "edit_select_mode": "vertex"})
+			m.network.send_command("set_edit_mode", oid, {"enabled": true, "edit_select_mode": "vertex"})
 		"sel_edge":
+			if oid.is_empty() or _get_object_type(oid) != "MESH":
+				m._show_toast("Select a Mesh object first for Edge Edit Mode", Color(1.0, 0.72, 0.28))
+				return
+			_cleanup_before_mode_switch(oid, "edit")
 			m._in_edit_mode = true
 			m._active_blender_ui_mode = "edit"
 			m._set_selection_mode("edge")
 			m.topo_overlay.set_selection_mode("edge")
 			if m.workspace_palette != null:
 				m.workspace_palette.set_blender_context_mode("edit", "MESH", "edge")
-			if not oid.is_empty():
-				m.network.send_command("set_edit_mode", oid, {"enabled": true, "edit_select_mode": "edge"})
+			m.network.send_command("set_edit_mode", oid, {"enabled": true, "edit_select_mode": "edge"})
 		"sel_face":
+			if oid.is_empty() or _get_object_type(oid) != "MESH":
+				m._show_toast("Select a Mesh object first for Face Edit Mode", Color(1.0, 0.72, 0.28))
+				return
+			_cleanup_before_mode_switch(oid, "edit")
 			m._in_edit_mode = true
 			m._active_blender_ui_mode = "edit"
 			m._set_selection_mode("face")
 			m.topo_overlay.set_selection_mode("face")
 			if m.workspace_palette != null:
 				m.workspace_palette.set_blender_context_mode("edit", "MESH", "face")
-			if not oid.is_empty():
-				m.network.send_command("set_edit_mode", oid, {"enabled": true, "edit_select_mode": "face"})
+			m.network.send_command("set_edit_mode", oid, {"enabled": true, "edit_select_mode": "face"})
 		"select_all":
 			if m._in_edit_mode or m._selection_mode != "object":
 				if not oid.is_empty():
@@ -367,7 +505,9 @@ func dispatch(action_id: String) -> void:
 			m.render_lookdev.toggle_visible(cam_xf)
 		"open_compositor_nodes":
 			if m.node_graph != null:
+				m.node_graph.tree_kind = "COMPOSITOR"
 				m.node_graph.set_graph_visible(true)
+				m._active_blender_ui_mode = "nodes"
 				m.network.send_command("unpack_node_tree", "", {"tree_kind": "COMPOSITOR"})
 				m._show_toast("Opened 3D Compositor Node Tree", Color(0.66, 0.56, 1.0))
 		"open_vse":
@@ -414,16 +554,48 @@ func dispatch(action_id: String) -> void:
 				m.camera_monitor.toggle_visible(cam_xf)
 		"toggle_tex_paint":
 			var on_tp: bool = m.uv_paint.active_mode != "texture_paint"
-			m.uv_paint.set_paint_mode("texture_paint" if on_tp else "", oid)
-			m.topo_overlay.set_weight_overlay_enabled(false)
-			m._set_active_tool("texture_paint" if on_tp else "select")
-			m._active_blender_ui_mode = "texture_paint" if on_tp else "object"
-			if m.workspace_palette != null:
-				m.workspace_palette.set_blender_context_mode(m._active_blender_ui_mode)
+			if on_tp:
+				if not oid.is_empty() and _get_object_type(oid) != "MESH":
+					m._show_toast("Texture Paint requires a Mesh object", Color(1.0, 0.72, 0.28))
+					return
+				_cleanup_before_mode_switch(oid, "texture_paint")
+				m._in_edit_mode = false
+				m._set_selection_mode("object")
+				m.uv_paint.set_paint_mode("texture_paint", oid)
+				m.topo_overlay.set_weight_overlay_enabled(false)
+				m._set_active_tool("texture_paint")
+				m._active_blender_ui_mode = "texture_paint"
+				if m.workspace_palette != null:
+					m.workspace_palette.set_blender_context_mode("texture_paint", "MESH", "object")
+				if not oid.is_empty():
+					m.network.send_command("set_blender_mode", oid, {"mode": "TEXTURE_PAINT"})
+			else:
+				_cleanup_before_mode_switch(oid, "object")
+				m._in_edit_mode = false
+				m.uv_paint.set_paint_mode("", "")
+				m.topo_overlay.set_weight_overlay_enabled(false)
+				m._set_active_tool("select")
+				m._active_blender_ui_mode = "object"
+				if m.workspace_palette != null:
+					m.workspace_palette.set_blender_context_mode("object", "MESH", "object")
+				if not oid.is_empty():
+					m.network.send_command("set_blender_mode", oid, {"mode": "OBJECT"})
 			m._show_toast("3D Texture Paint: %s" % ("ON (Trigger paints, Swatches & Sliders on Hand Dock)" if on_tp else "OFF"), Color(0.32, 0.96, 0.84))
 		"toggle_weight_paint":
 			var on_wp: bool = m.uv_paint.active_mode != "weight_paint" and m._active_blender_ui_mode != "weight_paint"
-			m._set_weight_paint_mode(on_wp, oid, true)
+			if on_wp:
+				var wp_t: String = oid
+				if not oid.is_empty() and _get_object_type(oid) == "ARMATURE" and m.mesh_builder != null:
+					wp_t = m.mesh_builder.get_skinned_mesh_for_armature(oid)
+				var wp_ty: String = _get_object_type(wp_t)
+				if wp_t.is_empty() or not (wp_ty in ["MESH", "GREASEPENCIL"]):
+					m._show_toast("Select a Mesh or rigged Armature to enter Weight Paint Mode", Color(1.0, 0.72, 0.28))
+					return
+				_cleanup_before_mode_switch(wp_t, "weight_paint")
+				m._set_weight_paint_mode(true, wp_t, true)
+			else:
+				_cleanup_before_mode_switch(oid, "object")
+				m._set_weight_paint_mode(false, oid, true)
 		"toggle_measure":
 			var on_m: bool = m._active_tool != "measure"
 			m._set_active_tool("measure" if on_m else "select")
@@ -470,8 +642,10 @@ func dispatch(action_id: String) -> void:
 				m.network.send_command("uv_pin", oid, {"invert": true})
 		"paint_blend_toggle":
 			if m.uv_paint != null:
-				m.uv_paint.paint_blend_mode = "ERASE_ALPHA" if m.uv_paint.paint_blend_mode != "ERASE_ALPHA" else "MIX"
-				m._show_toast("3D Paint Mode: %s" % m.uv_paint.paint_blend_mode, Color(0.32, 0.96, 0.84))
+				var cur_bm: String = m.uv_paint.paint_blend_mode.strip_edges().to_lower()
+				var is_erase: bool = (cur_bm == "erase" or cur_bm == "erase_alpha" or cur_bm == "eraser")
+				m.uv_paint.paint_blend_mode = "draw" if is_erase else "erase_alpha"
+				m._show_toast("3D Paint Mode: %s" % ("DRAW" if is_erase else "ERASE"), Color(0.32, 0.96, 0.84))
 		"paint_flood_fill":
 			if m.uv_paint != null and not oid.is_empty():
 				m.uv_paint.target_object_id = oid
@@ -602,9 +776,22 @@ func dispatch(action_id: String) -> void:
 		"transfer_mode":
 			m.network.send_command("viewport_action_op", oid, {"action": "transfer_mode", "target_object_id": oid})
 		"align_camera_to_view":
-			if m.desktop_ctrl != null and m.desktop_ctrl.camera != null:
-				var cxf: Transform3D = m.desktop_ctrl.camera.global_transform
-				m.network.send_command("set_camera_props", oid, {"location": [cxf.origin.x, -cxf.origin.z, cxf.origin.y]})
+			var view_xf: Transform3D = cam_xf
+			var have_view: bool = false
+			if m._is_vr_mode and m.vr_rig != null:
+				view_xf = m.vr_rig.get_camera_world_transform()
+				have_view = true
+			elif m.desktop_ctrl != null and m.desktop_ctrl.camera != null:
+				view_xf = m.desktop_ctrl.camera.global_transform
+				have_view = true
+			if have_view:
+				var local_xf: Transform3D = m.world_root.global_transform.affine_inverse() * view_xf if m.world_root != null else view_xf
+				var q: Quaternion = local_xf.basis.orthonormalized().get_rotation_quaternion()
+				m.network.send_command("set_camera_props", "", {
+					"align_to_view": true,
+					"pos": [local_xf.origin.x, local_xf.origin.y, local_xf.origin.z],
+					"rot": [q.x, q.y, q.z, q.w],
+				})
 				m._show_toast("Aligned Camera to View [Ctrl+Alt+0]", Color(0.45, 0.88, 1.0))
 		"vertex_edge_slide":
 			m.network.send_command("mesh_edit_ext", oid, {"action": "vertex_slide", "factor": 0.2})
@@ -887,23 +1074,26 @@ func dispatch(action_id: String) -> void:
 		"clip_plane_track":
 			m.network.send_command("clip_ext", "", {"action": "plane_track_add"})
 		"clip_mask_mode":
-			if m.motion_track_panel != null:
+			m.set_meta(&"clip_mask_mode", true)
+			if m.motion_track_panel != null and m.window_mgr != null:
 				m.window_mgr.set_panel_visible("motion_track", true)
 			m._show_toast("Clip Mask Mode", Color(0.45, 0.88, 1.0))
 		"clip_track_mode":
-			if m.motion_track_panel != null:
+			m.set_meta(&"clip_mask_mode", false)
+			if m.motion_track_panel != null and m.window_mgr != null:
 				m.window_mgr.set_panel_visible("motion_track", true)
 			m._show_toast("Clip Track Mode", Color(0.45, 0.88, 1.0))
 		"mask_create":
-			m.network.send_command("mask_op", "", {"action": "create", "name": "SpatialMask"})
+			m.set_meta(&"active_mask_name", "SpatialMask")
+			m.network.send_command("mask_op", "", {"action": "create", "name": "SpatialMask", "mask_name": "SpatialMask"})
 		"mask_add_spline":
-			m.network.send_command("mask_op", "", {"action": "add_shape", "shape": "CIRCLE"})
+			m.network.send_command("mask_op", "", {"action": "add_shape", "mask_name": _get_active_mask_name(), "shape": "CIRCLE"})
 		"mask_handle_type":
 			m.network.send_command("mask_op", "", {"action": "set_handle_type", "handle_type": "AUTO"})
 		"mask_feather":
 			m.network.send_command("mask_op", "", {"action": "set_feather", "feather": 0.08})
 		"mask_delete":
-			m.network.send_command("mask_op", "", {"action": "list_masks"})
+			m.network.send_command("mask_op", "", {"action": "delete_mask", "mask_name": _get_active_mask_name()})
 		"mask_toggle_cyclic":
 			m.network.send_command("mask_op", "", {"action": "toggle_cyclic"})
 		"mask_switch_dir":
@@ -1194,21 +1384,38 @@ func dispatch(action_id: String) -> void:
 			m._show_toast("Reference Board '%s': %s" % [oid, "LOCKED" if next_lck else "UNLOCKED"], Color(0.95, 0.78, 0.30))
 		"unpack_geonodes":
 			if not oid.is_empty():
+				m._active_blender_ui_mode = "nodes"
 				m.network.send_command("unpack_node_tree", oid, {"tree_kind": "GEOMETRY"})
 		"pack_geonodes", "pack_nodes":
-			if not oid.is_empty():
-				m.network.send_command("pack_node_tree", oid, {"tree_kind": m.node_graph.tree_kind})
+			if _has_node_target(oid):
+				var pack_oid: String = "" if _is_compositor_tree() else oid
+				m.network.send_command("pack_node_tree", pack_oid, {"tree_kind": m.node_graph.tree_kind})
 		"unpack_shader":
 			if not oid.is_empty():
+				m._active_blender_ui_mode = "nodes"
 				m.network.send_command("unpack_node_tree", oid, {"tree_kind": "SHADER"})
 		"toggle_nodes_view":
 			if m.node_graph.visible:
 				m.node_graph.set_graph_visible(false)
+				if m._active_blender_ui_mode == "nodes":
+					m._active_blender_ui_mode = "edit" if m._in_edit_mode else "object"
+					if m.workspace_palette != null:
+						m.workspace_palette.set_blender_context_mode(m._active_blender_ui_mode)
 				m._show_toast("3D Node Editor Hidden", Color(0.70, 0.82, 0.94))
-			elif not m.node_graph.owner_object_id.is_empty():
+			elif _is_compositor_tree():
 				m.node_graph.set_graph_visible(true)
-				m._show_toast("3D Node Editor Shown (%s)" % m.node_graph.owner_object_id, Color(0.28, 0.94, 0.78))
+				m._active_blender_ui_mode = "nodes"
+				m._show_toast("3D Node Editor Shown (Compositor)", Color(0.28, 0.94, 0.78))
+			elif not m.node_graph.owner_object_id.is_empty():
+				if not oid.is_empty() and oid != m.node_graph.owner_object_id:
+					m._active_blender_ui_mode = "nodes"
+					m.network.send_command("unpack_node_tree", oid, {"tree_kind": m.node_graph.tree_kind})
+				else:
+					m.node_graph.set_graph_visible(true)
+					m._active_blender_ui_mode = "nodes"
+					m._show_toast("3D Node Editor Shown (%s)" % m.node_graph.owner_object_id, Color(0.28, 0.94, 0.78))
 			elif not oid.is_empty():
+				m._active_blender_ui_mode = "nodes"
 				m.network.send_command("unpack_node_tree", oid, {"tree_kind": "GEOMETRY"})
 			else:
 				m._show_toast("Select an object first to open 3D Nodes", Color(1.0, 0.72, 0.28))
@@ -1422,6 +1629,8 @@ func dispatch(action_id: String) -> void:
 			m._show_toast("Transform Space: %s" % m.transform_gizmo.orientation.to_upper(), Color(0.36, 0.90, 1.0))
 		"weight_cycle_group":
 			if not oid.is_empty():
+				if m.uv_paint != null:
+					m.uv_paint.weight_group_name = ""
 				m.network.send_command("weight_set_active_group", oid, {"cycle": true})
 		"weight_normalize_all", "weight_mirror", "weight_auto_weights", "weight_blur_all", "weight_gradient", "weight_clean", "weight_limit_total":
 			if not oid.is_empty():
@@ -1469,32 +1678,43 @@ func dispatch(action_id: String) -> void:
 			m.network.send_command("set_frame", "", {"frame": m.spatial_timeline.frame_current})
 			m._sync_context_dock_ui()
 		"add_node_browser":
-			if not oid.is_empty():
+			if _has_node_target(oid):
+				var is_comp_ab: bool = _is_compositor_tree()
+				var node_oid_ab: String = "" if is_comp_ab else oid
 				var fwd_n: Vector3 = -cam_xf.basis.z
 				fwd_n = fwd_n.normalized() if fwd_n.length() > 0.01 else Vector3(0.0, 0.0, -1.0)
-				if m.node_graph.owner_object_id != oid or not m.node_graph.visible:
-					m.network.send_command("unpack_node_tree", oid, {"tree_kind": m.node_graph.tree_kind})
+				if (is_comp_ab and not m.node_graph.visible) or ((not is_comp_ab) and (m.node_graph.owner_object_id != oid or not m.node_graph.visible)):
+					m.network.send_command("unpack_node_tree", node_oid_ab, {"tree_kind": m.node_graph.tree_kind})
 				m.node_graph.open_add_node_browser(cam_xf.origin + fwd_n * 0.92)
 		"remove_node":
-			if not oid.is_empty():
+			if _has_node_target(oid):
+				var node_oid_rm: String = "" if _is_compositor_tree() else oid
 				var rem_nm: String = m.node_graph.get_last_removable_node_name()
 				if not rem_nm.is_empty():
-					m.network.send_command("remove_node", oid, {"tree_kind": m.node_graph.tree_kind, "node_name": rem_nm})
+					m.network.send_command("remove_node", node_oid_rm, {"tree_kind": m.node_graph.tree_kind, "node_name": rem_nm})
 		"node_mute", "node_group", "node_reroute", "node_frame":
-			if not oid.is_empty():
-				m.network.send_command(action_id, oid, {"tree_kind": m.node_graph.tree_kind})
+			if _has_node_target(oid):
+				var node_oid_op: String = "" if _is_compositor_tree() else oid
+				m.network.send_command(action_id, node_oid_op, {"tree_kind": m.node_graph.tree_kind})
 		"node_cat_input":
-			if not oid.is_empty():
-				m.network.send_command("add_node", oid, {"tree_kind": m.node_graph.tree_kind, "idname": "GeometryNodeObjectInfo" if m.node_graph.tree_kind == "GEOMETRY" else "ShaderNodeTexCoord"})
+			if _has_node_target(oid):
+				var is_comp_in: bool = _is_compositor_tree()
+				var idn_in: String = "CompositorNodeRLayers" if is_comp_in else ("GeometryNodeObjectInfo" if m.node_graph.tree_kind == "GEOMETRY" else "ShaderNodeTexCoord")
+				m.network.send_command("add_node", "" if is_comp_in else oid, {"tree_kind": m.node_graph.tree_kind, "idname": idn_in})
 		"node_cat_shader":
-			if not oid.is_empty():
-				m.network.send_command("add_node", oid, {"tree_kind": m.node_graph.tree_kind, "idname": "GeometryNodeSetMaterial" if m.node_graph.tree_kind == "GEOMETRY" else "ShaderNodeBsdfPrincipled"})
+			if _has_node_target(oid):
+				var is_comp_sh: bool = _is_compositor_tree()
+				var idn_sh: String = "CompositorNodeGlare" if is_comp_sh else ("GeometryNodeSetMaterial" if m.node_graph.tree_kind == "GEOMETRY" else "ShaderNodeBsdfPrincipled")
+				m.network.send_command("add_node", "" if is_comp_sh else oid, {"tree_kind": m.node_graph.tree_kind, "idname": idn_sh})
 		"node_cat_texture":
-			if not oid.is_empty():
-				m.network.send_command("add_node", oid, {"tree_kind": m.node_graph.tree_kind, "idname": "ShaderNodeTexNoise"})
+			if _has_node_target(oid):
+				var is_comp_tx: bool = _is_compositor_tree()
+				var idn_tx: String = "CompositorNodeBlur" if is_comp_tx else "ShaderNodeTexNoise"
+				m.network.send_command("add_node", "" if is_comp_tx else oid, {"tree_kind": m.node_graph.tree_kind, "idname": idn_tx})
 		"node_cat_math":
-			if not oid.is_empty():
-				m.network.send_command("add_node", oid, {"tree_kind": m.node_graph.tree_kind, "idname": "ShaderNodeMath"})
+			if _has_node_target(oid):
+				var is_comp_ma: bool = _is_compositor_tree()
+				m.network.send_command("add_node", "" if is_comp_ma else oid, {"tree_kind": m.node_graph.tree_kind, "idname": "ShaderNodeMath"})
 		"add_cube":
 			m._request_add_primitive("cube")
 		"add_quad_sphere":

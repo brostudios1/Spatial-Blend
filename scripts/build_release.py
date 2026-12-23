@@ -14,8 +14,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -114,12 +117,160 @@ QUICKSTART_TXT = """SpatialBlend v{version} — Quick Start
    Host in the background and connects. If Blender isn't detected, click
    "Install Blender" or "Locate..." inside the startup panel.
 
-4. Press F9 at any time to toggle between OpenXR VR and Desktop Flatscreen mode.
+4. Press F8 at any time to toggle between OpenXR VR and Desktop Flatscreen mode.
    To configure Host/Client multiplayer or Local Studio settings, click
    "Network" in the top-left bar (or "Session" on the VR hand palette).
 
 Repository & Bug Reports: https://github.com/brostudios1/Spatial-Blend
 """
+
+
+_SEMVER_RE = re.compile(
+    r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
+    r"(?:-(?P<stage>alpha|beta|rc)(?:\.(?P<pre>\d+))?)?$",
+    re.IGNORECASE,
+)
+
+
+def _parse_semver(version: str) -> tuple[int, int, int, str, int]:
+    m = _SEMVER_RE.match(version.strip())
+    if not m:
+        raise ValueError(f"Invalid SemVer string: {version!r}")
+    stage = (m.group("stage") or "").lower()
+    pre_num = int(m.group("pre")) if m.group("pre") else 0
+    return int(m.group("major")), int(m.group("minor")), int(m.group("patch")), stage, pre_num
+
+
+def compute_android_version_code(version: str) -> int:
+    """Compute a strictly monotonic Android versionCode from SemVer (0.1.0-alpha.14 -> 14)."""
+    major, minor, patch, stage, pre_num = _parse_semver(version)
+    base = max(0, (major * 10000 + minor * 100 + patch) * 1000 - 100000)
+    if stage == "":
+        stage_offset = 900
+    elif stage == "rc":
+        stage_offset = 400 + max(1, pre_num)
+    elif stage == "beta":
+        stage_offset = 200 + max(1, pre_num)
+    else:
+        stage_offset = max(1, pre_num)
+    return max(1, base + stage_offset)
+
+
+def compute_windows_file_version(version: str) -> str:
+    """Compute a 4-part Windows PE FileVersion string (0.1.0-alpha.14 -> 0.1.0.14)."""
+    major, minor, patch, _stage, pre_num = _parse_semver(version)
+    return f"{major}.{minor}.{patch}.{pre_num}"
+
+
+def read_app_version(client_dir: Path = CLIENT_DIR) -> str:
+    gd_path = client_dir / "scripts" / "local_stack_manager.gd"
+    if not gd_path.is_file():
+        return ""
+    text = gd_path.read_text(encoding="utf-8")
+    m = re.search(r'const\s+APP_VERSION\s*:\s*String\s*=\s*"([^"]*)"', text)
+    return m.group(1) if m else ""
+
+
+def validate_version_sync(version: str, root: Path = ROOT, strict: bool = False) -> list[str]:
+    """Check VERSION and local_stack_manager.gd APP_VERSION against target version."""
+    clean_ver = version.strip().lstrip("vV")
+    drift: list[str] = []
+    vfile = root / "VERSION"
+    if vfile.is_file():
+        file_ver = vfile.read_text(encoding="utf-8").strip()
+        if file_ver != clean_ver:
+            drift.append(f"VERSION file is {file_ver!r} but build version is {clean_ver!r}")
+    else:
+        drift.append(f"VERSION file missing at {vfile}")
+
+    app_ver = read_app_version(root / "spatial_client")
+    if app_ver != clean_ver:
+        drift.append(
+            f"local_stack_manager.gd APP_VERSION is {app_ver!r} but build version is {clean_ver!r}"
+        )
+
+    if strict and drift:
+        raise ValueError("\n".join(drift))
+    return drift
+
+
+def sync_export_presets_version(presets_path: Path, version: str) -> bool:
+    """Inject version metadata (Windows ProductVersion/FileVersion, Android versionName/versionCode)."""
+    if not presets_path.is_file():
+        return False
+    clean_ver = version.strip().lstrip("vV")
+    original = presets_path.read_bytes()
+    text = original.decode("utf-8")
+    file_version = compute_windows_file_version(clean_ver)
+    code = compute_android_version_code(clean_ver)
+
+    text = re.sub(
+        r'application/product_version="[^"]*"',
+        f'application/product_version="{clean_ver}"',
+        text,
+    )
+    text = re.sub(
+        r'application/file_version="[^"]*"',
+        f'application/file_version="{file_version}"',
+        text,
+    )
+    text = re.sub(r'version/name="[^"]*"', f'version/name="{clean_ver}"', text)
+    text = re.sub(r"version/code=\d+", f"version/code={code}", text)
+
+    new_bytes = text.encode("utf-8")
+    if new_bytes == original:
+        return False
+    presets_path.write_bytes(new_bytes)
+    return True
+
+
+@contextlib.contextmanager
+def patched_export_presets_version(presets_path: Path, version: str):
+    """Temporarily sync export_presets.cfg version metadata during export and restore afterward."""
+    original = presets_path.read_bytes() if presets_path.is_file() else None
+    modified = sync_export_presets_version(presets_path, version)
+    try:
+        yield presets_path
+    finally:
+        if modified and original is not None:
+            presets_path.write_bytes(original)
+
+
+def normalize_shell_script_lf(src: Path, dst: Path) -> None:
+    """Copy a shell script normalizing CRLF/CR to Unix LF and setting 0o755 on POSIX."""
+    data = src.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(data)
+    if os.name != "nt":
+        dst.chmod(0o755)
+
+
+def prune_android_extension_list(client_dir: Path) -> int:
+    """Remove stale res://android/ and duplicate entries from .godot/extension_list.cfg."""
+    cfg = client_dir / ".godot" / "extension_list.cfg"
+    if not cfg.is_file():
+        return 0
+    raw = cfg.read_bytes()
+    lines = raw.decode("utf-8").splitlines()
+    seen: set[str] = set()
+    kept: list[str] = []
+    removed = 0
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.lower().startswith("res://android/"):
+            removed += 1
+            continue
+        if stripped in seen:
+            removed += 1
+            continue
+        seen.add(stripped)
+        kept.append(stripped)
+    if removed > 0 or b"\r" in raw:
+        out_text = ("\n".join(kept) + "\n") if kept else ""
+        cfg.write_bytes(out_text.encode("utf-8"))
+    return removed
 
 
 def read_version() -> str:
@@ -139,7 +290,10 @@ def copy_backend_bundle(stage_dir: Path, version: str) -> None:
     host_dst.mkdir(parents=True, exist_ok=True)
     for item in (ROOT / "blender_host").iterdir():
         if item.is_file() and item.suffix in (".py", ".sh"):
-            shutil.copy2(item, host_dst / item.name)
+            if item.suffix == ".sh":
+                normalize_shell_script_lf(item, host_dst / item.name)
+            else:
+                shutil.copy2(item, host_dst / item.name)
 
     for doc in ("README.md", "LICENSE", "CHANGELOG.md", "VERSION"):
         src = ROOT / doc
@@ -185,7 +339,13 @@ def write_targz(source_dir: Path, archive_path: Path, root_folder: str, exec_nam
                 continue
             rel = (Path(root_folder) / path.relative_to(source_dir)).as_posix()
             ti = tf.gettarinfo(str(path), arcname=rel)
-            if path.name in exec_names or path.suffix == ".sh":
+            if path.suffix == ".sh":
+                data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                ti.size = len(data)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(data))
+                continue
+            if path.name in exec_names:
                 ti.mode = 0o755
             else:
                 ti.mode = 0o644
@@ -266,9 +426,12 @@ def main() -> int:
     parser.add_argument("--version", default="", help="Override release version (defaults to VERSION file)")
     args = parser.parse_args()
 
-    version = args.version.strip().lstrip("v") or read_version()
+    version = args.version.strip().lstrip("vV") or read_version()
     godot_bin = args.godot.strip() or find_godot()
     DIST_DIR.mkdir(parents=True, exist_ok=True)
+
+    for drift in validate_version_sync(version):
+        print(f"[WARN] Version drift: {drift}", flush=True)
 
     # Prevent Godot's resource importer from scanning android/build/res/* and creating
     # *.import files that break Android's Gradle resource merger (:mergeStandardDebugResources).
@@ -282,12 +445,21 @@ def main() -> int:
             for imp in android_res.rglob("*.import"):
                 imp.unlink(missing_ok=True)
 
+    removed_pre = prune_android_extension_list(CLIENT_DIR)
+    if removed_pre > 0:
+        print(f"[BUILD] Pruned {removed_pre} stale/duplicate Android entry(s) from .godot/extension_list.cfg", flush=True)
+
     # Ensure Godot project resources are imported before exporting in clean CI environments.
     subprocess.run([godot_bin, "--headless", "--path", str(CLIENT_DIR), "--import"], cwd=str(ROOT), check=False)
 
+    removed_post = prune_android_extension_list(CLIENT_DIR)
+    if removed_post > 0:
+        print(f"[BUILD] Post-import pruned {removed_post} stale/duplicate Android entry(s) from .godot/extension_list.cfg", flush=True)
+
     archives: list[Path] = []
-    for t in args.targets:
-        archives.append(build_target(t, godot_bin, version))
+    with patched_export_presets_version(CLIENT_DIR / "export_presets.cfg", version):
+        for t in args.targets:
+            archives.append(build_target(t, godot_bin, version))
 
     sums_path = DIST_DIR / "SHA256SUMS.txt"
     lines = [f"{sha256_file(a)}  {a.name}" for a in archives]

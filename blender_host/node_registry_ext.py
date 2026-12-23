@@ -371,6 +371,12 @@ def _resolve_tree(engine: Any, object_id: str, tree_kind: str) -> tuple[Any, Any
         nt = getattr(scene, "compositing_node_group", None)
         return None, nt
 
+    if kind == "TEXTURE":
+        tex = bpy.data.textures.get(object_id)
+        if tex is None:
+            return None, None
+        return None, getattr(tex, "node_tree", None)
+
     obj = engine._find_object(object_id)
     if obj is None:
         return None, None
@@ -380,12 +386,6 @@ def _resolve_tree(engine: Any, object_id: str, tree_kind: str) -> tuple[Any, Any
         if mat is None:
             return obj, None
         return obj, getattr(mat, "node_tree", None)
-
-    if kind == "TEXTURE":
-        tex = bpy.data.textures.get(object_id)
-        if tex is None:
-            return obj, None
-        return obj, getattr(tex, "node_tree", None)
 
     # GEOMETRY
     for m in obj.modifiers:
@@ -709,26 +709,35 @@ class NodeRegistryExtHandler:
                 return OpResult(False, "node_group_nav", object_id, f"Node {node_id} not found or not a group", self.engine.revision, [], [])
             self._group_stack.append({"object_id": object_id, "tree_kind": tree_kind, "tree_name": nt.name})
             inner = node.node_tree
-            payload = self.engine.node_ops.serialize_node_tree(inner) if hasattr(self.engine.node_ops, "serialize_node_tree") else {"nodes": [n.name for n in inner.nodes]}
+            payload = (
+                self.engine.node_ops.serialize_node_tree(object_id, tree_kind, inner, False)
+                if hasattr(self.engine.node_ops, "serialize_node_tree")
+                else {"object_id": object_id, "tree_kind": str(tree_kind).upper(), "packed": False, "nodes": [n.name for n in inner.nodes], "links": []}
+            )
             return OpResult(
                 True, "node_group_nav", object_id, f"Entered group {inner.name}", self.engine.revision, [], [],
-                extra_events=[{"type": "node_tree_state", "object_id": object_id, "tree_kind": tree_kind, "node_tree": payload, "breadcrumb": [f["tree_name"] for f in self._group_stack] + [inner.name]}],
+                extra_events=[{**payload, "type": "node_tree_state", "breadcrumb": [f["tree_name"] for f in self._group_stack] + [inner.name]}],
             )
 
         if action == "exit":
             if not self._group_stack:
                 return OpResult(False, "node_group_nav", object_id, "No group to exit from", self.engine.revision, [], [])
             frame = self._group_stack.pop()
+            parent_oid = frame.get("object_id", object_id)
             parent_kind = frame.get("tree_kind", tree_kind)
             parent_nt = bpy.data.node_groups.get(frame.get("tree_name", ""))
             if parent_nt is None:
-                _po, parent_nt = _resolve_tree(self.engine, frame.get("object_id", object_id), parent_kind)
+                _po, parent_nt = _resolve_tree(self.engine, parent_oid, parent_kind)
             if parent_nt is None:
                 return OpResult(False, "node_group_nav", object_id, "Could not resolve parent tree", self.engine.revision, [], [])
-            payload = self.engine.node_ops.serialize_node_tree(parent_nt) if hasattr(self.engine.node_ops, "serialize_node_tree") else {"nodes": [n.name for n in parent_nt.nodes]}
+            payload = (
+                self.engine.node_ops.serialize_node_tree(parent_oid, parent_kind, parent_nt, False)
+                if hasattr(self.engine.node_ops, "serialize_node_tree")
+                else {"object_id": parent_oid, "tree_kind": str(parent_kind).upper(), "packed": False, "nodes": [n.name for n in parent_nt.nodes], "links": []}
+            )
             return OpResult(
                 True, "node_group_nav", object_id, "Exited group", self.engine.revision, [], [],
-                extra_events=[{"type": "node_tree_state", "object_id": object_id, "tree_kind": parent_kind, "node_tree": payload, "breadcrumb": [f["tree_name"] for f in self._group_stack]}],
+                extra_events=[{**payload, "type": "node_tree_state", "breadcrumb": [f["tree_name"] for f in self._group_stack]}],
             )
 
         return OpResult(False, "node_group_nav", object_id, f"Unknown action: {action}", self.engine.revision, [], [])
@@ -742,6 +751,11 @@ class NodeRegistryExtHandler:
         _owner, nt = _resolve_tree(self.engine, object_id, tree_kind)
         if nt is None:
             return OpResult(False, "node_wrangler_op", object_id, f"Could not resolve tree for {object_id}", self.engine.revision, [], [])
+
+        def _tree_events() -> list[dict[str, Any]]:
+            if hasattr(self.engine, "node_ops") and hasattr(self.engine.node_ops, "serialize_node_tree"):
+                return [self.engine.node_ops.serialize_node_tree(object_id, tree_kind, nt, False)]
+            return []
 
         if action == "preview_node":
             node_id: str = str(params.get("node_id", ""))
@@ -776,7 +790,7 @@ class NodeRegistryExtHandler:
             except Exception:
                 pass
             self.engine.revision += 1
-            return OpResult(True, "node_wrangler_op", object_id, f"Preview linked '{node_id}'", self.engine.revision, [object_id] if object_id else [], [])
+            return OpResult(True, "node_wrangler_op", object_id, f"Preview linked '{node_id}'", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
 
         elif action == "lazy_mix":
             selected = [n for n in nt.nodes if getattr(n, "select", False)]
@@ -798,13 +812,34 @@ class NodeRegistryExtHandler:
                 if out_s is not None:
                     nt.links.new(out_s, dst_s)
             self.engine.revision += 1
-            return OpResult(True, "node_wrangler_op", object_id, "Created lazy mix", self.engine.revision, [object_id] if object_id else [], [])
+            return OpResult(True, "node_wrangler_op", object_id, "Created lazy mix", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
 
         elif action == "swap_links":
+            if "node_a" in params or "node_b" in params:
+                na = nt.nodes.get(str(params.get("node_a", "")))
+                nb = nt.nodes.get(str(params.get("node_b", "")))
+                if na is None or nb is None:
+                    return OpResult(False, "node_wrangler_op", object_id, "swap_links requires node_a and node_b", self.engine.revision, [], [])
+                a_dst = [lk.to_socket for lk in nt.links if lk.from_node == na]
+                b_dst = [lk.to_socket for lk in nt.links if lk.from_node == nb]
+                for lk in [lk for lk in list(nt.links) if lk.from_node in (na, nb)]:
+                    nt.links.remove(lk)
+                for d in a_dst:
+                    if len(nb.outputs) > 0:
+                        nt.links.new(nb.outputs[0], d)
+                for d in b_dst:
+                    if len(na.outputs) > 0:
+                        nt.links.new(na.outputs[0], d)
+                self.engine.revision += 1
+                return OpResult(True, "node_wrangler_op", object_id, f"Swapped links ({na.name} <-> {nb.name})", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
+
             link_a_idx: int = int(params.get("link_a", -1))
             link_b_idx: int = int(params.get("link_b", -1))
-            if 0 <= link_a_idx < len(nt.links) and 0 <= link_b_idx < len(nt.links):
-                link_a, link_b = nt.links[link_a_idx], nt.links[link_b_idx]
+            if link_a_idx == link_b_idx:
+                return OpResult(False, "node_wrangler_op", object_id, "link_a and link_b must differ", self.engine.revision, [], [])
+            links_snap = list(nt.links)
+            if 0 <= link_a_idx < len(links_snap) and 0 <= link_b_idx < len(links_snap):
+                link_a, link_b = links_snap[link_a_idx], links_snap[link_b_idx]
                 a_from, a_to = link_a.from_socket, link_a.to_socket
                 b_from, b_to = link_b.from_socket, link_b.to_socket
                 nt.links.remove(link_a)
@@ -812,7 +847,7 @@ class NodeRegistryExtHandler:
                 nt.links.new(a_from, b_to)
                 nt.links.new(b_from, a_to)
                 self.engine.revision += 1
-                return OpResult(True, "node_wrangler_op", object_id, "Swapped links", self.engine.revision, [object_id] if object_id else [], [])
+                return OpResult(True, "node_wrangler_op", object_id, "Swapped links", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
             return OpResult(False, "node_wrangler_op", object_id, "Invalid link indices", self.engine.revision, [], [])
 
         elif action == "delete_unused":
@@ -830,7 +865,7 @@ class NodeRegistryExtHandler:
                     nt.nodes.remove(node)
                     removed += 1
             self.engine.revision += 1
-            return OpResult(True, "node_wrangler_op", object_id, f"Removed {removed} unused nodes", self.engine.revision, [object_id] if object_id else [], [])
+            return OpResult(True, "node_wrangler_op", object_id, f"Removed {removed} unused nodes", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
 
         elif action == "principled_setup":
             principled = nt.nodes.new(type="ShaderNodeBsdfPrincipled")
@@ -839,7 +874,7 @@ class NodeRegistryExtHandler:
             if output and len(output.inputs) > 0:
                 nt.links.new(principled.outputs[0], output.inputs[0])
             self.engine.revision += 1
-            return OpResult(True, "node_wrangler_op", object_id, "Created principled setup", self.engine.revision, [object_id] if object_id else [], [])
+            return OpResult(True, "node_wrangler_op", object_id, "Created principled setup", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
 
         elif action == "texture_setup":
             target = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
@@ -857,25 +892,7 @@ class NodeRegistryExtHandler:
             base_in = target.inputs.get("Base Color") or target.inputs[0]
             nt.links.new(tex.outputs[0], base_in)
             self.engine.revision += 1
-            return OpResult(True, "node_wrangler_op", object_id, "Created Ctrl+T Texture Setup", self.engine.revision, [object_id] if object_id else [], [])
-
-        elif action == "swap_links":
-            na = nt.nodes.get(str(params.get("node_a", "")))
-            nb = nt.nodes.get(str(params.get("node_b", "")))
-            if na is None or nb is None:
-                return OpResult(False, "node_wrangler_op", object_id, "swap_links requires node_a and node_b", self.engine.revision, [], [])
-            a_dst = [lk.to_socket for lk in nt.links if lk.from_node == na]
-            b_dst = [lk.to_socket for lk in nt.links if lk.from_node == nb]
-            for lk in [lk for lk in list(nt.links) if lk.from_node in (na, nb)]:
-                nt.links.remove(lk)
-            for d in a_dst:
-                if len(nb.outputs) > 0:
-                    nt.links.new(nb.outputs[0], d)
-            for d in b_dst:
-                if len(na.outputs) > 0:
-                    nt.links.new(na.outputs[0], d)
-            self.engine.revision += 1
-            return OpResult(True, "node_wrangler_op", object_id, f"Swapped links ({na.name} <-> {nb.name})", self.engine.revision, [object_id] if object_id else [], [])
+            return OpResult(True, "node_wrangler_op", object_id, "Created Ctrl+T Texture Setup", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
 
         elif action == "delete_reconnect":
             t = nt.nodes.get(str(params.get("node_name", "")))
@@ -891,7 +908,7 @@ class NodeRegistryExtHandler:
                     nt.links.new(src_sock, ds)
             nt.nodes.remove(t)
             self.engine.revision += 1
-            return OpResult(True, "node_wrangler_op", object_id, "Deleted node & reconnected links", self.engine.revision, [object_id] if object_id else [], [])
+            return OpResult(True, "node_wrangler_op", object_id, "Deleted node & reconnected links", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
 
         elif action == "frame_selected":
             names = [str(x) for x in (params.get("node_names") or [])]
@@ -903,7 +920,7 @@ class NodeRegistryExtHandler:
             for n in tgts:
                 n.parent = fr
             self.engine.revision += 1
-            return OpResult(True, "node_wrangler_op", object_id, f"Framed {len(tgts)} nodes", self.engine.revision, [object_id] if object_id else [], [])
+            return OpResult(True, "node_wrangler_op", object_id, f"Framed {len(tgts)} nodes", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
 
         elif action == "detach_from_frame":
             names = [str(x) for x in (params.get("node_names") or [])]
@@ -911,14 +928,14 @@ class NodeRegistryExtHandler:
             for n in tgts:
                 n.parent = None
             self.engine.revision += 1
-            return OpResult(True, "node_wrangler_op", object_id, "Detached nodes from frame", self.engine.revision, [object_id] if object_id else [], [])
+            return OpResult(True, "node_wrangler_op", object_id, "Detached nodes from frame", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
 
         elif action == "add_reroute":
             rr = nt.nodes.new(type="NodeReroute")
             loc = params.get("location", [0.0, 0.0])
             rr.location = (float(loc[0]), float(loc[1]))
             self.engine.revision += 1
-            return OpResult(True, "node_wrangler_op", object_id, f"Added reroute '{rr.name}'", self.engine.revision, [object_id] if object_id else [], [])
+            return OpResult(True, "node_wrangler_op", object_id, f"Added reroute '{rr.name}'", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
 
         elif action == "group_wrap":
             gtype = nt.bl_idname
@@ -929,7 +946,7 @@ class NodeRegistryExtHandler:
             gnode = nt.nodes.new(type=gnode_type)
             gnode.node_tree = grp
             self.engine.revision += 1
-            return OpResult(True, "node_wrangler_op", object_id, f"Created group '{grp.name}'", self.engine.revision, [object_id] if object_id else [], [])
+            return OpResult(True, "node_wrangler_op", object_id, f"Created group '{grp.name}'", self.engine.revision, [object_id] if object_id else [], [], extra_events=_tree_events())
 
         return OpResult(False, "node_wrangler_op", object_id, f"Unknown action: {action}", self.engine.revision, [], [])
 

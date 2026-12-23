@@ -52,6 +52,8 @@ class MeshEntry:
 	var shape_keys: Array = []
 
 var _entries: Dictionary = {} # object_id (String) -> MeshEntry
+var _last_scene_revision: int = 0
+var _scene_epoch: String = ""
 var _pending_leases: Dictionary = {} # object_id (String) -> {owner_id, owner_name, owner_color, local_peer_id}
 var _scene_object_nodes: Dictionary = {} # non-mesh object_id (Camera/Light/Armature) -> Node3D
 var _camera_nodes: Dictionary = {} # cam_name -> Node3D
@@ -166,6 +168,12 @@ func apply_binary_mesh(packet: PackedByteArray) -> String:
 	if packet.size() < name_end:
 		return ""
 	var object_id: String = packet.slice(SBMS_HEADER_SIZE, name_end).get_string_from_utf8()
+	if object_id.is_empty():
+		return ""
+	if _entries.has(object_id):
+		var existing_entry: MeshEntry = _entries[object_id] as MeshEntry
+		if existing_entry != null and existing_entry.revision > 0 and revision < existing_entry.revision:
+			return ""
 	var offset: int = (name_end + 3) & ~3
 
 	var pos_bytes: int = v_count * 12
@@ -374,6 +382,17 @@ func _rebuild_collider(
 # ---------------------------------------------------------------------------
 
 func apply_scene_state(state: Dictionary) -> void:
+	var epoch: String = str(state.get("host_epoch", state.get("scene_epoch", "")))
+	var st_rev: int = int(state.get("revision", -1))
+	if (not epoch.is_empty() and epoch != _scene_epoch) or (st_rev > 0 and _last_scene_revision > 0 and st_rev < _last_scene_revision):
+		for e_val in _entries.values():
+			var me: MeshEntry = e_val as MeshEntry
+			if me != null:
+				me.revision = 0
+		_scene_epoch = epoch
+		_last_scene_revision = maxi(0, st_rev)
+	elif st_rev > _last_scene_revision:
+		_last_scene_revision = st_rev
 	_last_objects_meta.clear()
 	_last_outliner = state.get("outliner", []) if state.get("outliner") is Array else []
 	_last_collections = state.get("collections", []) if state.get("collections") is Array else []
@@ -2357,6 +2376,123 @@ func clear_all() -> void:
 	for oid in _entries.keys():
 		remove_object(str(oid))
 	_selected_id = ""
+	_last_scene_revision = 0
+	_scene_epoch = ""
+
+
+func clear_all_objects() -> void:
+	clear_all()
+
+
+## Analytical world-space raycast against all live visible mesh objects (local AABB fast-reject + Möller-Trumbore triangle hit).
+func raycast_meshes(ray_origin: Vector3, ray_dir: Vector3, max_dist: float = 100.0) -> Dictionary:
+	if ray_dir.length_squared() < 1e-10 or max_dist <= 0.0:
+		return {}
+
+	var dir_w: Vector3 = ray_dir.normalized()
+	var best_dist: float = max_dist
+	var best_pos: Vector3 = Vector3.ZERO
+	var best_norm: Vector3 = Vector3.ZERO
+	var best_oid: String = ""
+	var hit_any: bool = false
+
+	for oid in _entries.keys():
+		var entry: MeshEntry = _entries[oid]
+		if entry == null or entry.root == null or not is_instance_valid(entry.root):
+			continue
+		if not entry.root.visible:
+			continue
+		if entry.mesh_instance == null or entry.mesh_instance.mesh == null:
+			continue
+
+		var inv_xf: Transform3D = entry.root.global_transform.affine_inverse()
+		var orig_l: Vector3 = inv_xf * ray_origin
+		var dir_l: Vector3 = inv_xf.basis * dir_w
+		if dir_l.length_squared() < 1e-12:
+			continue
+
+		var local_aabb: AABB = entry.mesh_instance.mesh.get_aabb()
+		if not local_aabb.has_point(orig_l):
+			var seg_end: Vector3 = orig_l + dir_l * best_dist
+			if local_aabb.intersects_segment(orig_l, seg_end) == null:
+				continue
+
+		var verts: PackedVector3Array = entry.raw_vertices
+		var idxs: PackedInt32Array = entry.raw_indices
+
+		if idxs.size() < 3 or verts.size() < 3:
+			var aabb_hit: Variant = local_aabb.intersects_segment(orig_l, orig_l + dir_l * best_dist)
+			if aabb_hit is Vector3:
+				var hit_w_fb: Vector3 = entry.root.global_transform * (aabb_hit as Vector3)
+				var d_fb: float = ray_origin.distance_to(hit_w_fb)
+				if d_fb >= 0.0 and d_fb < best_dist:
+					best_dist = d_fb
+					best_pos = hit_w_fb
+					best_norm = -dir_w
+					best_oid = str(oid)
+					hit_any = true
+			continue
+
+		var tri_count: int = idxs.size() / 3
+		for t in range(tri_count):
+			var i0: int = idxs[t * 3]
+			var i1: int = idxs[t * 3 + 1]
+			var i2: int = idxs[t * 3 + 2]
+			if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= verts.size() or i1 >= verts.size() or i2 >= verts.size():
+				continue
+			var v0: Vector3 = verts[i0]
+			var v1: Vector3 = verts[i1]
+			var v2: Vector3 = verts[i2]
+
+			var e1: Vector3 = v1 - v0
+			var e2: Vector3 = v2 - v0
+			var pvec: Vector3 = dir_l.cross(e2)
+			var det: float = e1.dot(pvec)
+			if absf(det) < 1e-10:
+				continue
+			var inv_det: float = 1.0 / det
+			var tvec: Vector3 = orig_l - v0
+			var u: float = tvec.dot(pvec) * inv_det
+			if u < -1e-5 or u > 1.0 + 1e-5:
+				continue
+			var qvec: Vector3 = tvec.cross(e1)
+			var v: float = dir_l.dot(qvec) * inv_det
+			if v < -1e-5 or u + v > 1.0 + 1e-5:
+				continue
+			var t_hit: float = e2.dot(qvec) * inv_det
+			if t_hit < 0.0 or t_hit >= best_dist:
+				continue
+
+			var hit_l: Vector3 = orig_l + dir_l * t_hit
+			var hit_w: Vector3 = entry.root.global_transform * hit_l
+			var dist_w: float = ray_origin.distance_to(hit_w)
+			if dist_w >= best_dist:
+				continue
+
+			var n_l: Vector3 = e1.cross(e2)
+			var n_w: Vector3 = (inv_xf.basis.transposed() * n_l) if n_l.length_squared() >= 1e-16 else -dir_w
+			if n_w.length_squared() < 1e-16:
+				n_w = -dir_w
+			else:
+				n_w = n_w.normalized()
+			if n_w.dot(dir_w) > 0.0:
+				n_w = -n_w
+
+			best_dist = dist_w
+			best_pos = hit_w
+			best_norm = n_w
+			best_oid = str(oid)
+			hit_any = true
+
+	if not hit_any:
+		return {}
+	return {
+		"hit": true,
+		"position": best_pos,
+		"normal": best_norm,
+		"object_id": best_oid,
+		"distance": best_dist,
+	}
 
 
 func set_selected_object(object_id: String) -> void:

@@ -470,12 +470,12 @@ def get_shader_fx_catalog() -> list[dict[str, Any]]:
 
 
 def get_constraint_catalog(is_bone: bool = False) -> list[dict[str, Any]]:
-    """Return all 29 Blender 5.3 Constraint types grouped into categories."""
-    categories = {
+    """Return all Blender 5.3 Constraint types grouped into categories."""
+    categories: dict[str, list[tuple[str, str, str]]] = {
         "Motion Tracking": [
             ("CAMERA_SOLVER", "Camera Solver", "CONSTRAINT"),
             ("FOLLOW_TRACK", "Follow Track", "CONSTRAINT"),
-            ("OBJECT_SOLVER", "Object Solver", "CONSTRAINT")
+            ("OBJECT_SOLVER", "Object Solver", "CONSTRAINT"),
         ],
         "Transform": [
             ("COPY_LOCATION", "Copy Location", "CONSTRAINT_DATA"),
@@ -487,14 +487,15 @@ def get_constraint_catalog(is_bone: bool = False) -> list[dict[str, Any]]:
             ("LIMIT_ROTATION", "Limit Rotation", "CONSTRAINT_DATA"),
             ("LIMIT_SCALE", "Limit Scale", "CONSTRAINT_DATA"),
             ("MAINTAIN_VOLUME", "Maintain Volume", "CONSTRAINT_DATA"),
-            ("TRANSFORM", "Transform", "CONSTRAINT_DATA")
+            ("TRANSFORM", "Transform", "CONSTRAINT_DATA"),
+            ("TRANSFORM_CACHE", "Transform Cache", "CONSTRAINT_DATA"),
         ],
         "Tracking": [
             ("CLAMP_TO", "Clamp To", "CONSTRAINT_DATA"),
             ("DAMPED_TRACK", "Damped Track", "CONSTRAINT_DATA"),
             ("LOCKED_TRACK", "Locked Track", "CONSTRAINT_DATA"),
             ("STRETCH_TO", "Stretch To", "CONSTRAINT_DATA"),
-            ("TRACK_TO", "Track To", "CONSTRAINT_DATA")
+            ("TRACK_TO", "Track To", "CONSTRAINT_DATA"),
         ],
         "Relationship": [
             ("ACTION", "Action", "ACTION"),
@@ -502,23 +503,28 @@ def get_constraint_catalog(is_bone: bool = False) -> list[dict[str, Any]]:
             ("CHILD_OF", "Child Of", "CONSTRAINT_DATA"),
             ("FLOOR", "Floor", "CONSTRAINT_DATA"),
             ("FOLLOW_PATH", "Follow Path", "CONSTRAINT_DATA"),
+            ("GEOMETRY_ATTRIBUTE", "Geometry Attribute", "CONSTRAINT_DATA"),
             ("PIVOT", "Pivot", "CONSTRAINT_DATA"),
-            ("RIGID_BODY_JOINT", "Rigid Body Joint", "CONSTRAINT_DATA"),
             ("SHRINKWRAP", "Shrinkwrap", "CONSTRAINT_DATA"),
-            ("SPLINE_IK", "Spline IK", "CONSTRAINT_DATA")
-        ]
+        ],
     }
-    
-    catalog = []
+
+    if is_bone:
+        categories["Tracking"].extend([
+            ("IK", "Inverse Kinematics", "CONSTRAINT_BONE"),
+            ("SPLINE_IK", "Spline IK", "CONSTRAINT_BONE"),
+        ])
+
+    catalog: list[dict[str, Any]] = []
     for category_name, constraints in categories.items():
         for con_type, label, icon in constraints:
             catalog.append({
                 "type": con_type,
                 "label": label,
                 "category": category_name,
-                "icon": icon
+                "icon": icon,
             })
-    
+
     return catalog
 
 
@@ -749,35 +755,37 @@ def introspect_modifier_card(obj: Any, mod: Any) -> dict[str, Any]:
 
 def _get_gn_sockets(mod: Any) -> list[dict[str, Any]]:
     """Get Geometry Nodes socket properties."""
-    sockets = []
-    
-    if not hasattr(mod, 'node_group') or not mod.node_group:
+    sockets: list[dict[str, Any]] = []
+
+    if not hasattr(mod, "node_group") or not mod.node_group:
         return sockets
-    
-    # Get input sockets
-    for i, input in enumerate(mod.node_group.interface.items_tree):
-        if input.in_out != 'INPUT':
+
+    # Get input sockets (skip NodeTreeInterfacePanel items which lack .in_out)
+    for item in mod.node_group.interface.items_tree:
+        if getattr(item, "item_type", "") != "SOCKET":
             continue
-        
-        socket_id = f"gn:{input.identifier}"
-        socket_info = {
+        if getattr(item, "in_out", "") != "INPUT":
+            continue
+
+        socket_id = f"gn:{item.identifier}"
+        socket_info: dict[str, Any] = {
             "name": socket_id,
-            "label": input.name,
-            "type": input.socket_type,
+            "label": item.name,
+            "type": item.socket_type,
             "value": None,
             "is_animatable": True,
             "keyframed": False,
-            "data_path": f"modifiers[\"{mod.name}\"].{socket_id}"
+            "data_path": f'modifiers["{mod.name}"].{socket_id}',
         }
-        
+
         # Get socket value
         try:
-            socket_info["value"] = mod[input.identifier]
+            socket_info["value"] = mod[item.identifier]
         except (KeyError, TypeError):
             pass
-        
+
         sockets.append(socket_info)
-    
+
     return sockets
 
 
@@ -906,31 +914,75 @@ def apply_rna_prop_value(struct: Any, prop_name: str, raw_val: Any) -> tuple[boo
     return False, "Unknown property type"
 
 
+def iter_action_fcurves(owner_id: Any) -> list[Any]:
+    """Return F-Curves for owner_id's active action, supporting Blender 5.3 slotted Actions."""
+    if not HAS_BPY:
+        return []
+
+    ad = getattr(owner_id, "animation_data", None)
+    if ad is None:
+        return []
+    action = getattr(ad, "action", None)
+    if action is None:
+        return []
+
+    layers = getattr(action, "layers", None)
+    if layers is None:
+        return list(getattr(action, "fcurves", []) or [])
+
+    slot = getattr(ad, "action_slot", None)
+    seen: set[int] = set()
+    result: list[Any] = []
+
+    def _collect(fcurves: Any) -> None:
+        for fc in fcurves or []:
+            try:
+                key = fc.as_pointer()
+            except Exception:
+                key = id(fc)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(fc)
+
+    for layer in layers:
+        for strip in getattr(layer, "strips", []) or []:
+            if slot is not None and hasattr(strip, "channelbag"):
+                try:
+                    channelbag = strip.channelbag(slot)
+                except Exception:
+                    channelbag = None
+                if channelbag is not None:
+                    _collect(getattr(channelbag, "fcurves", None))
+                    continue
+            for channelbag in getattr(strip, "channelbags", []) or []:
+                _collect(getattr(channelbag, "fcurves", None))
+
+    return result
+
+
 def toggle_rna_keyframe(owner_id: Any, data_path: str, frame: int) -> tuple[bool, bool, str]:
     """Toggle keyframe at given frame. Returns (success, is_keyed_after, message)."""
     if not HAS_BPY:
         return False, False, "Blender not available"
-    
+
     try:
-        # Check if already keyed at this frame
         is_keyed = False
-        if owner_id.animation_data and owner_id.animation_data.action:
-            action = owner_id.animation_data.action
-            for fcurve in action.fcurves:
-                if fcurve.data_path == data_path:
-                    for keyframe in fcurve.keyframe_points:
-                        if math.isclose(keyframe.co.x, frame, abs_tol=0.001):
-                            is_keyed = True
-                            break
-        
+        for fcurve in iter_action_fcurves(owner_id):
+            if fcurve.data_path != data_path:
+                continue
+            for keyframe in fcurve.keyframe_points:
+                if math.isclose(keyframe.co.x, frame, abs_tol=0.001):
+                    is_keyed = True
+                    break
+            if is_keyed:
+                break
+
         if is_keyed:
-            # Remove keyframe
             owner_id.keyframe_delete(data_path, frame=frame)
             return True, False, ""
-        else:
-            # Insert keyframe
-            owner_id.keyframe_insert(data_path, frame=frame)
-            return True, True, ""
-    
+        owner_id.keyframe_insert(data_path, frame=frame)
+        return True, True, ""
+
     except Exception as e:
         return False, False, str(e)

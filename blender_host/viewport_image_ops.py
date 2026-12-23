@@ -107,7 +107,18 @@ class ViewportImageOpsHandler:
             elif action == "compute_scopes":
                 # Compute RGB histogram (32 bins) and luma waveform
                 pixels = image.pixels
-                width, height = image.size
+                width, height = int(image.size[0]), int(image.size[1])
+                if width <= 0 or height <= 0 or len(pixels) < width * height * 4:
+                    return OpResult(
+                        False,
+                        action,
+                        object_id,
+                        f"Image '{image.name}' has no loaded pixel data (size {width}x{height})",
+                        self.engine.revision,
+                        [],
+                        [],
+                        data=[],
+                    )
                 
                 # RGB Histogram (32 bins)
                 hist_r = [0] * 32
@@ -119,9 +130,12 @@ class ViewportImageOpsHandler:
                     g = pixels[i+1]
                     b = pixels[i+2]
                     
-                    hist_r[min(int(r * 31), 31)] += 1
-                    hist_g[min(int(g * 31), 31)] += 1
-                    hist_b[min(int(b * 31), 31)] += 1
+                    if math.isfinite(r):
+                        hist_r[max(0, min(int(r * 31), 31))] += 1
+                    if math.isfinite(g):
+                        hist_g[max(0, min(int(g * 31), 31))] += 1
+                    if math.isfinite(b):
+                        hist_b[max(0, min(int(b * 31), 31))] += 1
                 
                 # Luma waveform (sample columns)
                 waveform = []
@@ -135,8 +149,9 @@ class ViewportImageOpsHandler:
                         r = pixels[idx]
                         g = pixels[idx+1]
                         b = pixels[idx+2]
-                        luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                        col_lumas.append(luma)
+                        if math.isfinite(r) and math.isfinite(g) and math.isfinite(b):
+                            luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                            col_lumas.append(luma)
                     if col_lumas:
                         waveform.append(sum(col_lumas) / len(col_lumas))
                 
@@ -249,17 +264,41 @@ class ViewportImageOpsHandler:
                 return OpResult(True, action, object_id, 'Cleared transforms', self.engine.revision, [object_id] if object_id else [], [], data=[])
             
             elif action == "convert_object":
-                obj_name = params.get("object_name", "")
+                obj_name = params.get("object_name") or object_id or ""
                 target_type = params.get("target_type", "MESH")
                 obj = bpy.data.objects.get(obj_name)
                 
                 if not obj:
                     return OpResult(False, action, object_id, 'Object not found', self.engine.revision, [], [], data=[])
                 
-                context.view_layer.objects.active = obj
-                bpy.ops.object.convert(target=target_type)
+                converted_name = obj.name
+                prev_active = context.view_layer.objects.active
+                prev_selected = list(context.selected_objects)
+                try:
+                    for o in prev_selected:
+                        o.select_set(False)
+                    obj.select_set(True)
+                    context.view_layer.objects.active = obj
+                    with bpy.context.temp_override(active_object=obj, selected_objects=[obj], selected_editable_objects=[obj]):
+                        bpy.ops.object.convert(target=target_type)
+                finally:
+                    try:
+                        if obj.name in bpy.data.objects and obj not in prev_selected:
+                            obj.select_set(False)
+                    except (AttributeError, TypeError, ValueError, RuntimeError):
+                        pass
+                    for o in prev_selected:
+                        try:
+                            o.select_set(True)
+                        except (AttributeError, TypeError, ValueError, RuntimeError):
+                            pass
+                    try:
+                        context.view_layer.objects.active = prev_active
+                    except (AttributeError, TypeError, ValueError, RuntimeError):
+                        pass
                 
-                return OpResult(True, action, object_id, f'Converted to {target_type}', self.engine.revision, [object_id] if object_id else [], [], data=[])
+                self.engine.revision += 1
+                return OpResult(True, action, converted_name, f'Converted to {target_type}', self.engine.revision, [converted_name], [], data=[])
             
             elif action == "link_data":
                 active = context.active_object
@@ -284,7 +323,7 @@ class ViewportImageOpsHandler:
                     
                     if "modifiers" in data_types:
                         # Clear existing modifiers
-                        for mod in obj.modifiers:
+                        for mod in list(obj.modifiers):
                             obj.modifiers.remove(mod)
                         # Copy modifiers from active
                         for mod in active.modifiers:
@@ -294,18 +333,11 @@ class ViewportImageOpsHandler:
                                 if not prop.startswith("_") and prop not in ["rna_type", "name", "type"]:
                                     try:
                                         setattr(new_mod, prop, getattr(mod, prop))
-                                    except:
+                                    except (AttributeError, TypeError, ValueError):
                                         pass
                 
                 self.engine.revision += 1
                 return OpResult(True, action, object_id, 'Linked data', self.engine.revision, [o.name for o in selected], [], data=[])
-            
-            elif action == "make_single_user":
-                selected = context.selected_objects
-                for obj in selected:
-                    if obj.data and obj.data.users > 1:
-                        obj.data = obj.data.copy()
-                return OpResult(True, action, object_id, 'Made single user', self.engine.revision, [object_id] if object_id else [], [], data=[])
             
             elif action == "set_instancing":
                 obj_name = params.get("object_name", "")
@@ -445,7 +477,7 @@ class ViewportImageOpsHandler:
                 oname = obj.name
                 bpy.data.objects.remove(obj, do_unlink=True)
                 self.engine.revision += 1
-                return OpResult(True, action, oname, f"Deleted '{oname}' globally", self.engine.revision, [oname] if oname else [], [], data=[])
+                return OpResult(True, action, oname, f"Deleted '{oname}' globally", self.engine.revision, [], [oname] if oname else [], data=[])
 
             elif action == "mirror":
                 obj = bpy.data.objects.get(object_id) or context.active_object
@@ -568,6 +600,33 @@ class ViewportImageOpsHandler:
         def _snap(v: float, step: float) -> float:
             return round(v / step) * step if step > 0.0 else v
 
+        def _take_direct_snap() -> Any:
+            if getattr(self.engine, "_in_adjust_last_op", False):
+                return None
+            pending = getattr(self.engine, "_pending_central_snap", None)
+            if pending is not None:
+                self.engine._pending_central_snap = None
+                self.engine._handler_pushed_undo = True
+                return pending
+            if hasattr(self.engine, "_capture_snapshot"):
+                return self.engine._capture_snapshot()
+            return None
+
+        def _commit_snap(snap: Any) -> None:
+            if snap is not None and hasattr(self.engine, "_commit_undo_snapshot"):
+                self.engine._handler_pushed_undo = True
+                self.engine._commit_undo_snapshot(snap)
+
+        def _rollback_snap(snap: Any) -> None:
+            if snap is None:
+                return
+            try:
+                if hasattr(self.engine, "_restore_snapshot"):
+                    self.engine._restore_snapshot(snap)
+            finally:
+                if hasattr(self.engine, "_free_snapshot"):
+                    self.engine._free_snapshot(snap)
+
         try:
             if action == "cursor_to_world_origin":
                 scene.cursor.location = (0.0, 0.0, 0.0)
@@ -618,39 +677,60 @@ class ViewportImageOpsHandler:
                 tgts = _targets()
                 if not tgts:
                     return OpResult(False, 'viewport_action_op', object_id, 'No selected objects', self.engine.revision, [], [], data=[])
-                cloc = scene.cursor.location.copy()
-                if bool(params.get("keep_offset", False)):
-                    n = float(len(tgts))
-                    cx = sum(o.location.x for o in tgts) / n
-                    cy = sum(o.location.y for o in tgts) / n
-                    cz = sum(o.location.z for o in tgts) / n
-                    for o in tgts:
-                        o.location = (o.location.x + cloc.x - cx, o.location.y + cloc.y - cy, o.location.z + cloc.z - cz)
-                else:
-                    for o in tgts:
-                        o.location = cloc.copy()
+                snap = _take_direct_snap()
+                try:
+                    cloc = scene.cursor.location.copy()
+                    if bool(params.get("keep_offset", False)):
+                        n = float(len(tgts))
+                        cx = sum(o.location.x for o in tgts) / n
+                        cy = sum(o.location.y for o in tgts) / n
+                        cz = sum(o.location.z for o in tgts) / n
+                        for o in tgts:
+                            o.location = (o.location.x + cloc.x - cx, o.location.y + cloc.y - cy, o.location.z + cloc.z - cz)
+                    else:
+                        for o in tgts:
+                            o.location = cloc.copy()
+                except Exception as exc:
+                    _rollback_snap(snap)
+                    return OpResult(False, 'viewport_action_op', object_id, str(exc), self.engine.revision, [], [], data=[])
+                _commit_snap(snap)
                 self.engine.revision += 1
-                return OpResult(True, 'viewport_action_op', object_id, 'Selection -> Cursor', self.engine.revision, [object_id] if object_id else [], [], data=[])
+                dirty = [o.name for o in tgts]
+                return OpResult(True, 'viewport_action_op', object_id, 'Selection -> Cursor', self.engine.revision, dirty, [], data=[])
 
             if action == "selection_to_grid":
                 tgts = _targets()
                 if not tgts:
                     return OpResult(False, 'viewport_action_op', object_id, 'No selected objects', self.engine.revision, [], [], data=[])
                 step = float(params.get("grid_step", 1.0))
-                for o in tgts:
-                    o.location = (_snap(o.location.x, step), _snap(o.location.y, step), _snap(o.location.z, step))
+                snap = _take_direct_snap()
+                try:
+                    for o in tgts:
+                        o.location = (_snap(o.location.x, step), _snap(o.location.y, step), _snap(o.location.z, step))
+                except Exception as exc:
+                    _rollback_snap(snap)
+                    return OpResult(False, 'viewport_action_op', object_id, str(exc), self.engine.revision, [], [], data=[])
+                _commit_snap(snap)
                 self.engine.revision += 1
-                return OpResult(True, 'viewport_action_op', object_id, f'Selection -> Grid ({step})', self.engine.revision, [object_id] if object_id else [], [], data=[])
+                dirty = [o.name for o in tgts]
+                return OpResult(True, 'viewport_action_op', object_id, f'Selection -> Grid ({step})', self.engine.revision, dirty, [], data=[])
 
             if action == "selection_to_active":
                 act = bpy.data.objects.get(object_id) or context.active_object
                 if act is None:
                     return OpResult(False, 'viewport_action_op', object_id, 'No active object', self.engine.revision, [], [], data=[])
-                for o in context.selected_objects:
-                    if o != act:
+                moved = [o for o in context.selected_objects if o != act]
+                snap = _take_direct_snap() if moved else None
+                try:
+                    for o in moved:
                         o.location = act.location.copy()
+                except Exception as exc:
+                    _rollback_snap(snap)
+                    return OpResult(False, 'viewport_action_op', object_id, str(exc), self.engine.revision, [], [], data=[])
+                _commit_snap(snap)
                 self.engine.revision += 1
-                return OpResult(True, 'viewport_action_op', act.name, 'Selection -> Active', self.engine.revision, [act.name] if act.name else [], [], data=[])
+                dirty = [o.name for o in moved] or ([act.name] if act.name else [])
+                return OpResult(True, 'viewport_action_op', act.name, 'Selection -> Active', self.engine.revision, dirty, [], data=[])
 
             if action == "set_transform_orientation":
                 orient = str(params.get("orientation", "GLOBAL")).upper()

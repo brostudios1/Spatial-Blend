@@ -72,10 +72,13 @@ class VSEStripCanvas extends Control:
 var _window_mgr: SpatialWindowManager = null
 var _panel_id: String = PANEL_ID
 var _canvas: VSEStripCanvas = null
+var _preview_rect: TextureRect = null
 var _strip_list: VBoxContainer = null
 var _status_lbl: Label = null
 var _strips: Array = []
 var _selected_strip_name: String = ""
+var _last_preview_frame: int = -1
+var _last_preview_texture: ImageTexture = null
 
 
 func get_selected_strip_name() -> String:
@@ -148,6 +151,37 @@ func apply_vse_state(state: Dictionary) -> void:
 	_rebuild_strip_list()
 
 
+func apply_vse_preview(st: Dictionary) -> void:
+	var fr: int = int(st.get("frame", _last_preview_frame if _last_preview_frame >= 0 else 1))
+	_last_preview_frame = fr
+	var b64: String = str(st.get("jpeg_base64", st.get("png_base64", st.get("image_base64", ""))))
+	var decoded_w: int = 0
+	var decoded_h: int = 0
+	if not b64.is_empty():
+		var raw: PackedByteArray = Marshalls.base64_to_raw(b64)
+		if raw.size() >= 4:
+			var img := Image.new()
+			var is_png: bool = (raw[0] == 0x89 and raw[1] == 0x50 and raw[2] == 0x4E and raw[3] == 0x47)
+			var err: Error = img.load_png_from_buffer(raw) if is_png else img.load_jpg_from_buffer(raw)
+			if err != OK or img.is_empty():
+				err = img.load_jpg_from_buffer(raw) if is_png else img.load_png_from_buffer(raw)
+			if err == OK and not img.is_empty():
+				var iw: int = img.get_width()
+				var ih: int = img.get_height()
+				if iw > 0 and ih > 0 and iw <= 8192 and ih <= 8192:
+					decoded_w = iw
+					decoded_h = ih
+					_last_preview_texture = ImageTexture.create_from_image(img)
+					if _preview_rect != null:
+						_preview_rect.texture = _last_preview_texture
+						_preview_rect.visible = true
+	if _status_lbl != null:
+		if decoded_w > 0 and decoded_h > 0:
+			_status_lbl.text = "Preview Fr %d (%dx%d) | %d Strip(s)" % [fr, decoded_w, decoded_h, _strips.size()]
+		else:
+			_status_lbl.text = "Preview Fr %d | %d Strip(s)" % [fr, _strips.size()]
+
+
 func _build_ui(root: Control) -> void:
 	var margin := MarginContainer.new()
 	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -200,6 +234,15 @@ func _build_ui(root: Control) -> void:
 	close_b.tooltip_text = "Close VSE"
 	close_b.custom_minimum_size = Vector2(30, 28)
 	bar.add_child(close_b)
+
+	_preview_rect = TextureRect.new()
+	_preview_rect.name = "VSEPreviewRect"
+	_preview_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_preview_rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	_preview_rect.custom_minimum_size = Vector2(0, 120)
+	_preview_rect.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_preview_rect.visible = false
+	vbox.add_child(_preview_rect)
 
 	_canvas = VSEStripCanvas.new()
 	_canvas.name = "VSEStripCanvas"

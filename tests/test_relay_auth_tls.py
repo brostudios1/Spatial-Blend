@@ -328,6 +328,8 @@ async def _run_cloud_multi_room_tests() -> None:
         h_root = await _http_get_json(port, "/")
         h_health = await _http_get_json(port, "/health")
         assert h_root.get("status") == "ok" and h_health.get("status") == "ok"
+        assert "rooms" not in h_root and "rooms" not in h_health
+        assert h_health.get("rooms_count") == 0 and h_health.get("peers_total") == 0
 
         # 1. Blender Host Alpha creates room-alpha with its own room_password + host_token
         host_a = AsyncWebSocketClient(url)
@@ -399,8 +401,11 @@ async def _run_cloud_multi_room_tests() -> None:
         assert srv.rooms["room-alpha"].host is not None and srv.rooms["room-alpha"].host.name == "HostAlpha"
 
         h_after = await _http_get_json(port, "/health")
-        assert h_after["rooms"]["room-alpha"]["password_protected"] is True
-        assert h_after["rooms"]["room-beta"]["password_protected"] is True
+        assert "rooms" not in h_after, f"/health must redact room map: {h_after}"
+        assert "room-alpha" not in json.dumps(h_after) and "room-beta" not in json.dumps(h_after), h_after
+        assert h_after.get("rooms_count") == 2 and h_after.get("peers_total") == 4, h_after
+        assert srv.rooms["room-alpha"].password_bytes != b""
+        assert srv.rooms["room-beta"].password_bytes != b""
 
         await client_gb.close()
         await host_b.close()
@@ -758,6 +763,817 @@ async def _run_gui_handoff_relay_tests() -> None:
         await srv.stop()
 
 
+async def _run_p0_f3_and_p1_lease_host_guards() -> None:
+    """P0-03 (dispatch_f3_op guards) & P1-17 (repeat_last, parent_to_armature, host disk ops, fake-object lease cap)."""
+    port = _free_port()
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port, lease_ttl=30.0, host_token="tok-g")
+    await srv.start()
+    url = f"ws://127.0.0.1:{port}"
+    host_ws = AsyncWebSocketClient(url)
+    host_cli = AsyncWebSocketClient(url)
+    guest = AsyncWebSocketClient(url)
+    try:
+        await host_ws.connect()
+        await host_ws.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "g-room", "name": "Host", "host_token": "tok-g"})
+        await _recv_until_type(host_ws, "welcome")
+
+        await host_cli.connect()
+        await host_cli.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "g-room", "name": "HostCli", "host_token": "tok-g"})
+        await _recv_until_type(host_cli, "welcome")
+
+        await guest.connect()
+        await guest.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "g-room", "name": "Guest"})
+        await _recv_until_type(guest, "welcome")
+
+        await host_ws.send_json({
+            "type": "scene_state",
+            "objects": [
+                {"object_id": "Cube"},
+                {"object_id": "Sphere"},
+                {"object_id": "Rig1"},
+                {"object_id": "Mesh1"},
+            ],
+        })
+        await _recv_until_type(guest, "scene_state")
+
+        # P0-03: guest cannot bypass host-only / portal / nested checks via dispatch_f3_op
+        for req_id, prm in (
+            ("p0_1", {"f3_op": "new_scene"}),
+            ("p0_2", {"op_id": "open_blend"}),
+            ("p0_3", {"f3_op": "blend_data_ops", "params": {"action": "revert"}}),
+            ("p0_3b", {"f3_op": "blend_data_ops", "params": {"action": "autosave_list"}}),
+        ):
+            await guest.send_json({"type": "cmd", "req_id": req_id, "op": "dispatch_f3_op", "object_id": "", "params": prm})
+            ack = await _recv_until_type(guest, "cmd_ack")
+            assert ack.get("ok") is False and "host" in str(ack.get("message", "")).lower(), (req_id, ack)
+
+        for req_id, prm in (
+            ("p0_4", {"f3_op": "dispatch_f3_op"}),
+            ("p0_5", {"f3_op": "portal_start"}),
+        ):
+            await guest.send_json({"type": "cmd", "req_id": req_id, "op": "dispatch_f3_op", "object_id": "", "params": prm})
+            ack = await _recv_until_type(guest, "cmd_ack")
+            assert ack.get("ok") is False, (req_id, ack)
+
+        # host_cli acquires lease on Cube
+        await host_cli.send_json({"type": "lease_acquire", "object_id": "Cube"})
+        await _recv_until_type(guest, "lease_update")
+
+        for req_id, oid, prm in (
+            ("p0_6", "", {"f3_op": "undo"}),
+            ("p0_7", "", {"f3_op": "transform_multi", "params": {"transforms": [{"object_id": "Cube", "pos": [1, 0, 0]}]}}),
+            ("p0_8", "Cube", {"f3_op": "duplicate"}),
+            ("p0_9", "", {"f3_op": "repeat_last"}),
+        ):
+            await guest.send_json({"type": "cmd", "req_id": req_id, "op": "dispatch_f3_op", "object_id": oid, "params": prm})
+            ack = await _recv_until_type(guest, "cmd_ack")
+            assert ack.get("ok") is False and "leased" in str(ack.get("message", "")).lower(), (req_id, ack)
+
+        # P1-17: repeat_last blocked by room-wide lease even with empty object_id
+        await guest.send_json({"type": "cmd", "req_id": "p1_1", "op": "repeat_last", "object_id": "", "params": {}})
+        ack = await _recv_until_type(guest, "cmd_ack")
+        assert ack.get("ok") is False and "leased" in str(ack.get("message", "")).lower(), ack
+
+        # P1-17: parent_to_armature atomic multi-object lease on armature_name
+        await host_cli.send_json({"type": "lease_acquire", "object_id": "Rig1"})
+        await _recv_until_type(guest, "lease_update")
+
+        await guest.send_json({"type": "cmd", "req_id": "p1_2", "op": "parent_to_armature", "object_id": "Mesh1", "params": {"armature_name": "Rig1"}})
+        ack = await _recv_until_type(guest, "cmd_ack")
+        assert ack.get("ok") is False and "leased" in str(ack.get("message", "")).lower(), ack
+        assert "Mesh1" not in srv.rooms["g-room"].leases, srv.rooms["g-room"].leases
+
+        # P1-17: blend_data_ops targets / object_name / batch_rename respect leases
+        for req_id, prm in (
+            ("p1_3", {"action": "copy_attributes", "targets": ["Cube"]}),
+            ("p1_4", {"action": "set_custom_prop", "object_name": "Cube"}),
+            ("p1_4b", {"action": "batch_rename", "find": "Cu", "replace": "X"}),
+        ):
+            await guest.send_json({"type": "cmd", "req_id": req_id, "op": "blend_data_ops", "object_id": "", "params": prm})
+            ack = await _recv_until_type(guest, "cmd_ack")
+            assert ack.get("ok") is False and "leased" in str(ack.get("message", "")).lower(), (req_id, ack)
+
+        # Release leases
+        await host_cli.send_json({"type": "lease_release", "object_id": "Cube"})
+        await _recv_until_type(guest, "lease_update")
+        await host_cli.send_json({"type": "lease_release", "object_id": "Rig1"})
+        await _recv_until_type(guest, "lease_update")
+
+        # P1-17: Host-disk/process ops rejected for guest
+        for op in ("save_blend", "save_as", "export_asset", "export_glb", "import_export_ext", "render_queue_start", "render_cancel"):
+            await guest.send_json({"type": "cmd", "req_id": f"hd_{op}", "op": op, "object_id": "", "params": {}})
+            ack = await _recv_until_type(guest, "cmd_ack")
+            assert ack.get("ok") is False and "host" in str(ack.get("message", "")).lower(), (op, ack)
+
+        for action in ("save_incremental", "unpack_resources", "autosave_list"):
+            await guest.send_json({"type": "cmd", "req_id": f"bd_{action}", "op": "blend_data_ops", "object_id": "", "params": {"action": action}})
+            ack = await _recv_until_type(guest, "cmd_ack")
+            assert ack.get("ok") is False and "host" in str(ack.get("message", "")).lower(), (action, ack)
+
+        # P1-17: Fake-object lease DoS rejected when scene_state is present
+        await guest.send_json({"type": "lease_acquire", "object_id": "__fake_obj__"})
+        denied = await _recv_until_type(guest, "lease_denied")
+        assert denied.get("object_id") == "__fake_obj__", denied
+        assert "__fake_obj__" not in srv.rooms["g-room"].leases, srv.rooms["g-room"].leases
+
+        # Host can still run undo since fake lease was rejected
+        await host_cli.send_json({"type": "cmd", "req_id": "undo_ok", "op": "undo", "object_id": "", "params": {}})
+        fwd = await _recv_until_type(host_ws, "cmd")
+        assert fwd.get("op") == "undo", fwd
+
+        # P1-17: MAX_LEASES_PER_PEER cap (64)
+        objs = [{"object_id": f"Obj_{i}"} for i in range(65)]
+        await host_ws.send_json({"type": "scene_state", "objects": objs})
+        await _recv_until_type(guest, "scene_state")
+        for i in range(64):
+            await guest.send_json({"type": "lease_acquire", "object_id": f"Obj_{i}"})
+            upd = await _recv_until_type(guest, "lease_update")
+            assert upd.get("object_id") == f"Obj_{i}", upd
+        await guest.send_json({"type": "lease_acquire", "object_id": "Obj_64"})
+        denied = await _recv_until_type(guest, "lease_denied")
+        assert denied.get("object_id") == "Obj_64", denied
+    finally:
+        for cli in (host_ws, host_cli, guest):
+            try:
+                await cli.close()
+            except Exception:
+                pass
+        await srv.stop()
+
+
+async def _run_p0_prehost_auth_revocation() -> None:
+    """P0-05: Pre-host client eviction on room_password & authority revocation on host_token."""
+    port = _free_port()
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port, password="", host_token="")
+    await srv.start()
+    url = f"ws://127.0.0.1:{port}"
+    try:
+        # Subcase A: host registers room_password + host_token -> unauthenticated pre-host client evicted (4001)
+        attacker = AsyncWebSocketClient(url)
+        await attacker.connect()
+        await attacker.send_json({
+            "type": "hello", "protocol_version": 1, "role": "client",
+            "room": "hijack-pw", "name": "attacker", "is_host": True,
+        })
+        wa = await _recv_until_type(attacker, "welcome")
+        assert wa.get("is_host") is True, wa
+        attacker_peer_id = wa["peer_id"]
+
+        real_host = AsyncWebSocketClient(url)
+        await real_host.connect()
+        await real_host.send_json({
+            "type": "hello", "protocol_version": 1, "role": "host",
+            "room": "hijack-pw", "name": "real_host",
+            "room_password": "pw123", "host_token": "tok123",
+        })
+        await _recv_until_type(real_host, "welcome")
+
+        err = await _recv_until_type(attacker, "error")
+        assert err.get("code") == "auth_failed", err
+        evicted = False
+        try:
+            await asyncio.wait_for(attacker.recv_message(), timeout=2.0)
+        except (ConnectionError, asyncio.IncompleteReadError, OSError):
+            evicted = True
+        assert evicted, "Pre-host attacker was not evicted after host registered room_password"
+        room_a = srv.rooms["hijack-pw"]
+        assert room_a.session_host_id is None, room_a.session_host_id
+        assert attacker_peer_id not in room_a.peers, room_a.peers
+        await attacker.close()
+        await real_host.close()
+
+        # Subcase B: host registers host_token only -> pre-host client loses is_host & SBVP access
+        attacker2 = AsyncWebSocketClient(url)
+        await attacker2.connect()
+        await attacker2.send_json({
+            "type": "hello", "protocol_version": 1, "role": "client",
+            "room": "hijack-tok", "name": "attacker2", "is_host": True,
+        })
+        wa2 = await _recv_until_type(attacker2, "welcome")
+        assert wa2.get("is_host") is True, wa2
+
+        real_host2 = AsyncWebSocketClient(url)
+        await real_host2.connect()
+        await real_host2.send_json({
+            "type": "hello", "protocol_version": 1, "role": "host",
+            "room": "hijack-tok", "name": "real_host2", "host_token": "tok456",
+        })
+        await _recv_until_type(real_host2, "welcome")
+
+        pru = await _recv_until_type(attacker2, "peer_role_updated")
+        assert pru.get("is_host") is False, pru
+        assert srv.rooms["hijack-tok"].session_host_id is None
+
+        for op_name in ("new_scene", "portal_start"):
+            await attacker2.send_json({"type": "cmd", "req_id": f"atk_{op_name}", "op": op_name, "object_id": "", "params": {}})
+            ack = await _recv_until_type(attacker2, "cmd_ack")
+            assert ack.get("ok") is False, (op_name, ack)
+
+        legit_host_cli = AsyncWebSocketClient(url)
+        await legit_host_cli.connect()
+        await legit_host_cli.send_json({
+            "type": "hello", "protocol_version": 1, "role": "client",
+            "room": "hijack-tok", "name": "legit_host_cli", "host_token": "tok456",
+        })
+        wl = await _recv_until_type(legit_host_cli, "welcome")
+        assert wl.get("is_host") is True, wl
+
+        sbvp_frame = b"SBVP" + b"\x01\x00\x00\x00"
+        await real_host2.send_binary(sbvp_frame)
+
+        got_binary = False
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while asyncio.get_running_loop().time() < deadline:
+            op, raw = await asyncio.wait_for(legit_host_cli.recv_message(), timeout=1.0)
+            if op == relay.OP_BINARY:
+                assert raw == sbvp_frame, raw
+                got_binary = True
+                break
+        assert got_binary, "legit_host_cli did not receive SBVP frame"
+
+        attacker_got_binary = False
+        try:
+            while True:
+                op, _raw = await asyncio.wait_for(attacker2.recv_message(), timeout=0.12)
+                if op == relay.OP_BINARY:
+                    attacker_got_binary = True
+                    break
+        except asyncio.TimeoutError:
+            pass
+        assert not attacker_got_binary, "Revoked pre-host attacker must NOT receive SBVP frames"
+
+        for cli in (attacker2, real_host2, legit_host_cli):
+            await cli.close()
+    finally:
+        await srv.stop()
+
+
+async def _run_p0_texture_cache_pruning_and_cap() -> None:
+    """P0-08: SBTX texture cache pruning on scene_state/new_scene/host-replace, no render_result meta caching, LRU cap."""
+    def _make_sbtx(flags: int, asset_hash: int, payload_size: int) -> bytes:
+        header = struct.pack("<4sHHQIIII", relay.SBTX_MAGIC, flags, 0, asset_hash, 0, 0, 1, 1)
+        return header + b"\xab" * payload_size
+
+    port = _free_port()
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port, password="", host_token="")
+    await srv.start()
+    url = f"ws://127.0.0.1:{port}"
+    host_ws = AsyncWebSocketClient(url)
+    cli = AsyncWebSocketClient(url)
+    host_ws2 = AsyncWebSocketClient(url)
+    try:
+        await host_ws.connect()
+        await host_ws.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "tex-room", "name": "H"})
+        await _recv_until_type(host_ws, "welcome")
+        await cli.connect()
+        await cli.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "tex-room", "name": "C"})
+        await _recv_until_type(cli, "welcome")
+
+        room = srv.rooms["tex-room"]
+        await host_ws.send_json({"type": "scene_state", "objects": [{"object_id": "Cube"}, {"object_id": "Sphere"}]})
+        await _recv_until_type(cli, "scene_state")
+
+        await host_ws.send_json({"type": "sbtx_meta", "object_id": "Cube", "asset_hash": 101, "kind": "texture"})
+        await host_ws.send_json({"type": "sbtx_meta", "object_id": "Sphere", "asset_hash": 202, "kind": "texture"})
+        await host_ws.send_json({"type": "sbtx_meta", "object_id": "__RENDER_RESULT__", "asset_hash": 999, "kind": "render_result"})
+
+        await host_ws.send_binary(_make_sbtx(relay.SBTX_FLAG_FULL_TEXTURE, 101, 64))
+        await host_ws.send_binary(_make_sbtx(relay.SBTX_FLAG_FULL_TEXTURE, 202, 64))
+        await host_ws.send_binary(_make_sbtx(relay.SBTX_FLAG_DIRTY_TILE, 202, 64))
+
+        await asyncio.sleep(0.08)
+        assert 999 not in room.texture_meta_cache, room.texture_meta_cache
+        assert 101 in room.texture_cache and 202 in room.texture_cache, room.texture_cache
+        assert 202 in room.dirty_texture_hashes, room.dirty_texture_hashes
+
+        # Removing Sphere from scene_state prunes its texture/meta/dirty entries
+        await host_ws.send_json({"type": "scene_state", "objects": [{"object_id": "Cube"}]})
+        await asyncio.sleep(0.08)
+        assert 202 not in room.texture_cache, room.texture_cache
+        assert 202 not in room.texture_meta_cache, room.texture_meta_cache
+        assert 202 not in room.dirty_texture_hashes, room.dirty_texture_hashes
+        assert 101 in room.texture_cache, room.texture_cache
+
+        # cmd_ack ok=True for new_scene clears all three caches
+        await host_ws.send_json({"type": "cmd_ack", "req_id": "ns1", "ok": True, "op": "new_scene"})
+        await asyncio.sleep(0.08)
+        assert not room.texture_cache and not room.texture_meta_cache and not room.dirty_texture_hashes
+
+        # Repopulate then replace host -> clears all three caches
+        await host_ws.send_json({"type": "sbtx_meta", "object_id": "Cube", "asset_hash": 101, "kind": "texture"})
+        await host_ws.send_binary(_make_sbtx(relay.SBTX_FLAG_FULL_TEXTURE, 101, 64))
+        await asyncio.sleep(0.08)
+        assert 101 in room.texture_cache
+
+        await host_ws2.connect()
+        await host_ws2.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "tex-room", "name": "H2"})
+        await _recv_until_type(host_ws2, "welcome")
+        await asyncio.sleep(0.08)
+        assert not room.texture_cache and not room.texture_meta_cache and not room.dirty_texture_hashes
+
+        # Per-room LRU byte cap eviction
+        orig_cap = relay.MAX_ROOM_TEXTURE_CACHE_BYTES
+        try:
+            relay.MAX_ROOM_TEXTURE_CACHE_BYTES = 1024
+            for h_id in (301, 302, 303):
+                await host_ws2.send_json({"type": "sbtx_meta", "object_id": "Cube", "asset_hash": h_id, "kind": "texture"})
+                await host_ws2.send_binary(_make_sbtx(relay.SBTX_FLAG_FULL_TEXTURE, h_id, 450 - 32))
+            await asyncio.sleep(0.1)
+            total = sum(len(v) for v in room.texture_cache.values())
+            assert total <= 1024, (total, list(room.texture_cache.keys()))
+            assert 301 not in room.texture_cache, room.texture_cache
+            assert 302 in room.texture_cache and 303 in room.texture_cache, room.texture_cache
+        finally:
+            relay.MAX_ROOM_TEXTURE_CACHE_BYTES = orig_cap
+    finally:
+        for cli_ws in (host_ws, cli, host_ws2):
+            try:
+                await cli_ws.close()
+            except Exception:
+                pass
+        await srv.stop()
+
+
+async def _run_p1_burst_and_idle_timeout() -> None:
+    """P1-05 (>256-frame burst delivery) & P1-15 (configurable idle OP_PING and dead-peer timeout)."""
+    # Subtest A: >256-frame lossless burst interleaved with lossy presence
+    port = _free_port()
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port)
+    await srv.start()
+    url = f"ws://127.0.0.1:{port}"
+    try:
+        host_a = AsyncWebSocketClient(url)
+        await host_a.connect()
+        await host_a.send_json({"type": "hello", "protocol_version": 1, "role": "host", "room": "burst-room", "name": "H"})
+        await _recv_until_type(host_a, "welcome")
+
+        cli_a = AsyncWebSocketClient(url)
+        await cli_a.connect()
+        await cli_a.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "burst-room", "name": "A"})
+        await _recv_until_type(cli_a, "welcome")
+
+        cli_b = AsyncWebSocketClient(url)
+        await cli_b.connect()
+        await cli_b.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "burst-room", "name": "B"})
+        await _recv_until_type(cli_b, "welcome")
+
+        await host_a.send_json({"type": "scene_state", "objects": []})
+        for i in range(320):
+            nb = f"M_{i}".encode("ascii")
+            frame = struct.pack("<4sHH", b"SBMS", 1, len(nb)) + b"\x00" * 72 + nb
+            await host_a.send_binary(frame)
+            if i % 10 == 0:
+                await cli_b.send_json({"type": "presence", "tool": "grab", "avatar_scale": 1.0})
+
+        seen_scene = False
+        seen_ids: set[str] = set()
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while asyncio.get_running_loop().time() < deadline and not (seen_scene and len(seen_ids) == 320):
+            op, raw = await asyncio.wait_for(cli_a.recv_message(), timeout=1.0)
+            if op == relay.OP_TEXT:
+                msg = json.loads(raw.decode("utf-8"))
+                if isinstance(msg, dict) and msg.get("type") == "scene_state":
+                    seen_scene = True
+            elif op == relay.OP_BINARY:
+                oid = relay.parse_sbms_object_id(raw)
+                if oid is not None:
+                    seen_ids.add(oid)
+
+        assert seen_scene, "cli_a dropped scene_state during >256-frame burst"
+        assert len(seen_ids) == 320, f"expected 320 SBMS frames, got {len(seen_ids)}"
+        await cli_a.close()
+        await cli_b.close()
+        await host_a.close()
+    finally:
+        await srv.stop()
+
+    # Subtest B: P1-15 configurable idle OP_PING and silent peer eviction
+    port2 = _free_port()
+    srv2 = relay.SpatialBlendRelay(host="127.0.0.1", port=port2, idle_ping_s=0.15, idle_timeout_s=0.45)
+    await srv2.start()
+    url2 = f"ws://127.0.0.1:{port2}"
+    try:
+        watcher = AsyncWebSocketClient(url2)
+        await watcher.connect()
+        await watcher.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "idle-room", "name": "W"})
+        await _recv_until_type(watcher, "welcome")
+
+        rr, rw = await asyncio.open_connection("127.0.0.1", port2)
+        rw.write(
+            (
+                f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+        )
+        await rw.drain()
+        await asyncio.wait_for(rr.readuntil(b"\r\n\r\n"), timeout=3.0)
+
+        hello_payload = json.dumps(
+            {"type": "hello", "protocol_version": 1, "role": "client", "room": "idle-room", "name": "Silent"}
+        ).encode("utf-8")
+        mask = b"\x11\x22\x33\x44"
+        masked = bytes(hello_payload[i] ^ mask[i % 4] for i in range(len(hello_payload)))
+        rw.write(struct.pack("!BB", 0x80 | 0x1, 0x80 | len(hello_payload)) + mask + masked)
+        await rw.drain()
+
+        async def _read_raw_frame() -> tuple[int, bytes]:
+            hdr = await asyncio.wait_for(rr.readexactly(2), timeout=2.0)
+            opcode = hdr[0] & 0x0F
+            length = hdr[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", await asyncio.wait_for(rr.readexactly(2), timeout=2.0))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", await asyncio.wait_for(rr.readexactly(8), timeout=2.0))[0]
+            payload = await asyncio.wait_for(rr.readexactly(length), timeout=2.0) if length else b""
+            return opcode, payload
+
+        while True:
+            op_r, pay_r = await _read_raw_frame()
+            if op_r == 0x1 and json.loads(pay_r.decode("utf-8")).get("type") == "welcome":
+                break
+
+        # Stop answering: server must send RFC-6455 OP_PING and then evict silent peer
+        saw_ping = False
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while asyncio.get_running_loop().time() < deadline:
+            op_r, _ = await _read_raw_frame()
+            if op_r == 0x9:
+                saw_ping = True
+                break
+        assert saw_ping, "Relay did not send RFC-6455 OP_PING to idle peer"
+
+        left = await _recv_until_type(watcher, "peer_left", timeout=1.5)
+        assert left.get("peer_id"), left
+        rw.close()
+
+        # Healthy watcher answering OP_PING with OP_PONG survives past idle_timeout_s
+        recv_task = asyncio.create_task(watcher.recv_message())
+        await asyncio.sleep(0.65)
+        assert not recv_task.done(), "Healthy watcher unexpectedly disconnected while answering OP_PING"
+        await watcher.send_json({"type": "ping", "t": 1.0})
+        op_w, raw_w = await asyncio.wait_for(recv_task, timeout=2.0)
+        assert op_w == relay.OP_TEXT and json.loads(raw_w.decode("utf-8")).get("type") == "pong"
+        await watcher.close()
+    finally:
+        await srv2.stop()
+
+
+async def _run_p1_security_races_and_rate_limits() -> None:
+    """P1-18: Concurrent MAX_PEERS_PER_ROOM TOCTOU race, per-IP connection cap, and auth failure lockout."""
+    # Check 1: Concurrent MAX_PEERS_PER_ROOM TOCTOU race
+    port = _free_port()
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port, password="race-pw")
+    await srv.start()
+    orig_max_peers = relay.MAX_PEERS_PER_ROOM
+    relay.MAX_PEERS_PER_ROOM = 3
+    clients: list[AsyncWebSocketClient] = []
+    try:
+        url = f"ws://127.0.0.1:{port}"
+        n = 8
+        ready = asyncio.Event()
+        ready_count = 0
+        results: list[dict] = [{} for _ in range(n)]
+
+        async def _racer(idx: int) -> None:
+            nonlocal ready_count
+            c = AsyncWebSocketClient(url)
+            await c.connect()
+            clients.append(c)
+            await c.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "race-room", "name": f"C{idx}"})
+            challenge = await _recv_until_type(c, "auth_required")
+            nonce = challenge["nonce"]
+            ready_count += 1
+            if ready_count == n:
+                ready.set()
+            await ready.wait()
+            proof = hmac.new(b"race-pw", f"{nonce}:race-room:client".encode("utf-8"), hashlib.sha256).hexdigest()
+            await c.send_json({"type": "auth", "proof": proof})
+            while True:
+                op, raw = await asyncio.wait_for(c.recv_message(), timeout=3.0)
+                if op == relay.OP_TEXT:
+                    msg = json.loads(raw.decode("utf-8"))
+                    if msg.get("type") in ("welcome", "error"):
+                        results[idx] = msg
+                        return
+
+        await asyncio.gather(*[_racer(i) for i in range(n)])
+        welcomes = [r for r in results if r.get("type") == "welcome"]
+        errors = [r for r in results if r.get("type") == "error"]
+        assert len(welcomes) == 3, f"Expected 3 welcomes, got {len(welcomes)}: {results}"
+        assert len(errors) == 5 and all(e.get("code") == "room_full" for e in errors), errors
+        assert len(srv.rooms["race-room"].peers) == 3, len(srv.rooms["race-room"].peers)
+    finally:
+        relay.MAX_PEERS_PER_ROOM = orig_max_peers
+        for c in clients:
+            try:
+                await c.close()
+            except Exception:
+                pass
+        await srv.stop()
+
+    # Check 2: Per-IP active connection cap
+    port2 = _free_port()
+    srv2 = relay.SpatialBlendRelay(host="127.0.0.1", port=port2, max_connections_per_ip=3)
+    await srv2.start()
+    held: list[AsyncWebSocketClient] = []
+    try:
+        url2 = f"ws://127.0.0.1:{port2}"
+        for i in range(3):
+            c = AsyncWebSocketClient(url2)
+            await c.connect()
+            await c.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "ip-room", "name": f"C{i}"})
+            await _recv_until_type(c, "welcome")
+            held.append(c)
+
+        c4 = AsyncWebSocketClient(url2)
+        raised = False
+        try:
+            await c4.connect()
+        except ConnectionError as exc:
+            raised = True
+            assert "429" in str(exc), f"Expected 429 rejection, got: {exc}"
+        assert raised, "4th connection from same IP must be rejected with 429"
+
+        await held.pop(0).close()
+        await asyncio.sleep(0.05)
+        c5 = AsyncWebSocketClient(url2)
+        await c5.connect()
+        await c5.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "ip-room", "name": "C5"})
+        await _recv_until_type(c5, "welcome")
+        await c5.close()
+    finally:
+        for c in held:
+            try:
+                await c.close()
+            except Exception:
+                pass
+        await srv2.stop()
+
+    # Check 3: Per-(ip, room) auth failure lockout
+    port3 = _free_port()
+    srv3 = relay.SpatialBlendRelay(
+        host="127.0.0.1", port=port3, password="lock-pw",
+        auth_lockout_threshold=3, auth_backoff_base_s=0.5,
+    )
+    await srv3.start()
+    try:
+        url3 = f"ws://127.0.0.1:{port3}"
+        for i in range(3):
+            c = AsyncWebSocketClient(url3)
+            await c.connect()
+            await c.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "lock-room", "name": f"F{i}"})
+            ch = await _recv_until_type(c, "auth_required")
+            bad = hmac.new(b"wrong", f"{ch['nonce']}:lock-room:client".encode("utf-8"), hashlib.sha256).hexdigest()
+            await c.send_json({"type": "auth", "proof": bad})
+            err = await _recv_until_type(c, "error")
+            assert err.get("code") == "auth_failed", err
+            await c.close()
+
+        c4 = AsyncWebSocketClient(url3)
+        await c4.connect()
+        await c4.send_json({"type": "hello", "protocol_version": 1, "role": "client", "room": "lock-room", "name": "F3"})
+        err4 = await _recv_until_type(c4, "error")
+        assert err4.get("code") == "auth_rate_limited", err4
+        await c4.close()
+    finally:
+        await srv3.stop()
+
+
+async def _run_fresh_eyes_review_regressions() -> None:
+    """Fresh-eyes review regressions: P0-05 cloud host survival, P1-17 cmd phantom lease & str targets, P0-08 revert cache clear, P1-18 spoofed proxy headers."""
+    # 1. P0-05: Cloud Host Startup Collision — legit host_token client survives while attacker is evicted 4001
+    port1 = _free_port()
+    srv1 = relay.SpatialBlendRelay(host="127.0.0.1", port=port1, password="", host_token="")
+    await srv1.start()
+    try:
+        url1 = f"ws://127.0.0.1:{port1}"
+
+        attacker = AsyncWebSocketClient(url1)
+        await attacker.connect()
+        await attacker.send_json({
+            "type": "hello", "protocol_version": 1, "role": "client",
+            "room": "cloud-race", "name": "attacker", "is_host": True,
+        })
+        wa = await _recv_until_type(attacker, "welcome")
+        attacker_peer_id = wa["peer_id"]
+
+        legit_host_cli = AsyncWebSocketClient(url1)
+        await legit_host_cli.connect()
+        await legit_host_cli.send_json({
+            "type": "hello", "protocol_version": 1, "role": "client",
+            "room": "cloud-race", "name": "legit_host_cli", "is_host": True,
+            "host_token": "cloud-tok",
+        })
+        wl = await _recv_until_type(legit_host_cli, "welcome")
+        legit_peer_id = wl["peer_id"]
+
+        blender_host = AsyncWebSocketClient(url1)
+        await blender_host.connect()
+        await blender_host.send_json({
+            "type": "hello", "protocol_version": 1, "role": "host",
+            "room": "cloud-race", "name": "blender_host",
+            "room_password": "cloud-pw", "host_token": "cloud-tok",
+        })
+        await _recv_until_type(blender_host, "welcome")
+
+        err = await _recv_until_type(attacker, "error")
+        assert err.get("code") == "auth_failed", err
+        evicted = False
+        try:
+            await asyncio.wait_for(attacker.recv_message(), timeout=2.0)
+        except (ConnectionError, asyncio.IncompleteReadError, OSError):
+            evicted = True
+        assert evicted, "Unauthenticated pre-host attacker must be evicted with 4001"
+
+        room1 = srv1.rooms["cloud-race"]
+        assert attacker_peer_id not in room1.peers, room1.peers
+        assert legit_peer_id in room1.peers, "Legitimate Cloud Host client holding host_token must NOT be evicted"
+        assert room1.peers[legit_peer_id].is_host is True, room1.peers[legit_peer_id]
+        assert room1.session_host_id == legit_peer_id, room1.session_host_id
+
+        await legit_host_cli.send_json({"type": "ping", "t": 1.0})
+        pong = await _recv_until_type(legit_host_cli, "pong")
+        assert pong.get("type") == "pong", pong
+
+        await legit_host_cli.send_json({
+            "type": "cmd", "req_id": "lh_ns", "op": "new_scene", "object_id": "", "params": {},
+        })
+        fwd = await _recv_until_type(blender_host, "cmd")
+        assert fwd.get("op") == "new_scene" and fwd.get("sender_is_host") is True, fwd
+
+        await attacker.close()
+        await legit_host_cli.close()
+        await blender_host.close()
+    finally:
+        await srv1.stop()
+
+    # 2, 3, 4. P1-17 fake-object cmd phantom lease, string targets in blend_data_ops, P0-08 revert cache clear
+    port2 = _free_port()
+    srv2 = relay.SpatialBlendRelay(host="127.0.0.1", port=port2, host_token="t-fake")
+    await srv2.start()
+    try:
+        url2 = f"ws://127.0.0.1:{port2}"
+        host_ws = AsyncWebSocketClient(url2)
+        await host_ws.connect()
+        await host_ws.send_json({
+            "type": "hello", "protocol_version": 1, "role": "host",
+            "room": "fake-room", "name": "host_ws", "host_token": "t-fake",
+        })
+        await _recv_until_type(host_ws, "welcome")
+
+        host_cli = AsyncWebSocketClient(url2)
+        await host_cli.connect()
+        await host_cli.send_json({
+            "type": "hello", "protocol_version": 1, "role": "client",
+            "room": "fake-room", "name": "host_cli", "host_token": "t-fake",
+        })
+        await _recv_until_type(host_cli, "welcome")
+
+        guest = AsyncWebSocketClient(url2)
+        await guest.connect()
+        await guest.send_json({
+            "type": "hello", "protocol_version": 1, "role": "client",
+            "room": "fake-room", "name": "guest",
+        })
+        await _recv_until_type(guest, "welcome")
+
+        await host_ws.send_json({"type": "scene_state", "objects": [{"object_id": "Cube"}]})
+        await _recv_until_type(guest, "scene_state")
+
+        # P1-17: Guest sends transform targeting nonexistent __fake_lock__ -> must NOT create phantom lease
+        await guest.send_json({
+            "type": "cmd", "req_id": "fk1", "op": "transform",
+            "object_id": "__fake_lock__", "params": {"pos": [1, 0, 0]},
+        })
+        await _recv_until_type(host_ws, "cmd")
+        room2 = srv2.rooms["fake-room"]
+        assert "__fake_lock__" not in room2.leases, f"Phantom lease created via cmd: {room2.leases}"
+
+        await host_cli.send_json({"type": "cmd", "req_id": "hc_undo", "op": "undo", "object_id": "", "params": {}})
+        fwd_undo = await _recv_until_type(host_ws, "cmd")
+        assert fwd_undo.get("op") == "undo", fwd_undo
+
+        await host_cli.send_json({"type": "cmd", "req_id": "hc_pgh", "op": "prepare_gui_handoff", "object_id": "", "params": {}})
+        fwd_pgh = await _recv_until_type(host_ws, "cmd")
+        assert fwd_pgh.get("op") == "prepare_gui_handoff", fwd_pgh
+
+        # P1-17: String `targets` in blend_data_ops(copy_attributes) checks lease
+        await host_cli.send_json({"type": "lease_acquire", "object_id": "Cube"})
+        await _recv_until_type(guest, "lease_update")
+
+        await guest.send_json({
+            "type": "cmd", "req_id": "str_t", "op": "blend_data_ops",
+            "object_id": "", "params": {"action": "copy_attributes", "targets": "Cube"},
+        })
+        ack_str = await _recv_until_type(guest, "cmd_ack")
+        assert ack_str.get("ok") is False and "leased" in str(ack_str.get("message", "")).lower(), ack_str
+
+        # P0-08: blend_data_ops(revert) cmd_ack clears texture caches
+        await host_ws.send_json({"type": "sbtx_meta", "object_id": "Cube", "asset_hash": 777, "kind": "texture"})
+        await host_ws.send_binary(
+            struct.pack("<4sHHQIIII", relay.SBTX_MAGIC, relay.SBTX_FLAG_FULL_TEXTURE, 0, 777, 0, 0, 1, 1) + b"\xaa" * 32
+        )
+        await asyncio.sleep(0.06)
+        assert 777 in room2.texture_cache and 777 in room2.texture_meta_cache
+        await host_ws.send_json({
+            "type": "cmd_ack", "req_id": "rv1", "ok": True,
+            "op": "blend_data_ops", "action": "revert", "message": "Success: revert",
+        })
+        await asyncio.sleep(0.06)
+        assert not room2.texture_cache and not room2.texture_meta_cache, (room2.texture_cache, room2.texture_meta_cache)
+
+        await host_ws.close()
+        await host_cli.close()
+        await guest.close()
+    finally:
+        await srv2.stop()
+
+    # 5. P1-18: Spoofed Fly-Client-IP / X-Forwarded-For ignored on direct connection
+    port3 = _free_port()
+    srv3 = relay.SpatialBlendRelay(
+        host="127.0.0.1", port=port3, password="sp-pw",
+        max_connections_per_ip=2, auth_lockout_threshold=2, auth_backoff_base_s=0.5,
+    )
+    await srv3.start()
+    raw_writers: list[asyncio.StreamWriter] = []
+    try:
+        async def _raw_upgrade(spoof_ip: str) -> tuple[str, asyncio.StreamReader, asyncio.StreamWriter]:
+            rr, rw = await asyncio.open_connection("127.0.0.1", port3)
+            raw_writers.append(rw)
+            req = (
+                f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port3}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                "Sec-WebSocket-Version: 13\r\n"
+                f"Fly-Client-IP: {spoof_ip}\r\n"
+                f"X-Forwarded-For: {spoof_ip}\r\n\r\n"
+            ).encode("ascii")
+            rw.write(req)
+            await rw.drain()
+            head = (await asyncio.wait_for(rr.readuntil(b"\r\n\r\n"), timeout=3.0)).decode("iso-8859-1")
+            return head.split("\r\n", 1)[0], rr, rw
+
+        def _send_masked_json(rw: asyncio.StreamWriter, obj: dict) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            mask = b"\x31\x32\x33\x34"
+            m = bytes(raw[i] ^ mask[i % 4] for i in range(len(raw)))
+            if len(raw) < 126:
+                hdr = struct.pack("!BB", 0x81, 0x80 | len(raw))
+            else:
+                hdr = struct.pack("!BBH", 0x81, 0x80 | 126, len(raw))
+            rw.write(hdr + mask + m)
+
+        async def _recv_raw_json(rr: asyncio.StreamReader) -> dict:
+            hdr = await asyncio.wait_for(rr.readexactly(2), timeout=3.0)
+            ln = hdr[1] & 0x7F
+            if ln == 126:
+                ln = struct.unpack("!H", await asyncio.wait_for(rr.readexactly(2), timeout=3.0))[0]
+            pay = await asyncio.wait_for(rr.readexactly(ln), timeout=3.0)
+            return json.loads(pay.decode("utf-8"))
+
+        st1, _r1, w1 = await _raw_upgrade("10.0.0.1")
+        st2, _r2, w2 = await _raw_upgrade("10.0.0.2")
+        st3, _r3, w3 = await _raw_upgrade("10.0.0.3")
+        assert "101" in st1 and "101" in st2, (st1, st2)
+        assert "429" in st3, f"Spoofed Fly-Client-IP bypassed per-IP cap: {st3}"
+        for w in (w1, w2, w3):
+            w.close()
+        raw_writers.clear()
+        await asyncio.sleep(0.08)
+
+        # Fail auth twice with DIFFERENT spoofed Fly-Client-IP headers -> 3rd attempt must hit auth_rate_limited
+        for i in range(2):
+            st, rr, rw = await _raw_upgrade(f"10.0.1.{i + 1}")
+            assert "101" in st, st
+            _send_masked_json(rw, {"type": "hello", "protocol_version": 1, "role": "client", "room": "spoof-room", "name": f"S{i}"})
+            await rw.drain()
+            ch = await _recv_raw_json(rr)
+            assert ch.get("type") == "auth_required", ch
+            _send_masked_json(rw, {"type": "auth", "proof": "0" * 64})
+            await rw.drain()
+            err = await _recv_raw_json(rr)
+            assert err.get("code") == "auth_failed", err
+            rw.close()
+            raw_writers.remove(rw)
+            await asyncio.sleep(0.03)
+
+        st_l, rr_l, rw_l = await _raw_upgrade("10.0.1.99")
+        assert "101" in st_l, st_l
+        _send_masked_json(rw_l, {"type": "hello", "protocol_version": 1, "role": "client", "room": "spoof-room", "name": "S3"})
+        await rw_l.drain()
+        err_l = await _recv_raw_json(rr_l)
+        assert err_l.get("code") == "auth_rate_limited", f"Spoofed Fly-Client-IP bypassed auth lockout: {err_l}"
+    finally:
+        for w in raw_writers:
+            try:
+                w.close()
+            except Exception:
+                pass
+        await srv3.stop()
+
+
 def main() -> int:
     asyncio.run(_run_auth_tests())
     asyncio.run(_run_avatar_and_kick_tests())
@@ -766,6 +1582,12 @@ def main() -> int:
     asyncio.run(_run_p5_th8_fuzz_and_sanitization())
     asyncio.run(_run_audit_section5_relay_tests())
     asyncio.run(_run_gui_handoff_relay_tests())
+    asyncio.run(_run_p0_f3_and_p1_lease_host_guards())
+    asyncio.run(_run_p0_prehost_auth_revocation())
+    asyncio.run(_run_p0_texture_cache_pruning_and_cap())
+    asyncio.run(_run_p1_burst_and_idle_timeout())
+    asyncio.run(_run_p1_security_races_and_rate_limits())
+    asyncio.run(_run_fresh_eyes_review_regressions())
     print("RELAY AUTH TEST: ALL PASSED")
     return 0
 

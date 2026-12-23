@@ -12,6 +12,7 @@ Supports:
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import struct
 import time
@@ -25,12 +26,17 @@ except ImportError:
     bpy = None  # type: ignore[assignment]
     HAS_BPY = False
 
+logger = logging.getLogger("spatialblend.file_ops")
+
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SAVES_DIR = os.path.join(PROJECT_ROOT, "saves")
 EXPORTS_DIR = os.path.join(PROJECT_ROOT, "exports")
 REFERENCES_DIR = os.path.join(PROJECT_ROOT, "references")
 RENDERS_DIR = os.path.join(PROJECT_ROOT, "renders")
 HANDOFF_DIR = os.path.join(SAVES_DIR, ".handoff")
+
+HANDOFF_ORIG_PROP = "_sb_handoff_original_filepath"
+_handoff_original_filepath: str = ""
 
 
 def _ensure_dirs() -> None:
@@ -158,6 +164,89 @@ def cleanup_handoff_blend(raw_path: str) -> bool:
         return False
 
 
+def is_path_in_handoff_dir(raw_path: Any) -> bool:
+    """Return True iff raw_path resolves inside (or equals) HANDOFF_DIR."""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        return False
+    try:
+        norm = os.path.normcase(os.path.realpath(os.path.abspath(raw)))
+        root = os.path.normcase(os.path.realpath(os.path.abspath(HANDOFF_DIR)))
+    except OSError:
+        return False
+    return norm == root or norm.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _pop_scene_handoff_prop() -> str:
+    if not HAS_BPY:
+        return ""
+    scene = getattr(bpy.context, "scene", None)
+    if scene is None:
+        return ""
+    try:
+        if HANDOFF_ORIG_PROP in scene:
+            val = str(scene[HANDOFF_ORIG_PROP] or "").strip()
+            del scene[HANDOFF_ORIG_PROP]
+            return val
+    except (KeyError, TypeError, AttributeError):
+        pass
+    return ""
+
+
+def set_handoff_original_filepath(path: str) -> None:
+    """Record the original .blend filepath restored across GUI handoff (never inside HANDOFF_DIR)."""
+    global _handoff_original_filepath
+    candidate = str(path or "").strip()
+    if candidate and is_path_in_handoff_dir(candidate):
+        candidate = ""
+    popped = _pop_scene_handoff_prop()
+    if not candidate and popped and not is_path_in_handoff_dir(popped):
+        candidate = popped
+    _handoff_original_filepath = candidate
+
+
+def get_handoff_original_filepath() -> str:
+    """Return cached original .blend path, popping the scene custom property backup if needed."""
+    global _handoff_original_filepath
+    if _handoff_original_filepath and not is_path_in_handoff_dir(_handoff_original_filepath):
+        return _handoff_original_filepath
+    popped = _pop_scene_handoff_prop()
+    if popped and not is_path_in_handoff_dir(popped):
+        _handoff_original_filepath = popped
+        return popped
+    return ""
+
+
+def cleanup_stale_handoff_blends(max_age_seconds: float = 600.0) -> int:
+    """Delete stale .blend files strictly inside HANDOFF_DIR. Returns count removed."""
+    if not os.path.isdir(HANDOFF_DIR):
+        return 0
+    root_norm = os.path.normcase(os.path.realpath(os.path.abspath(HANDOFF_DIR))).rstrip(os.sep) + os.sep
+    removed = 0
+    now = time.time()
+    try:
+        entries = os.listdir(HANDOFF_DIR)
+    except OSError:
+        return 0
+    for fn in entries:
+        if not fn.lower().endswith(".blend"):
+            continue
+        full = os.path.join(HANDOFF_DIR, fn)
+        try:
+            real_path = os.path.realpath(os.path.abspath(full))
+            if not os.path.normcase(real_path).startswith(root_norm):
+                continue
+            if not os.path.isfile(real_path):
+                continue
+            st = os.stat(real_path)
+            if max_age_seconds <= 0.0 or (now - st.st_mtime) >= max_age_seconds:
+                os.remove(real_path)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def filter_io_options(raw_options: Any) -> dict[str, Any]:
     """Keep only allowlisted scalar options for Blender import/export operators."""
     if not isinstance(raw_options, dict):
@@ -240,10 +329,23 @@ class FileOpsHandler:
             self.engine.anim_ops._pose_clipboard = None
 
     def op_new_scene(self, params: dict[str, Any]) -> Any:
+        global _handoff_original_filepath
         from mesh_ops import OpResult
+
+        if params.get("_sender_is_host") is False:
+            return OpResult(
+                False,
+                "new_scene",
+                "",
+                "Only the session host can create a new scene.",
+                self.engine.revision,
+                [],
+                [],
+            )
 
         add_starter = bool(params.get("add_starter_cube", True))
         bpy.ops.wm.read_factory_settings(use_empty=True)
+        _handoff_original_filepath = ""
         self._reset_engine_caches()
         self.engine.clear_undo_stacks()
         if add_starter:
@@ -261,7 +363,19 @@ class FileOpsHandler:
         )
 
     def op_open_blend(self, params: dict[str, Any]) -> Any:
+        global _handoff_original_filepath
         from mesh_ops import OpResult
+
+        if params.get("_sender_is_host") is False:
+            return OpResult(
+                False,
+                "open_blend",
+                "",
+                "Only the session host can open a .blend file.",
+                self.engine.revision,
+                [],
+                [],
+            )
 
         _ensure_dirs()
         req_dir = str(params.get("directory", "")).strip()
@@ -294,6 +408,11 @@ class FileOpsHandler:
             bpy.ops.wm.open_mainfile(filepath=path, use_scripts=False)
         except Exception as exc:
             return OpResult(False, "open_blend", "", f"Failed to open .blend '{os.path.basename(path)}': {exc}", self.engine.revision, [], [])
+        if is_path_in_handoff_dir(path):
+            set_handoff_original_filepath("")
+        else:
+            _pop_scene_handoff_prop()
+            _handoff_original_filepath = ""
         self._reset_engine_caches()
         self.engine.clear_undo_stacks()
         self.engine.revision += 1
@@ -309,10 +428,22 @@ class FileOpsHandler:
         )
 
     def op_save_blend(self, params: dict[str, Any], save_as: bool = False) -> Any:
+        global _handoff_original_filepath
         from mesh_ops import OpResult
 
-        _ensure_dirs()
         op_name = "save_as" if save_as else "save_blend"
+        if params.get("_sender_is_host") is False:
+            return OpResult(
+                False,
+                op_name,
+                "",
+                "Only the session host can save the .blend file.",
+                self.engine.revision,
+                [],
+                [],
+            )
+
+        _ensure_dirs()
         req_dir = str(params.get("directory", "")).strip()
         raw_name = str(params.get("path") or params.get("filename") or "").strip()
         try:
@@ -321,10 +452,22 @@ class FileOpsHandler:
                 target_dir = SAVES_DIR
             if _is_relative_escape(raw_name):
                 raise ValueError("Path traversal ('..') is not allowed")
-            if not save_as and not raw_name and bpy.data.filepath:
-                out_path = safe_host_path(bpy.data.filepath, base_dir=SAVES_DIR, default_ext=".blend", create_parent=True)
+            if not save_as and not raw_name:
+                cur_fp = str(getattr(bpy.data, "filepath", "") or "").strip()
+                if cur_fp and is_path_in_handoff_dir(cur_fp):
+                    restored = get_handoff_original_filepath()
+                    if restored and not is_path_in_handoff_dir(restored):
+                        out_path = safe_host_path(restored, base_dir=SAVES_DIR, default_ext=".blend", create_parent=True)
+                    else:
+                        out_path = _resolve_path("", target_dir, "spatialblend_scene", ".blend")
+                elif cur_fp:
+                    out_path = safe_host_path(cur_fp, base_dir=SAVES_DIR, default_ext=".blend", create_parent=True)
+                else:
+                    out_path = _resolve_path("", target_dir, "spatialblend_scene", ".blend")
             else:
                 out_path = _resolve_path(raw_name, target_dir, "spatialblend_scene", ".blend")
+            if is_path_in_handoff_dir(out_path):
+                raise ValueError("Cannot save user .blend inside internal .handoff directory")
         except ValueError as exc:
             return OpResult(False, op_name, "", str(exc), self.engine.revision, [], [])
 
@@ -333,14 +476,21 @@ class FileOpsHandler:
                 if getattr(img, "is_dirty", False) or getattr(img, "source", "") == "GENERATED" or (getattr(img, "packed_file", None) is None and not getattr(img, "filepath", "")):
                     try:
                         img.pack()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to pack image '%s' before saving '%s': %s",
+                            getattr(img, "name", "?"),
+                            os.path.basename(out_path),
+                            exc,
+                        )
 
         with self.engine._ctx_override():
             bpy.ops.wm.save_as_mainfile(filepath=out_path)
+        _pop_scene_handoff_prop()
+        _handoff_original_filepath = ""
         return OpResult(
             True,
-            "save_as" if save_as else "save_blend",
+            op_name,
             "",
             f"Saved .blend -> {out_path}",
             self.engine.revision,
@@ -385,10 +535,22 @@ class FileOpsHandler:
                 ):
                     try:
                         img.pack()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to pack image '%s' before GUI handoff: %s",
+                            getattr(img, "name", "?"),
+                            exc,
+                        )
 
+        original_filepath = str(getattr(bpy.data, "filepath", "") or "")
+        if is_path_in_handoff_dir(original_filepath):
+            original_filepath = get_handoff_original_filepath()
+
+        scene = self.engine._scene()
+        had_orig_prop = HANDOFF_ORIG_PROP in scene
+        prev_orig_prop = scene[HANDOFF_ORIG_PROP] if had_orig_prop else None
         try:
+            scene[HANDOFF_ORIG_PROP] = original_filepath
             with self.engine._ctx_override():
                 bpy.ops.wm.save_as_mainfile(
                     filepath=handoff_path,
@@ -406,10 +568,14 @@ class FileOpsHandler:
                 [],
                 [],
             )
+        finally:
+            if had_orig_prop:
+                scene[HANDOFF_ORIG_PROP] = prev_orig_prop
+            elif HANDOFF_ORIG_PROP in scene:
+                del scene[HANDOFF_ORIG_PROP]
 
         was_background = bool(getattr(bpy.app, "background", True))
         target_gui = bool(params.get("target_gui", was_background))
-        original_filepath = str(getattr(bpy.data, "filepath", "") or "")
         return OpResult(
             True,
             "prepare_gui_handoff",
@@ -513,6 +679,17 @@ class FileOpsHandler:
     def op_export_asset(self, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
 
+        if params.get("_sender_is_host") is False:
+            return OpResult(
+                False,
+                "export_asset",
+                "",
+                "Only the session host can export assets.",
+                self.engine.revision,
+                [],
+                [],
+            )
+
         _ensure_dirs()
         fmt = str(params.get("format", "glb")).lower().lstrip(".")
         ext_map = {
@@ -608,6 +785,11 @@ class FileOpsHandler:
             items.sort(key=lambda x: x["mtime"], reverse=True)
             listing[key] = items[:40]
 
+        current_blend = (
+            get_handoff_original_filepath()
+            if is_path_in_handoff_dir(getattr(bpy.data, "filepath", ""))
+            else (bpy.data.filepath or "")
+        )
         return OpResult(
             True,
             "list_files",
@@ -619,7 +801,7 @@ class FileOpsHandler:
             extra_events=[{
                 "type": "file_list_result",
                 "category": category,
-                "current_blend": bpy.data.filepath or "",
+                "current_blend": current_blend,
                 "files": listing,
             }],
         )

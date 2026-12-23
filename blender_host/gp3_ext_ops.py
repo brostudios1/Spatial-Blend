@@ -337,24 +337,38 @@ class GP3ExtOpsHandler:
                     return OpResult(False, "gp3_edit_ext", obj.name, "layer_groups unavailable", self._rev(), [], [])
                 group = groups.new(name=group_name)
                 active_layer = gp_data.layers.active
-                if active_layer is not None and hasattr(active_layer, "parent_group"):
-                    try:
-                        active_layer.parent_group = group
-                    except Exception:
-                        pass
+                if active_layer is not None:
+                    gp_data.layers.move_to_layer_group(active_layer, group)
                 self._bump()
                 return OpResult(True, "gp3_edit_ext", obj.name, f"GP3 layer group '{group.name}' created", self._rev(), [obj.name], [])
 
+            if action == "normalize":
+                _layer, _frame, drawing = self._active_drawing(obj)
+                mode = str(params.get("mode", "BOTH")).upper()
+                target_radius = float(params.get("radius", params.get("value", 0.02)))
+                target_opacity = max(0.0, min(1.0, float(params.get("opacity", 1.0))))
+                set_rad = mode in ("BOTH", "ALL", "RADIUS", "THICKNESS")
+                set_opa = mode in ("BOTH", "ALL", "OPACITY")
+                pts_updated = 0
+                for st in drawing.strokes:
+                    for p in st.points:
+                        if set_rad:
+                            p.radius = target_radius
+                        if set_opa:
+                            p.opacity = target_opacity
+                        pts_updated += 1
+                self._bump()
+                return OpResult(True, "gp3_edit_ext", obj.name, f"Normalized {pts_updated} GP3 point(s)", self._rev(), [obj.name], [])
+
             op_map = {
                 "simplify": "stroke_simplify",
-                "merge": "stroke_merge",
+                "merge": "stroke_merge_by_distance",
                 "join": "join_selection",
                 "split": "stroke_split",
                 "separate": "separate",
                 "reproject": "reproject",
-                "normalize": "stroke_normalize",
                 "outline": "outline",
-                "interpolate_frames": "interpolate",
+                "interpolate_frames": "interpolate_sequence",
                 "subdivide": "stroke_subdivide",
             }
             if action in ("convert_to_mesh", "convert_to_curve"):
@@ -366,15 +380,100 @@ class GP3ExtOpsHandler:
 
             gp_op_name = op_map.get(action)
             if gp_op_name and hasattr(bpy.ops.grease_pencil, gp_op_name):
+                override_kw: dict[str, Any] = {"active_object": obj, "selected_objects": [obj]}
+                screen = getattr(bpy.context, "screen", None)
+                if screen is not None:
+                    v3d = next((a for a in screen.areas if a.type == "VIEW_3D"), None)
+                    if v3d is not None:
+                        reg = next((r for r in v3d.regions if r.type == "WINDOW"), None)
+                        override_kw["area"] = v3d
+                        if reg is not None:
+                            override_kw["region"] = reg
+                op_kwargs: dict[str, Any] = {}
+                if action == "merge":
+                    op_kwargs = {
+                        "threshold": float(params.get("threshold", 0.01)),
+                        "use_unselected": bool(params.get("use_unselected", True)),
+                    }
+                elif action == "reproject":
+                    proj_type = str(params.get("type") or params.get("reproject_type") or "FRONT").upper()
+                    if proj_type not in ("FRONT", "SIDE", "TOP", "SURFACE", "CURSOR", "VIEW"):
+                        proj_type = "FRONT"
+                    if proj_type == "VIEW" and (bpy.app.background or "region" not in override_kw):
+                        proj_type = "FRONT"
+                    op_kwargs = {
+                        "type": proj_type,
+                        "keep_original": bool(params.get("keep_original", False)),
+                        "offset": float(params.get("offset", 0.0)),
+                    }
+                elif action == "outline":
+                    out_type = str(params.get("type") or "FRONT").upper()
+                    if out_type not in ("FRONT", "SIDE", "TOP", "CURSOR", "CAMERA", "VIEW"):
+                        out_type = "FRONT"
+                    if out_type == "VIEW" and (bpy.app.background or "region" not in override_kw):
+                        out_type = "FRONT"
+                    op_kwargs = {
+                        "type": out_type,
+                        "radius": float(params.get("radius", 0.01)),
+                        "offset_factor": float(params.get("offset_factor", -1.0)),
+                        "corner_subdivisions": int(params.get("corner_subdivisions", 2)),
+                    }
+
+                used_headless_fallback = False
                 try:
-                    with bpy.context.temp_override(active_object=obj, selected_objects=[obj]):
+                    with bpy.context.temp_override(**override_kw):
                         bpy.ops.object.mode_set(mode="EDIT")
-                        getattr(bpy.ops.grease_pencil, gp_op_name)()
+                        op_fn = getattr(bpy.ops.grease_pencil, gp_op_name)
+                        if op_fn.poll():
+                            op_fn(**op_kwargs)
+                        else:
+                            used_headless_fallback = True
                 finally:
                     try:
-                        bpy.ops.object.mode_set(mode="OBJECT")
+                        with bpy.context.temp_override(active_object=obj, selected_objects=[obj]):
+                            if getattr(obj, "mode", "OBJECT") != "OBJECT":
+                                bpy.ops.object.mode_set(mode="OBJECT")
                     except Exception:
                         pass
+
+                if used_headless_fallback:
+                    layer, _frame, drawing = self._active_drawing(obj)
+                    if action == "reproject":
+                        proj_type = str(op_kwargs.get("type", "FRONT")).upper()
+                        off = float(op_kwargs.get("offset", 0.0))
+                        for st in drawing.strokes:
+                            for p in st.points:
+                                pos = Vector(p.position)
+                                if proj_type == "FRONT":
+                                    p.position = Vector((pos.x, off, pos.z))
+                                elif proj_type == "SIDE":
+                                    p.position = Vector((off, pos.y, pos.z))
+                                elif proj_type == "TOP":
+                                    p.position = Vector((pos.x, pos.y, off))
+                        if hasattr(drawing, "tag_positions_changed"):
+                            drawing.tag_positions_changed()
+                    elif action == "interpolate_frames":
+                        return self._apply_special_tool(obj, layer, drawing, "interpolate", params)
+                    elif action == "outline":
+                        rad = float(op_kwargs.get("radius", 0.01))
+                        orig_count = len(drawing.strokes)
+                        for idx in range(orig_count):
+                            src = drawing.strokes[idx]
+                            n = len(src.points)
+                            if n < 2:
+                                continue
+                            drawing.add_strokes([n])
+                            out = drawing.strokes[-1]
+                            for i, pt in enumerate(src.points):
+                                out.points[i].position = Vector(pt.position) + Vector((0.0, 0.0, rad))
+                                out.points[i].radius = max(0.001, pt.radius * 0.5)
+                                out.points[i].opacity = pt.opacity
+                            out.cyclic = True
+                        if hasattr(drawing, "tag_positions_changed"):
+                            drawing.tag_positions_changed()
+                    else:
+                        return OpResult(False, "gp3_edit_ext", obj.name, f"GP3 op '{action}' poll failed in headless context", self._rev(), [], [])
+
                 self._bump()
                 return OpResult(True, "gp3_edit_ext", obj.name, f"GP3 edit '{action}' applied", self._rev(), [obj.name], [])
 

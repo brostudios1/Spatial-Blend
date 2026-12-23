@@ -14,8 +14,11 @@ Features:
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Any
+
+logger = logging.getLogger("spatialblend.physics_ops")
 
 try:
     import bpy
@@ -48,14 +51,19 @@ class PhysicsOpsHandler:
     def is_baking(self) -> bool:
         return self._baking
 
-    def _ensure_rigidbody_world(self) -> None:
+    def _ensure_rigidbody_world(self) -> tuple[bool, str]:
         scene = self.engine._scene()
         if scene.rigidbody_world is None:
             try:
                 with self.engine._ctx_override():
                     bpy.ops.rigidbody.world_add()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("rigidbody.world_add failed: %s", exc)
+                return False, str(exc)
+            if scene.rigidbody_world is None:
+                logger.warning("rigidbody.world_add completed without creating rigidbody_world")
+                return False, "rigidbody_world not created"
+        return True, ""
 
     def _find_physics_objects(self) -> list[Any]:
         scene = self.engine._scene()
@@ -105,7 +113,18 @@ class PhysicsOpsHandler:
             self.engine.revision += 1
             return OpResult(True, "physics_set_rigidbody", obj.name, f"Removed Rigid Body from '{obj.name}'", self.engine.revision, [obj.name], [])
 
-        self._ensure_rigidbody_world()
+        world_ok, world_err = self._ensure_rigidbody_world()
+        if not world_ok:
+            return OpResult(
+                False,
+                "physics_set_rigidbody",
+                obj.name,
+                f"Failed to initialize Rigid Body World for '{obj.name}': {world_err}",
+                self.engine.revision,
+                [],
+                [],
+                error=world_err,
+            )
         rbw = scene.rigidbody_world
         if rbw is not None:
             if rbw.collection is None:
@@ -322,8 +341,18 @@ class PhysicsOpsHandler:
         try:
             with self.engine._ctx_override():
                 bpy.ops.ptcache.free_bake_all()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("ptcache.free_bake_all failed: %s", exc)
+            return OpResult(
+                False,
+                "physics_free_bake",
+                "",
+                f"Failed to free physics bakes: {exc}",
+                self.engine.revision,
+                [],
+                [],
+                error=str(exc),
+            )
         scene.frame_set(scene.frame_start)
         dirty = [o.name for o in self._find_physics_objects()]
         self.engine.revision += 1

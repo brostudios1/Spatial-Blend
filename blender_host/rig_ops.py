@@ -508,6 +508,9 @@ class RigOpsHandler:
             if delta_clean is None:
                 return OpResult(False, "extrude_bone", arm.name, "Bone extrude delta must be finite", self.engine.revision, [], [])
 
+        if len(arm.data.bones) == 0:
+            return OpResult(False, "extrude_bone", arm.name, "Armature has no bones to extrude", self.engine.revision, [], [])
+
         st = self._get_sel_state(arm)
         self.engine._push_undo()
         src_name = str(params.get("bone_name", "") or st["active"])
@@ -662,6 +665,7 @@ class RigOpsHandler:
         d_local = inv3 @ d_world
 
         targets = [bone_name] if bone_name else list(st["selected"])
+        targets = [tn for tn in targets if tn in arm.data.bones]
         if not targets:
             return OpResult(False, "move_bone_joint", arm.name, "No active bone selected", self.engine.revision, [], [])
         self.engine._record_drag_undo("move_bone_joint", arm.name, bool(params.get("record_undo", True)))
@@ -815,6 +819,11 @@ class RigOpsHandler:
         children = [child_name] if child_name else [bn for bn in st["selected"] if bn != parent_name]
         if not parent_name or not children:
             return OpResult(False, "parent_bone_edit", arm.name, "Select child bone(s) + active parent bone to parent", self.engine.revision, [], [])
+        if parent_name not in arm.data.bones:
+            return OpResult(False, "parent_bone_edit", arm.name, f"Parent bone '{parent_name}' not found", self.engine.revision, [], [])
+        children = [cn for cn in children if cn in arm.data.bones and cn != parent_name]
+        if not children:
+            return OpResult(False, "parent_bone_edit", arm.name, "No valid child bone(s) found to parent", self.engine.revision, [], [])
         self.engine._push_undo()
 
         with self._edit_armature(arm) as edit_bones:
@@ -855,6 +864,9 @@ class RigOpsHandler:
         st = self._get_sel_state(arm)
         req_bone = str(params.get("bone_name", ""))
         targets = [req_bone] if req_bone else (list(st["selected"]) if st["selected"] else ([st["active"]] if st["active"] else []))
+        targets = [tn for tn in targets if tn in arm.data.bones]
+        if not targets:
+            return OpResult(False, "clear_bone_parent", arm.name, "No valid bone selected to clear parent", self.engine.revision, [], [])
         self.engine._push_undo()
         with self._edit_armature(arm) as edit_bones:
             for tn in targets:
@@ -930,6 +942,8 @@ class RigOpsHandler:
         new_name = str(params.get("new_name", "")).strip()
         if not old_name or not new_name:
             return OpResult(False, "rename_bone", arm.name, "Missing bone_name or new_name", self.engine.revision, [], [])
+        if old_name not in arm.data.bones:
+            return OpResult(False, "rename_bone", arm.name, f"Bone '{old_name}' not found", self.engine.revision, [], [])
 
         actual_new = ""
         self.engine._push_undo()
@@ -954,14 +968,19 @@ class RigOpsHandler:
 
         st = self._get_sel_state(arm)
         bone_name = str(params.get("bone_name", "") or st["active"])
-        delta_roll = float(params.get("delta_roll", 0.0))
-        abs_roll = params.get("roll", None)
+        if not bone_name or bone_name not in arm.data.bones:
+            return OpResult(False, "roll_bone", arm.name, f"Bone '{bone_name}' not found", self.engine.revision, [], [])
+        try:
+            delta_roll = float(params.get("delta_roll", 0.0))
+            abs_roll = float(params["roll"]) if params.get("roll", None) is not None else None
+        except (TypeError, ValueError):
+            return OpResult(False, "roll_bone", arm.name, "Invalid roll angle", self.engine.revision, [], [])
         self.engine._push_undo()
         with self._edit_armature(arm) as edit_bones:
             if bone_name not in edit_bones:
                 return OpResult(False, "roll_bone", arm.name, f"Bone '{bone_name}' not found", self.engine.revision, [], [])
             if abs_roll is not None:
-                edit_bones[bone_name].roll = float(abs_roll)
+                edit_bones[bone_name].roll = abs_roll
             else:
                 edit_bones[bone_name].roll += delta_roll
 
@@ -1084,9 +1103,11 @@ class RigOpsHandler:
             sc_b = godot_scale_to_blender(params["scale"])
             pbone.scale = Vector((max(0.05, sc_b[0]), max(0.05, sc_b[1]), max(0.05, sc_b[2])))
 
+        extra_events: list[dict[str, Any]] = []
         if bool(params.get("insert_keyframe", False)) or (self.engine.anim_ops.auto_key and rec_undo):
             fr = int(params.get("frame", self.engine._scene().frame_current))
             self.engine.anim_ops.insert_bone_pose_keys(arm, bone_name, fr)
+            extra_events.append(self.engine.anim_ops.build_timeline_state())
 
         # Force Blender depsgraph re-evaluation so serialize_object_mesh() and SBTP stream exact deformed vertices!
         self.engine._view_layer().update()
@@ -1104,6 +1125,7 @@ class RigOpsHandler:
             self.engine.revision,
             dirty,
             [],
+            extra_events=extra_events,
             topology_objects=dirty,
         )
 

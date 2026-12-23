@@ -25,6 +25,7 @@ const SIZE_PRESETS: Dictionary = {
 	"M": {"size_m": Vector2(0.92, 0.38), "vp_px": Vector2i(1480, 640)},
 	"L": {"size_m": Vector2(1.18, 0.48), "vp_px": Vector2i(1880, 800)},
 }
+const LOCAL_SCRUB_GRACE_MSEC: int = 350
 
 class TimelineGridCanvas extends Control:
 	signal frame_scrubbed(frame: int)
@@ -323,6 +324,7 @@ var _resize_start_px: Vector2i = Vector2i(1440, 560)
 # Sub-Editors: Graph Editor (F-Curves), NLA Strips & Drivers
 var _active_editor_tab: String = "dopesheet"
 var _active_target_object: String = ""
+var _target_refresh_dirty: bool = false
 var _editor_tab_btns: Dictionary = {}
 var _dopesheet_body: Control = null
 var _graph_page: Control = null
@@ -337,16 +339,22 @@ var _drivers_list_box: VBoxContainer = null
 var _last_fcurves: Array = []
 var _last_nla_tracks: Array = []
 var _last_drivers: Array = []
+var _last_fmodifiers: Array = []
+var _fmod_summary_lbl: Label = null
+var _last_local_seek_msec: int = -10000
+var _local_seek_target_frame: int = -1
+var _last_local_play_toggle_msec: int = -10000
 
 
 class GraphCurveCanvas extends Control:
-	signal handle_edited(data_path: String, array_index: int, key_index: int, co: Vector2, hl: Vector2, hr: Vector2)
+	signal handle_edited(data_path: String, array_index: int, key_index: int, co: Vector2, hl: Vector2, hr: Vector2, record_undo: bool)
 
 	const PAD_L: float = 34.0
 	const PAD_R: float = 12.0
 	const PAD_T: float = 10.0
 	const PAD_B: float = 18.0
 	const HIT_R: float = 8.0
+	const DRAG_EMIT_INTERVAL_MSEC: int = 40
 
 	var curves: Array = []
 	var frame_start: int = 1
@@ -357,6 +365,13 @@ class GraphCurveCanvas extends Control:
 	var _drag_kind: int = 0
 	var _drag_ci: int = -1
 	var _drag_ki: int = -1
+	var _drag_moved: bool = false
+	var _last_drag_emit_msec: int = 0
+	var _drag_dp: String = ""
+	var _drag_ai: int = 0
+	var _drag_co: Vector2 = Vector2.ZERO
+	var _drag_hl: Vector2 = Vector2.ZERO
+	var _drag_hr: Vector2 = Vector2.ZERO
 
 	func _init() -> void:
 		mouse_filter = Control.MOUSE_FILTER_STOP
@@ -421,6 +436,8 @@ class GraphCurveCanvas extends Control:
 				return
 			if mb.pressed:
 				_drag_kind = 0
+				_drag_moved = false
+				_last_drag_emit_msec = 0
 				for ci in range(curves.size()):
 					var c: Dictionary = curves[ci] as Dictionary
 					var kfs: Array = c.get("keyframes", [])
@@ -436,7 +453,10 @@ class GraphCurveCanvas extends Control:
 						if Vector2(_fx(float(hr[0])), _vy(float(hr[1]))).distance_to(mb.position) <= HIT_R:
 							_drag_kind = 3; _drag_ci = ci; _drag_ki = ki; accept_event(); return
 			else:
+				if _drag_kind != 0 and _drag_moved:
+					handle_edited.emit(_drag_dp, _drag_ai, _drag_ki, _drag_co, _drag_hl, _drag_hr, true)
 				_drag_kind = 0
+				_drag_moved = false
 		elif event is InputEventMouseMotion and _drag_kind != 0:
 			if _drag_ci < 0 or _drag_ci >= curves.size():
 				_drag_kind = 0
@@ -464,8 +484,17 @@ class GraphCurveCanvas extends Control:
 			else:
 				hr = [nf, nv]
 			kf["co"] = co; kf["handle_left"] = hl; kf["handle_right"] = hr
+			_drag_dp = str(c.get("data_path", ""))
+			_drag_ai = int(c.get("array_index", 0))
+			_drag_co = Vector2(float(co[0]), float(co[1]))
+			_drag_hl = Vector2(float(hl[0]), float(hl[1]))
+			_drag_hr = Vector2(float(hr[0]), float(hr[1]))
 			queue_redraw()
-			handle_edited.emit(str(c.get("data_path", "")), int(c.get("array_index", 0)), _drag_ki, Vector2(float(co[0]), float(co[1])), Vector2(float(hl[0]), float(hl[1])), Vector2(float(hr[0]), float(hr[1])))
+			var now_ms: int = Time.get_ticks_msec()
+			if not _drag_moved or (now_ms - _last_drag_emit_msec) >= DRAG_EMIT_INTERVAL_MSEC:
+				_last_drag_emit_msec = now_ms
+				handle_edited.emit(_drag_dp, _drag_ai, _drag_ki, _drag_co, _drag_hl, _drag_hr, false)
+			_drag_moved = true
 			accept_event()
 
 	func _draw() -> void:
@@ -521,6 +550,17 @@ func _ready() -> void:
 	visible = false
 
 
+func _exit_tree() -> void:
+	if _onion_root != null and is_instance_valid(_onion_root) and _onion_root.get_parent() != self:
+		_onion_root.queue_free()
+		_onion_root = null
+
+
+func _mark_local_seek(target_frame: int) -> void:
+	_last_local_seek_msec = Time.get_ticks_msec()
+	_local_seek_target_frame = target_frame
+
+
 func setup(window_mgr: SpatialWindowManager) -> void:
 	_window_mgr = window_mgr
 	if _window_mgr == null:
@@ -541,6 +581,13 @@ func set_board_visible(vis: bool) -> void:
 	visible = vis
 	if _window_mgr != null:
 		_window_mgr.set_panel_visible(_panel_id, vis)
+	if vis:
+		_flush_target_refresh_if_dirty()
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_VISIBILITY_CHANGED and visible:
+		_flush_target_refresh_if_dirty()
 
 
 func _process(delta: float) -> void:
@@ -552,6 +599,7 @@ func _process(delta: float) -> void:
 			frame_current += 1
 			if frame_current > frame_end:
 				frame_current = frame_start
+			_mark_local_seek(frame_current)
 			_refresh_ui()
 			command_requested.emit("set_frame", "", {"frame": frame_current})
 
@@ -576,6 +624,8 @@ func toggle_board(anchor_xform: Transform3D) -> void:
 
 func toggle_play_pause() -> void:
 	is_playing = not is_playing
+	_last_local_play_toggle_msec = Time.get_ticks_msec()
+	_mark_local_seek(frame_current)
 	command_requested.emit("set_frame_range", "", {"is_playing": is_playing})
 	_refresh_ui()
 
@@ -629,20 +679,47 @@ func fit_range() -> void:
 
 
 func apply_timeline_state(state: Dictionary) -> void:
-	frame_current = int(state.get("frame_current", frame_current))
 	frame_start = int(state.get("frame_start", frame_start))
 	frame_end = maxi(frame_start + 1, int(state.get("frame_end", frame_end)))
 	fps = maxi(1, int(state.get("fps", fps)))
-	is_playing = bool(state.get("is_playing", is_playing))
 	auto_key = bool(state.get("auto_key", auto_key))
 	_tracks_data = state.get("tracks", []) if state.get("tracks") is Array else []
+	var now_ms: int = Time.get_ticks_msec()
+	if (now_ms - _last_local_play_toggle_msec) >= LOCAL_SCRUB_GRACE_MSEC:
+		is_playing = bool(state.get("is_playing", is_playing))
+	var incoming_frame: int = int(state.get("frame_current", frame_current))
+	if is_playing:
+		# Ignore delayed/older host frame echoes while local playback advances.
+		pass
+	elif (now_ms - _last_local_seek_msec) < LOCAL_SCRUB_GRACE_MSEC:
+		if incoming_frame == _local_seek_target_frame:
+			frame_current = incoming_frame
+			_last_local_seek_msec = -10000
+	else:
+		frame_current = incoming_frame
 	_refresh_ui()
 
 
-func apply_onion_skin_state(state: Dictionary, mesh_builder: SpatialMeshBuilder) -> void:
+func apply_onion_skin_state(state: Dictionary, mesh_builder: SpatialMeshBuilder, world_root: Node3D = null) -> void:
 	_clear_onion_ghosts()
 	if not onion_skin_enabled or mesh_builder == null:
 		return
+	if _onion_root == null or not is_instance_valid(_onion_root):
+		_onion_root = Node3D.new()
+		_onion_root.name = "OnionSkinGhosts"
+		add_child(_onion_root)
+	var target_stage: Node3D = world_root
+	if target_stage == null:
+		var mb_parent: Node = mesh_builder.get_parent()
+		target_stage = mb_parent as Node3D if mb_parent is Node3D else mesh_builder
+	if target_stage != null:
+		_onion_root.top_level = false
+		if _onion_root.get_parent() != target_stage:
+			var old_parent: Node = _onion_root.get_parent()
+			if old_parent != null:
+				old_parent.remove_child(_onion_root)
+			target_stage.add_child(_onion_root)
+		_onion_root.transform = Transform3D.IDENTITY
 	var ghosts: Array = state.get("ghosts", []) if state.get("ghosts") is Array else []
 	for g in ghosts:
 		if not (g is Dictionary):
@@ -657,12 +734,15 @@ func apply_onion_skin_state(state: Dictionary, mesh_builder: SpatialMeshBuilder)
 			continue
 		var ghost_mi := MeshInstance3D.new()
 		ghost_mi.mesh = src_mi.mesh
-		var pos_a: Array = g.get("pos", [0.0, 0.0, 0.0])
-		var rot_a: Array = g.get("rot", [0.0, 0.0, 0.0, 1.0])
-		var scl_a: Array = g.get("scale", [1.0, 1.0, 1.0])
-		ghost_mi.position = Vector3(float(pos_a[0]), float(pos_a[1]), float(pos_a[2]))
-		ghost_mi.quaternion = Quaternion(float(rot_a[0]), float(rot_a[1]), float(rot_a[2]), float(rot_a[3])).normalized()
-		ghost_mi.scale = Vector3(float(scl_a[0]), float(scl_a[1]), float(scl_a[2]))
+		var pos_a: Array = g.get("pos", [0.0, 0.0, 0.0]) if g.get("pos") is Array else [0.0, 0.0, 0.0]
+		var rot_a: Array = g.get("rot", [0.0, 0.0, 0.0, 1.0]) if g.get("rot") is Array else [0.0, 0.0, 0.0, 1.0]
+		var scl_a: Array = g.get("scale", [1.0, 1.0, 1.0]) if g.get("scale") is Array else [1.0, 1.0, 1.0]
+		if pos_a.size() >= 3:
+			ghost_mi.position = Vector3(float(pos_a[0]), float(pos_a[1]), float(pos_a[2]))
+		if rot_a.size() >= 4:
+			ghost_mi.quaternion = Quaternion(float(rot_a[0]), float(rot_a[1]), float(rot_a[2]), float(rot_a[3])).normalized()
+		if scl_a.size() >= 3:
+			ghost_mi.scale = Vector3(float(scl_a[0]), float(scl_a[1]), float(scl_a[2]))
 		var gmat := StandardMaterial3D.new()
 		gmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		gmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
@@ -683,6 +763,7 @@ func scrub_playhead_to_world(world_pos: Vector3) -> int:
 	var x_max: float = BOARD_WIDTH * 0.44
 	var t: float = clampf((lp.x - x_min) / maxf(0.01, x_max - x_min), 0.0, 1.0)
 	frame_current = int(round(lerpf(float(frame_start), float(frame_end), t)))
+	_mark_local_seek(frame_current)
 	_refresh_ui()
 	command_requested.emit("set_frame", "", {"frame": frame_current})
 	return frame_current
@@ -747,6 +828,7 @@ func _build_ui(root: Control) -> void:
 	BlenderIcons.apply_button_icon(start_b, "rew", 14)
 	start_b.pressed.connect(func() -> void:
 		frame_current = frame_start
+		_mark_local_seek(frame_current)
 		_refresh_ui()
 		command_requested.emit("set_frame", "", {"frame": frame_current})
 	)
@@ -756,6 +838,7 @@ func _build_ui(root: Control) -> void:
 	BlenderIcons.apply_button_icon(prev_b, "prev_keyframe", 14)
 	prev_b.pressed.connect(func() -> void:
 		frame_current = maxi(frame_start, frame_current - 1)
+		_mark_local_seek(frame_current)
 		_refresh_ui()
 		command_requested.emit("set_frame", "", {"frame": frame_current})
 	)
@@ -771,6 +854,7 @@ func _build_ui(root: Control) -> void:
 	BlenderIcons.apply_button_icon(next_b, "next_keyframe", 14)
 	next_b.pressed.connect(func() -> void:
 		frame_current = mini(frame_end, frame_current + 1)
+		_mark_local_seek(frame_current)
 		_refresh_ui()
 		command_requested.emit("set_frame", "", {"frame": frame_current})
 	)
@@ -780,6 +864,7 @@ func _build_ui(root: Control) -> void:
 	BlenderIcons.apply_button_icon(end_b, "ff", 14)
 	end_b.pressed.connect(func() -> void:
 		frame_current = frame_end
+		_mark_local_seek(frame_current)
 		_refresh_ui()
 		command_requested.emit("set_frame", "", {"frame": frame_current})
 	)
@@ -901,6 +986,7 @@ func _build_ui(root: Control) -> void:
 	_grid_canvas.name = "TimelineGridCanvas"
 	_grid_canvas.frame_scrubbed.connect(func(fr: int) -> void:
 		frame_current = fr
+		_mark_local_seek(frame_current)
 		_refresh_header_and_buttons()
 		command_requested.emit("set_frame", "", {"frame": frame_current})
 	)
@@ -940,18 +1026,26 @@ func _build_ui(root: Control) -> void:
 		var htb := _make_btn(str(ht[1]), "Set F-Curve handle type: %s" % htk)
 		htb.pressed.connect(func() -> void:
 			var dp: String = str(_last_fcurves[0].get("data_path", "location")) if not _last_fcurves.is_empty() and _last_fcurves[0] is Dictionary else "location"
-			command_requested.emit("set_fcurve_handle", _active_target_object, {"data_path": dp, "array_index": 0, "key_index": 0, "handle_type": htk})
+			command_requested.emit("set_fcurve_handle", _active_target_object, {"data_path": dp, "array_index": 0, "key_index": 0, "handle_type": htk, "record_undo": true})
 		)
 		g_bar.add_child(htb)
+
+	_fmod_summary_lbl = Label.new()
+	_fmod_summary_lbl.name = "GraphFModifierSummary"
+	_fmod_summary_lbl.text = "F-Modifiers: None"
+	_fmod_summary_lbl.add_theme_font_size_override(&"font_size", 10)
+	_fmod_summary_lbl.add_theme_color_override(&"font_color", Color(0.62, 0.84, 0.98))
+	_graph_page.add_child(_fmod_summary_lbl)
 
 	_graph_canvas = GraphCurveCanvas.new()
 	_graph_canvas.name = "GraphCurveCanvas"
 	_graph_canvas.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_graph_canvas.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_graph_canvas.handle_edited.connect(func(dp: String, ai: int, ki: int, co: Vector2, hl: Vector2, hr: Vector2) -> void:
+	_graph_canvas.handle_edited.connect(func(dp: String, ai: int, ki: int, co: Vector2, hl: Vector2, hr: Vector2, rec_undo: bool) -> void:
 		command_requested.emit("set_fcurve_handle", _active_target_object, {
 			"data_path": dp, "array_index": ai, "key_index": ki,
 			"co": [co.x, co.y], "handle_left": [hl.x, hl.y], "handle_right": [hr.x, hr.y],
+			"record_undo": rec_undo,
 		})
 	)
 	_graph_page.add_child(_graph_canvas)
@@ -1304,8 +1398,74 @@ func clear_motion_path() -> void:
 		ch.queue_free()
 
 
+func _flush_target_refresh_if_dirty() -> void:
+	if not _target_refresh_dirty or not visible or _active_target_object.is_empty():
+		return
+	_target_refresh_dirty = false
+	if _active_editor_tab == "graph":
+		command_requested.emit("get_fcurves", _active_target_object, {})
+	elif _active_editor_tab == "nla":
+		command_requested.emit("nla_op", _active_target_object, {"action": "list"})
+	elif _active_editor_tab == "drivers":
+		command_requested.emit("driver_op", _active_target_object, {"action": "list"})
+
+
 func set_target_object(object_id: String) -> void:
+	if object_id == _active_target_object:
+		return
 	_active_target_object = object_id
+	_last_fcurves = []
+	_last_nla_tracks = []
+	_last_drivers = []
+	_last_fmodifiers = []
+	if _graph_canvas != null:
+		_graph_canvas.refresh_curves(frame_start, frame_end, frame_current, [])
+	if _nla_list_box != null:
+		for ch in _nla_list_box.get_children():
+			ch.queue_free()
+	if _drivers_list_box != null:
+		for ch in _drivers_list_box.get_children():
+			ch.queue_free()
+	if _fmod_summary_lbl != null:
+		_fmod_summary_lbl.text = "F-Modifiers: None"
+	if _active_target_object.is_empty():
+		_target_refresh_dirty = false
+		return
+	_target_refresh_dirty = true
+	if visible:
+		_flush_target_refresh_if_dirty()
+
+
+func apply_fmodifier_state(st: Dictionary) -> void:
+	var src: Dictionary = st
+	if st.get("state") is Dictionary:
+		src = st.get("state") as Dictionary
+	elif st.get("data") is Dictionary:
+		src = st.get("data") as Dictionary
+	var oid: String = str(src.get("object_id", st.get("object_id", "")))
+	if not oid.is_empty():
+		_active_target_object = oid
+	var mv: Variant = st.get("modifiers", src.get("modifiers", []))
+	_last_fmodifiers = (mv as Array).duplicate(true) if mv is Array else []
+	if _fmod_summary_lbl != null:
+		if _last_fmodifiers.is_empty():
+			_fmod_summary_lbl.text = "F-Modifiers: None"
+		else:
+			var parts: PackedStringArray = PackedStringArray()
+			for m_v in _last_fmodifiers:
+				if m_v is Dictionary:
+					var md: Dictionary = m_v as Dictionary
+					var tag: String = str(md.get("type", md.get("name", "MOD")))
+					if bool(md.get("mute", false)):
+						tag += " (muted)"
+					parts.append(tag)
+			_fmod_summary_lbl.text = "F-Modifiers (%d): %s" % [_last_fmodifiers.size(), ", ".join(parts)]
+	if _graph_canvas != null:
+		_graph_canvas.queue_redraw()
+
+
+func get_cached_fmodifiers() -> Array:
+	return _last_fmodifiers.duplicate(true)
 
 
 func select_editor_tab(tab_name: String) -> void:
@@ -1321,10 +1481,13 @@ func select_editor_tab(tab_name: String) -> void:
 	if _drivers_page != null:
 		_drivers_page.visible = (_active_editor_tab == "drivers")
 	if _active_editor_tab == "graph":
+		_target_refresh_dirty = false
 		command_requested.emit("get_fcurves", _active_target_object, {})
 	elif _active_editor_tab == "nla":
+		_target_refresh_dirty = false
 		command_requested.emit("nla_op", _active_target_object, {"action": "list"})
 	elif _active_editor_tab == "drivers":
+		_target_refresh_dirty = false
 		command_requested.emit("driver_op", _active_target_object, {"action": "list"})
 
 

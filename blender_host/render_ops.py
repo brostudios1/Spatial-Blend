@@ -12,6 +12,7 @@ Strictly Blender 5.3 compliant:
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import queue
@@ -50,6 +51,7 @@ from uv_paint_ops import (
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RENDERS_DIR = os.path.join(PROJECT_ROOT, "renders")
+logger = logging.getLogger("spatialblend.render_ops")
 
 # Regex matchers for Cycles & EEVEE CLI stdout progress lines
 _RE_CYCLES_SAMPLE = re.compile(r"Sample\s+(\d+)\s*/\s*(\d+)", re.IGNORECASE)
@@ -107,6 +109,7 @@ class RenderLookDevHandler:
         self._render_job_seq: int = 0
         self._event_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._last_render_path: str = ""
+        self._active_tmp_blend: str = ""
 
     # ------------------------------------------------------------------
     # Section 5.5A: World Lighting & HDRI Look-Dev Sync
@@ -142,6 +145,23 @@ class RenderLookDevHandler:
         mode = str(params.get("mode", self._world_mode)).upper()
         if mode not in ("SOLID", "NISHITA", "HDRI"):
             mode = "SOLID"
+
+        # Validate HDRI path via safe_host_path BEFORE mutating state or clearing World nodes!
+        cand_hdri = (
+            str(params["hdri_path"]).strip()
+            if "hdri_path" in params and str(params["hdri_path"]).strip()
+            else self._hdri_path
+        )
+        safe_hdri = ""
+        if mode == "HDRI":
+            if not cand_hdri:
+                return OpResult(False, "world_set_mode", "", f"HDRI file not found: '{cand_hdri}'", self.engine.revision, [], [])
+            from file_ops import REFERENCES_DIR, safe_host_path
+            try:
+                safe_hdri = safe_host_path(cand_hdri, base_dir=REFERENCES_DIR, must_exist=True)
+            except (ValueError, FileNotFoundError) as exc:
+                return OpResult(False, "world_set_mode", "", str(exc), self.engine.revision, [], [])
+
         if "strength" in params:
             self._bg_strength = max(0.0, min(20.0, float(params["strength"])))
         if "sun_elevation" in params:
@@ -154,14 +174,12 @@ class RenderLookDevHandler:
             self._dust_density = max(0.0, min(10.0, float(params["dust_density"])))
         if "hdri_rotation" in params:
             self._hdri_rotation = float(params["hdri_rotation"])
-        if "hdri_path" in params and str(params["hdri_path"]).strip():
+        if safe_hdri:
+            self._hdri_path = safe_hdri
+        elif "hdri_path" in params and str(params["hdri_path"]).strip():
             self._hdri_path = str(params["hdri_path"]).strip()
         if isinstance(params.get("solid_color"), list) and len(params["solid_color"]) >= 3:
             self._solid_color = [float(params["solid_color"][0]), float(params["solid_color"][1]), float(params["solid_color"][2])]
-
-        # Validate HDRI path BEFORE clearing the World node tree!
-        if mode == "HDRI" and (not self._hdri_path or not os.path.isfile(self._hdri_path)):
-            return OpResult(False, "world_set_mode", "", f"HDRI file not found: '{self._hdri_path}'", self.engine.revision, [], [])
 
         self._world_mode = mode
         nt.nodes.clear()
@@ -197,11 +215,6 @@ class RenderLookDevHandler:
                 sky.aerosol_density = self._dust_density
             nt.links.new(sky.outputs["Color"], bg_n.inputs["Color"])
         elif mode == "HDRI":
-            from file_ops import REFERENCES_DIR, safe_host_path
-            try:
-                safe_hdri = safe_host_path(self._hdri_path, base_dir=REFERENCES_DIR, must_exist=True)
-            except (ValueError, FileNotFoundError) as exc:
-                return OpResult(False, "world_set_mode", "", str(exc), self.engine.revision, [], [])
             self._hdri_path = safe_hdri
             tc = nt.nodes.new("ShaderNodeTexCoord")
             tc.location = (-680.0, 0.0)
@@ -419,6 +432,17 @@ class RenderLookDevHandler:
     def op_render_queue_start(self, _object_id: str, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
 
+        if params.get("_sender_is_host") is False:
+            return OpResult(
+                False,
+                "render_queue_start",
+                "",
+                "Only the session host can start renders.",
+                self.engine.revision,
+                [],
+                [],
+            )
+
         with self._proc_lock:
             if self._proc is not None and self._proc.poll() is None:
                 return OpResult(False, "render_queue_start", "", "A render is already in progress (cancel it first)", self.engine.revision, [], [])
@@ -471,12 +495,19 @@ class RenderLookDevHandler:
                 if getattr(img, "is_dirty", False) or getattr(img, "source", "") == "GENERATED" or (getattr(img, "packed_file", None) is None and not getattr(img, "filepath", "")):
                     try:
                         img.pack()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to pack image '%s' before render snapshot: %s",
+                            getattr(img, "name", "?"),
+                            exc,
+                        )
 
         # Save snapshot cleanly on main thread without modifying user's active .blend path!
         with self.engine._ctx_override():
             bpy.ops.wm.save_as_mainfile(filepath=tmp_blend, copy=True)
+
+        with self._proc_lock:
+            self._active_tmp_blend = tmp_blend
 
         self._render_cancel_flag.clear()
         cmd = [
@@ -519,16 +550,78 @@ class RenderLookDevHandler:
             }],
         )
 
-    def op_render_cancel(self, _object_id: str, _params: dict[str, Any]) -> Any:
-        from mesh_ops import OpResult
+    @staticmethod
+    def _terminate_subprocess(proc: subprocess.Popen[Any], wait_timeout: float = 2.0) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+        except Exception as exc:
+            logger.warning("Failed to terminate render subprocess: %s", exc)
+        try:
+            proc.wait(timeout=wait_timeout)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception as exc:
+            logger.warning("Failed waiting for render subprocess termination: %s", exc)
+        try:
+            proc.kill()
+        except Exception as exc:
+            logger.warning("Failed to kill render subprocess: %s", exc)
+        try:
+            proc.wait(timeout=2.0)
+        except Exception as exc:
+            logger.warning("Failed waiting for killed render subprocess: %s", exc)
 
+    def shutdown(self) -> None:
+        """Terminate any active render subprocess cleanly, close stdout, and unlink temp .blend."""
         self._render_cancel_flag.set()
+        proc: subprocess.Popen[str] | None = None
+        tmp_blend = ""
         with self._proc_lock:
-            if self._proc is not None and self._proc.poll() is None:
+            proc = self._proc
+            tmp_blend = self._active_tmp_blend
+            self._proc = None
+            self._active_tmp_blend = ""
+        if proc is not None:
+            self._terminate_subprocess(proc, wait_timeout=2.0)
+            if getattr(proc, "stdout", None) is not None:
                 try:
-                    self._proc.terminate()
+                    proc.stdout.close()
                 except Exception:
                     pass
+        if tmp_blend:
+            try:
+                if os.path.isfile(tmp_blend):
+                    os.remove(tmp_blend)
+            except OSError:
+                pass
+
+    def op_render_cancel(self, _object_id: str, params: dict[str, Any]) -> Any:
+        from mesh_ops import OpResult
+
+        if params.get("_sender_is_host") is False:
+            return OpResult(
+                False,
+                "render_cancel",
+                "",
+                "Only the session host can cancel renders.",
+                self.engine.revision,
+                [],
+                [],
+            )
+
+        self._render_cancel_flag.set()
+        proc: subprocess.Popen[str] | None = None
+        with self._proc_lock:
+            if self._proc is not None and self._proc.poll() is None:
+                proc = self._proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception as exc:
+                logger.warning("Failed to terminate render subprocess on cancel: %s", exc)
         return OpResult(
             True,
             "render_cancel",
@@ -556,6 +649,8 @@ class RenderLookDevHandler:
         saved_path = f"{out_prefix}{frame_num:04d}.png"
         proc: subprocess.Popen[str] | None = None
         try:
+            with self._proc_lock:
+                self._active_tmp_blend = tmp_blend
             if ev.is_set():
                 return
             proc = subprocess.Popen(
@@ -568,11 +663,10 @@ class RenderLookDevHandler:
             )
             with self._proc_lock:
                 self._proc = proc
-                if ev.is_set():
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
+                cancelled_early = ev.is_set()
+            if cancelled_early:
+                self._terminate_subprocess(proc, wait_timeout=2.0)
+                return
 
             assert proc.stdout is not None
             for raw_line in proc.stdout:
@@ -590,6 +684,10 @@ class RenderLookDevHandler:
                         "status": status,
                         "engine": eng,
                     }))
+
+            if ev.is_set():
+                self._terminate_subprocess(proc, wait_timeout=3.0)
+                return
 
             rc = proc.wait()
             if ev.is_set():
@@ -631,18 +729,26 @@ class RenderLookDevHandler:
                     "engine": eng,
                 }))
         except Exception as exc:
-            self._event_queue.put(("json", {
-                "type": "render_progress",
-                "sender_id": owner_peer_id,
-                "active": False,
-                "progress": 0.0,
-                "status": f"Render error: {exc}",
-                "engine": eng,
-            }))
+            if not ev.is_set():
+                self._event_queue.put(("json", {
+                    "type": "render_progress",
+                    "sender_id": owner_peer_id,
+                    "active": False,
+                    "progress": 0.0,
+                    "status": f"Render error: {exc}",
+                    "engine": eng,
+                }))
         finally:
+            if proc is not None and getattr(proc, "stdout", None) is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
             with self._proc_lock:
                 if proc is not None and self._proc is proc:
                     self._proc = None
+                if self._active_tmp_blend == tmp_blend:
+                    self._active_tmp_blend = ""
             try:
                 if os.path.isfile(tmp_blend):
                     os.remove(tmp_blend)

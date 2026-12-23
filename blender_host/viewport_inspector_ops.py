@@ -34,14 +34,14 @@ OBJECT_VISIBILITY_TYPES = (
 
 LAST_OP_SCHEMAS: dict[str, tuple[str, list[dict[str, Any]]]] = {
     "bevel": ("Bevel", [
-        {"prop": "width", "label": "Width", "kind": "FLOAT", "subtype": "DISTANCE", "value": 0.08, "soft_min": 0.0, "soft_max": 2.0},
+        {"prop": "offset", "label": "Width", "kind": "FLOAT", "subtype": "DISTANCE", "value": 0.08, "soft_min": 0.0, "soft_max": 2.0},
         {"prop": "segments", "label": "Segments", "kind": "INT", "subtype": "NONE", "value": 2, "soft_min": 1, "soft_max": 16},
         {"prop": "profile", "label": "Profile", "kind": "FLOAT", "subtype": "FACTOR", "value": 0.5, "soft_min": 0.0, "soft_max": 1.0},
         {"prop": "clamp_overlap", "label": "Clamp Overlap", "kind": "BOOL", "value": True},
         {"prop": "affect", "label": "Affect", "kind": "ENUM", "value": "EDGES", "options": ["VERTICES", "EDGES"], "option_labels": ["Vertices", "Edges"]},
     ]),
     "extrude": ("Extrude Region", [
-        {"prop": "distance", "label": "Distance", "kind": "FLOAT", "subtype": "DISTANCE", "value": 0.25, "soft_min": -5.0, "soft_max": 5.0},
+        {"prop": "amount", "label": "Distance", "kind": "FLOAT", "subtype": "DISTANCE", "value": 0.25, "soft_min": -5.0, "soft_max": 5.0},
         {"prop": "along_normals", "label": "Along Normals", "kind": "BOOL", "value": True},
     ]),
     "inset": ("Inset Faces", [
@@ -60,7 +60,7 @@ LAST_OP_SCHEMAS: dict[str, tuple[str, list[dict[str, Any]]]] = {
     ]),
     "smooth": ("Smooth Vertices", [
         {"prop": "factor", "label": "Smoothing", "kind": "FLOAT", "subtype": "FACTOR", "value": 0.5, "soft_min": 0.0, "soft_max": 1.0},
-        {"prop": "repeat", "label": "Repeat", "kind": "INT", "value": 1, "soft_min": 1, "soft_max": 20},
+        {"prop": "iterations", "label": "Repeat", "kind": "INT", "value": 1, "soft_min": 1, "soft_max": 20},
     ]),
     "voxel_remesh": ("Voxel Remesh", [
         {"prop": "voxel_size", "label": "Voxel Size", "kind": "FLOAT", "subtype": "DISTANCE", "value": 0.05, "soft_min": 0.005, "soft_max": 1.0},
@@ -71,6 +71,35 @@ LAST_OP_SCHEMAS: dict[str, tuple[str, list[dict[str, Any]]]] = {
         {"prop": "segments", "label": "Segments", "kind": "INT", "value": 32, "soft_min": 3, "soft_max": 128},
         {"prop": "radius", "label": "Radius", "kind": "FLOAT", "subtype": "DISTANCE", "value": 0.5, "soft_min": 0.05, "soft_max": 5.0},
     ]),
+    "relax_edge_loops": ("Relax Edge Loops", [
+        {"prop": "iterations", "label": "Iterations", "kind": "INT", "value": 3, "soft_min": 1, "soft_max": 12},
+        {"prop": "factor", "label": "Factor", "kind": "FLOAT", "subtype": "FACTOR", "value": 0.5, "soft_min": 0.05, "soft_max": 1.0},
+    ]),
+    "curve_edge_loops": ("Curve Edge Loops", [
+        {"prop": "factor", "label": "Factor", "kind": "FLOAT", "subtype": "FACTOR", "value": 0.65, "soft_min": 0.05, "soft_max": 1.0},
+    ]),
+    "space_edge_loops": ("Space Edge Loops", [
+        {"prop": "factor", "label": "Factor", "kind": "FLOAT", "subtype": "FACTOR", "value": 1.0, "soft_min": 0.05, "soft_max": 1.0},
+    ]),
+    "flatten_elements": ("Flatten Elements", [
+        {"prop": "factor", "label": "Factor", "kind": "FLOAT", "subtype": "FACTOR", "value": 1.0, "soft_min": 0.0, "soft_max": 1.0},
+        {"prop": "method", "label": "Method", "kind": "ENUM", "value": "BEST_FIT", "options": ["BEST_FIT", "NORMAL", "VIEW"], "option_labels": ["Best Fit", "Normal", "View"]},
+    ]),
+}
+
+_LAST_OP_PARAM_ALIASES: dict[str, tuple[str, ...]] = {
+    "offset": ("width",),
+    "amount": ("distance",),
+    "iterations": ("repeat",),
+}
+
+_DEFAULT_OUTLINER_FILTER: dict[str, Any] = {
+    "display_mode": "VIEW_LAYER",
+    "show_restrict_select": True,
+    "show_restrict_viewport": True,
+    "show_restrict_render": True,
+    "show_restrict_holdout": False,
+    "show_restrict_indirect": False,
 }
 
 
@@ -306,6 +335,15 @@ class ViewportInspectorOpsHandler:
     # 3. Secondary Editor Inspectors (Graph/NLA/VSE/Clip/Outliner/Asset/Prefs)
     # ------------------------------------------------------------------
 
+    def _get_outliner_filter_state(self) -> dict[str, Any]:
+        if self.engine is not None:
+            st = getattr(self.engine, "_outliner_filter_state", None)
+            if not isinstance(st, dict):
+                st = dict(_DEFAULT_OUTLINER_FILTER)
+                setattr(self.engine, "_outliner_filter_state", st)
+            return st
+        return dict(_DEFAULT_OUTLINER_FILTER)
+
     def op_get_editor_inspector(self, object_id: str, params: dict[str, Any]) -> OpResult:
         editor = str(params.get("editor", "graph")).lower()
         obj = self._resolve_obj(object_id)
@@ -316,9 +354,10 @@ class ViewportInspectorOpsHandler:
         if editor == "graph":
             action = obj.animation_data.action if (obj and getattr(obj, "animation_data", None)) else None
             fcurves = _iter_fcurves(action)
-            for fc in fcurves[:8]:
+            owner_key = oid or (action.name if action is not None else "")
+            for fc_idx, fc in enumerate(fcurves[:8]):
                 for midx, mod in enumerate(fc.modifiers):
-                    rpath = f"fmodifier:{fc.data_path}:{fc.array_index}:{midx}"
+                    rpath = f"fmodifier:{owner_key}:{fc_idx}:{midx}"
                     if mod.type == "ENVELOPE":
                         props = [
                             {"prop": "reference_value", "label": "Reference Value", "kind": "FLOAT", "value": float(mod.reference_value), "soft_min": -100.0, "soft_max": 100.0},
@@ -355,9 +394,9 @@ class ViewportInspectorOpsHandler:
 
         elif editor == "nla":
             tracks = obj.animation_data.nla_tracks if (obj and getattr(obj, "animation_data", None)) else ()
-            for tr in tracks:
-                for st in tr.strips:
-                    panels.append(_panel(f"nla_{st.name}", f"Strip: {st.name}", f"nla_strip:{st.name}", introspect_struct_props(
+            for tidx, tr in enumerate(tracks):
+                for sidx, st in enumerate(tr.strips):
+                    panels.append(_panel(f"nla_{tidx}_{sidx}_{st.name}", f"Strip: {st.name}", f"nla_strip:{oid}:{tidx}:{sidx}", introspect_struct_props(
                         st, ["frame_start", "frame_end", "blend_type", "influence", "repeat", "scale", "mute"]
                     ), icon="nla"))
 
@@ -387,7 +426,7 @@ class ViewportInspectorOpsHandler:
         elif editor == "clip":
             clip = bpy.data.movieclips[0] if len(bpy.data.movieclips) else None
             if clip is not None:
-                panels.append(_panel("clip_cam", f"Clip: {clip.name} — Camera", f"clip:{clip.name}", introspect_struct_props(
+                panels.append(_panel("clip_cam", f"Clip: {clip.name} — Camera", f"clip_camera:{clip.name}", introspect_struct_props(
                     clip.tracking.camera, ["sensor_width", "focal_length", "k1", "k2", "k3"]
                 ), icon="tracker"))
             for mk in bpy.data.masks:
@@ -397,21 +436,22 @@ class ViewportInspectorOpsHandler:
                 ], icon="mod_mask"))
 
         elif editor == "outliner":
+            of = self._get_outliner_filter_state()
             panels.append(_panel("outliner_filter", "Outliner Display & Restriction Filters", "outliner_filter", [
-                {"prop": "display_mode", "label": "Display Mode", "kind": "ENUM", "value": "VIEW_LAYER",
+                {"prop": "display_mode", "label": "Display Mode", "kind": "ENUM", "value": str(of.get("display_mode", "VIEW_LAYER")),
                  "options": ["VIEW_LAYER", "SCENES", "BLENDER_FILE", "DATA_API", "ORPHAN_DATA", "LIBRARY_OVERRIDES"],
                  "option_labels": ["View Layer", "Scenes", "Blender File", "Data API", "Orphan Data", "Library Overrides"]},
-                {"prop": "show_restrict_select", "label": "Selectable", "kind": "BOOL", "value": True},
-                {"prop": "show_restrict_viewport", "label": "Hide in Viewport", "kind": "BOOL", "value": True},
-                {"prop": "show_restrict_render", "label": "Disable in Renders", "kind": "BOOL", "value": True},
-                {"prop": "show_restrict_holdout", "label": "Holdout", "kind": "BOOL", "value": False},
-                {"prop": "show_restrict_indirect", "label": "Indirect Only", "kind": "BOOL", "value": False},
+                {"prop": "show_restrict_select", "label": "Selectable", "kind": "BOOL", "value": bool(of.get("show_restrict_select", True))},
+                {"prop": "show_restrict_viewport", "label": "Hide in Viewport", "kind": "BOOL", "value": bool(of.get("show_restrict_viewport", True))},
+                {"prop": "show_restrict_render", "label": "Disable in Renders", "kind": "BOOL", "value": bool(of.get("show_restrict_render", True))},
+                {"prop": "show_restrict_holdout", "label": "Holdout", "kind": "BOOL", "value": bool(of.get("show_restrict_holdout", False))},
+                {"prop": "show_restrict_indirect", "label": "Indirect Only", "kind": "BOOL", "value": bool(of.get("show_restrict_indirect", False))},
             ], icon="outliner"))
 
         elif editor == "asset":
             ad = getattr(obj, "asset_data", None) if obj else None
             if ad is not None:
-                panels.append(_panel("asset_meta", f"Asset Metadata: {obj.name}", "asset_meta", introspect_struct_props(
+                panels.append(_panel("asset_meta", f"Asset Metadata: {obj.name}", f"asset_meta:object:{obj.name}", introspect_struct_props(
                     ad, ["description", "author", "copyright", "license"]
                 ), icon="asset_manager"))
 
@@ -461,21 +501,55 @@ class ViewportInspectorOpsHandler:
 
     def op_get_last_op_schema(self, object_id: str, params: dict[str, Any]) -> OpResult:
         rec = getattr(self.engine, "_last_op_record", None) if self.engine else None
-        if isinstance(rec, dict) and rec.get("op"):
-            op_name = str(rec["op"])
+        req_op = str(params.get("op") or "").strip().lower()
+        if req_op:
+            op_name = req_op
+            if isinstance(rec, dict) and str(rec.get("op") or "").lower() == req_op:
+                oid = str(rec.get("object_id") or object_id or "")
+                last_params = dict(rec.get("params") or {})
+            else:
+                oid = str(object_id or "")
+                last_params = {}
+        elif isinstance(rec, dict) and rec.get("op"):
+            op_name = str(rec["op"]).strip().lower()
             oid = str(rec.get("object_id") or object_id or "")
             last_params = dict(rec.get("params") or {})
         else:
-            op_name = str(params.get("op") or "bevel")
+            op_name = ""
             oid = str(object_id or "")
             last_params = {}
 
-        label, template = LAST_OP_SCHEMAS.get(op_name, LAST_OP_SCHEMAS["bevel"])
+        entry = LAST_OP_SCHEMAS.get(op_name)
+        if entry is None:
+            label = f"{op_name} (Not Adjustable)" if op_name else "No Adjustable Operation"
+            return OpResult(
+                True,
+                "get_last_op_schema",
+                oid,
+                f"No adjustable schema for '{op_name}'" if op_name else "No adjustable operation",
+                self._rev(),
+                extra_events=[{
+                    "type": "last_op_schema_state",
+                    "op": op_name,
+                    "label": label,
+                    "object_id": oid,
+                    "supported": False,
+                    "props": [],
+                }],
+            )
+
+        label, template = entry
         props = []
         for p in template:
             cp = dict(p)
-            if cp["prop"] in last_params:
-                cp["value"] = _json_safe(last_params[cp["prop"]])
+            pkey = cp["prop"]
+            if pkey in last_params:
+                cp["value"] = _json_safe(last_params[pkey])
+            else:
+                for alias in _LAST_OP_PARAM_ALIASES.get(pkey, ()):
+                    if alias in last_params:
+                        cp["value"] = _json_safe(last_params[alias])
+                        break
             props.append(cp)
 
         return OpResult(
@@ -489,6 +563,7 @@ class ViewportInspectorOpsHandler:
                 "op": op_name,
                 "label": label,
                 "object_id": oid,
+                "supported": True,
                 "props": props,
             }],
         )

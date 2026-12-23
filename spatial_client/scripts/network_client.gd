@@ -33,6 +33,7 @@ signal camera_preview_received(preview: Dictionary)
 signal file_list_received(listing: Dictionary)
 signal file_saved_received(info: Dictionary)
 signal file_exported_received(info: Dictionary)
+signal gui_handoff_ready_received(info: Dictionary)
 signal reference_image_received(ref_data: Dictionary)
 signal sbtx_meta_received(meta: Dictionary)
 signal uv_layout_received(layout: Dictionary)
@@ -78,9 +79,11 @@ signal host_event_received(event_type: String, data: Dictionary)
 signal error_received(code: String, message: String)
 
 const PROTOCOL_VERSION: int = 1
-const WS_BUFFER_BYTES: int = 16 * 1024 * 1024 # 16 MiB for high-density SBMS binary meshes
+const WS_BUFFER_BYTES: int = 33 * 1024 * 1024 # 33 MiB for 2048x2048 SBTX and up-to-32 MiB SBMS frames
 const PRESENCE_INTERVAL_SEC: float = 0.04 # 25 Hz presence updates
 const PING_INTERVAL_SEC: float = 15.0
+const RX_IDLE_TIMEOUT_SEC: float = 35.0
+const CONNECT_TIMEOUT_SEC: float = 10.0
 const MAX_PACKETS_PER_FRAME: int = 32
 
 var peer_id: String = ""
@@ -108,10 +111,22 @@ var _presence_accum: float = 0.0
 var _ping_accum: float = 0.0
 var _req_counter: int = 0
 var _last_state: int = WebSocketPeer.STATE_CLOSED
+var _last_rx_time: float = 0.0
+var _connect_started_time: float = 0.0
+var _kicked_pending_close: bool = false
+var _auth_failed_pending_close: bool = false
+
+
+func _now_sec() -> float:
+	return Time.get_ticks_msec() / 1000.0
 
 
 func _ready() -> void:
 	_configure_ws_buffers()
+
+
+func _exit_tree() -> void:
+	disconnect_from_relay(false)
 
 
 func _configure_ws_buffers() -> void:
@@ -131,9 +146,6 @@ func connect_to_room(
 	is_host_claim: bool = false,
 	session_host_token: String = ""
 ) -> Error:
-	host_token = session_host_token.strip_edges()
-	is_session_host = false
-
 	disconnect_from_relay(false)
 	relay_url = url.strip_edges()
 	room_name = room.strip_edges()
@@ -164,12 +176,17 @@ func disconnect_from_relay(emit_signal: bool = true) -> void:
 	host_connected = false
 	is_session_host = false
 	peer_id = ""
-	if _ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
+	var st: int = _ws.get_ready_state()
+	if st == WebSocketPeer.STATE_OPEN or st == WebSocketPeer.STATE_CONNECTING:
 		_ws.close(1000, "Client disconnect")
 		_ws.poll()
 	_ws = WebSocketPeer.new()
 	_configure_ws_buffers()
 	_last_state = WebSocketPeer.STATE_CLOSED
+	_kicked_pending_close = false
+	_auth_failed_pending_close = false
+	_connect_started_time = 0.0
+	_last_rx_time = 0.0
 	connection_state_changed.emit("Disconnected")
 	if emit_signal and was_active:
 		disconnected_from_relay.emit("Disconnected by user")
@@ -201,6 +218,10 @@ func _begin_connect() -> Error:
 	_handshake_sent = false
 	_welcome_received = false
 	_ping_accum = 0.0
+	_kicked_pending_close = false
+	_auth_failed_pending_close = false
+	_connect_started_time = 0.0
+	_last_rx_time = 0.0
 
 	var err: Error = OK
 	if relay_url.to_lower().begins_with("wss://"):
@@ -221,6 +242,9 @@ func _begin_connect() -> Error:
 		_schedule_reconnect()
 		return err
 
+	_last_state = WebSocketPeer.STATE_CONNECTING
+	_connect_started_time = _now_sec()
+	_last_rx_time = _now_sec()
 	print("[SpatialBlend] Connecting WebSocket to %s (room='%s')..." % [relay_url, room_name])
 	connection_state_changed.emit("Connecting...")
 	return OK
@@ -246,8 +270,23 @@ func _process(delta: float) -> void:
 	_ws.poll()
 	var state: int = _ws.get_ready_state()
 
-	if state == WebSocketPeer.STATE_OPEN:
+	if state == WebSocketPeer.STATE_CONNECTING:
+		if _want_connected and _connect_started_time > 0.0 and (_now_sec() - _connect_started_time) >= CONNECT_TIMEOUT_SEC:
+			_ws.close(1000, "Connect timeout")
+			_ws.poll()
+			_ws = WebSocketPeer.new()
+			_configure_ws_buffers()
+			_last_state = WebSocketPeer.STATE_CLOSED
+			_connect_started_time = 0.0
+			_last_rx_time = 0.0
+			connection_state_changed.emit("Reconnecting...")
+			_schedule_reconnect()
+			return
+
+	elif state == WebSocketPeer.STATE_OPEN:
 		if not _handshake_sent:
+			_last_rx_time = _now_sec()
+			_connect_started_time = 0.0
 			_send_hello()
 			_handshake_sent = true
 
@@ -255,6 +294,7 @@ func _process(delta: float) -> void:
 		var processed: int = 0
 		while _ws.get_available_packet_count() > 0 and processed < MAX_PACKETS_PER_FRAME:
 			var pkt: PackedByteArray = _ws.get_packet()
+			_last_rx_time = _now_sec()
 			if _ws.was_string_packet():
 				_handle_text_packet(pkt.get_string_from_utf8())
 			elif pkt.size() >= 4 and pkt[0] == 0x53 and pkt[1] == 0x42 and pkt[2] == 0x56 and pkt[3] == 0x50:
@@ -268,40 +308,74 @@ func _process(delta: float) -> void:
 			else:
 				mesh_packet_received.emit(pkt)
 			processed += 1
+			if _ws.get_ready_state() != WebSocketPeer.STATE_OPEN:
+				break
 
-		_presence_accum += delta
-		_ping_accum += delta
-		if _ping_accum >= PING_INTERVAL_SEC:
-			_ping_accum = 0.0
-			_send_json({"type": "ping", "t": Time.get_unix_time_from_system()})
+		if _ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
+			if _last_rx_time > 0.0 and (_now_sec() - _last_rx_time) >= RX_IDLE_TIMEOUT_SEC:
+				print("[SpatialBlend] Relay silent for %.1fs; resetting connection..." % (_now_sec() - _last_rx_time))
+				_ws.close(1001, "Heartbeat timeout")
+				_ws.poll()
+				_ws = WebSocketPeer.new()
+				_configure_ws_buffers()
+				_welcome_received = false
+				_handshake_sent = false
+				host_connected = false
+				is_session_host = false
+				_last_state = WebSocketPeer.STATE_CLOSED
+				_last_rx_time = 0.0
+				disconnected_from_relay.emit("Heartbeat timeout")
+				if _want_connected:
+					connection_state_changed.emit("Reconnecting...")
+					_schedule_reconnect()
+				else:
+					connection_state_changed.emit("Disconnected")
+				return
+
+			_presence_accum += delta
+			_ping_accum += delta
+			if _ping_accum >= PING_INTERVAL_SEC:
+				_ping_accum = 0.0
+				_send_json({"type": "ping", "t": Time.get_unix_time_from_system()})
 
 	elif state == WebSocketPeer.STATE_CLOSED and _last_state != WebSocketPeer.STATE_CLOSED:
 		var close_code: int = _ws.get_close_code()
 		var reason: String = _ws.get_close_reason()
 		if reason.is_empty():
 			reason = "Connection closed (code %d)" % close_code
+		var was_connected: bool = _welcome_received
 		_welcome_received = false
 		_handshake_sent = false
 		host_connected = false
 		is_session_host = false
+		peer_id = ""
+		_connect_started_time = 0.0
+		_last_rx_time = 0.0
+		if _kicked_pending_close:
+			_kicked_pending_close = false
+			_last_state = state
+			return
+		if _auth_failed_pending_close:
+			_auth_failed_pending_close = false
+			_last_state = state
+			return
 		if close_code == 4001:
 			_want_connected = false
+			if was_connected:
+				disconnected_from_relay.emit(reason)
 			connection_state_changed.emit("Auth Failed")
 			auth_failed.emit(reason)
 		elif close_code == 4003:
 			_want_connected = false
 			connection_state_changed.emit("Kicked")
 			kicked_from_session.emit(reason)
-		disconnected_from_relay.emit(reason)
-		if _want_connected:
-			connection_state_changed.emit("Reconnecting...")
-			_schedule_reconnect()
-		elif close_code == 4001:
-			connection_state_changed.emit("Auth Failed")
-		elif close_code == 4003:
-			connection_state_changed.emit("Kicked")
 		else:
-			connection_state_changed.emit("Disconnected")
+			disconnected_from_relay.emit(reason)
+			if _want_connected:
+				connection_state_changed.emit("Reconnecting...")
+				_schedule_reconnect()
+			else:
+				connection_state_changed.emit("Disconnected")
 
 	_last_state = state
 
@@ -336,6 +410,7 @@ func _send_json(payload: Dictionary) -> void:
 
 
 func _handle_text_packet(raw_text: String) -> void:
+	_last_rx_time = _now_sec()
 	var parsed: Variant = JSON.parse_string(raw_text)
 	if not (parsed is Dictionary):
 		return
@@ -362,6 +437,7 @@ func _handle_text_packet(raw_text: String) -> void:
 
 		"KICKED":
 			var k_reason: String = str(msg.get("reason", "Removed by session host"))
+			_kicked_pending_close = true
 			_want_connected = false
 			_welcome_received = false
 			_handshake_sent = false
@@ -370,9 +446,13 @@ func _handle_text_packet(raw_text: String) -> void:
 			peer_id = ""
 			if _ws.get_ready_state() != WebSocketPeer.STATE_CLOSED:
 				_ws.close(4003, k_reason.substr(0, 96))
-			_last_state = WebSocketPeer.STATE_CLOSED
+				_ws.poll()
 			connection_state_changed.emit("Kicked")
 			kicked_from_session.emit(k_reason)
+
+		"peer_role_updated":
+			if str(msg.get("peer_id", "")) == peer_id:
+				is_session_host = bool(msg.get("is_host", false))
 
 		"peer_joined":
 			var pinfo: Variant = msg.get("peer", {})
@@ -572,6 +652,10 @@ func _handle_text_packet(raw_text: String) -> void:
 			reload_strips_received.emit(msg)
 			host_event_received.emit(mtype, msg)
 
+		"gui_handoff_ready":
+			gui_handoff_ready_received.emit(msg)
+			host_event_received.emit(mtype, msg)
+
 		"mask_state", "markers_state", "view_layer_state", "asset_catalogs_state", "recovery_files_state":
 			host_event_received.emit(mtype, msg)
 
@@ -579,13 +663,22 @@ func _handle_text_packet(raw_text: String) -> void:
 			var ecode: String = str(msg.get("code", "error"))
 			var emsg: String = str(msg.get("message", "Unknown error"))
 			if ecode == "auth_failed":
+				var was_connected: bool = _welcome_received
 				_want_connected = false
+				_welcome_received = false
+				_handshake_sent = false
+				host_connected = false
+				is_session_host = false
+				peer_id = ""
+				_auth_failed_pending_close = true
+				if was_connected:
+					disconnected_from_relay.emit(emsg)
 				connection_state_changed.emit("Auth Failed")
 				auth_failed.emit(emsg)
 			error_received.emit(ecode, emsg)
 
 		"pong":
-			pass
+			_last_rx_time = _now_sec()
 
 
 # ---------------------------------------------------------------------------

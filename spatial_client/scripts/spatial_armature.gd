@@ -56,6 +56,22 @@ func apply_armatures_state(armatures: Array) -> void:
 	_bone_nodes.clear()
 
 	_armature_state.clear()
+	var incoming_ids: Dictionary = {}
+	for arm_v in armatures:
+		if arm_v is Dictionary:
+			var aid: String = str((arm_v as Dictionary).get("id", (arm_v as Dictionary).get("name", "")))
+			if not aid.is_empty():
+				incoming_ids[aid] = true
+
+	if not active_armature_id.is_empty() and not incoming_ids.has(active_armature_id):
+		active_armature_id = ""
+		active_bone_name = ""
+		active_bone_part = "body"
+	if not hovered_armature_id.is_empty() and not incoming_ids.has(hovered_armature_id):
+		hovered_armature_id = ""
+		hovered_bone_name = ""
+		hovered_bone_part = ""
+
 	for arm in armatures:
 		if not (arm is Dictionary):
 			continue
@@ -85,6 +101,17 @@ func apply_armatures_state(armatures: Array) -> void:
 			var head := Vector3(float(ha[0]), float(ha[1]), float(ha[2]))
 			var tail := Vector3(float(ta[0]), float(ta[1]), float(ta[2]))
 			_spawn_bone_gizmo(arm_id, bname, head, tail)
+
+	if not active_armature_id.is_empty() and not active_bone_name.is_empty():
+		if not _bone_nodes.has("%s::%s" % [active_armature_id, active_bone_name]):
+			active_bone_name = ""
+			active_bone_part = "body"
+	if not hovered_armature_id.is_empty() and not hovered_bone_name.is_empty():
+		if not _bone_nodes.has("%s::%s" % [hovered_armature_id, hovered_bone_name]):
+			hovered_bone_name = ""
+			hovered_bone_part = ""
+	if not _snap_candidate_key.is_empty() and not _bone_nodes.has(_snap_candidate_key):
+		clear_snap_highlight()
 
 
 func set_active_bone(arm_id: String, bone_name: String, part: String = "body") -> void:
@@ -162,6 +189,18 @@ func is_prop_near_bone() -> bool:
 	return not _snap_candidate_key.is_empty()
 
 
+func _bone_local_to_world(local_pos: Vector3) -> Vector3:
+	if is_inside_tree():
+		return to_global(local_pos)
+	var xf: Transform3D = transform
+	var p: Node = get_parent()
+	while p != null:
+		if p is Node3D:
+			xf = (p as Node3D).transform * xf
+		p = p.get_parent()
+	return xf * local_pos
+
+
 ## Continuously update Drop-to-Snap highlight while the user holds a 3D prop with Dominant Grip.
 func update_prop_snap_proximity(prop_world_pos: Vector3) -> bool:
 	if _bone_nodes.is_empty():
@@ -170,8 +209,8 @@ func update_prop_snap_proximity(prop_world_pos: Vector3) -> bool:
 
 	if _snap_locked and _bone_nodes.has(_snap_candidate_key):
 		var locked_info: Dictionary = _bone_nodes[_snap_candidate_key]
-		var mid_l: Vector3 = (locked_info["head"] + locked_info["tail"]) * 0.5
-		if prop_world_pos.distance_to(mid_l) <= SNAP_PROXIMITY_M * 1.8:
+		var mid_l_w: Vector3 = _bone_local_to_world((locked_info["head"] + locked_info["tail"]) * 0.5)
+		if prop_world_pos.distance_to(mid_l_w) <= SNAP_PROXIMITY_M * 1.8:
 			_refresh_bone_colors()
 			return true
 		_snap_locked = false
@@ -180,8 +219,8 @@ func update_prop_snap_proximity(prop_world_pos: Vector3) -> bool:
 	var best_d: float = SNAP_PROXIMITY_M
 	for k in _bone_nodes.keys():
 		var info: Dictionary = _bone_nodes[k]
-		var mid: Vector3 = (info["head"] + info["tail"]) * 0.5
-		var d: float = prop_world_pos.distance_to(mid)
+		var mid_w: Vector3 = _bone_local_to_world((info["head"] + info["tail"]) * 0.5)
+		var d: float = prop_world_pos.distance_to(mid_w)
 		if d < best_d:
 			best_d = d
 			best_key = str(k)

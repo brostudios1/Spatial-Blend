@@ -77,6 +77,7 @@ var _context_rna_scroll: ScrollContainer = null
 var _context_rna_box: VBoxContainer = null
 var _active_context_id: String = "material"
 var _context_host_cache: Dictionary = {}
+var _freestyle_state: Dictionary = {}
 
 
 func setup(window_mgr: SpatialWindowManager, router: VRInputRouter = null) -> void:
@@ -129,7 +130,7 @@ func open_at_tab(tab_idx: int, anchor_xform: Transform3D) -> void:
 	var p: SpatialWindowManager.SpatialPanel = _window_mgr.get_panel(_panel_id)
 	if p == null:
 		return
-	var was_open_on_tab: bool = _window_mgr.is_panel_visible(_panel_id) and _tabs != null and _tabs.current_tab == tab_idx
+	var was_open_on_tab: bool = _window_mgr.is_panel_visible(_panel_id) and _tabs != null and _tabs.visible and _tabs.current_tab == tab_idx
 	if was_open_on_tab:
 		_window_mgr.set_panel_visible(_panel_id, false)
 		return
@@ -140,8 +141,26 @@ func open_at_tab(tab_idx: int, anchor_xform: Transform3D) -> void:
 	p.look_at(anchor_xform.origin, Vector3.UP)
 	p.rotate_object_local(Vector3.UP, PI)
 	p.is_pinned = true
-	if _tabs != null and tab_idx >= 0 and tab_idx < _tabs.get_tab_count():
-		_tabs.current_tab = tab_idx
+	if _tabs != null:
+		_tabs.visible = true
+		if tab_idx >= 0 and tab_idx < _tabs.get_tab_count():
+			_tabs.current_tab = tab_idx
+	if _context_rna_scroll != null:
+		_context_rna_scroll.visible = false
+	var legacy_ctx: String = ""
+	match tab_idx:
+		0:
+			legacy_ctx = "material"
+		1:
+			legacy_ctx = "modifier"
+		3:
+			legacy_ctx = "constraint"
+		_:
+			legacy_ctx = ""
+	for k in _context_rail_buttons.keys():
+		var b: Button = _context_rail_buttons[k] as Button
+		if b != null:
+			b.button_pressed = (not legacy_ctx.is_empty() and str(k) == legacy_ctx)
 	_window_mgr.set_panel_visible(_panel_id, true)
 
 
@@ -236,6 +255,21 @@ func apply_properties_context_state(data: Dictionary) -> void:
 		_rebuild_context_rna_view()
 
 
+func apply_freestyle_state(st: Dictionary) -> void:
+	var raw: Variant = st.get("state", st.get("data", st))
+	var src: Dictionary = raw as Dictionary if raw is Dictionary else st
+	var enabled: bool = bool(src.get("enabled", st.get("enabled", false)))
+	var vls_v: Variant = src.get("view_layers", st.get("view_layers", []))
+	var view_layers: Array = (vls_v as Array).duplicate(true) if vls_v is Array else []
+	_freestyle_state = {"enabled": enabled, "view_layers": view_layers}
+	if _context_rna_scroll != null and _context_rna_scroll.visible and (_active_context_id == "view_layer" or _active_context_id == "render"):
+		_rebuild_context_rna_view()
+
+
+func get_freestyle_state() -> Dictionary:
+	return _freestyle_state.duplicate(true)
+
+
 func _rebuild_context_rna_view() -> void:
 	if _context_rna_box == null:
 		return
@@ -254,6 +288,39 @@ func _rebuild_context_rna_view() -> void:
 			if not op_name.is_empty():
 				command_requested.emit(op_name, _selected_id, act.get("params", {}) as Dictionary)
 	)
+	if (_active_context_id == "view_layer" or _active_context_id == "render") and not _freestyle_state.is_empty():
+		var fs_panel := PanelContainer.new()
+		fs_panel.name = "FreestyleStateSummary"
+		var fs_vbox := VBoxContainer.new()
+		fs_vbox.add_theme_constant_override(&"separation", 3)
+		fs_panel.add_child(fs_vbox)
+		var fs_title := Label.new()
+		fs_title.text = "Freestyle NPR (%s)" % ("ON" if bool(_freestyle_state.get("enabled", false)) else "OFF")
+		fs_title.add_theme_font_size_override(&"font_size", 11)
+		fs_title.add_theme_color_override(&"font_color", Color(0.55, 0.88, 1.0))
+		fs_vbox.add_child(fs_title)
+		var vls: Array = _freestyle_state.get("view_layers", []) if _freestyle_state.get("view_layers") is Array else []
+		if vls.is_empty():
+			var none_lbl := Label.new()
+			none_lbl.text = "View Layers: None"
+			none_lbl.add_theme_font_size_override(&"font_size", 10)
+			fs_vbox.add_child(none_lbl)
+		else:
+			for vl_v in vls:
+				if not (vl_v is Dictionary):
+					continue
+				var vl: Dictionary = vl_v as Dictionary
+				var vl_name: String = str(vl.get("name", "ViewLayer"))
+				var linesets: Array = vl.get("linesets", []) if vl.get("linesets") is Array else []
+				var ls_names: PackedStringArray = PackedStringArray()
+				for ls_v in linesets:
+					if ls_v is Dictionary:
+						ls_names.append(str((ls_v as Dictionary).get("name", "LineSet")))
+				var vl_lbl := Label.new()
+				vl_lbl.text = "%s: %s" % [vl_name, ", ".join(ls_names) if not ls_names.is_empty() else "No LineSets"]
+				vl_lbl.add_theme_font_size_override(&"font_size", 10)
+				fs_vbox.add_child(vl_lbl)
+		_context_rna_box.add_child(fs_panel)
 
 
 func _bind_drag_guard(sl: HSlider) -> void:
@@ -284,6 +351,8 @@ func refresh_for_object(obj_meta: Dictionary) -> void:
 		_pending_refresh_meta = obj_meta
 		return
 
+	_context_host_cache.clear()
+
 	_refresh_light_camera_inspector(obj_meta)
 	_sync_material_sliders_from_meta(obj_meta)
 	_refresh_material_slots(obj_meta)
@@ -292,6 +361,10 @@ func refresh_for_object(obj_meta: Dictionary) -> void:
 	_refresh_constraints(obj_meta)
 	_refresh_cloth_pin_dropdown(obj_meta)
 	_refresh_physics_summary(obj_meta)
+
+	if _context_rna_scroll != null and _context_rna_scroll.visible:
+		_rebuild_context_rna_view()
+		command_requested.emit("get_properties_context", _selected_id, {"context": _active_context_id})
 
 
 func _refresh_material_slots(obj_meta: Dictionary) -> void:
@@ -309,6 +382,11 @@ func _refresh_material_slots(obj_meta: Dictionary) -> void:
 		var sb := _mini_toggle(("%d:%s" % [sidx + 1, sname]).left(14), sidx == act_idx, func() -> void:
 			if not _selected_id.is_empty():
 				command_requested.emit("set_active_material_slot", _selected_id, {"slot_index": sidx})
+				var pnode: Node = get_parent()
+				var ng: Node = pnode.get_node_or_null("SpatialNodeGraph") if pnode != null else null
+				var should_refresh_nodes: bool = (ng == null) or (ng is Node3D and (ng as Node3D).visible and not bool(ng.get("is_packed")) and str(ng.get("tree_kind")).to_upper() == "SHADER")
+				if should_refresh_nodes:
+					command_requested.emit("unpack_node_tree", _selected_id, {"tree_kind": "SHADER"})
 		)
 		_mat_slots_box.add_child(sb)
 	_add_mini(_mat_slots_box, "+Slot", func() -> void:
@@ -330,6 +408,7 @@ func _refresh_physics_summary(obj_meta: Dictionary) -> void:
 		return
 	var ph: Variant = obj_meta.get("physics", null)
 	if not (ph is Dictionary) or (ph as Dictionary).is_empty():
+		_physics_status_lbl.text = "Active: None"
 		return
 	var tags: Array[String] = []
 	var pd: Dictionary = ph as Dictionary

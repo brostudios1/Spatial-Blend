@@ -18,10 +18,42 @@ class RenderExtOpsHandler:
     
     # Color management view transforms
     VIEW_TRANSFORMS = ["AgX", "Filmic", "PBR Neutral", "Standard"]
-    
+
+    # Blender 5.3 bpy.ops.sound.mixdown valid codec -> default compatible container
+    MIXDOWN_CODEC_CONTAINERS = {
+        "AAC": "AAC",
+        "AC3": "AC3",
+        "FLAC": "FLAC",
+        "MP2": "MP2",
+        "MP3": "MP3",
+        "PCM": "WAV",
+        "VORBIS": "OGG",
+    }
+
     def __init__(self, engine=None) -> None:
         self.engine = engine
         self._rna_cache = {}
+        self._active_view_layer_name: Optional[str] = None
+
+    def _rev(self, bump: bool = False) -> int:
+        if self.engine is not None and hasattr(self.engine, "revision"):
+            if bump:
+                self.engine.revision += 1
+            return int(self.engine.revision)
+        return 0
+
+    def _get_active_view_layer(self, scene: bpy.types.Scene) -> Optional[bpy.types.ViewLayer]:
+        win = getattr(bpy.context, "window", None)
+        if win is not None:
+            wvl = getattr(win, "view_layer", None)
+            if wvl is not None and wvl.name in scene.view_layers:
+                return wvl
+        if self._active_view_layer_name and self._active_view_layer_name in scene.view_layers:
+            return scene.view_layers[self._active_view_layer_name]
+        cvl = getattr(bpy.context, "view_layer", None)
+        if cvl is not None and cvl.name in scene.view_layers:
+            return cvl
+        return scene.view_layers[0] if len(scene.view_layers) > 0 else None
     
     def _get_scene(self, object_id: str) -> Optional[bpy.types.Scene]:
         """Retrieve scene by object ID"""
@@ -101,10 +133,10 @@ class RenderExtOpsHandler:
                 scene.render.ffmpeg.audio_channels = audio_props.get("audio_channels", "STEREO")
                 scene.render.ffmpeg.audio_bitrate = audio_props.get("audio_bitrate", 128)
             
-            return OpResult(ok=True, data={"engine": engine})
+            return OpResult(ok=True, revision=self._rev(bump=True), data={"engine": engine})
             
         except Exception as e:
-            return OpResult(ok=False, error=f"Render engine props error: {str(e)}")
+            return OpResult(ok=False, revision=self._rev(), error=f"Render engine props error: {str(e)}")
     
     def op_view_layer_op(self, object_id: str, params: Dict[str, Any]) -> OpResult:
         """View layer operations with passes and AOVs"""
@@ -115,36 +147,43 @@ class RenderExtOpsHandler:
             view_layer = None
             
             if action == "list":
+                active_vl = self._get_active_view_layer(scene)
                 layers = [{
                     "name": layer.name,
-                    "active": layer == scene.view_layers.active,
+                    "active": (layer == active_vl),
                     "passes": self._get_layer_passes(layer)
                 } for layer in scene.view_layers]
-                return OpResult(ok=True, data={"layers": layers})
+                return OpResult(ok=True, revision=self._rev(), data={"layers": layers})
             
             elif action == "add":
                 new_layer = scene.view_layers.new(name=layer_name or "ViewLayer")
-                return OpResult(ok=True, data={"layer": new_layer.name})
+                return OpResult(ok=True, revision=self._rev(bump=True), data={"layer": new_layer.name})
             
             elif action == "remove" and layer_name:
                 if layer_name in scene.view_layers:
                     scene.view_layers.remove(scene.view_layers[layer_name])
-                    return OpResult(ok=True)
-                return OpResult(ok=False, error=f"Layer '{layer_name}' not found")
+                    if self._active_view_layer_name == layer_name:
+                        self._active_view_layer_name = None
+                    return OpResult(ok=True, revision=self._rev(bump=True))
+                return OpResult(ok=False, revision=self._rev(), error=f"Layer '{layer_name}' not found")
             
             elif action == "set_active" and layer_name:
                 if layer_name in scene.view_layers:
-                    scene.view_layers.active = scene.view_layers[layer_name]
-                    return OpResult(ok=True)
-                return OpResult(ok=False, error=f"Layer '{layer_name}' not found")
+                    target_vl = scene.view_layers[layer_name]
+                    win = getattr(bpy.context, "window", None)
+                    if win is not None and getattr(win, "scene", None) == scene:
+                        win.view_layer = target_vl
+                    self._active_view_layer_name = target_vl.name
+                    return OpResult(ok=True, revision=self._rev(bump=True), data={"active": target_vl.name})
+                return OpResult(ok=False, revision=self._rev(), error=f"Layer '{layer_name}' not found")
             
             elif action in ["set_passes", "add_aov", "remove_aov", "set_override"]:
                 if "layer_name" not in params:
-                    return OpResult(ok=False, error="layer_name required")
+                    return OpResult(ok=False, revision=self._rev(), error="layer_name required")
                 
                 view_layer = scene.view_layers.get(params["layer_name"])
                 if not view_layer:
-                    return OpResult(ok=False, error=f"Layer '{params['layer_name']}' not found")
+                    return OpResult(ok=False, revision=self._rev(), error=f"Layer '{params['layer_name']}' not found")
                 
                 if action == "set_passes":
                     passes_config = params.get("passes", {})
@@ -164,7 +203,7 @@ class RenderExtOpsHandler:
                     if "use_pass_uv" in passes_config:
                         view_layer.use_pass_uv = passes_config["use_pass_uv"]
                     
-                    return OpResult(ok=True)
+                    return OpResult(ok=True, revision=self._rev(bump=True))
                 
                 elif action == "add_aov":
                     aov_name = params.get("aov_name", "")
@@ -173,22 +212,22 @@ class RenderExtOpsHandler:
                         aov = view_layer.aovs.add()
                         aov.name = aov_name
                         aov.type = aov_type
-                        return OpResult(ok=True, data={"aov": aov_name})
+                        return OpResult(ok=True, revision=self._rev(bump=True), data={"aov": aov_name})
                 
                 elif action == "remove_aov":
                     aov_name = params.get("aov_name", "")
                     for i, aov in enumerate(view_layer.aovs):
                         if aov.name == aov_name:
                             view_layer.aovs.remove(aov)
-                            return OpResult(ok=True)
-                    return OpResult(ok=False, error=f"AOV '{aov_name}' not found")
+                            return OpResult(ok=True, revision=self._rev(bump=True))
+                    return OpResult(ok=False, revision=self._rev(), error=f"AOV '{aov_name}' not found")
                 
                 elif action == "set_override":
                     override = params.get("override", {})
                     for prop, value in override.items():
                         if hasattr(view_layer, prop):
                             setattr(view_layer, prop, value)
-                    return OpResult(ok=True)
+                    return OpResult(ok=True, revision=self._rev(bump=True))
 
             elif action == "view_layer_override":
                 vl = scene.view_layers.get(layer_name) if layer_name else scene.view_layers[0]
@@ -200,7 +239,7 @@ class RenderExtOpsHandler:
                     vl.world_override = bpy.data.worlds.get(wname) if wname else None
                 if "samples" in params:
                     vl.samples = int(params["samples"])
-                return OpResult(ok=True, data={"layer": vl.name})
+                return OpResult(ok=True, revision=self._rev(bump=True), data={"layer": vl.name})
 
             elif action == "aov_add":
                 vl = scene.view_layers.get(layer_name) if layer_name else scene.view_layers[0]
@@ -208,7 +247,7 @@ class RenderExtOpsHandler:
                 aov.name = str(params.get("aov_name") or "AOV")
                 aov_t = str(params.get("aov_type", "VALUE")).upper()
                 aov.type = aov_t if aov_t in ("COLOR", "VALUE") else "VALUE"
-                return OpResult(ok=True, data={"aov": aov.name, "type": aov.type})
+                return OpResult(ok=True, revision=self._rev(bump=True), data={"aov": aov.name, "type": aov.type})
 
             elif action == "cryptomatte_setup":
                 vl = scene.view_layers.get(layer_name) if layer_name else scene.view_layers[0]
@@ -216,33 +255,33 @@ class RenderExtOpsHandler:
                 vl.use_pass_cryptomatte_material = bool(params.get("use_pass_cryptomatte_material", True))
                 vl.use_pass_cryptomatte_asset = bool(params.get("use_pass_cryptomatte_asset", False))
                 vl.pass_cryptomatte_depth = int(params.get("pass_cryptomatte_depth", 6))
-                return OpResult(ok=True, data={"layer": vl.name})
+                return OpResult(ok=True, revision=self._rev(bump=True), data={"layer": vl.name})
 
             elif action == "view_layer_passes":
                 vl = scene.view_layers.get(layer_name) if layer_name else scene.view_layers[0]
                 for prop in ("use_pass_z", "use_pass_normal", "use_pass_vector", "use_pass_uv", "use_pass_mist", "use_pass_ambient_occlusion", "use_pass_emit", "use_pass_shadow"):
                     if prop in params and hasattr(vl, prop):
                         setattr(vl, prop, bool(params[prop]))
-                return OpResult(ok=True, data={"layer": vl.name})
+                return OpResult(ok=True, revision=self._rev(bump=True), data={"layer": vl.name})
 
             elif action == "workbench_shading":
                 shading = scene.display.shading
                 for prop in ("light", "color_type", "show_cavity", "show_shadows"):
                     if prop in params and hasattr(shading, prop):
                         setattr(shading, prop, params[prop])
-                return OpResult(ok=True, data={"engine": scene.render.engine})
+                return OpResult(ok=True, revision=self._rev(bump=True), data={"engine": scene.render.engine})
 
             elif action == "dof_depth_set":
                 cam_name = str(params.get("camera_name") or object_id or (scene.camera.name if scene.camera else ""))
                 cam = bpy.data.objects.get(cam_name)
                 if cam is None or cam.type != "CAMERA":
-                    return OpResult(ok=False, error=f"Camera '{cam_name}' not found")
+                    return OpResult(ok=False, revision=self._rev(), error=f"Camera '{cam_name}' not found")
                 cam.data.dof.use_dof = True
                 if "focus_distance" in params:
                     cam.data.dof.focus_distance = float(params["focus_distance"])
                 if "aperture_fstop" in params:
                     cam.data.dof.aperture_fstop = float(params["aperture_fstop"])
-                return OpResult(ok=True, data={"camera": cam.name, "focus_distance": cam.data.dof.focus_distance})
+                return OpResult(ok=True, revision=self._rev(bump=True), data={"camera": cam.name, "focus_distance": cam.data.dof.focus_distance})
 
             elif action == "compositor_effect_add":
                 tree = getattr(scene, "compositing_node_group", None) or getattr(scene, "node_tree", None)
@@ -259,9 +298,12 @@ class RenderExtOpsHandler:
                 for prop, val in (params.get("props") or {}).items():
                     if hasattr(node, prop):
                         setattr(node, prop, val)
-                return OpResult(ok=True, data={"node": node.name, "type": node_type})
+                return OpResult(ok=True, revision=self._rev(bump=True), data={"node": node.name, "type": node_type})
 
             elif action == "render_animation_config":
+                if bool(params.get("execute", False)) and self.engine is not None and not self.engine.is_sender_host(params):
+                    err_msg = "Only the session host can execute render animation"
+                    return OpResult(False, "view_layer_op", object_id, err_msg, self._rev(), [], [], error=err_msg)
                 if "frame_start" in params:
                     scene.frame_start = int(params["frame_start"])
                 if "frame_end" in params:
@@ -273,12 +315,20 @@ class RenderExtOpsHandler:
                     scene.render.image_settings.file_format = str(params["file_format"])
                 if bool(params.get("execute", False)):
                     bpy.ops.render.render(animation=True)
-                return OpResult(ok=True, data={"frame_start": scene.frame_start, "frame_end": scene.frame_end})
+                return OpResult(ok=True, revision=self._rev(bump=True), data={"frame_start": scene.frame_start, "frame_end": scene.frame_end})
 
             elif action == "audio_mixdown_config":
+                if bool(params.get("execute", False)) and self.engine is not None and not self.engine.is_sender_host(params):
+                    err_msg = "Only the session host can execute audio mixdown"
+                    return OpResult(False, "view_layer_op", object_id, err_msg, self._rev(), [], [], error=err_msg)
                 codec = str(params.get("audio_codec", "AAC")).upper()
-                if codec not in {"NONE", "AAC", "AC3", "MP2", "MP3", "OPUS", "VORBIS", "FLAC", "PCM"}:
-                    return OpResult(ok=False, error=f"Invalid audio_codec: {codec}")
+                if codec not in self.MIXDOWN_CODEC_CONTAINERS:
+                    return OpResult(
+                        ok=False,
+                        revision=self._rev(),
+                        error=f"Invalid audio_codec '{codec}'; supported: {sorted(self.MIXDOWN_CODEC_CONTAINERS)}",
+                    )
+                container = str(params.get("container") or self.MIXDOWN_CODEC_CONTAINERS[codec]).upper()
                 scene.render.ffmpeg.audio_codec = codec
                 if "audio_channels" in params:
                     scene.render.ffmpeg.audio_channels = str(params["audio_channels"])
@@ -289,13 +339,13 @@ class RenderExtOpsHandler:
                     if fp:
                         from file_ops import RENDERS_DIR, safe_host_path
                         safe_fp = safe_host_path(fp, base_dir=RENDERS_DIR, create_parent=True)
-                        bpy.ops.sound.mixdown(filepath=safe_fp, codec=codec)
-                return OpResult(ok=True, data={"audio_codec": codec})
+                        bpy.ops.sound.mixdown(filepath=safe_fp, container=container, codec=codec)
+                return OpResult(ok=True, revision=self._rev(bump=True), data={"audio_codec": codec, "container": container})
 
-            return OpResult(ok=False, error=f"Unknown action: {action}")
+            return OpResult(ok=False, revision=self._rev(), error=f"Unknown action: {action}")
             
         except Exception as e:
-            return OpResult(ok=False, error=f"View layer op error: {str(e)}")
+            return OpResult(ok=False, revision=self._rev(), error=f"View layer op error: {str(e)}")
     
     def _get_layer_passes(self, layer: bpy.types.ViewLayer) -> Dict[str, bool]:
         """Extract pass states from view layer"""
@@ -320,12 +370,12 @@ class RenderExtOpsHandler:
                 coll = bpy.data.collections.get(collection_name) or bpy.data.collections.new(collection_name)
                 if coll.name not in bpy.context.scene.collection.children:
                     bpy.context.scene.collection.children.link(coll)
-                self.engine.revision += 1
-                return OpResult(True, "light_linking_op", emitter_name, f"Created collection '{coll.name}'", self.engine.revision, [], [], data={"collection": coll.name}, extra_events=[{"type": "light_linking_state", "emitter": emitter_name, "collection": coll.name}])
+                rev = self._rev(bump=True)
+                return OpResult(True, "light_linking_op", emitter_name, f"Created collection '{coll.name}'", rev, [], [], data={"collection": coll.name}, extra_events=[{"type": "light_linking_state", "emitter": emitter_name, "collection": coll.name}])
 
             emitter = bpy.data.objects.get(emitter_name)
             if emitter is None:
-                return OpResult(False, "light_linking_op", object_id, f"Emitter object '{emitter_name}' not found", self.engine.revision, [], [], error=f"Emitter object '{emitter_name}' not found")
+                return OpResult(False, "light_linking_op", object_id, f"Emitter object '{emitter_name}' not found", self._rev(), [], [], error=f"Emitter object '{emitter_name}' not found")
 
             target = bpy.data.objects.get(target_name) if target_name else None
 
@@ -342,13 +392,13 @@ class RenderExtOpsHandler:
                     emitter.light_linking.blocker_collection = coll
                 if target is not None and target.name not in coll.objects:
                     coll.objects.link(target)
-                if hasattr(coll, "light_linking") and hasattr(coll.light_linking, "link_state") and link_state in ("INCLUDE", "EXCLUDE"):
-                    try:
-                        coll.light_linking.link_state = link_state
-                    except Exception:
-                        pass
-                self.engine.revision += 1
-                return OpResult(True, "light_linking_op", emitter.name, f"Linked '{target.name if target else coll.name}' as {action}", self.engine.revision, [emitter.name], [], extra_events=[{"type": "light_linking_state", "emitter": emitter.name, "action": action, "collection": coll.name, "target": target.name if target else ""}])
+                if target is not None and link_state in ("INCLUDE", "EXCLUDE") and hasattr(coll, "collection_objects"):
+                    for obj_item, co in zip(coll.objects, coll.collection_objects):
+                        if obj_item == target and hasattr(co, "light_linking") and hasattr(co.light_linking, "link_state"):
+                            co.light_linking.link_state = link_state
+                            break
+                rev = self._rev(bump=True)
+                return OpResult(True, "light_linking_op", emitter.name, f"Linked '{target.name if target else coll.name}' as {action}", rev, [emitter.name], [], extra_events=[{"type": "light_linking_state", "emitter": emitter.name, "action": action, "collection": coll.name, "target": target.name if target else "", "link_state": link_state}])
 
             elif action == "unlink":
                 coll = bpy.data.collections.get(collection_name) if collection_name else None
@@ -359,35 +409,53 @@ class RenderExtOpsHandler:
                         emitter.light_linking.receiver_collection = None
                     if emitter.light_linking.blocker_collection == coll and target is None:
                         emitter.light_linking.blocker_collection = None
-                self.engine.revision += 1
-                return OpResult(True, "light_linking_op", emitter.name, "Unlinked light linking target", self.engine.revision, [emitter.name], [])
+                rev = self._rev(bump=True)
+                return OpResult(True, "light_linking_op", emitter.name, "Unlinked light linking target", rev, [emitter.name], [])
 
-            return OpResult(False, "light_linking_op", object_id, f"Unknown action: {action}", self.engine.revision, [], [], error=f"Unknown action: {action}")
+            return OpResult(False, "light_linking_op", object_id, f"Unknown action: {action}", self._rev(), [], [], error=f"Unknown action: {action}")
         except Exception as e:
-            return OpResult(False, "light_linking_op", object_id, f"Light linking error: {e}", self.engine.revision, [], [], error=str(e))
+            return OpResult(False, "light_linking_op", object_id, f"Light linking error: {e}", self._rev(), [], [], error=str(e))
     
     def op_cycles_bake(self, object_id: str, params: Dict[str, Any]) -> OpResult:
         """Headless-safe Cycles texture baking"""
         try:
+            if self.engine is not None and not self.engine.is_sender_host(params):
+                err_msg = "Only the session host can execute Cycles baking"
+                return OpResult(False, "cycles_bake", object_id, err_msg, self._rev(), [], [], error=err_msg)
+
             scene = self._get_scene(object_id)
             bake_type = params.get("bake_type", "COMBINED")
             image_name = params.get("image_name", f"baked_{bake_type}")
-            width = params.get("width", 1024)
-            height = params.get("height", 1024)
+            width = max(1, min(4096, int(params.get("width", 1024))))
+            height = max(1, min(4096, int(params.get("height", 1024))))
+            
+            # Get active object
+            if object_id not in bpy.data.objects:
+                return OpResult(False, "cycles_bake", object_id, f"Object '{object_id}' not found", self._rev(), [], [], error=f"Object '{object_id}' not found")
+            
+            obj = bpy.data.objects[object_id]
+            if obj.type != "MESH":
+                err_msg = f"Cycles bake requires a MESH object, got '{obj.type}'"
+                return OpResult(False, "cycles_bake", obj.name, err_msg, self._rev(), [], [], error=err_msg)
             
             # Ensure Cycles engine
             scene.render.engine = self.ENGINE_CYCLES
             
-            # Get active object
-            if object_id not in bpy.data.objects:
-                return OpResult(ok=False, error=f"Object '{object_id}' not found")
-            
-            obj = bpy.data.objects[object_id]
-            
-            # Deselect all, select target object
-            bpy.ops.object.select_all(action='DESELECT')
-            obj.select_set(True)
-            bpy.context.view_layer.objects.active = obj
+            # Deselect all, select target object inside temp_override
+            with bpy.context.temp_override(
+                scene=scene,
+                object=obj,
+                active_object=obj,
+                selected_objects=[obj],
+                selected_editable_objects=[obj],
+            ):
+                if bpy.ops.object.select_all.poll():
+                    bpy.ops.object.select_all(action='DESELECT')
+                else:
+                    for o in scene.objects:
+                        o.select_set(False)
+                obj.select_set(True)
+                bpy.context.view_layer.objects.active = obj
             
             # Ensure object has material
             if not obj.data.materials:
@@ -442,7 +510,7 @@ class RenderExtOpsHandler:
                     use_clear=params.get("use_clear", True)
                 )
             
-            self.engine.revision += 1
+            rev = self._rev(bump=True)
             bake_info = {
                 "image_name": image_name,
                 "bake_type": bake_type,
@@ -450,13 +518,13 @@ class RenderExtOpsHandler:
             }
             return OpResult(
                 True, "cycles_bake", obj.name, f"Baked {bake_type} to '{image_name}'",
-                self.engine.revision, [obj.name], [],
+                rev, [obj.name], [],
                 data=bake_info,
                 extra_events=[{"type": "bake_result", "object_id": obj.name, **bake_info}],
             )
 
         except Exception as e:
-            return OpResult(False, "cycles_bake", object_id, f"Bake error: {e}", self.engine.revision, [], [], error=str(e))
+            return OpResult(False, "cycles_bake", object_id, f"Bake error: {e}", self._rev(), [], [], error=str(e))
     
     def op_freestyle_op(self, object_id: str, params: Dict[str, Any]) -> OpResult:
         """Freestyle NPR line rendering with 39 modifiers"""
@@ -466,38 +534,38 @@ class RenderExtOpsHandler:
             
             if action == "enable":
                 scene.render.use_freestyle = True
-                return OpResult(ok=True)
+                return OpResult(ok=True, revision=self._rev(bump=True))
             
             elif action == "disable":
                 scene.render.use_freestyle = False
-                return OpResult(ok=True)
+                return OpResult(ok=True, revision=self._rev(bump=True))
 
             elif action == "toggle":
                 scene.render.use_freestyle = bool(params["enabled"]) if "enabled" in params else (not bool(scene.render.use_freestyle))
-                return OpResult(ok=True, data={"use_freestyle": bool(scene.render.use_freestyle)})
+                return OpResult(ok=True, revision=self._rev(bump=True), data={"use_freestyle": bool(scene.render.use_freestyle)})
             
             elif action == "lineset":
                 layer_name = params.get("layer_name", "")
                 if not layer_name:
-                    return OpResult(ok=False, error="layer_name required")
+                    return OpResult(ok=False, revision=self._rev(), error="layer_name required")
                 
                 view_layer = scene.view_layers.get(layer_name)
                 if not view_layer:
-                    return OpResult(ok=False, error=f"Layer '{layer_name}' not found")
+                    return OpResult(ok=False, revision=self._rev(), error=f"Layer '{layer_name}' not found")
                 
                 lineset_action = params.get("lineset_action", "add")
                 lineset_name = params.get("lineset_name", "")
                 
                 if lineset_action == "add":
                     lineset = view_layer.freestyle_settings.linesets.new(name=lineset_name)
-                    return OpResult(ok=True, data={"lineset": lineset_name})
+                    return OpResult(ok=True, revision=self._rev(bump=True), data={"lineset": lineset.name})
                 
                 elif lineset_action == "remove":
                     for lineset in view_layer.freestyle_settings.linesets:
                         if lineset.name == lineset_name:
                             view_layer.freestyle_settings.linesets.remove(lineset)
-                            return OpResult(ok=True)
-                    return OpResult(ok=False, error=f"Lineset '{lineset_name}' not found")
+                            return OpResult(ok=True, revision=self._rev(bump=True))
+                    return OpResult(ok=False, revision=self._rev(), error=f"Lineset '{lineset_name}' not found")
                 
                 elif lineset_action == "set_props":
                     for lineset in view_layer.freestyle_settings.linesets:
@@ -506,44 +574,54 @@ class RenderExtOpsHandler:
                             for prop, value in props.items():
                                 if hasattr(lineset, prop):
                                     setattr(lineset, prop, value)
-                            return OpResult(ok=True)
-                    return OpResult(ok=False, error=f"Lineset '{lineset_name}' not found")
+                            return OpResult(ok=True, revision=self._rev(bump=True))
+                    return OpResult(ok=False, revision=self._rev(), error=f"Lineset '{lineset_name}' not found")
             
             elif action == "modifier":
                 modifier_type = params.get("modifier_type", "ALPHA")  # ALPHA, COLOR, GEOMETRY, THICKNESS
                 modifier_action = params.get("modifier_action", "add")
                 modifier_name = params.get("modifier_name", "")
                 layer_name = params.get("layer_name", "")
+                lineset_name = str(params.get("lineset_name", "")).strip()
                 
                 if not layer_name:
-                    return OpResult(ok=False, error="layer_name required")
+                    return OpResult(ok=False, revision=self._rev(), error="layer_name required")
                 
                 view_layer = scene.view_layers.get(layer_name)
                 if not view_layer:
-                    return OpResult(ok=False, error=f"Layer '{layer_name}' not found")
+                    return OpResult(ok=False, revision=self._rev(), error=f"Layer '{layer_name}' not found")
+                
+                linesets = view_layer.freestyle_settings.linesets
+                active_ls = linesets.get(lineset_name) if lineset_name else linesets.active
+                if active_ls is None or active_ls.linestyle is None:
+                    return OpResult(ok=False, revision=self._rev(), error=f"No active freestyle lineset on layer '{layer_name}'")
                 
                 # Get appropriate modifier list
                 if modifier_type == "ALPHA":
-                    modifiers = view_layer.freestyle_settings.linesets.active.linestyle.alpha_modifiers
+                    modifiers = active_ls.linestyle.alpha_modifiers
                 elif modifier_type == "COLOR":
-                    modifiers = view_layer.freestyle_settings.linesets.active.linestyle.color_modifiers
+                    modifiers = active_ls.linestyle.color_modifiers
                 elif modifier_type == "GEOMETRY":
-                    modifiers = view_layer.freestyle_settings.linesets.active.linestyle.geometry_modifiers
+                    modifiers = active_ls.linestyle.geometry_modifiers
                 elif modifier_type == "THICKNESS":
-                    modifiers = view_layer.freestyle_settings.linesets.active.linestyle.thickness_modifiers
+                    modifiers = active_ls.linestyle.thickness_modifiers
                 else:
-                    return OpResult(ok=False, error=f"Unknown modifier type: {modifier_type}")
+                    return OpResult(ok=False, revision=self._rev(), error=f"Unknown modifier type: {modifier_type}")
                 
                 if modifier_action == "add":
-                    modifier = modifiers.new(type=modifier_name)
-                    return OpResult(ok=True, data={"modifier": modifier.name})
+                    mod_type = str(params.get("mod_type") or params.get("type") or modifier_name or "").upper()
+                    mod_label = str(params.get("name") or modifier_name or mod_type or "Modifier")
+                    if not mod_type:
+                        return OpResult(ok=False, revision=self._rev(), error="modifier_name or type required")
+                    modifier = modifiers.new(name=mod_label, type=mod_type)
+                    return OpResult(ok=True, revision=self._rev(bump=True), data={"modifier": modifier.name})
                 
                 elif modifier_action == "remove":
                     for modifier in modifiers:
                         if modifier.name == modifier_name:
                             modifiers.remove(modifier)
-                            return OpResult(ok=True)
-                    return OpResult(ok=False, error=f"Modifier '{modifier_name}' not found")
+                            return OpResult(ok=True, revision=self._rev(bump=True))
+                    return OpResult(ok=False, revision=self._rev(), error=f"Modifier '{modifier_name}' not found")
                 
                 elif modifier_action == "update":
                     for modifier in modifiers:
@@ -552,8 +630,8 @@ class RenderExtOpsHandler:
                             for prop, value in props.items():
                                 if hasattr(modifier, prop):
                                     setattr(modifier, prop, value)
-                            return OpResult(ok=True)
-                    return OpResult(ok=False, error=f"Modifier '{modifier_name}' not found")
+                            return OpResult(ok=True, revision=self._rev(bump=True))
+                    return OpResult(ok=False, revision=self._rev(), error=f"Modifier '{modifier_name}' not found")
             
             elif action == "get_state":
                 freestyle_state = {
@@ -581,9 +659,9 @@ class RenderExtOpsHandler:
                     
                     freestyle_state["view_layers"].append(layer_state)
                 
-                return OpResult(ok=True, data=freestyle_state)
+                return OpResult(ok=True, revision=self._rev(), data=freestyle_state)
             
-            return OpResult(ok=False, error=f"Unknown action: {action}")
+            return OpResult(ok=False, revision=self._rev(), error=f"Unknown action: {action}")
             
         except Exception as e:
-            return OpResult(ok=False, error=f"Freestyle error: {str(e)}")
+            return OpResult(ok=False, revision=self._rev(), error=f"Freestyle error: {str(e)}")

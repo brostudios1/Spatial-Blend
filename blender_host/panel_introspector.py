@@ -754,8 +754,8 @@ class PanelIntrospectorHandler:
         if rna_path.startswith("modifier:") and obj is not None:
             rest = rna_path.split(":", 1)[1]
             sub = ""
-            if "." in rest:
-                mname, sub = rest.split(".", 1)
+            if rest.endswith((".settings", ".collision_settings", ".domain_settings", ".flow_settings", ".effector_settings")):
+                mname, sub = rest.rsplit(".", 1)
             else:
                 mname = rest
             mod = obj.modifiers.get(mname)
@@ -763,9 +763,7 @@ class PanelIntrospectorHandler:
                 return None
             if not sub:
                 return mod
-            if sub in ("settings", "collision_settings", "domain_settings", "flow_settings", "effector_settings"):
-                return getattr(mod, sub, None)
-            return None
+            return getattr(mod, sub, None)
         if rna_path.startswith("particle:") and obj is not None:
             ps = obj.particle_systems.get(rna_path.split(":", 1)[1])
             return ps.settings if ps else None
@@ -778,20 +776,17 @@ class PanelIntrospectorHandler:
             if not sed:
                 return None
             rest = rna_path.split(":", 1)[1]
-            sub = ""
-            if "." in rest:
-                sname, sub = rest.split(".", 1)
+            if rest.endswith((".transform", ".crop")):
+                sname, sub = rest.rsplit(".", 1)
             else:
-                sname = rest
+                sname, sub = rest, ""
             strips = getattr(sed, "strips", None) or getattr(sed, "sequences", None)
             st = strips.get(sname) if strips else None
             if st is None:
                 return None
             if not sub:
                 return st
-            if sub in ("transform", "crop"):
-                return getattr(st, sub, None)
-            return None
+            return getattr(st, sub, None)
         if rna_path.startswith("vse_mod:"):
             parts = rna_path.split(":", 2)
             sed = scene.sequence_editor
@@ -799,14 +794,19 @@ class PanelIntrospectorHandler:
                 strips = getattr(sed, "strips", None) or getattr(sed, "sequences", None)
                 st = strips.get(parts[1]) if strips else None
                 return st.modifiers.get(parts[2]) if st else None
+        if rna_path.startswith("clip_camera:"):
+            cl = bpy.data.movieclips.get(rna_path.split(":", 1)[1])
+            return cl.tracking.camera if (cl is not None and getattr(cl, "tracking", None) is not None) else None
         if rna_path.startswith("clip:"):
             return bpy.data.movieclips.get(rna_path.split(":", 1)[1])
         if rna_path.startswith("mask:"):
             return bpy.data.masks.get(rna_path.split(":", 1)[1])
         if rna_path.startswith("fmodifier:"):
-            parts = rna_path.split(":")
-            if len(parts) == 4:
-                owner = bpy.data.actions.get(parts[1]) or bpy.data.objects.get(parts[1])
+            tail = rna_path.split(":", 1)[1]
+            rparts = tail.rsplit(":", 2)
+            if len(rparts) == 3:
+                owner_key, fc_s, mod_s = rparts
+                owner = bpy.data.actions.get(owner_key) or bpy.data.objects.get(owner_key) or obj
                 action = owner if (owner is not None and (hasattr(owner, "layers") or hasattr(owner, "fcurves"))) else (owner.animation_data.action if (owner and getattr(owner, "animation_data", None)) else None)
                 if action is not None:
                     fcurves = []
@@ -817,20 +817,22 @@ class PanelIntrospectorHandler:
                     if not fcurves and hasattr(action, "fcurves"):
                         fcurves = list(action.fcurves)
                     try:
-                        fc_i, mod_i = int(parts[2]), int(parts[3])
+                        fc_i, mod_i = int(fc_s), int(mod_s)
                         if 0 <= fc_i < len(fcurves) and 0 <= mod_i < len(fcurves[fc_i].modifiers):
                             return fcurves[fc_i].modifiers[mod_i]
                     except ValueError:
                         return None
             return None
         if rna_path.startswith("nla_strip:"):
-            parts = rna_path.split(":")
-            if len(parts) == 4:
-                t_obj = bpy.data.objects.get(parts[1]) or obj
+            tail = rna_path.split(":", 1)[1]
+            rparts = tail.rsplit(":", 2)
+            if len(rparts) == 3:
+                owner_key, ti_s, si_s = rparts
+                t_obj = bpy.data.objects.get(owner_key) or obj
                 ad = getattr(t_obj, "animation_data", None)
                 tracks = list(getattr(ad, "nla_tracks", ()) or ()) if ad else []
                 try:
-                    ti, si = int(parts[2]), int(parts[3])
+                    ti, si = int(ti_s), int(si_s)
                     if 0 <= ti < len(tracks) and 0 <= si < len(tracks[ti].strips):
                         return tracks[ti].strips[si]
                 except ValueError:
@@ -841,7 +843,23 @@ class PanelIntrospectorHandler:
         if rna_path.startswith("asset_meta:"):
             parts = rna_path.split(":", 2)
             if len(parts) == 3:
-                coll = getattr(bpy.data, parts[1].lower() + "s", None) or getattr(bpy.data, parts[1].lower(), None)
+                _asset_col_map = {
+                    "mesh": "meshes",
+                    "object": "objects",
+                    "material": "materials",
+                    "collection": "collections",
+                    "action": "actions",
+                    "node_group": "node_groups",
+                    "world": "worlds",
+                    "image": "images",
+                    "armature": "armatures",
+                    "curve": "curves",
+                    "light": "lights",
+                    "camera": "cameras",
+                }
+                key_l = parts[1].lower()
+                col_name = _asset_col_map.get(key_l, key_l)
+                coll = getattr(bpy.data, col_name, None)
                 blk = coll.get(parts[2]) if coll is not None and hasattr(coll, "get") else None
                 return getattr(blk, "asset_data", None) if blk is not None else None
             return None
@@ -875,7 +893,7 @@ class PanelIntrospectorHandler:
     })
     _ALLOWED_DYNAMIC_RNA_PREFIXES: tuple[str, ...] = (
         "collection:", "texture:", "modifier:", "particle:", "bone:", "pose_bone:",
-        "vse_strip:", "vse_mod:", "clip:", "mask:", "fmodifier:", "nla_strip:", "asset_meta:",
+        "vse_strip:", "vse_mod:", "clip_camera:", "clip:", "mask:", "fmodifier:", "nla_strip:", "asset_meta:",
     )
     _ALLOWED_STATIC_PROPS: frozenset[str] = frozenset({
         "adaptive_threshold", "air_damping", "align_x", "align_y", "angular_damping",
@@ -974,6 +992,61 @@ class PanelIntrospectorHandler:
         if not is_static and not is_dynamic and rna_path != "material_bsdf":
             return OpResult(False, "set_panel_rna_prop", oid, f"RNA path '{rna_path}' is not allowlisted for writing", self._rev())
 
+        # Dedicated Outliner filter state store + live SpaceOutliner sync (BPY-21 / P1-30)
+        if rna_path == "outliner_filter":
+            valid_display_modes = {
+                "VIEW_LAYER", "SCENES", "BLENDER_FILE", "LIBRARIES",
+                "DATA_API", "ORPHAN_DATA", "LIBRARY_OVERRIDES", "SEQUENCE",
+            }
+            bool_filter_map = {
+                "show_restrict_select": "show_restrict_column_select",
+                "show_restrict_viewport": "show_restrict_column_viewport",
+                "show_restrict_render": "show_restrict_column_render",
+                "show_restrict_holdout": "show_restrict_column_holdout",
+                "show_restrict_indirect": "show_restrict_column_indirect_only",
+            }
+            if self.engine is not None:
+                of_state = getattr(self.engine, "_outliner_filter_state", None)
+                if not isinstance(of_state, dict):
+                    of_state = {
+                        "display_mode": "VIEW_LAYER",
+                        "show_restrict_select": True,
+                        "show_restrict_viewport": True,
+                        "show_restrict_render": True,
+                        "show_restrict_holdout": False,
+                        "show_restrict_indirect": False,
+                    }
+                    setattr(self.engine, "_outliner_filter_state", of_state)
+            else:
+                of_state = {}
+            if prop == "display_mode":
+                mode_val = str(value).strip().upper()
+                if mode_val not in valid_display_modes:
+                    return OpResult(False, "set_panel_rna_prop", oid, f"Invalid outliner display_mode: {value}", self._rev())
+                of_state["display_mode"] = mode_val
+                space_mode = "LIBRARIES" if mode_val == "BLENDER_FILE" else mode_val
+                for scr in getattr(bpy.data, "screens", ()):
+                    for area in getattr(scr, "areas", ()):
+                        if area.type == "OUTLINER" and area.spaces:
+                            try:
+                                area.spaces[0].display_mode = space_mode
+                            except Exception:
+                                pass
+                return OpResult(True, "set_panel_rna_prop", oid, f"Set outliner_filter.display_mode = {mode_val}", self._rev(), [])
+            if prop in bool_filter_map:
+                bval = bool(value)
+                of_state[prop] = bval
+                space_attr = bool_filter_map[prop]
+                for scr in getattr(bpy.data, "screens", ()):
+                    for area in getattr(scr, "areas", ()):
+                        if area.type == "OUTLINER" and area.spaces:
+                            try:
+                                setattr(area.spaces[0], space_attr, bval)
+                            except Exception:
+                                pass
+                return OpResult(True, "set_panel_rna_prop", oid, f"Set outliner_filter.{prop} = {bval}", self._rev(), [])
+            return OpResult(False, "set_panel_rna_prop", oid, f"Unknown outliner_filter property: {prop}", self._rev())
+
         target = self._resolve_rna_target(obj, rna_path)
         if target is None:
             return OpResult(False, "set_panel_rna_prop", oid, f"Unresolved RNA path: {rna_path}", self._rev())
@@ -1021,12 +1094,21 @@ class PanelIntrospectorHandler:
                 else:
                     setattr(target, prop, bool(value))
             elif pt == "INT":
-                setattr(target, prop, int(round(float(value))))
+                iv = float(value)
+                if not math.isfinite(iv):
+                    return OpResult(False, "set_panel_rna_prop", oid, f"Non-finite value for {rna_path}.{prop}", self._rev())
+                setattr(target, prop, int(round(iv)))
             elif pt == "FLOAT":
                 if getattr(pdef, "array_length", 0) > 0 and isinstance(value, (list, tuple)):
-                    setattr(target, prop, tuple(float(x) for x in value))
+                    fvals = tuple(float(x) for x in value)
+                    if not all(math.isfinite(x) for x in fvals):
+                        return OpResult(False, "set_panel_rna_prop", oid, f"Non-finite array value for {rna_path}.{prop}", self._rev())
+                    setattr(target, prop, fvals)
                 else:
-                    setattr(target, prop, float(value))
+                    fv = float(value)
+                    if not math.isfinite(fv):
+                        return OpResult(False, "set_panel_rna_prop", oid, f"Non-finite value for {rna_path}.{prop}", self._rev())
+                    setattr(target, prop, fv)
             elif pt == "ENUM":
                 if getattr(pdef, "is_enum_flag", False) and isinstance(value, (list, tuple, set)):
                     setattr(target, prop, set(str(x) for x in value))

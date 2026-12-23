@@ -20,19 +20,90 @@ var _header_lbl: Label = null
 var _props_box: VBoxContainer = null
 var _current_schema: Dictionary = {}
 var _edited_params: Dictionary = {}
+var _initial_params: Dictionary = {}
 var _live_applied: bool = false
+var _is_supported: bool = false
+var _apply_btn: Button = null
 
 const DEFAULT_SCHEMA: Dictionary = {
 	"op": "bevel",
 	"label": "Bevel",
 	"object_id": "Cube",
+	"supported": true,
 	"props": [
-		{"prop": "width", "label": "Width", "kind": "FLOAT", "subtype": "DISTANCE", "value": 0.08, "soft_min": 0.0, "soft_max": 2.0},
+		{"prop": "offset", "label": "Width", "kind": "FLOAT", "subtype": "DISTANCE", "value": 0.08, "soft_min": 0.0, "soft_max": 2.0},
 		{"prop": "segments", "label": "Segments", "kind": "INT", "value": 2, "soft_min": 1, "soft_max": 16},
 		{"prop": "profile", "label": "Profile", "kind": "FLOAT", "subtype": "FACTOR", "value": 0.5, "soft_min": 0.0, "soft_max": 1.0},
 		{"prop": "clamp_overlap", "label": "Clamp Overlap", "kind": "BOOL", "value": true},
 		{"prop": "affect", "label": "Affect", "kind": "ENUM", "value": "EDGES", "options": ["VERTICES", "EDGES"], "option_labels": ["Vertices", "Edges"]},
 	]
+}
+
+const BUILTIN_SCHEMAS: Dictionary = {
+	"bevel": {
+		"op": "bevel",
+		"label": "Bevel",
+		"supported": true,
+		"props": [
+			{"prop": "offset", "label": "Width", "kind": "FLOAT", "subtype": "DISTANCE", "value": 0.08, "soft_min": 0.0, "soft_max": 2.0},
+			{"prop": "segments", "label": "Segments", "kind": "INT", "value": 2, "soft_min": 1, "soft_max": 16},
+			{"prop": "profile", "label": "Profile", "kind": "FLOAT", "subtype": "FACTOR", "value": 0.5, "soft_min": 0.0, "soft_max": 1.0},
+			{"prop": "clamp_overlap", "label": "Clamp Overlap", "kind": "BOOL", "value": true},
+			{"prop": "affect", "label": "Affect", "kind": "ENUM", "value": "EDGES", "options": ["VERTICES", "EDGES"], "option_labels": ["Vertices", "Edges"]},
+		],
+	},
+	"extrude": {
+		"op": "extrude",
+		"label": "Extrude Region",
+		"supported": true,
+		"props": [
+			{"prop": "amount", "label": "Distance", "kind": "FLOAT", "subtype": "DISTANCE", "value": 0.25, "soft_min": -5.0, "soft_max": 5.0},
+			{"prop": "along_normals", "label": "Along Normals", "kind": "BOOL", "value": true},
+		],
+	},
+	"smooth": {
+		"op": "smooth",
+		"label": "Smooth Vertices",
+		"supported": true,
+		"props": [
+			{"prop": "factor", "label": "Smoothing", "kind": "FLOAT", "subtype": "FACTOR", "value": 0.5, "soft_min": 0.0, "soft_max": 1.0},
+			{"prop": "iterations", "label": "Repeat", "kind": "INT", "value": 1, "soft_min": 1, "soft_max": 20},
+		],
+	},
+	"relax_edge_loops": {
+		"op": "relax_edge_loops",
+		"label": "Relax Edge Loops",
+		"supported": true,
+		"props": [
+			{"prop": "iterations", "label": "Iterations", "kind": "INT", "value": 3, "soft_min": 1, "soft_max": 12},
+			{"prop": "factor", "label": "Factor", "kind": "FLOAT", "subtype": "FACTOR", "value": 0.5, "soft_min": 0.05, "soft_max": 1.0},
+		],
+	},
+	"curve_edge_loops": {
+		"op": "curve_edge_loops",
+		"label": "Curve Edge Loops",
+		"supported": true,
+		"props": [
+			{"prop": "factor", "label": "Factor", "kind": "FLOAT", "subtype": "FACTOR", "value": 0.65, "soft_min": 0.05, "soft_max": 1.0},
+		],
+	},
+	"space_edge_loops": {
+		"op": "space_edge_loops",
+		"label": "Space Edge Loops",
+		"supported": true,
+		"props": [
+			{"prop": "factor", "label": "Factor", "kind": "FLOAT", "subtype": "FACTOR", "value": 1.0, "soft_min": 0.05, "soft_max": 1.0},
+		],
+	},
+	"flatten_elements": {
+		"op": "flatten_elements",
+		"label": "Flatten Elements",
+		"supported": true,
+		"props": [
+			{"prop": "factor", "label": "Factor", "kind": "FLOAT", "subtype": "FACTOR", "value": 1.0, "soft_min": 0.0, "soft_max": 1.0},
+			{"prop": "method", "label": "Method", "kind": "ENUM", "value": "BEST_FIT", "options": ["BEST_FIT", "NORMAL", "VIEW"], "option_labels": ["Best Fit", "Normal", "View"]},
+		],
+	},
 }
 
 
@@ -63,7 +134,7 @@ func open_panel(cam_xf: Transform3D) -> void:
 		p.rotate_object_local(Vector3.UP, PI)
 		p.is_pinned = true
 	if _current_schema.is_empty():
-		apply_last_op_schema(DEFAULT_SCHEMA)
+		apply_last_op_schema({"op": "", "label": "Last Operation", "supported": false, "props": []})
 	_window_mgr.set_panel_visible(PANEL_ID, true)
 	_window_mgr.bring_panel_to_front(PANEL_ID)
 	command_requested.emit("get_last_op_schema", "", {})
@@ -72,8 +143,11 @@ func open_panel(cam_xf: Transform3D) -> void:
 func apply_last_op_schema(data: Dictionary) -> void:
 	_current_schema = data.duplicate(true)
 	_edited_params.clear()
+	_initial_params.clear()
 	_live_applied = false
 	var op_label: String = str(_current_schema.get("label", _current_schema.get("op", "Last Operation")))
+	if op_label.strip_edges().is_empty():
+		op_label = "Last Operation"
 	if _header_lbl != null:
 		_header_lbl.text = "v  %s" % op_label
 	if _props_box == null:
@@ -81,13 +155,31 @@ func apply_last_op_schema(data: Dictionary) -> void:
 	for ch in _props_box.get_children():
 		ch.queue_free()
 	var props_v: Variant = _current_schema.get("props", [])
-	var props: Array = props_v as Array if (props_v is Array and (props_v as Array).size() > 0) else (DEFAULT_SCHEMA["props"] as Array)
+	var props: Array = props_v as Array if (props_v is Array) else []
+	var supported: bool = bool(_current_schema.get("supported", true))
+	if not supported or props.is_empty():
+		_is_supported = false
+		if _apply_btn != null:
+			_apply_btn.disabled = true
+		var unsupported_lbl := Label.new()
+		unsupported_lbl.name = "UnsupportedOpLabel"
+		unsupported_lbl.text = "Last operation is not adjustable"
+		unsupported_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		unsupported_lbl.add_theme_font_size_override(&"font_size", 11)
+		unsupported_lbl.add_theme_color_override(&"font_color", UIBlenderWidgets.COLOR_TEXT_DIM)
+		_props_box.add_child(unsupported_lbl)
+		return
+	_is_supported = true
+	if _apply_btn != null:
+		_apply_btn.disabled = false
 	for pv in props:
 		if not (pv is Dictionary):
 			continue
 		var pd: Dictionary = pv as Dictionary
 		var pid: String = str(pd.get("prop", pd.get("id", "")))
-		_edited_params[pid] = pd.get("value", null)
+		var pval: Variant = pd.get("value", null)
+		_initial_params[pid] = pval
+		_edited_params[pid] = pval
 		var row := UIBlenderWidgets.build_property_split_row(
 			pd,
 			func(p_id: String, val: Variant, _rec: bool = true) -> void:
@@ -135,7 +227,7 @@ func _build_ui(root: Control) -> void:
 	card.add_child(card_v)
 
 	_header_lbl = Label.new()
-	_header_lbl.text = "v  Bevel"
+	_header_lbl.text = "v  Last Operation"
 	_header_lbl.add_theme_font_size_override(&"font_size", 12)
 	_header_lbl.add_theme_color_override(&"font_color", UIBlenderWidgets.COLOR_TEXT)
 	card_v.add_child(_header_lbl)
@@ -163,32 +255,36 @@ func _build_ui(root: Control) -> void:
 	cancel_btn.focus_mode = Control.FOCUS_NONE
 	cancel_btn.custom_minimum_size = Vector2(120.0, 30.0)
 	cancel_btn.pressed.connect(func() -> void:
-		if _live_applied:
+		if _is_supported and _live_applied:
 			command_requested.emit("undo", "", {})
-			_live_applied = false
+		_live_applied = false
 		adjust_cancelled.emit()
 		if _window_mgr != null:
 			_window_mgr.set_panel_visible(PANEL_ID, false)
 	)
 	footer.add_child(cancel_btn)
 
-	var apply_btn := Button.new()
-	apply_btn.name = "F9ApplyBtn"
-	apply_btn.text = "Apply"
-	apply_btn.focus_mode = Control.FOCUS_NONE
-	apply_btn.custom_minimum_size = Vector2(96.0, 30.0)
+	_apply_btn = Button.new()
+	_apply_btn.name = "F9ApplyBtn"
+	_apply_btn.text = "Apply"
+	_apply_btn.focus_mode = Control.FOCUS_NONE
+	_apply_btn.custom_minimum_size = Vector2(96.0, 30.0)
 	var sb_ok := StyleBoxFlat.new()
 	sb_ok.bg_color = UIBlenderWidgets.COLOR_ACCENT
 	sb_ok.set_corner_radius_all(3)
-	apply_btn.add_theme_stylebox_override(&"normal", sb_ok)
-	apply_btn.add_theme_stylebox_override(&"hover", sb_ok)
-	apply_btn.pressed.connect(func() -> void:
-		var op_name: String = str(_current_schema.get("op", DEFAULT_SCHEMA["op"]))
-		if not _live_applied:
+	_apply_btn.add_theme_stylebox_override(&"normal", sb_ok)
+	_apply_btn.add_theme_stylebox_override(&"hover", sb_ok)
+	_apply_btn.pressed.connect(func() -> void:
+		if not _is_supported:
+			if _window_mgr != null:
+				_window_mgr.set_panel_visible(PANEL_ID, false)
+			return
+		var op_name: String = str(_current_schema.get("op", ""))
+		if not _live_applied and not _edited_params.is_empty() and _edited_params != _initial_params:
 			command_requested.emit("adjust_last_op", str(_current_schema.get("object_id", "")), _edited_params.duplicate())
 		_live_applied = false
 		adjust_committed.emit(op_name, _edited_params.duplicate())
 		if _window_mgr != null:
 			_window_mgr.set_panel_visible(PANEL_ID, false)
 	)
-	footer.add_child(apply_btn)
+	footer.add_child(_apply_btn)

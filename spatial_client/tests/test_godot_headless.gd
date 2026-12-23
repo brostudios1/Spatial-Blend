@@ -18,7 +18,18 @@ var _main_node: Node = null
 var _assertions_completed: bool = false
 
 
+const _WC_MenuCatalog := preload("res://scripts/menu_catalog.gd")
+const _WC_ActionDispatcher := preload("res://scripts/action_dispatcher.gd")
+
+
 class MockOpenXRInterface extends XRInterfaceExtension:
+	signal session_begun()
+	signal session_stopping()
+	signal session_focussed()
+	signal session_visible()
+	signal session_loss_pending()
+	signal pose_recentered()
+
 	var _mock_initialized: bool = false
 	var _mock_view_count: int = 2
 	func _get_name() -> StringName:
@@ -38,6 +49,32 @@ class MockOpenXRInterface extends XRInterfaceExtension:
 		return Vector2(1024, 1024)
 	func _get_tracking_status() -> XRInterface.TrackingStatus:
 		return XRInterface.XR_NORMAL_TRACKING
+
+
+class WaveCSpyNetworkClient extends SpatialNetworkClient:
+	var sent_cmds: Array[Dictionary] = []
+
+	func send_command(op: String, object_id: String = "", params: Dictionary = {}) -> String:
+		sent_cmds.append({"op": op, "object_id": object_id, "params": params.duplicate(true)})
+		return "spy_1"
+
+	func find_op(op_name: String) -> Array[Dictionary]:
+		var out: Array[Dictionary] = []
+		for c in sent_cmds:
+			if str(c.get("op", "")) == op_name:
+				out.append(c)
+		return out
+
+
+class WaveCSpyMeshBuilder extends SpatialMeshBuilder:
+	func raycast_meshes(_orig: Vector3, _dir: Vector3, _max_d: float = 100.0) -> Dictionary:
+		return {
+			"hit": true,
+			"position": Vector3(4.0, 2.0, -5.0),
+			"normal": Vector3.UP,
+			"object_id": "Cube",
+			"distance": 2.0,
+		}
 
 
 func _check(cond: bool, label: String) -> void:
@@ -394,50 +431,60 @@ func _run_assertions(main_node: Node) -> void:
 
 	var net_hdr_btn: Node = main_node.window_mgr.find_child("NetworkHeaderBtn", true, false)
 	var vr_hdr_btn: Node = main_node.window_mgr.find_child("VRModeHeaderBtn", true, false)
-	_check(net_hdr_btn != null and (net_hdr_btn as Button).text == "Session" and vr_hdr_btn != null, "Fix1: VR hand palette header exposes always-accessible Session & VR/Desktop [F9] buttons")
+	_check(net_hdr_btn != null and (net_hdr_btn as Button).text == "Session" and vr_hdr_btn != null and (vr_hdr_btn as Button).text.contains("[F8]"), "P1-01: VR hand palette header exposes always-accessible Session & VR/Desktop [F8] buttons")
 	_check(not main_node.has_method("_collect_display_diagnostics") and not main_node.has_method("_log_openxr_diagnostics") and not main_node.has_method("_probe_openxr_availability"), "Cleanup: Temporary OpenXR diagnostic listeners and polling hooks removed")
 	var f9_ev := InputEventKey.new()
 	f9_ev.keycode = KEY_F9
 	f9_ev.physical_keycode = KEY_F9
 	f9_ev.pressed = true
 	f9_ev.shift_pressed = false
-	var f9_stolen_by_desktop: bool = false
-	desktop_ctrl.quick_action_requested.connect(func(act: String) -> void:
-		if act == "open_f9":
-			f9_stolen_by_desktop = true
-	)
-	desktop_ctrl._unhandled_input(f9_ev)
-	_check(not f9_stolen_by_desktop, "Fix1: Plain F9 is never stolen by DesktopController for Adjust Last Op")
+	var f8_ev := InputEventKey.new()
+	f8_ev.keycode = KEY_F8
+	f8_ev.physical_keycode = KEY_F8
+	f8_ev.pressed = true
+	f8_ev.shift_pressed = false
 
-	# Full Desktop -> VR -> Desktop -> VR transition verification using MockOpenXRInterface
 	var mock_xr := MockOpenXRInterface.new()
 	main_node._xr_interface_override = mock_xr
 	_check(not main_node._is_vr_mode and not main_node.get_viewport().use_xr, "XR Cycle 0: Starts cleanly in Desktop mode")
 	_check(desktop_ctrl.is_active() and desktop_ctrl.camera.current and not vr_rig.is_active(), "XR Cycle 0: Desktop camera current and VR rig inactive")
 
-	# Desktop -> VR (#1)
+	# P1-01: Plain F9 never toggles VR and cleanly reaches DesktopController Adjust Last Op (open_f9)
 	main_node._input(f9_ev)
-	_check(main_node._is_vr_mode and main_node.get_viewport().use_xr and mock_xr.get_view_count() == 2, "XR Cycle 1 (Desktop -> VR): F9 initializes OpenXR stereo (view_count=2) & enables use_xr")
+	_check(not main_node._is_vr_mode, "P1-01: Plain F9 never toggles VR mode in main._input")
+	var f9_reached_desktop: Array[bool] = [false]
+	var cb_f9_chk := func(act: String) -> void:
+		if act == "open_f9":
+			f9_reached_desktop[0] = true
+	desktop_ctrl.quick_action_requested.connect(cb_f9_chk)
+	desktop_ctrl._unhandled_input(f9_ev)
+	desktop_ctrl.quick_action_requested.disconnect(cb_f9_chk)
+	_check(f9_reached_desktop[0], "P1-01: Plain F9 cleanly reaches DesktopController for Adjust Last Op (open_f9)")
+
+	# Full Desktop -> VR -> Desktop -> VR transition verification using MockOpenXRInterface via KEY_F8
+	# Desktop -> VR (#1)
+	main_node._input(f8_ev)
+	_check(main_node._is_vr_mode and main_node.get_viewport().use_xr and mock_xr.get_view_count() == 2, "XR Cycle 1 (Desktop -> VR): F8 initializes OpenXR stereo (view_count=2) & enables use_xr")
 	_check(vr_rig.is_active() and vr_rig.xr_origin.visible and vr_rig.xr_origin.current and vr_rig.xr_camera.current, "XR Cycle 1: XROrigin3D and XRCamera3D active/current")
 	_check(vr_rig.left_controller.tracker == &"left_hand" and vr_rig.right_controller.tracker == &"right_hand" and vr_rig.input_router.is_active(), "XR Cycle 1: Controllers and VRInputRouter active")
 	_check(not desktop_ctrl.is_active() and not desktop_ctrl.camera.current, "XR Cycle 1: Desktop controller & Camera3D deactivated")
 
 	# VR -> Desktop
-	main_node._input(f9_ev)
-	_check(not main_node._is_vr_mode and not main_node.get_viewport().use_xr, "XR Cycle 2 (VR -> Desktop): F9 cleanly disables use_xr")
+	main_node._input(f8_ev)
+	_check(not main_node._is_vr_mode and not main_node.get_viewport().use_xr, "XR Cycle 2 (VR -> Desktop): F8 cleanly disables use_xr")
 	_check(not vr_rig.is_active() and not vr_rig.xr_origin.visible and not vr_rig.xr_camera.current and not vr_rig.input_router.is_active(), "XR Cycle 2: XROrigin/XRCamera/InputRouter cleanly deactivated")
 	_check(desktop_ctrl.is_active() and desktop_ctrl.camera.current, "XR Cycle 2: Desktop controller & Camera3D restored cleanly")
 	var root_win: Window = main_node.get_window()
 	_check(root_win != null and root_win.content_scale_factor == 1.0 and root_win.content_scale_mode == Window.CONTENT_SCALE_MODE_DISABLED, "XR Cycle 2: Window content_scale_factor reset to 1.0 (no tiny desktop shrink)")
 
 	# Desktop -> VR (#2 re-entry)
-	main_node._input(f9_ev)
-	_check(main_node._is_vr_mode and main_node.get_viewport().use_xr and mock_xr.get_view_count() == 2, "XR Cycle 3 (Desktop -> VR re-entry): F9 re-enables stereoscopic use_xr (view_count=2)")
+	main_node._input(f8_ev)
+	_check(main_node._is_vr_mode and main_node.get_viewport().use_xr and mock_xr.get_view_count() == 2, "XR Cycle 3 (Desktop -> VR re-entry): F8 re-enables stereoscopic use_xr (view_count=2)")
 	_check(vr_rig.is_active() and vr_rig.xr_origin.current and vr_rig.xr_camera.current and vr_rig.input_router.is_active(), "XR Cycle 3: XROrigin3D, XRCamera3D & VRInputRouter resume on re-entry")
 	_check(vr_rig.left_controller.is_processing() and vr_rig.right_controller.is_processing() and not desktop_ctrl.camera.current, "XR Cycle 3: XR controllers active & DesktopCamera3D disabled")
 
 	# Restore back to Desktop and clear mock override
-	main_node._input(f9_ev)
+	main_node._input(f8_ev)
 	main_node._xr_interface_override = null
 	mock_xr.uninitialize()
 	_check(not main_node._is_vr_mode and desktop_ctrl.is_active() and desktop_ctrl.camera.current, "XR Cycle 4: Returned cleanly to Desktop state")
@@ -481,7 +528,7 @@ func _run_assertions(main_node: Node) -> void:
 	var built_joined: String = " ".join(built_args)
 	_check(("--xr-mode" in built_args) and ("on" in built_args) and (not ("off" in built_args)) and (not ("old.log" in built_joined)), "VR Handoff: _build_vr_relaunch_args strips --xr-mode off/--log-file and appends --xr-mode on")
 
-	# F8 removal check across InputMap, methods, and live UI buttons
+	# P1-01 check across InputMap, methods, and live UI buttons
 	var toggle_evs: Array[InputEvent] = InputMap.action_get_events(&"toggle_vr_mode")
 	var toggle_has_f9: bool = false
 	var toggle_has_f8: bool = false
@@ -492,7 +539,7 @@ func _run_assertions(main_node: Node) -> void:
 				toggle_has_f9 = true
 			if tkev.keycode == KEY_F8 or tkev.physical_keycode == KEY_F8:
 				toggle_has_f8 = true
-	_check(toggle_has_f9 and not toggle_has_f8, "Cleanup: InputMap toggle_vr_mode bound to F9 (no F8)")
+	_check(toggle_has_f8 and not toggle_has_f9, "P1-01: InputMap toggle_vr_mode bound to F8 (not F9)")
 	_check(not main_node.has_method("_flip_to_blender"), "Cleanup: _flip_to_blender removed from main.gd")
 
 	var empty_slices: Array[Dictionary] = radial.get_items_for_context("empty")
@@ -564,9 +611,9 @@ func _run_assertions(main_node: Node) -> void:
 	render_lookdev.display_base64_preview(test_render_b64, "/tmp/test_render.png", Transform3D.IDENTITY)
 	var mock_xr_flat := MockOpenXRInterface.new()
 	main_node._xr_interface_override = mock_xr_flat
-	main_node._input(f9_ev)
+	main_node._input(f8_ev)
 	_check(main_node._is_vr_mode and not d_res_win.visible and render_lookdev._result_quad_root.visible, "Desktop Flattening: Entering VR switches open Render Result back to 3D quad")
-	main_node._input(f9_ev)
+	main_node._input(f8_ev)
 	_check(not main_node._is_vr_mode and d_res_win.visible and not render_lookdev._result_quad_root.visible, "Desktop Flattening: Returning to Desktop flattens open Render Result back to 2D")
 	render_lookdev.set_result_quad_visible(false)
 
@@ -575,9 +622,9 @@ func _run_assertions(main_node: Node) -> void:
 	var p_props: SpatialWindowManager.SpatialPanel = main_node.window_mgr.get_panel("properties")
 	_check(main_node.window_mgr.is_panel_visible("properties") and d_props_win != null and d_props_win.visible and not p_props.visible, "Desktop Flattening: Properties panel flattens to 2D frame with 3D quad hidden")
 	_check(d_props_win != null and d_props_win.mouse_filter == Control.MOUSE_FILTER_STOP and p_props.root_control.get_parent() == p_props.desktop_content_host, "Desktop Flattening: Properties panel content reparented to 2D host with cursor stop")
-	main_node._input(f9_ev)
+	main_node._input(f8_ev)
 	_check(main_node._is_vr_mode and not d_props_win.visible and p_props.visible and p_props.root_control.get_parent() == p_props.sub_viewport, "Desktop Flattening: Entering VR restores Properties panel content back into 3D SubViewport")
-	main_node._input(f9_ev)
+	main_node._input(f8_ev)
 	main_node._xr_interface_override = null
 	mock_xr_flat.uninitialize()
 	var d_props_close: Button = d_props_win.find_child("DesktopPanelCloseBtn_properties", true, false) as Button if d_props_win != null else null
@@ -600,14 +647,14 @@ func _run_assertions(main_node: Node) -> void:
 	_check(render_lookdev.is_result_owned_by_local() and render_lookdev.get_result_owner_peer_id() == "p_local" and d_res_win.visible, "Multi-User Ownership: Remote render never hijacks open local Render Result")
 	render_lookdev.set_result_quad_visible(false)
 
-	# 2. When no local render is open, remote render stays in 3D world space across local F9 switches
+	# 2. When no local render is open, remote render stays in 3D world space across local F8 switches
 	main_node._on_render_result({"png_base64": test_render_b64, "path": "/tmp/remote_render.png", "sender_id": "p_remote"})
 	var mock_xr_multi := MockOpenXRInterface.new()
 	main_node._xr_interface_override = mock_xr_multi
 	_check(render_lookdev.is_result_visible() and (not render_lookdev.is_result_owned_by_local()) and (not d_res_win.visible) and render_lookdev._result_quad_root.visible, "Multi-User Ownership: Remote render stays 3D in local Desktop mode")
-	main_node._input(f9_ev)
+	main_node._input(f8_ev)
 	_check(main_node._is_vr_mode and (not d_res_win.visible) and render_lookdev._result_quad_root.visible, "Multi-User Ownership: Remote render stays 3D when local user enters VR")
-	main_node._input(f9_ev)
+	main_node._input(f8_ev)
 	_check((not main_node._is_vr_mode) and (not d_res_win.visible) and render_lookdev._result_quad_root.visible, "Multi-User Ownership: Remote render stays 3D when local user returns to Desktop")
 	render_lookdev.set_result_quad_visible(false)
 
@@ -618,9 +665,9 @@ func _run_assertions(main_node: Node) -> void:
 	var remote_ref_win: PanelContainer = (remote_ref_board.get_meta(&"sb_desktop_frame") as PanelContainer) if (remote_ref_board != null and remote_ref_board.has_meta(&"sb_desktop_frame")) else null
 	_check(local_ref_board != null and local_ref_win != null and local_ref_win.visible and (not local_ref_board.visible), "Multi-User Ownership: Local Reference Board flattens in Desktop mode")
 	_check(remote_ref_board != null and remote_ref_win == null and remote_ref_board.visible, "Multi-User Ownership: Remote Reference Board stays 3D in local Desktop mode")
-	main_node._input(f9_ev)
+	main_node._input(f8_ev)
 	_check(main_node._is_vr_mode and local_ref_board.visible and (not local_ref_win.visible) and remote_ref_board.visible, "Multi-User Ownership: Local RefBoard pops to 3D with user on VR entry")
-	main_node._input(f9_ev)
+	main_node._input(f8_ev)
 	_check((not main_node._is_vr_mode) and local_ref_win.visible and (not local_ref_board.visible) and remote_ref_board.visible, "Multi-User Ownership: Local RefBoard flattens back to 2D while Remote RefBoard stays 3D")
 	main_node.spatial_env.set_ref_board_visible(local_ref_board, false)
 	main_node.spatial_env.set_ref_board_visible(remote_ref_board, false)
@@ -743,9 +790,10 @@ func _run_assertions(main_node: Node) -> void:
 				_errors.append("Forbidden branded node name '%s' found on %s" % [bad_n, nname])
 		if cur is Label or cur is Button or cur is Label3D:
 			var txt: String = str(cur.get("text"))
-			if cur is Button and "f8" in txt.to_lower():
-				hygiene_ok = false
-				_errors.append("Forbidden legacy F8 button label found on %s: %s" % [cur.name, txt])
+			if cur is Button and (cur == main_node._mode_badge or cur.name == "VRModeHeaderBtn"):
+				if "[f9]" in txt.to_lower() or not ("[f8]" in txt.to_lower()):
+					hygiene_ok = false
+					_errors.append("P1-01 violation: VR toggle button %s must use [F8] (not [F9]), got: %s" % [cur.name, txt])
 			for bad in forbidden:
 				if bad.to_lower() in txt.to_lower():
 					hygiene_ok = false
@@ -2349,7 +2397,40 @@ func _run_assertions(main_node: Node) -> void:
 		var vr_rect: Rect2 = main_node._mode_badge.get_global_rect()
 		_check(f7_rect.size.x > 10.0 and f7_rect.size.y > 10.0, "F7: Blender [F7] top bar button has positive layout size")
 		var f7_ov: bool = f7_rect.position.x < vr_rect.end.x - 0.5 and vr_rect.position.x < f7_rect.end.x - 0.5
-		_check(not f7_ov, "F7: Blender [F7] button has zero horizontal overlap with VR [F9] button")
+		_check(not f7_ov, "F7: Blender [F7] button has zero horizontal overlap with VR [F8] button")
+
+	# Wave A Regressions (Live main_node): NetworkClient _exit_tree & SessionHUDController disconnect/kick/relay-switch cleanup
+	_check(main_node.network != null and main_node.network.has_method("_exit_tree"), "WaveA P1-05: main_node.network exists and defines _exit_tree")
+	main_node.mesh_builder.set_lease_visual("WaveACube", "peer-x", "Guest", "#FF0000", "self")
+	main_node._blender_gui_swap_pending = true
+	main_node._on_disconnected_from_relay("test_drop")
+	_check(not main_node._blender_gui_swap_pending, "WaveA P1-05: disconnect clears _blender_gui_swap_pending")
+	_check(main_node.mesh_builder._pending_leases.is_empty(), "WaveA P1-05: disconnect clears pending leases")
+
+	main_node._blender_gui_swap_pending = true
+	main_node.blender_portal.is_portal_open = true
+	main_node.mesh_builder.set_lease_visual("WaveACube", "peer-y", "Guest", "#00FF00", "self")
+	main_node._get_session_hud()._on_kicked_from_session("kicked_test")
+	_check(not main_node._blender_gui_swap_pending, "WaveA P1-05: kick clears _blender_gui_swap_pending")
+	_check(not main_node.blender_portal.is_portal_open, "WaveA P1-05: kick closes blender_portal")
+	_check(main_node.mesh_builder._pending_leases.is_empty(), "WaveA P1-05: kick clears pending leases")
+
+	main_node.network.relay_url = "ws://127.0.0.1:8765"
+	main_node._on_connected_to_relay({"room": "studio-1", "name": "Artist", "peers": [], "leases": {}})
+	main_node._selected_object_id = "StaleCube"
+	var stale_sel: Array[String] = ["StaleCube"]
+	main_node._selected_object_ids = stale_sel
+	main_node.network.relay_url = "ws://127.0.0.1:8766"
+	main_node._on_connected_to_relay({"room": "studio-1", "name": "Artist", "peers": [], "leases": {}})
+	_check(main_node._selected_object_id == "" and main_node._selected_object_ids.is_empty(), "WaveA P1-05: relay switch with same room name clears stale selection")
+
+	# Phase 2 Wave C Consolidated P0/P1 Regressions (Batches 5A, 5B, 6A, 6B + Fresh-Eyes Review Fixes)
+	test_phase2_wave_c_5a(main_node)
+	test_phase2_wave_c_5b(main_node)
+	test_phase2_wave_c_6a(main_node)
+	test_phase2_wave_c_6b()
+	test_phase2_wave_c_review_fixes(main_node)
+	test_phase2_wave_d_p1_51(main_node)
 
 	_assertions_completed = true
 
@@ -2475,13 +2556,51 @@ func _finish() -> void:
 	var rt_cfg: Dictionary = {
 		"show_gui": true, "relay_url": "wss://127.0.0.1:8765", "room": "swap-rm",
 		"host_token": "tok123", "password": "pw!", "tls_cert": "/tmp/c.crt",
-		"tls_insecure": true, "is_remote_host": true,
+		"tls_insecure": true, "is_remote_host": true, "is_flatpak": true,
 	}
 	lsm_rt.call("adopt_launch_config", rt_cfg)
 	lsm_rt2.call("adopt_launch_config", lsm_rt.call("get_launch_config"))
-	_check(lsm_rt2.call("get_launch_config") == rt_cfg and bool(lsm_rt2.call("has_blender_launch_config")), "F7: LocalStackManager launch config round-trips across adopt/get")
+	var rt_round: Dictionary = lsm_rt2.call("get_launch_config")
+	_check(rt_round == rt_cfg and bool(lsm_rt2.call("has_blender_launch_config")), "F7: LocalStackManager launch config round-trips across adopt/get")
+	_check(bool(rt_round.get("is_flatpak", false)), "WaveA P0-10: launch config round-trip preserves is_flatpak")
 	lsm_rt.free()
 	lsm_rt2.free()
+
+	# Wave A Regression: NetworkClient constants, LocalStackManager args/CSV/cache, BlenderWindowPortal pre-_ready() close
+	var net_cls_wa: GDScript = preload("res://scripts/network_client.gd")
+	_check(net_cls_wa != null and SpatialNetworkClient.WS_BUFFER_BYTES >= 32 * 1024 * 1024, "WaveA P0-04: SpatialNetworkClient.WS_BUFFER_BYTES >= 32 MiB")
+	_check(SpatialNetworkClient.RX_IDLE_TIMEOUT_SEC > 0.0 and SpatialNetworkClient.CONNECT_TIMEOUT_SEC > 0.0, "WaveA P1-15/P1-16: RX idle & connect timeouts configured")
+
+	var orig_launch_wa: Dictionary = lsm_cls.build_blender_launch_args(
+		"/usr/bin/blender", false, "/app/blender_host/host_worker.py",
+		"wss://127.0.0.1:8765", "studio-1", true, "/tmp/handoff.blend",
+		"htok", "rpw", "/tmp/cert.crt", false, "/tmp/orig_project.blend"
+	)
+	var orig_args_wa: PackedStringArray = orig_launch_wa.get("args", PackedStringArray())
+	var ofp_idx: int = orig_args_wa.find("--original-filepath")
+	_check(ofp_idx >= 0 and ofp_idx + 1 < orig_args_wa.size() and orig_args_wa[ofp_idx + 1] == "/tmp/orig_project.blend", "WaveA P0-01: build_blender_launch_args emits --original-filepath")
+	_check(lsm_cls._tasklist_csv_contains_pid(["\"python.exe\",\"1234\",\"Console\",\"1\",\"15,000 K\""], 1234), "WaveA P0-09: _tasklist_csv_contains_pid matches column 2 exact PID")
+	_check(not lsm_cls._tasklist_csv_contains_pid(["\"app_1234.exe\",\"9999\",\"Console\",\"1\",\"1234 K\""], 1234), "WaveA P0-09: _tasklist_csv_contains_pid rejects PID in non-PID columns")
+	_check(not lsm_cls._tasklist_csv_contains_pid(["INFO: No tasks are running which match the specified criteria."], 1234), "WaveA P0-09: _tasklist_csv_contains_pid rejects INFO line")
+
+	var bp_pre: BlenderWindowPortal = BlenderWindowPortal.new()
+	var bp_events: Array = []
+	bp_pre.portal_input_event.connect(func(action: String, _u: float, _v: float, button: String, _wheel: int) -> void:
+		bp_events.append([action, button])
+	)
+	bp_pre._last_trigger = true
+	bp_pre._last_right_btn = true
+	bp_pre.close_portal()
+	var bp_left_up: bool = false
+	var bp_right_up: bool = false
+	for bp_ev in bp_events:
+		if bp_ev is Array and bp_ev.size() == 2:
+			if str(bp_ev[0]) == "up" and str(bp_ev[1]) == "left":
+				bp_left_up = true
+			elif str(bp_ev[0]) == "up" and str(bp_ev[1]) == "right":
+				bp_right_up = true
+	_check(not bp_pre._last_trigger and not bp_pre._last_right_btn and bp_left_up and bp_right_up, "WaveA P1-49: BlenderWindowPortal.close_portal() releases held buttons safely before _ready()")
+	bp_pre.free()
 
 	var main_src_f7: String = FileAccess.get_file_as_string("res://scripts/main.gd")
 	var menu_src_f7: String = FileAccess.get_file_as_string("res://scripts/menu_catalog.gd")
@@ -2500,3 +2619,1176 @@ func _finish() -> void:
 		quit(1)
 	else:
 		quit(0)
+
+
+# ==============================================================================
+# PHASE 2 — WAVE C CONSOLIDATED P0/P1 REGRESSION SUITES (BATCHES 5A, 5B, 6A, 6B)
+# ==============================================================================
+
+func _wc_make_sbms(oid: String, rev: int = 1) -> PackedByteArray:
+	var nb: PackedByteArray = oid.to_utf8_buffer()
+	var nlen: int = nb.size()
+	var pkt := PackedByteArray()
+	pkt.resize(((80 + nlen) + 3) & ~3)
+	pkt[0] = 0x53; pkt[1] = 0x42; pkt[2] = 0x4D; pkt[3] = 0x53
+	pkt[4] = 1; pkt[5] = 0
+	pkt.encode_u16(6, nlen)
+	pkt.encode_u32(8, rev)
+	pkt.encode_float(48, 1.0)
+	pkt.encode_float(52, 1.0); pkt.encode_float(56, 1.0); pkt.encode_float(60, 1.0)
+	for i in range(nlen):
+		pkt[80 + i] = nb[i]
+	return pkt
+
+
+func _wc_make_sbms_quad(oid: String, rev: int, pos: Vector3) -> PackedByteArray:
+	var nb: PackedByteArray = oid.to_utf8_buffer()
+	var nlen: int = nb.size()
+	var off: int = ((80 + nlen) + 3) & ~3
+	var pkt := PackedByteArray()
+	pkt.resize(off + 4 * 12 + 4 * 12 + 4 * 8 + 6 * 4)
+	pkt[0] = 0x53; pkt[1] = 0x42; pkt[2] = 0x4D; pkt[3] = 0x53
+	pkt[4] = 1; pkt[5] = 0x03 # normals + UVs
+	pkt.encode_u16(6, nlen)
+	pkt.encode_u32(8, rev)
+	pkt.encode_u32(12, 4); pkt.encode_u32(16, 6); pkt.encode_u32(20, 0)
+	pkt.encode_float(24, pos.x); pkt.encode_float(28, pos.y); pkt.encode_float(32, pos.z)
+	pkt.encode_float(48, 1.0)
+	pkt.encode_float(52, 1.0); pkt.encode_float(56, 1.0); pkt.encode_float(60, 1.0)
+	pkt.encode_float(64, 0.78); pkt.encode_float(68, 0.82); pkt.encode_float(72, 0.88); pkt.encode_float(76, 1.0)
+	for i in range(nlen):
+		pkt[80 + i] = nb[i]
+	var verts: Array[Vector3] = [Vector3(-0.5, -0.5, 0.0), Vector3(0.5, -0.5, 0.0), Vector3(0.5, 0.5, 0.0), Vector3(-0.5, 0.5, 0.0)]
+	var uvs: Array[Vector2] = [Vector2(0.0, 1.0), Vector2(1.0, 1.0), Vector2(1.0, 0.0), Vector2(0.0, 0.0)]
+	var o: int = off
+	for v in verts:
+		pkt.encode_float(o, v.x); pkt.encode_float(o + 4, v.y); pkt.encode_float(o + 8, v.z); o += 12
+	for _ni in range(4):
+		pkt.encode_float(o, 0.0); pkt.encode_float(o + 4, 0.0); pkt.encode_float(o + 8, 1.0); o += 12
+	for uv in uvs:
+		pkt.encode_float(o, uv.x); pkt.encode_float(o + 4, uv.y); o += 8
+	for idx in [0, 1, 2, 0, 2, 3]:
+		pkt.encode_u32(o, idx); o += 4
+	return pkt
+
+
+func _wc_make_sbtp(oid: String, rev: int, flags: int, sel_v_mask: int = 1) -> PackedByteArray:
+	var nb: PackedByteArray = oid.to_utf8_buffer()
+	var nlen: int = nb.size()
+	var npad: int = nlen + ((4 - (nlen % 4)) % 4)
+	var wb: int = 1 if (flags & EditTopologyOverlay.SBTP_HAS_WEIGHTS) != 0 else 0
+	var pkt := PackedByteArray()
+	pkt.resize(48 + npad + 12 + 1 + wb)
+	pkt[0] = 0x53; pkt[1] = 0x42; pkt[2] = 0x54; pkt[3] = 0x50
+	pkt.encode_u16(4, 1); pkt.encode_u16(6, nlen); pkt.encode_u32(8, rev)
+	pkt.encode_u32(12, 1); pkt.encode_u32(24, 1); pkt.encode_u32(36, flags); pkt.encode_u32(44, wb)
+	for i in range(nlen):
+		pkt[48 + i] = nb[i]
+	var cur: int = 48 + npad
+	pkt.encode_float(cur, 0.1); pkt.encode_float(cur + 4, 0.2); pkt.encode_float(cur + 8, 0.3)
+	pkt[cur + 12] = sel_v_mask
+	if wb > 0:
+		pkt[cur + 13] = 200
+	return pkt
+
+
+func _wc_make_sbtx(flags: int, enc: int, ahash: int, rx: int, ry: int, rw: int, rh: int, payload: PackedByteArray) -> PackedByteArray:
+	var pkt := PackedByteArray()
+	pkt.resize(32)
+	pkt[0] = 0x53; pkt[1] = 0x42; pkt[2] = 0x54; pkt[3] = 0x58
+	pkt.encode_u16(4, flags & 0xFFFF); pkt.encode_u16(6, enc & 0xFFFF)
+	pkt.encode_u64(8, ahash)
+	pkt.encode_u32(16, rx & 0xFFFFFFFF); pkt.encode_u32(20, ry & 0xFFFFFFFF)
+	pkt.encode_u32(24, rw & 0xFFFFFFFF); pkt.encode_u32(28, rh & 0xFFFFFFFF)
+	if not payload.is_empty():
+		pkt.append_array(payload)
+	return pkt
+
+
+func _wc_find_btn(node: Node, needle: String) -> Button:
+	if node == null:
+		return null
+	if node is Button and not (node is MenuButton) and str((node as Button).text).contains(needle):
+		return node as Button
+	for ch in node.get_children():
+		var r: Button = _wc_find_btn(ch, needle)
+		if r != null:
+			return r
+	return null
+
+
+func _wc_find_menu_btn(node: Node, needle: String) -> MenuButton:
+	if node == null:
+		return null
+	if node is MenuButton and str((node as MenuButton).text).contains(needle):
+		return node as MenuButton
+	for ch in node.get_children():
+		var r: MenuButton = _wc_find_menu_btn(ch, needle)
+		if r != null:
+			return r
+	return null
+
+
+func test_phase2_wave_c_5a(main_node: Node) -> void:
+	var mb: SpatialMeshBuilder = main_node.mesh_builder
+	var vr_rig: VRRigController = main_node.vr_rig
+	var ir: VRInputRouter = vr_rig.input_router
+	var dc: DesktopController = main_node.desktop_ctrl
+	var wp: UIWorkspacePalette = main_node.workspace_palette
+	var topo: EditTopologyOverlay = main_node.topo_overlay
+	var gizmo: SpatialTransformGizmo = main_node.transform_gizmo
+	var arm_mgr: SpatialArmatureManager = main_node.armature_mgr
+	var node_graph: SpatialNodeGraph = main_node.node_graph
+	var timeline: SpatialTimeline = main_node.spatial_timeline
+	var uv_paint: SpatialUVPaintController = main_node.uv_paint
+
+	var saved_world: Transform3D = main_node.world_root.global_transform
+	var saved_peer: String = main_node.network.peer_id
+	mb.apply_binary_mesh(_wc_make_sbms("WCCube", 1))
+	mb.apply_binary_mesh(_wc_make_sbms("WCSphere", 1))
+	main_node._on_v2_scene_state_received({
+		"type": "scene_state",
+		"revision": 900,
+		"objects": [
+			{"object_id": "WCCube", "name": "WCCube", "obj_type": "MESH", "visible": true, "bound_armature": "WCRig1", "pos": [0.0, 1.0, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+			{"object_id": "WCSphere", "name": "WCSphere", "obj_type": "MESH", "visible": true, "pos": [2.0, 1.0, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+			{"object_id": "WCRig1", "name": "WCRig1", "obj_type": "ARMATURE", "visible": true, "pos": [0.0, 0.0, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+			{"object_id": "WCBezier", "name": "WCBezier", "obj_type": "CURVE", "visible": true, "pos": [0.0, 0.0, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]},
+		],
+		"armatures": [
+			{"id": "WCRig1", "name": "WCRig1", "mode": "OBJECT", "active_bone": "Spine", "bones": [{"name": "Spine", "head": [0.0, 0.5, 0.0], "tail": [0.0, 1.5, 0.0]}]}
+		],
+	})
+	main_node._on_local_object_selected("WCCube", false)
+	var cube_node: Node3D = mb.get_object_node("WCCube")
+
+	var lt := XRControllerTracker.new()
+	lt.name = &"left_hand"
+	lt.type = XRServer.TRACKER_CONTROLLER
+	lt.hand = XRPositionalTracker.TRACKER_HAND_LEFT
+	lt.set_pose(&"aim", Transform3D(Basis.IDENTITY, Vector3(-0.3, 1.2, -0.4)), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	XRServer.add_tracker(lt)
+
+	var rt := XRControllerTracker.new()
+	rt.name = &"right_hand"
+	rt.type = XRServer.TRACKER_CONTROLLER
+	rt.hand = XRPositionalTracker.TRACKER_HAND_RIGHT
+	rt.set_pose(&"aim", Transform3D(Basis.IDENTITY, Vector3(0.3, 1.2, -0.4)), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	XRServer.add_tracker(rt)
+
+	var mock_xr := MockOpenXRInterface.new()
+	main_node._xr_interface_override = mock_xr
+	main_node._set_vr_mode(true, false, false)
+
+	# P0-11: Floating F9 window does not deadlock VR raycast/touch
+	wp.toggle_f9_window(Transform3D(Basis.IDENTITY, Vector3(0.0, 1.2, -1.0)), Vector3(0.0, 1.4, 0.0))
+	vr_rig._last_ray_origin_world = Vector3(99.0, 99.0, 99.0)
+	vr_rig._process(0.016)
+	_check(wp.is_f9_window_open() and vr_rig._last_ray_origin_world.distance_to(Vector3(99.0, 99.0, 99.0)) > 1.0, "WaveC 5A P0-11: VRRigController._process continues past floating F9 window")
+	wp.close_f9_window()
+
+	# P1-02: cancel_active_interaction & Desktop cancel_active_modal
+	var rel_leases: Array[String] = []
+	var stk_ended: Array[bool] = [false]
+	var cb_lr := func(oid: String) -> void: rel_leases.append(oid)
+	var cb_se := func(_m: String) -> void: stk_ended[0] = true
+	vr_rig.object_lease_released.connect(cb_lr)
+	ir.primary_stroke_ended.connect(cb_se)
+	vr_rig._begin_gizmo_drag("move", "x", Vector3.RIGHT, vr_rig.right_controller, cube_node, "object")
+	ir._stroke_active = true
+	ir.active_interaction_mode = "texture_paint"
+	vr_rig._drawing_gp3 = true
+	vr_rig._sculpting = true
+	vr_rig._sculpt_target_id = "WCSphere"
+	node_graph._dragging_wire = true
+	vr_rig.cancel_active_interaction()
+	_check(("WCCube" in rel_leases) and ("WCSphere" in rel_leases) and mb._active_grab_ids.is_empty() and stk_ended[0] and not vr_rig._drawing_gp3 and not vr_rig._gizmo_dragging and not node_graph._dragging_wire, "WaveC 5A P1-02: VR cancel_active_interaction releases leases, clears grabs, flushes strokes & wire drag")
+	vr_rig.object_lease_released.disconnect(cb_lr)
+	ir.primary_stroke_ended.disconnect(cb_se)
+
+	# P1-03: _laser_beam hidden across suppression sites
+	vr_rig._laser_beam.visible = true
+	vr_rig.set_active(false)
+	var beam_off_inact: bool = not vr_rig._laser_beam.visible
+	vr_rig.set_active(true)
+	vr_rig._laser_beam.visible = true
+	vr_rig.set_active_tool("curve_draw")
+	vr_rig._process(0.016)
+	var beam_off_curve: bool = not vr_rig._laser_beam.visible
+	vr_rig._laser_beam.visible = true
+	vr_rig.set_active_tool("orb_select")
+	vr_rig._process(0.016)
+	var beam_off_orb: bool = not vr_rig._laser_beam.visible
+	vr_rig.set_active_tool("select")
+	_check(beam_off_inact and beam_off_curve and beam_off_orb, "WaveC 5A P1-03: _laser_beam hidden when inactive, in curve_draw, and in orb_select")
+
+	# P1-04: SBTP non-hijack + monotonic revision guard
+	main_node._in_edit_mode = true
+	main_node._active_blender_ui_mode = "edit"
+	main_node._selection_mode = "vertex"
+	main_node._on_local_object_selected("WCCube", false)
+	main_node._on_topology_packet_received(_wc_make_sbtp("WCCube", 5, EditTopologyOverlay.SBTP_EDIT_ACTIVE, 1))
+	main_node._on_topology_packet_received(_wc_make_sbtp("WCSphere", 6, EditTopologyOverlay.SBTP_EDIT_ACTIVE, 1))
+	var stale_res: String = topo.apply_sbtp_packet(_wc_make_sbtp("WCCube", 3, EditTopologyOverlay.SBTP_EDIT_ACTIVE, 0), cube_node)
+	var tc_c: EditTopologyOverlay.TopologyCache = topo.get_topology("WCCube")
+	_check(topo._active_object_id == "WCCube" and topo._target_node == cube_node and topo.get_topology("WCSphere") != null and stale_res.is_empty() and tc_c != null and tc_c.revision == 5, "WaveC 5A P1-04: SBTP preserves local edit target, caches remote mesh, rejects stale revision")
+	main_node._in_edit_mode = false
+	main_node._active_blender_ui_mode = "object"
+	main_node._selection_mode = "object"
+
+	# P1-05: Remote peer failed cmd_ack gated
+	main_node.network.peer_id = "wc_peer_local"
+	wp.set_status_text("WCClean")
+	main_node._on_cmd_ack({"ok": false, "op": "extrude", "message": "RemoteErr", "sender_id": "wc_peer_other"})
+	var rem_gated: bool = (wp._status_text_cache == "WCClean")
+	main_node._on_cmd_ack({"ok": false, "op": "extrude", "message": "LocalErr", "sender_id": "wc_peer_local"})
+	_check(rem_gated and wp._status_text_cache == "LocalErr", "WaveC 5A P1-05: failed cmd_ack toast gated to local sender")
+	main_node.network.peer_id = saved_peer
+
+	# P1-31: Object-mode direct grip enters _try_begin_object_grab + stamp + clone-pull
+	vr_rig.set_active_tool("move")
+	rt.set_pose(&"aim", Transform3D(Basis.IDENTITY, Vector3(1.2, 1.2, 1.2)), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	rt.set_input(&"grip", 0.9)
+	vr_rig._process(0.016)
+	var entered_grab: bool = (vr_rig._grabbed_object_id == "WCCube")
+	var stamped: Array[String] = []
+	var cb_st := func(oid: String) -> void: stamped.append(oid)
+	vr_rig.stamp_duplicate_requested.connect(cb_st)
+	rt.set_input(&"trigger", 0.9)
+	vr_rig._process(0.016)
+	vr_rig.stamp_duplicate_requested.disconnect(cb_st)
+	rt.set_input(&"grip", 0.0); rt.set_input(&"trigger", 0.0)
+	vr_rig._process(0.016)
+	var cloned: Array[String] = []
+	var cb_cl := func(oid: String, _l: bool, _p: Vector3) -> void: cloned.append(oid)
+	vr_rig.clone_pull_requested.connect(cb_cl)
+	lt.set_input(&"ax_button", true)
+	rt.set_input(&"grip", 0.9)
+	vr_rig._process(0.016)
+	vr_rig.clone_pull_requested.disconnect(cb_cl)
+	lt.set_input(&"ax_button", false); rt.set_input(&"grip", 0.0)
+	vr_rig._process(0.016)
+	vr_rig.set_active_tool("select")
+	_check(entered_grab and stamped == ["WCCube"] and cloned == ["WCCube"], "WaveC 5A P1-31: Object-mode direct grip enables _try_begin_object_grab, Stamp Duplicate & Clone-Pull")
+
+	# P1-32 & P1-33: Quick actions & Desktop Pie prefixes + Desktop cancel revert
+	main_node._set_vr_mode(false, false, false)
+	var p32_ok: bool = true
+	for qa in ["repeat_last", "open_quick_favorites", "open_viewport_popovers"]:
+		wp.set_status_text("WCOk")
+		main_node._handle_quick_action(qa)
+		if wp._status_text_cache.begins_with("Unknown action"):
+			p32_ok = false
+	_check(p32_ok, "WaveC 5A P1-32: repeat_last/open_quick_favorites/open_viewport_popovers succeed cleanly")
+
+	var pie_tools: Array[String] = []
+	var pie_acts: Array[String] = []
+	var cb_pt := func(t: String) -> void: pie_tools.append(t)
+	var cb_pa := func(a: String) -> void: pie_acts.append(a)
+	dc.tool_selected_from_pie.connect(cb_pt)
+	dc.quick_action_requested.connect(cb_pa)
+	for sl in ["snap:selection_to_grid", "orient:LOCAL", "pivot:CURSOR", "prop_falloff:SMOOTH", "view:top", "tool:move"]:
+		dc._on_pie_slice_activated(sl)
+	dc.tool_selected_from_pie.disconnect(cb_pt)
+	dc.quick_action_requested.disconnect(cb_pa)
+	_check(pie_tools == ["move"] and ("snap:selection_to_grid" in pie_acts) and ("orient:LOCAL" in pie_acts), "WaveC 5A P1-33: all Desktop pie prefixes routed cleanly without corrupting _active_tool")
+
+	var dc_rev: Array[Dictionary] = []
+	var cb_dc := func(oid: String, pos: Vector3, _r: Quaternion, _s: Vector3, rec: bool) -> void: dc_rev.append({"oid": oid, "pos": pos, "rec": rec})
+	dc.object_transform_committed.connect(cb_dc)
+	var op0: Vector3 = cube_node.position
+	dc._gizmo_dragging = true; dc._gizmo_drag_mode = "move"; dc._gizmo_drag_node = cube_node
+	dc._gizmo_drag_start_pos = op0; dc._gizmo_drag_start_rot = cube_node.quaternion; dc._gizmo_drag_start_scale = cube_node.scale
+	dc._gizmo_drag_is_subobject = false; dc._gizmo_drag_armature_mode = ""
+	dc._gizmo_drag_multi_start = {"WCCube": {"node": cube_node, "pos": op0, "rot": cube_node.quaternion, "scale": cube_node.scale}}
+	dc._gizmo_drag_streamed = true
+	cube_node.position = op0 + Vector3(1.0, 0.0, 0.0)
+	dc.cancel_active_modal()
+	dc.object_transform_committed.disconnect(cb_dc)
+	_check(not dc_rev.is_empty() and (dc_rev[-1]["pos"] as Vector3).is_equal_approx(op0) and bool(dc_rev[-1]["rec"]) and cube_node.position.is_equal_approx(op0), "WaveC 5A P1-02: Desktop cancel_active_modal reverts streamed transform to Blender")
+
+	# P1-34: VR & Desktop Edit scale/rotate metadata (Global/Local/Normal)
+	vr_rig._gizmo_drag_start_basis_wr = Basis(Quaternion(Vector3.UP, 0.5))
+	gizmo.orientation = "global"
+	vr_rig._prepare_vr_subobj_scale_meta("x", true)
+	var mg: Dictionary = vr_rig.get_last_subobject_transform_meta()
+	gizmo.orientation = "local"
+	vr_rig._prepare_vr_subobj_scale_meta("x", true)
+	var ml: Dictionary = vr_rig.get_last_subobject_transform_meta()
+	gizmo.orientation = "normal"
+	vr_rig._prepare_vr_subobj_scale_meta("x", true)
+	var mn: Dictionary = vr_rig.get_last_subobject_transform_meta()
+	gizmo.orientation = "global"
+	_check(str(mg.get("space", "")) == "world" and str(ml.get("space", "")) == "local" and mn.has("basis_rot") and (mn["basis_rot"] as Array).size() == 4, "WaveC 5A P1-34: Edit scale/rotate passes space & 4-float basis_rot contract")
+
+	# P1-35 & P1-36: Input Router priority collisions & secondary flick / specialized radial kinds
+	main_node._set_vr_mode(true, false, false)
+	ir.process_frame(0.016)
+	var u_cnt: Array[int] = [0]
+	var cb_u := func() -> void: u_cnt[0] += 1
+	ir.undo_requested.connect(cb_u)
+	wp.open_context_radial(Transform3D(Basis.IDENTITY, Vector3(0.0, 1.2, -0.5)), "object", Vector3(0.0, 1.4, 0.0))
+	lt.set_input(&"primary", Vector2(-0.95, 0.0))
+	vr_rig._process(0.016)
+	wp.close_context_radial(false, Vector2.ZERO)
+	lt.set_input(&"primary", Vector2.ZERO)
+	ir.undo_requested.disconnect(cb_u)
+
+	var clr_cnt: Array[int] = [0]
+	var cb_clr := func() -> void: clr_cnt[0] += 1
+	ir.clear_selection_requested.connect(cb_clr)
+	vr_rig.begin_single_shot_modal("extrude", "select")
+	rt.set_input(&"by_button", true); vr_rig._process(0.016)
+	rt.set_input(&"by_button", false); vr_rig._process(0.016)
+	ir.clear_selection_requested.disconnect(cb_clr)
+
+	var qf_cnt: Array[int] = [0]
+	var sc_cnt: Array[int] = [0]
+	var cb_qf := func() -> void: qf_cnt[0] += 1
+	var cb_sc := func() -> void: sc_cnt[0] += 1
+	ir.quick_favorites_requested.connect(cb_qf)
+	ir.scope_toggle_requested.connect(cb_sc)
+	lt.set_input(&"ax_button", true); lt.set_input(&"by_button", true)
+	ir.process_frame(0.02); ir.process_frame(0.18)
+	lt.set_input(&"ax_button", false); lt.set_input(&"by_button", false)
+	ir.process_frame(0.02)
+	ir.quick_favorites_requested.disconnect(cb_qf)
+	ir.scope_toggle_requested.disconnect(cb_sc)
+	_check(u_cnt[0] == 0 and clr_cnt[0] == 0 and qf_cnt[0] == 1 and sc_cnt[0] == 0, "WaveC 5A P1-35: Input Router priority collisions resolved cleanly")
+
+	main_node._active_blender_ui_mode = "gp3_draw"; main_node._active_tool = "gp3_draw"
+	var flk_kinds: Array[String] = []
+	var cb_flk := func(_o: Transform3D, _r: Transform3D, _s: Vector2) -> void: flk_kinds.append(main_node._resolve_active_radial_context_kind())
+	ir.context_radial_flicked.connect(cb_flk)
+	lt.set_input(&"trigger", 0.9); ir.process_frame(0.016)
+	rt.set_input(&"ax_button", true); ir.process_frame(0.016)
+	rt.set_input(&"primary", Vector2(0.0, 0.95)); ir.process_frame(0.016)
+	rt.set_input(&"ax_button", false); ir.process_frame(0.016)
+	ir.context_radial_flicked.disconnect(cb_flk)
+	lt.set_input(&"trigger", 0.0); rt.set_input(&"primary", Vector2.ZERO); ir.process_frame(0.016)
+	main_node._active_tool = "select"; main_node._active_blender_ui_mode = "object"
+	_check(flk_kinds == ["gp3_secondary"], "WaveC 5A P1-36: Secondary eyes-free flick resolves gp3_secondary")
+
+	# P1-38: Thumbstick Move/Scale lease + throttle + undo + active_grab_ids cleanup
+	var stl_a: Array[String] = []
+	var stl_r: Array[String] = []
+	var stl_u: Array[bool] = []
+	var cb_sa := func(o: String) -> void: stl_a.append(o)
+	var cb_sr := func(o: String) -> void: stl_r.append(o)
+	var cb_su := func(_o: String, _p: Vector3, _r: Quaternion, _s: Vector3, rec: bool) -> void: stl_u.append(rec)
+	vr_rig.object_lease_requested.connect(cb_sa)
+	vr_rig.object_lease_released.connect(cb_sr)
+	vr_rig.object_transform_committed.connect(cb_su)
+	vr_rig.set_active_tool("move")
+	vr_rig._process_dominant_thumbstick_tools(Vector2(0.85, 0.0), 0.016)
+	vr_rig._process_dominant_thumbstick_tools(Vector2(0.85, 0.0), 0.016)
+	var emits_32ms: int = stl_u.size()
+	vr_rig._process_dominant_thumbstick_tools(Vector2.ZERO, 0.016)
+	vr_rig.set_active_tool("scale")
+	vr_rig._process_dominant_thumbstick_tools(Vector2(0.85, 0.0), 0.016)
+	var scale_grab_set: bool = not mb._active_grab_ids.is_empty()
+	vr_rig.set_active_tool("select")
+	vr_rig.object_lease_requested.disconnect(cb_sa)
+	vr_rig.object_lease_released.disconnect(cb_sr)
+	vr_rig.object_transform_committed.disconnect(cb_su)
+	_check(("WCCube" in stl_a) and ("WCCube" in stl_r) and emits_32ms <= 1 and not stl_u.is_empty() and stl_u[-1] and scale_grab_set and mb._active_grab_ids.is_empty(), "WaveC 5A P1-38: Thumbstick Move/Scale leases, throttling, undo & active_grab_ids clean")
+
+	# P1-39: VR extrude_pull & Desktop Lasso world_root scale/inverse
+	main_node.world_root.global_transform = Transform3D(Basis.from_scale(Vector3(0.25, 0.25, 0.25)), Vector3(2.0, 0.0, 0.0))
+	rt.set_pose(&"aim", Transform3D(Basis.IDENTITY, Vector3(0.3, 1.2, -0.4)), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	vr_rig._gizmo_dragging = true; vr_rig._gizmo_drag_mode = "extrude_pull"; vr_rig._gizmo_drag_axis_id = "n"
+	vr_rig._gizmo_drag_axis_world = Vector3.UP; vr_rig._gizmo_drag_last_pos = vr_rig.right_controller.global_position
+	vr_rig._gizmo_drag_last_rot = Quaternion.IDENTITY; vr_rig._gizmo_drag_total_move = 0.0; vr_rig._gizmo_drag_accum_delta = Vector3.ZERO
+	vr_rig._active_tool = "move"
+	rt.set_pose(&"aim", Transform3D(Basis.IDENTITY, Vector3(0.3, 1.3, -0.4)), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	vr_rig._process_v2_gizmo_handles(vr_rig.right_controller, Vector3.ZERO, Vector3.FORWARD, Vector3.ZERO, true, Vector2.ZERO, 0.016)
+	var ep_ok: bool = absf(vr_rig._gizmo_drag_total_move - 0.40) < 0.02
+	vr_rig._finish_or_cancel_gizmo_drag(false); vr_rig._active_tool = "select"
+	main_node._set_vr_mode(false, false, false)
+	var las_cams: Array[Dictionary] = []
+	var cb_las := func(_p: Array, _a: String, cd: Dictionary) -> void: las_cams.append(cd)
+	dc.lasso_select_requested.connect(cb_las)
+	dc._lasso_points = PackedVector2Array([Vector2(10, 10), Vector2(100, 10), Vector2(100, 100)])
+	dc._commit_lasso_drag()
+	dc.lasso_select_requested.disconnect(cb_las)
+	var exp_cam: Vector3 = main_node.world_root.global_transform.affine_inverse() * dc.camera.global_transform.origin
+	var got_a: Array = las_cams[0].get("cam_pos", [0.0, 0.0, 0.0]) as Array if not las_cams.is_empty() else [0.0, 0.0, 0.0]
+	_check(ep_ok and Vector3(float(got_a[0]), float(got_a[1]), float(got_a[2])).distance_to(exp_cam) < 0.05, "WaveC 5A P1-39: VR extrude_pull & Desktop Lasso respect world_root transform")
+	main_node.world_root.global_transform = Transform3D.IDENTITY
+
+	# P0-14 / P1-40 / P1-42 / P1-43 / P1-45: Weight Paint, NodeGraph hide, Timeline target, Prop-to-Bone
+	main_node._last_blender_ctx_sig = ""
+	main_node._apply_blender_context({"active_object": "WCCube", "ui_context_mode": "weight_paint", "selection_type": "MESH", "edit_select_mode": "object"}, "")
+	var wp_ent: bool = mb._weight_paint_visual_mode and uv_paint.active_mode == "weight_paint" and uv_paint.weight_group_name == ""
+	main_node._on_local_object_selected("WCRig1", false)
+	var wp_arm_keep: bool = (uv_paint.target_object_id == "WCCube")
+	main_node._apply_blender_context({"active_object": "WCCube", "ui_context_mode": "object", "selection_type": "MESH", "edit_select_mode": "object"}, "")
+	main_node._on_local_object_selected("WCSphere", false)
+	var tl_sync: bool = (timeline._active_target_object == "WCSphere")
+	main_node._on_local_object_selected("WCCube", false)
+	main_node._set_vr_mode(true, false, false)
+	main_node.world_root.global_transform = Transform3D(Basis.IDENTITY, Vector3(10.0, 0.0, 0.0))
+	cube_node.position = Vector3(0.0, 1.0, 0.0)
+	rt.set_pose(&"aim", Transform3D(Basis.IDENTITY, Vector3(0.3, 1.2, -0.4)), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	vr_rig._grabbed_object_id = "WCCube"; vr_rig._grabbed_node = cube_node
+	vr_rig._grab_hand_inv_start = vr_rig.right_controller.global_transform.affine_inverse()
+	vr_rig._grab_obj_global_start = cube_node.global_transform; vr_rig._grab_reel_offset = 0.0; vr_rig._grab_multi_rel.clear(); vr_rig._grab_hand_locked = false
+	vr_rig._update_object_grab(vr_rig.right_controller, Vector3.FORWARD, Vector2.ZERO, 0.016)
+	var snap_ok: bool = arm_mgr.is_prop_near_bone()
+	vr_rig._end_object_grab(false)
+	main_node.world_root.global_transform = Transform3D.IDENTITY
+	_check(wp_ent and wp_arm_keep and not mb._weight_paint_visual_mode and tl_sync and snap_ok, "WaveC 5A P0-14/P1-40/P1-43/P1-45: Weight Paint, Timeline target & Prop-to-Bone offset snap")
+
+	# P1-46 & P1-47: OpenXR lifecycle signals, tracker_removed, NaN presence guard
+	main_node._xr_signals_connected = false
+	main_node._set_vr_mode(true, false, false)
+	var lfc4_sig: bool = mock_xr.is_connected(&"session_focussed", Callable(main_node, &"_on_xr_session_focussed")) and mock_xr.is_connected(&"session_visible", Callable(main_node, &"_on_xr_session_visible")) and mock_xr.is_connected(&"session_loss_pending", Callable(main_node, &"_on_xr_session_loss_pending")) and mock_xr.is_connected(&"pose_recentered", Callable(main_node, &"_on_xr_pose_recentered"))
+	vr_rig._begin_gizmo_drag("move", "free", Vector3.ZERO, vr_rig.right_controller, cube_node, "object")
+	mock_xr.session_visible.emit()
+	var vis_can: bool = not vr_rig._gizmo_dragging
+	vr_rig._begin_gizmo_drag("move", "free", Vector3.ZERO, vr_rig.right_controller, cube_node, "object")
+	mock_xr.session_stopping.emit()
+	var stop_rec: bool = (not main_node._is_vr_mode) and (not main_node.get_viewport().use_xr) and dc.is_active() and dc.camera.current
+	_check(lfc4_sig and vis_can and stop_rec, "WaveC 5A P1-46: OpenXR lifecycle signals cancel grabs & recover Desktop cleanly")
+
+	main_node._set_vr_mode(true, false, false)
+	vr_rig._begin_gizmo_drag("move", "free", Vector3.ZERO, vr_rig.right_controller, cube_node, "object")
+	XRServer.remove_tracker(rt)
+	var tr_can: bool = not vr_rig._gizmo_dragging
+	vr_rig.right_controller.global_position = Vector3(NAN, INF, -NAN)
+	var snap: Dictionary = vr_rig.get_presence_snapshot(main_node.world_root)
+	var pp: Dictionary = snap["primary_pointer"] as Dictionary
+	_check(tr_can and (snap["cam_pos"] as Vector3).is_finite() and not bool(pp.get("active", true)), "WaveC 5A P1-47: tracker_removed cancels grab & presence guards NaN/untracked pose")
+	vr_rig.right_controller.global_position = Vector3(0.3, 1.2, -0.4)
+
+	XRServer.remove_tracker(lt)
+	main_node._set_vr_mode(false, false, false)
+	main_node._xr_interface_override = null
+	mock_xr.uninitialize()
+	main_node.world_root.global_transform = saved_world
+	main_node.network.peer_id = saved_peer
+
+
+func test_phase2_wave_c_5b(main_node: Node) -> void:
+	var wp: UIWorkspacePalette = main_node.workspace_palette
+	var wm: SpatialWindowManager = main_node.window_mgr
+	var ir: VRInputRouter = main_node.vr_rig.input_router
+	var gizmo: SpatialTransformGizmo = main_node.transform_gizmo
+	var orig_net: SpatialNetworkClient = main_node.network
+	var orig_mb: SpatialMeshBuilder = main_node.mesh_builder
+	var saved_world: Transform3D = main_node.world_root.global_transform
+
+	# P0-11: F9 window != radial puppet & F9UndoBtn emits action_requested("undo")
+	wp.toggle_f9_window(Transform3D.IDENTITY, Vector3(0.0, 1.4, 1.2))
+	var f9_open_ok: bool = wp.is_f9_window_open() and (not wp.is_radial_puppet_open())
+	var a_hits: Array[String] = []
+	var t_hits: Array[String] = []
+	var cb_a := func(a: String) -> void: a_hits.append(a)
+	var cb_t := func(t: String) -> void: t_hits.append(t)
+	wp.action_requested.connect(cb_a)
+	wp.tool_selected.connect(cb_t)
+	var f9_panel: SpatialWindowManager.SpatialPanel = wm.get_panel("f9_adjust_panel")
+	var undo_btn: Button = f9_panel.root_control.find_child("F9UndoBtn", true, false) as Button if f9_panel != null else null
+	if undo_btn != null:
+		undo_btn.pressed.emit()
+	wp.action_requested.disconnect(cb_a)
+	wp.tool_selected.disconnect(cb_t)
+	wp.close_f9_window()
+	_check(f9_open_ok and ("undo" in a_hits) and not ("undo" in t_hits), "WaveC 5B P0-11: F9 window separate from radial puppet & F9UndoBtn emits action_requested('undo')")
+
+	# P0-12: cursor_snap_requested world->local->Blender swizzle
+	var spy_net := WaveCSpyNetworkClient.new()
+	var spy_mb := WaveCSpyMeshBuilder.new()
+	root.add_child(spy_net)
+	root.add_child(spy_mb)
+	main_node.network = spy_net
+	main_node.mesh_builder = spy_mb
+	main_node.world_root.global_transform = Transform3D(Basis.IDENTITY, Vector3(2.0, 1.0, -3.0))
+	ir.cursor_snap_requested.emit(Vector3(2.0, 1.0, -1.0), Vector3(0.0, 0.0, -1.0))
+	var mpos: Variant = main_node.get_meta(&"cursor_3d_pos", Vector3.ZERO)
+	var found_cur: bool = false
+	for c in spy_net.sent_cmds:
+		if str(c.get("op", "")) == "scene_object_ext":
+			var p: Dictionary = c.get("params", {}) as Dictionary
+			if str(p.get("action", "")) == "set_cursor":
+				var loc: Array = p.get("location", []) as Array
+				if loc.size() == 3 and absf(float(loc[0]) - 2.0) < 0.01 and absf(float(loc[1]) - 2.0) < 0.01 and absf(float(loc[2]) - 1.0) < 0.01:
+					found_cur = true
+	_check(mpos is Vector3 and (mpos as Vector3).distance_to(Vector3(2.0, 1.0, -2.0)) < 0.01 and gizmo.cursor_3d_pos.distance_to(Vector3(4.0, 2.0, -5.0)) < 0.01 and found_cur, "WaveC 5B P0-12: cursor snap updates local meta, world gizmo & Blender-swizzled set_cursor")
+	main_node.world_root.global_transform = saved_world
+	main_node.mesh_builder = orig_mb
+
+	# P0-16: MenuCatalog texture_paint tiles & 8-slice desktop mode pie
+	var sc_ids: Array[String] = []
+	for t in _WC_MenuCatalog.get_workspace_tiles("Sculpt & Draw"):
+		if t is Array and (t as Array).size() > 0:
+			sc_ids.append(str((t as Array)[0]))
+	var pie_ids: Array[String] = []
+	for sl in _WC_MenuCatalog.get_desktop_pie_slices("mode"):
+		pie_ids.append(str(sl.get("id", "")))
+	_check(("act:mode:texture_paint" in sc_ids) and not ("act:mode:paint" in sc_ids) and ("mode:texture_paint" in pie_ids) and ("mode:draw" in pie_ids), "WaveC 5B P0-16: MenuCatalog uses act:mode:texture_paint and 8-slice mode pie")
+
+	# P1-10: gui_handoff_ready_received & 11 host event signals wired
+	var handoff_fired: Array[bool] = [false]
+	var cb_h := func(_d: Dictionary) -> void: handoff_fired[0] = true
+	orig_net.gui_handoff_ready_received.connect(cb_h)
+	orig_net._handle_text_packet(JSON.stringify({"type": "gui_handoff_ready", "target_gui": true, "was_background": true}))
+	orig_net.gui_handoff_ready_received.disconnect(cb_h)
+	var all_sigs_wired: bool = true
+	for s in [&"gp3_layers_state_received", &"mask_list_received", &"light_linking_state_received", &"bake_result_received", &"blend_contents_state_received", &"bone_collections_state_received", &"pose_assets_state_received", &"keying_sets_state_received", &"timeline_markers_received", &"reload_strips_received", &"host_event_received"]:
+		if orig_net.get_signal_connection_list(s).size() < 1:
+			all_sigs_wired = false
+	_check(handoff_fired[0] and all_sigs_wired, "WaveC 5B P1-10: gui_handoff_ready_received & all 11 host event signals wired")
+
+	# P1-36: Secondary flick, Tap-Toggle sync & OpenXR hole-punch guard
+	main_node._in_edit_mode = true
+	main_node._active_blender_ui_mode = "edit"
+	ir._a_secondary_active = true
+	var r_acts: Array[String] = []
+	var cb_r := func(a: String) -> void: r_acts.append(a)
+	wp.context_radial_action.connect(cb_r)
+	ir.context_radial_flicked.emit(Transform3D.IDENTITY, Transform3D(Basis.IDENTITY, Vector3(0.0, 0.25, 0.0)), Vector2.ZERO)
+	ir._a_secondary_active = false
+	wp.context_radial_action.disconnect(cb_r)
+	main_node._in_edit_mode = false
+	main_node._active_blender_ui_mode = "object"
+	ir.radial_tap_toggle_mode = true; ir._a_toggle_open = true
+	wp.open_context_radial(Transform3D.IDENTITY, "object", Vector3(0.0, 1.4, 1.2))
+	var ov_on: bool = wm.is_3d_overlay_active()
+	wp.abort_context_radial()
+	var ov_off: bool = not wm.is_3d_overlay_active()
+	var tt_clr: bool = not ir._a_toggle_open
+	ir.radial_tap_toggle_mode = false
+	_check(("knife_cut" in r_acts) and not ("extrude" in r_acts) and tt_clr and ov_on and ov_off and ContextRadialMenu.resolve_secondary_kind("gp3_draw") == "gp3_secondary", "WaveC 5B P1-36: secondary flick, Tap-Toggle sync & SpatialWindowManager 3D overlay guard")
+
+	# P1-37: Status strip Idle lifecycle & disconnect modal reset (disconnect toast preserved until timeout)
+	wp.set_modal_prompt("Extrude Modal")
+	var mp_on: bool = wp.is_modal_prompt_active()
+	wp.clear_modal_prompt("Done")
+	wp._on_status_idle_timeout()
+	var mp_idle: bool = wp.is_status_idle()
+	main_node._modal_banner.text = "GRAB"; main_node._modal_banner.visible = true
+	main_node._on_disconnected_from_relay("wc5b_disc")
+	var disc_toast_ok: bool = (not wp.is_modal_prompt_active()) and str(wp._status_text_cache).contains("Disconnected:")
+	wp._on_status_idle_timeout()
+	_check(mp_on and mp_idle and not main_node._modal_banner.visible and disc_toast_ok and wp.is_status_idle(), "WaveC 5B P1-37: status strip modal prompt, disconnect toast preserved & auto-idle")
+
+	# P1-40: weight_group_selected emits once & respects Object Mode
+	spy_net.sent_cmds.clear()
+	main_node._active_blender_ui_mode = "object"
+	main_node.uv_paint.active_mode = ""
+	main_node.uv_paint.target_object_id = "WCCube"
+	main_node.topo_overlay.set_weight_overlay_enabled(false)
+	main_node.properties_panel.weight_group_selected.emit("WCCube", "Spine")
+	_check(spy_net.find_op("weight_set_active_group").size() == 1 and main_node.uv_paint.weight_group_name == "Spine" and not bool(main_node.topo_overlay.get("_weight_overlay_enabled")), "WaveC 5B P1-40: weight_group_selected emits once & preserves Object Mode heatmap off")
+
+	main_node.network = orig_net
+	spy_mb.free()
+	spy_net.free()
+
+
+func test_phase2_wave_c_6a(main_node: Node) -> void:
+	var orig_net: SpatialNetworkClient = main_node.network
+	var saved_world: Transform3D = main_node.world_root.global_transform
+	var saved_sel: String = main_node._selected_object_id
+
+	# P0-06: SBTX signed-64 overflow, 1M OOM dirty tile & OOB clip
+	var ov_pkt: PackedByteArray = _wc_make_sbtx(1, 0, 1, 0, 0, 0x40000000, 0x80000000, PackedByteArray())
+	var oom_pkt: PackedByteArray = _wc_make_sbtx(2, 0, 1, 1000000, 1000000, 1, 1, PackedByteArray([255, 0, 0, 255]))
+	var uv_ov: Dictionary = SpatialUVPaintController.decode_sbtx_packet(ov_pkt)
+	var ld_ov: Dictionary = UIRenderLookDevPanel.decode_sbtx_packet(_wc_make_sbtx(8, 0, 1, 0, 0, 0x40000000, 0x80000000, PackedByteArray()))
+	var uv_oom: Dictionary = SpatialUVPaintController.decode_sbtx_packet(oom_pkt)
+	var tmp_uv := SpatialUVPaintController.new()
+	root.add_child(tmp_uv)
+	tmp_uv._ensure_local_canvas("ClipCanvas", 512, 512)
+	tmp_uv.target_object_id = "ClipCanvas"
+	var tile_b := PackedByteArray(); tile_b.resize(64 * 64 * 4)
+	for i in range(0, tile_b.size(), 4):
+		tile_b[i] = 255; tile_b[i + 3] = 255
+	var dec_tile: Dictionary = SpatialUVPaintController.decode_sbtx_packet(_wc_make_sbtx(2, 0, 0x2222, 500, 500, 64, 64, tile_b))
+	if bool(dec_tile.get("ok", false)):
+		tmp_uv._apply_decoded_sbtx_on_main(int(dec_tile["flags"]), int(dec_tile["ahash"]), str(dec_tile["ahash_hex"]), int(dec_tile["rx"]), int(dec_tile["ry"]), int(dec_tile["rw"]), int(dec_tile["rh"]), dec_tile["image"] as Image)
+	var cimg: Image = (tmp_uv._local_textures.get("ClipCanvas", {}) as Dictionary).get("image", null) as Image
+	_check(not bool(uv_ov.get("ok", true)) and not bool(ld_ov.get("ok", true)) and not bool(uv_oom.get("ok", true)) and cimg != null and cimg.get_width() == 512 and cimg.get_pixel(505, 505).r > 0.9, "WaveC 6A P0-06: SBTX rejects overflow/OOM and clips OOB dirty tiles safely")
+
+	# P0-04: 2048x2048 PNG SBTX decode + UIUVEditorPanel sync
+	var img2k: Image = Image.create(2048, 2048, false, Image.FORMAT_RGBA8)
+	img2k.fill(Color(0.25, 0.65, 0.90, 1.0))
+	var dec2k: Dictionary = SpatialUVPaintController.decode_sbtx_packet(_wc_make_sbtx(1, 1, 777, 0, 0, 2048, 2048, img2k.save_png_to_buffer()))
+	var dimg2k: Image = dec2k.get("image", null) as Image
+	var uv_ed_ok: bool = false
+	if dimg2k != null and dimg2k.get_width() == 2048:
+		var tex2k: ImageTexture = ImageTexture.create_from_image(dimg2k)
+		main_node.uv_editor.set_canvas_texture(tex2k)
+		uv_ed_ok = int(main_node.uv_editor._img_w_spin.value) == 2048 and int(main_node.uv_editor._img_h_spin.value) == 2048
+	_check(bool(dec2k.get("ok", false)) and uv_ed_ok, "WaveC 6A P0-04: 2K PNG SBTX decodes cleanly and syncs UIUVEditorPanel spinboxes")
+
+	# P0-12 & P1-05: SpatialMeshBuilder.raycast_meshes() & SBMS revision monotonic guard
+	var tmp_mb := SpatialMeshBuilder.new()
+	root.add_child(tmp_mb)
+	tmp_mb.apply_binary_mesh(_wc_make_sbms_quad("QuadMesh", 5, Vector3(0.0, 1.0, -2.0)))
+	var rhit: Dictionary = tmp_mb.raycast_meshes(Vector3(0.0, 1.0, 0.0), Vector3(0.0, 0.0, -1.0), 10.0)
+	var rmiss: Dictionary = tmp_mb.raycast_meshes(Vector3(10.0, 10.0, 10.0), Vector3(0.0, 1.0, 0.0), 10.0)
+	tmp_mb.apply_binary_mesh(_wc_make_sbms_quad("QuadMesh", 3, Vector3(9.0, 0.0, 0.0)))
+	var stale_rej: bool = tmp_mb._entries["QuadMesh"].revision == 5
+	tmp_mb.apply_scene_state({"revision": 5, "objects": [{"object_id": "QuadMesh", "obj_type": "MESH"}]})
+	tmp_mb.apply_scene_state({"revision": 1, "objects": [{"object_id": "QuadMesh", "obj_type": "MESH"}]})
+	tmp_mb.apply_binary_mesh(_wc_make_sbms_quad("QuadMesh", 1, Vector3(1.0, 0.0, 0.0)))
+	var epoch_ok: bool = tmp_mb._entries["QuadMesh"].revision == 1
+	tmp_mb.clear_all()
+	_check(bool(rhit.get("hit", false)) and str(rhit.get("object_id", "")) == "QuadMesh" and rmiss.is_empty() and stale_rej and epoch_ok and tmp_mb._entries.is_empty(), "WaveC 6A P0-12/P1-05: raycast_meshes triangle hit + SBMS revision guard & epoch reset")
+	tmp_mb.free()
+
+	# P0-14: weight_paint_stroke record_undo & default empty weight_group_name
+	var w_cmds: Array[Dictionary] = []
+	var cb_w := func(op: String, oid: String, p: Dictionary) -> void: w_cmds.append({"op": op, "oid": oid, "params": p.duplicate(true)})
+	tmp_uv.command_requested.connect(cb_w)
+	var def_empty: bool = (tmp_uv.weight_group_name == "")
+	tmp_uv.active_mode = "weight_paint"; tmp_uv.target_object_id = "WCCube"
+	tmp_uv._pending_weight_hits.append([0.1, 0.5, 0.2])
+	tmp_uv._flush_pending_batches(false)
+	tmp_uv._flush_pending_batches(true)
+	tmp_uv.command_requested.disconnect(cb_w)
+	_check(def_empty and w_cmds.size() == 2 and bool(w_cmds[0]["params"].get("record_undo", true)) == false and str(w_cmds[0]["params"].get("group_name", "")) == "" and bool(w_cmds[1]["params"].get("record_undo", false)) == true and (w_cmds[1]["params"].get("hits", [1]) as Array).is_empty(), "WaveC 6A P0-14: weight_paint_stroke record_undo boundary & empty default group_name")
+	tmp_uv.free()
+
+	# P0-15: UIAdjustLastOpPanel canonical 'offset' key & unsupported schema
+	var def_props: Array = UIAdjustLastOpPanel.DEFAULT_SCHEMA.get("props", []) as Array
+	var first_key: String = str((def_props[0] as Dictionary).get("prop", "")) if not def_props.is_empty() else ""
+	var f9_r := Node3D.new()
+	root.add_child(f9_r)
+	var f9_wm := SpatialWindowManager.new(); f9_r.add_child(f9_wm)
+	var f9_p := UIAdjustLastOpPanel.new(); f9_r.add_child(f9_p); f9_p.setup(f9_wm, null)
+	var f9_cmds: Array[String] = []
+	f9_p.command_requested.connect(func(op: String, _o: String, _p: Dictionary) -> void: f9_cmds.append(op))
+	f9_p.apply_last_op_schema({"op": "select_all", "label": "select_all", "supported": false, "props": []})
+	var p_root: Control = f9_wm.get_panel(UIAdjustLastOpPanel.PANEL_ID).root_control
+	var apply_b: Button = p_root.find_child("F9ApplyBtn", true, false) as Button
+	var cancel_b: Button = p_root.find_child("F9CancelBtn", true, false) as Button
+	var unadj_dis: bool = apply_b != null and apply_b.disabled
+	cancel_b.pressed.emit()
+	var zero_unadj_undo: bool = f9_cmds.is_empty()
+	f9_p.apply_last_op_schema({"op": "bevel", "label": "Bevel", "object_id": "WCCube", "supported": true, "props": [{"prop": "offset", "label": "Width", "kind": "FLOAT", "value": 0.1}]})
+	f9_p._live_applied = true
+	cancel_b.pressed.emit(); cancel_b.pressed.emit()
+	_check(first_key == "offset" and unadj_dis and zero_unadj_undo and f9_cmds.count("undo") == 1, "WaveC 6A P0-15: AdjustLastOp canonical 'offset', unsupported guard & single-undo cancel")
+	f9_r.free()
+
+	# P0-16 / P0-17 / P1-07 / P1-11 / P1-39 / P1-40 / P1-42 via SpatialActionDispatcher
+	var spy_net := WaveCSpyNetworkClient.new()
+	root.add_child(spy_net)
+	main_node.network = spy_net
+	var disp := _WC_ActionDispatcher.new(main_node)
+	main_node.mesh_builder.apply_scene_state({
+		"objects": [{"object_id": "WCCube", "name": "WCCube", "obj_type": "MESH", "bound_armature": "WCRig1"}],
+		"cameras": [{"name": "WCCam", "pos": [0, 1, 3], "rot": [0, 0, 0, 1], "lens": 50.0, "active": true}],
+	})
+	main_node._on_local_object_selected("WCCam", false)
+	spy_net.sent_cmds.clear()
+	for bad_m in ["mode:edit", "mode:sculpt", "mode:weight_paint", "mode:texture_paint", "mode:pose"]:
+		disp.dispatch(bad_m)
+	var cam_refused: bool = spy_net.sent_cmds.is_empty() and main_node._active_blender_ui_mode == "object"
+
+	main_node._on_local_object_selected("WCCube", false)
+	var mesh_modes_ok: bool = true
+	for spec in [["mode:paint", "texture_paint"], ["mode:texture_paint", "texture_paint"], ["mode:vertex_paint", "vertex_paint"], ["mode:sculpt", "sculpt"], ["mode:weight_paint", "weight_paint"], ["mode:gp3_draw", "gp3_draw"]]:
+		disp.dispatch(str(spec[0]))
+		if main_node._active_blender_ui_mode != str(spec[1]):
+			mesh_modes_ok = false
+	disp.dispatch("mode:object")
+	_check(cam_refused and mesh_modes_ok, "WaveC 6A P0-16: Camera refuses incompatible modes & Mesh paint/sculpt/gp3 modes enter cleanly")
+
+	# P0-17: Compositor ops with empty oid
+	main_node._selected_object_id = ""
+	spy_net.sent_cmds.clear()
+	for ca in ["open_compositor_nodes", "node_mute", "node_cat_math", "pack_nodes"]:
+		disp.dispatch(ca)
+	var comp_ok: bool = spy_net.find_op("unpack_node_tree").size() >= 1 and spy_net.find_op("node_mute").size() >= 1 and spy_net.find_op("pack_node_tree").size() >= 1
+	_check(comp_ok, "WaveC 6A P0-17: Compositor node actions dispatch cleanly with empty object_id")
+
+	# P1-07 & P1-11: paint_blend_toggle + erase_alpha dab + mask_add_spline/mask_delete
+	main_node.uv_paint.paint_blend_mode = "draw"
+	disp.dispatch("paint_blend_toggle")
+	var bm1: String = main_node.uv_paint.paint_blend_mode
+	disp.dispatch("paint_blend_toggle")
+	var bm2: String = main_node.uv_paint.paint_blend_mode
+	var erec: Dictionary = main_node.uv_paint._ensure_local_canvas("WCErase", 64, 64)
+	var eimg: Image = erec["image"] as Image
+	eimg.fill(Color(1.0, 0.5, 0.2, 1.0))
+	main_node.uv_paint._stamp_local_dab("WCErase", Vector2(0.5, 0.5), 0.2, Color.RED, 1.0, 0.9, "erase_alpha")
+	spy_net.sent_cmds.clear()
+	disp.dispatch("mask_add_spline")
+	disp.dispatch("mask_delete")
+	var m_ops: Array[Dictionary] = spy_net.find_op("mask_op")
+	_check(bm1 == "erase_alpha" and bm2 == "draw" and eimg.get_pixel(32, 32).a < 0.5 and m_ops.size() == 2 and str(m_ops[0]["params"].get("action", "")) == "add_shape" and str(m_ops[1]["params"].get("action", "")) == "delete_mask", "WaveC 6A P1-07/P1-11: paint_blend_toggle erase_alpha dab & mask_add_spline/mask_delete")
+
+	# P1-39 & P1-40: align_camera_to_view world_root-local & Armature guard on uv_paint.target_object_id
+	main_node.world_root.global_transform = Transform3D(Basis(Vector3.UP, PI * 0.5).scaled(Vector3(2.0, 2.0, 2.0)), Vector3(1.0, 2.0, 3.0))
+	main_node._is_vr_mode = false
+	spy_net.sent_cmds.clear()
+	disp.dispatch("align_camera_to_view")
+	var c_ops: Array[Dictionary] = spy_net.find_op("set_camera_props")
+	var want_xf: Transform3D = main_node.world_root.global_transform.affine_inverse() * main_node.desktop_ctrl.camera.global_transform
+	var align_ok: bool = false
+	if c_ops.size() == 1:
+		var cp: Dictionary = c_ops[0]["params"] as Dictionary
+		var pa: Array = cp.get("pos", []) as Array
+		if str(c_ops[0]["object_id"]) == "" and bool(cp.get("align_to_view", false)) and pa.size() == 3:
+			align_ok = Vector3(float(pa[0]), float(pa[1]), float(pa[2])).distance_to(want_xf.origin) < 0.02
+	main_node.uv_paint.target_object_id = "WCCube"
+	main_node.uv_paint.target_object_id = "WCRig1"
+	var arm_guard_ok: bool = (main_node.uv_paint.target_object_id == "WCCube")
+	_check(align_ok and arm_guard_ok, "WaveC 6A P1-39/P1-40: align_camera_to_view world_root-local & uv_paint Armature guard")
+
+	main_node.node_graph.set_graph_visible(false)
+	main_node.world_root.global_transform = saved_world
+	main_node.network = orig_net
+	main_node._selected_object_id = saved_sel
+	spy_net.free()
+
+
+func test_phase2_wave_c_6b() -> void:
+	var r := Node3D.new()
+	r.name = "WaveC6BTestRoot"
+	root.add_child(r)
+
+	var wm := SpatialWindowManager.new(); r.add_child(wm)
+	var ng := SpatialNodeGraph.new(); r.add_child(ng)
+	var sidebar := UINodeSidebarPanel.new(); r.add_child(sidebar); sidebar.setup(wm)
+	var tl := SpatialTimeline.new(); r.add_child(tl); tl.setup(wm)
+	var props := UIPropertiesPanel.new(); r.add_child(props); props.setup(wm, null)
+	var insp := UIEditorInspectorPanel.new(); r.add_child(insp); insp.setup(wm, null)
+	var vse := UIVSEPanel.new(); r.add_child(vse); vse.setup(wm)
+	var mt := UIMotionTrackPanel.new(); r.add_child(mt); mt.setup(wm)
+
+	# P0-17: COMPOSITOR with empty oid on SpatialNodeGraph & UINodeSidebarPanel
+	var ng_cmds: Array[Dictionary] = []
+	ng.command_requested.connect(func(op: String, oid: String, p: Dictionary) -> void: ng_cmds.append({"op": op, "oid": oid, "params": p}))
+	ng.apply_node_tree_state({"object_id": "", "tree_kind": "COMPOSITOR", "packed": true, "nodes": [], "links": []}, Vector3.ZERO)
+	ng.toggle_pack()
+	var saw_comp_unp: bool = false
+	for c in ng_cmds:
+		if str(c["op"]) == "unpack_node_tree" and str(c["oid"]) == "" and str((c["params"] as Dictionary).get("tree_kind", "")) == "COMPOSITOR":
+			saw_comp_unp = true
+	var sb_cmds: Array[String] = []
+	sidebar.command_requested.connect(func(op: String, _oid: String, _p: Dictionary) -> void: sb_cmds.append(op))
+	sidebar.sync_tree_state({"object_id": "", "tree_kind": "COMPOSITOR", "nodes": [{"name": "Render Layers", "label": "Render Layers", "inputs": [{"name": "Fac", "identifier": "Fac", "type": "VALUE", "value": 0.5, "is_linked": false}]}], "links": [], "catalog": []}, "Render Layers")
+	sidebar.call(&"_emit_tree_op", "node_frame", {})
+	sidebar.call(&"_emit_node_props", {"mute": true})
+	sidebar.call(&"_emit_socket_value", "Fac", 0.75)
+	_check(saw_comp_unp and ("node_frame" in sb_cmds) and ("set_node_props" in sb_cmds) and ("set_node_input" in sb_cmds), "WaveC 6B P0-17: SpatialNodeGraph & UINodeSidebarPanel support empty-oid COMPOSITOR")
+
+	# P1-02: cancel_active_wire_drag
+	ng.begin_wire_drag("CardA", "Out", "VALUE", Vector3(0.0, 1.0, 0.0))
+	var halo: MeshInstance3D = ng.get("_snap_halo") as MeshInstance3D
+	if halo != null:
+		halo.visible = true
+	ng.cancel_active_wire_drag()
+	var lw: MeshInstance3D = ng.get("_live_wire_mesh") as MeshInstance3D
+	_check(not bool(ng.get("_dragging_wire")) and str(ng.get("_drag_from_node")) == "" and (lw == null or not lw.visible) and (halo == null or not halo.visible), "WaveC 6B P1-02: cancel_active_wire_drag clears drag state, live wire & _snap_halo")
+
+	# P1-06: Properties RNA cache invalidation, open_at_tab & physics clear
+	var p_cmds: Array[Dictionary] = []
+	props.command_requested.connect(func(op: String, oid: String, p: Dictionary) -> void: p_cmds.append({"op": op, "oid": oid, "params": p}))
+	props.select_properties_context("object", -1)
+	props.apply_properties_context_state({"context": "object", "title": "Old", "panels": []})
+	p_cmds.clear()
+	props.refresh_for_object({"object_id": "Sphere", "pos": [1.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0]})
+	var p_ctx_ok: bool = not (props.get("_context_host_cache") as Dictionary).has("object")
+	var p_req_ok: bool = false
+	for c in p_cmds:
+		if str(c["op"]) == "get_properties_context" and str(c["oid"]) == "Sphere":
+			p_req_ok = true
+	wm.set_panel_visible("properties", true)
+	var tabs: TabContainer = props.get("_tabs") as TabContainer
+	var rna_sc: ScrollContainer = props.get("_context_rna_scroll") as ScrollContainer
+	tabs.visible = false; tabs.current_tab = 0; rna_sc.visible = true
+	props.open_at_tab(0, Transform3D.IDENTITY)
+	props.refresh_for_object({"object_id": "Sphere", "physics": {"rigid_body": {"enabled": true, "rb_type": "ACTIVE"}}})
+	props.refresh_for_object({"object_id": "PlainCube"})
+	var plbl: Label = props.get("_physics_status_lbl") as Label
+	_check(p_ctx_ok and p_req_ok and tabs.visible and not rna_sc.visible and plbl != null and not plbl.text.contains("RB:ACTIVE"), "WaveC 6B P1-06: Properties RNA cache clear, open_at_tab restore & empty physics reset")
+
+	# P1-08 & P1-10: TEXTURE breadcrumb + all 5 apply_* methods
+	ng.apply_node_tree_state({"type": "node_tree_state", "object_id": "Cube", "tree_kind": "texture", "packed": false, "breadcrumb": ["TexTree", "SubGroup"], "nodes": [{"name": "Group Input", "label": "Group Input", "pos3d": [0.0, 0.0, 0.0], "inputs": [], "outputs": [{"name": "Color", "identifier": "Color", "type": "RGBA"}]}], "links": []}, Vector3.ZERO)
+	var bc_ok: bool = ng.tree_kind == "TEXTURE" and ng.get_group_breadcrumb() == ["TexTree", "SubGroup"]
+	var img4: Image = Image.create(4, 4, false, Image.FORMAT_RGBA8); img4.fill(Color(0.25, 0.65, 0.90, 1.0))
+	vse.apply_vse_preview({"type": "vse_preview", "frame": 12, "jpeg_base64": Marshalls.raw_to_base64(img4.save_jpg_to_buffer())})
+	mt.apply_clip_preview({"type": "clip_preview", "clip": "Shot01", "frame": 7, "jpeg_base64": Marshalls.raw_to_base64(img4.save_png_to_buffer())})
+	tl.apply_fmodifier_state({"type": "fmodifier_state", "object_id": "Cube", "modifiers": [{"type": "NOISE", "name": "Noise", "mute": false}]})
+	props.apply_freestyle_state({"type": "freestyle_state", "enabled": true, "view_layers": []})
+	ng.apply_node_catalog({"type": "node_catalog_result", "tree_kind": "SHADER", "items": [{"idname": "ShaderNodeTexNoise", "label": "Noise", "category": "TEXTURE"}]})
+	_check(bc_ok and vse.get("_last_preview_texture") != null and (mt.get("_canvas") as Control).get("background_texture") != null and (tl.get("_last_fmodifiers") as Array).size() == 1 and bool((props.get_freestyle_state() as Dictionary).get("enabled", false)) and (ng.get("_catalog_data") as Array).size() >= 1, "WaveC 6B P1-08/P1-10: TEXTURE breadcrumb & all 5 missing apply_* handlers")
+
+	# P1-11: UIEditorInspectorPanel VSE strip_name
+	insp.apply_editor_inspector_state({"editor": "vse", "panels": [{"id": "vse_comp", "label": "Strip: HeroClip", "rna_path": "vse_strip:HeroClip", "props": []}]})
+	insp.open_editor("vse", Transform3D.IDENTITY)
+	var vse_cap: Array[Dictionary] = []
+	insp.command_requested.connect(func(op: String, _o: String, p: Dictionary) -> void:
+		if op == "vse_ext":
+			vse_cap.append(p))
+	var ipanel: SpatialWindowManager.SpatialPanel = wm.get_panel("editor_inspector")
+	var imb: MenuButton = _wc_find_menu_btn(ipanel.root_control if ipanel != null else null, "Add Strip Modifier")
+	if imb != null:
+		imb.get_popup().id_pressed.emit(0)
+	_check(not vse_cap.is_empty() and str(vse_cap[0].get("action", "")) == "add_strip_modifier" and str(vse_cap[0].get("strip_name", "")) == "HeroClip", "WaveC 6B P1-11: UIEditorInspectorPanel includes strip_name in vse_ext add_strip_modifier")
+
+	# P1-42: Socket type validation + hide cleanup + material slot Shader refresh
+	ng.apply_node_tree_state({
+		"object_id": "Cube", "tree_kind": "SHADER", "packed": false, "links": [],
+		"nodes": [
+			{"name": "CardA", "label": "CardA", "pos3d": [-0.3, 0.0, 0.0], "inputs": [], "outputs": [{"name": "BSDF", "identifier": "BSDF", "type": "SHADER"}, {"name": "Val", "identifier": "Val", "type": "VALUE"}]},
+			{"name": "CardB", "label": "CardB", "pos3d": [0.3, 0.0, 0.0], "inputs": [{"name": "Rough", "identifier": "Rough", "type": "VALUE"}, {"name": "Col", "identifier": "Col", "type": "RGBA"}], "outputs": []},
+		],
+	}, Vector3.ZERO)
+	var sp: Dictionary = ng.get("_socket_positions") as Dictionary
+	var rough_p: Vector3 = (sp["CardB::in::Rough"] as Node3D).global_position
+	var col_p: Vector3 = (sp["CardB::in::Col"] as Node3D).global_position
+	ng_cmds.clear()
+	ng.begin_wire_drag("CardA", "BSDF", "SHADER", Vector3.ZERO)
+	ng.finish_wire_drag("CardB", "Rough", rough_p)
+	var bad_rej: bool = ng_cmds.is_empty() and not str(ng.get("last_link_rejected_reason")).is_empty()
+	ng.begin_wire_drag("CardA", "Val", "VALUE", Vector3.ZERO)
+	ng.finish_wire_drag("CardB", "Col", col_p)
+	var good_ok: bool = ng_cmds.size() == 1 and str(ng_cmds[0]["op"]) == "link_sockets"
+	ng.set_graph_visible(true); ng.is_packed = false; ng.tree_kind = "SHADER"
+	p_cmds.clear()
+	props.refresh_for_object({"object_id": "Cube", "active_material_index": 0, "material_slots": [{"index": 0, "name": "MatA"}, {"index": 1, "name": "MatB"}]})
+	var ppanel: SpatialWindowManager.SpatialPanel = wm.get_panel("properties")
+	var sbtn: Button = _wc_find_btn(ppanel.root_control if ppanel != null else null, "2:MatB")
+	if sbtn != null:
+		sbtn.pressed.emit()
+	var saw_slot: bool = false
+	var saw_sh_ref: bool = false
+	for c in p_cmds:
+		if str(c["op"]) == "set_active_material_slot":
+			saw_slot = true
+		if str(c["op"]) == "unpack_node_tree" and str((c["params"] as Dictionary).get("tree_kind", "")) == "SHADER":
+			saw_sh_ref = true
+	_check(bad_rej and good_ok and saw_slot and saw_sh_ref, "WaveC 6B P1-42: socket validation & material slot switch refreshes Shader graph")
+
+	# P1-43 & P1-44: Timeline deferred hidden refresh + visible flush, Bezier record_undo & playback/scrub guard
+	var tl_cmds: Array[Dictionary] = []
+	tl.command_requested.connect(func(op: String, oid: String, p: Dictionary) -> void: tl_cmds.append({"op": op, "oid": oid, "params": p}))
+	tl.select_editor_tab("graph")
+	tl.set_board_visible(false)
+	tl.set_target_object("Cube")
+	tl_cmds.clear()
+	tl.set_target_object("Sphere")
+	var hidden_zero: bool = tl_cmds.is_empty()
+	tl.set_board_visible(true)
+	var fc_on_show: int = 0
+	for c in tl_cmds:
+		if str(c["op"]) == "get_fcurves" and str(c["oid"]) == "Sphere":
+			fc_on_show += 1
+	var got_fc: bool = hidden_zero and fc_on_show == 1
+	var gc: Control = tl.get("_graph_canvas") as Control
+	gc.size = Vector2(400.0, 200.0)
+	tl.apply_fcurve_state({"object_id": "Sphere", "curves": [{"data_path": "location", "array_index": 0, "keyframes": [{"co": [10.0, 0.0], "handle_left": [5.0, 0.0], "handle_right": [15.0, 0.0], "interpolation": "BEZIER"}]}]})
+	var kx: float = float(gc.call(&"_fx", 10.0))
+	var ky: float = float(gc.call(&"_vy", 0.0))
+	tl_cmds.clear()
+	var md := InputEventMouseButton.new(); md.button_index = MOUSE_BUTTON_LEFT; md.pressed = true; md.position = Vector2(kx, ky); gc._gui_input(md)
+	var mm := InputEventMouseMotion.new(); mm.position = Vector2(kx + 24.0, ky - 14.0); gc._gui_input(mm)
+	var mu := InputEventMouseButton.new(); mu.button_index = MOUSE_BUTTON_LEFT; mu.pressed = false; mu.position = Vector2(kx + 24.0, ky - 14.0); gc._gui_input(mu)
+	var saw_f: bool = false
+	var last_t: bool = false
+	for c in tl_cmds:
+		if str(c["op"]) == "set_fcurve_handle":
+			var p: Dictionary = c["params"] as Dictionary
+			if p.has("record_undo"):
+				if not bool(p["record_undo"]):
+					saw_f = true
+				last_t = bool(p["record_undo"])
+	tl.frame_current = 20; tl.is_playing = true
+	tl.apply_timeline_state({"frame_current": 14, "frame_start": 1, "frame_end": 120, "fps": 24, "is_playing": true})
+	var play_ok: bool = (tl.frame_current == 20)
+	tl.is_playing = false
+	var sf: int = tl.scrub_playhead_to_world(Vector3(0.2, 0.0, 0.0))
+	tl.apply_timeline_state({"frame_current": 1, "frame_start": 1, "frame_end": 120, "fps": 24, "is_playing": false})
+	_check(got_fc and saw_f and last_t and play_ok and sf > 1 and tl.frame_current == sf, "WaveC 6B P1-43/P1-44: Timeline target refresh, Bezier record_undo & playback/scrub guard")
+
+	# P1-45: Onion Skin world_root space & Armature prop snap + deletion reset
+	var wr := Node3D.new(); wr.position = Vector3(4.0, 2.0, -3.0); wr.scale = Vector3(2.0, 2.0, 2.0); r.add_child(wr)
+	var mb_o := SpatialMeshBuilder.new(); wr.add_child(mb_o)
+	var c_o := Node3D.new(); c_o.name = "Cube"; var smi := MeshInstance3D.new(); smi.name = "SolidMesh"; smi.mesh = BoxMesh.new(); c_o.add_child(smi); mb_o.add_child(c_o)
+	(mb_o.get("_scene_object_nodes") as Dictionary)["Cube"] = c_o
+	tl.onion_skin_enabled = true
+	tl.apply_onion_skin_state({"ghosts": [{"object_id": "Cube", "offset": -1, "pos": [1.0, 0.0, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0]}]}, mb_o)
+	var gr: Node3D = tl.get("_onion_root") as Node3D
+	var gh: Node3D = gr.get_child(0) as Node3D if (gr != null and gr.get_child_count() > 0) else null
+	var gh1: bool = gh != null and gh.global_position.distance_to(Vector3(6.0, 2.0, -3.0)) < 0.05
+	wr.position = Vector3(10.0, 0.0, 0.0)
+	var gh2: bool = gh != null and gh.global_position.distance_to(Vector3(12.0, 0.0, 0.0)) < 0.05
+
+	var arm_r := Node3D.new(); arm_r.position = Vector3(5.0, 1.0, -2.0); r.add_child(arm_r)
+	var arm := SpatialArmatureManager.new(); arm_r.add_child(arm)
+	arm.apply_armatures_state([{"id": "RigA", "mode": "POSE", "active_bone": "Spine", "bones": [{"name": "Spine", "head": [0.0, 0.0, 0.0], "tail": [0.0, 1.0, 0.0]}]}])
+	var sn1: bool = arm.update_prop_snap_proximity(Vector3(5.0, 1.55, -2.0)) and not arm.update_prop_snap_proximity(Vector3(0.0, 0.5, 0.0))
+	arm.apply_armatures_state([])
+	_check(gh1 and gh2 and sn1 and arm.active_armature_id == "" and arm.active_bone_name == "" and not arm.is_prop_near_bone(), "WaveC 6B P1-45: Onion Skin world_root follow & Armature world_root snap/delete reset")
+
+	r.free()
+
+
+func test_phase2_wave_c_review_fixes(main_node: Node) -> void:
+	var wp: UIWorkspacePalette = main_node.workspace_palette
+	var ir: VRInputRouter = main_node.vr_rig.input_router
+	var dc: DesktopController = main_node.desktop_ctrl
+	var wm: SpatialWindowManager = main_node.window_mgr
+	var tl: SpatialTimeline = main_node.spatial_timeline
+	var insp: UIEditorInspectorPanel = main_node.editor_inspector_panel
+	var orig_net: SpatialNetworkClient = main_node.network
+
+	var mock_xr := MockOpenXRInterface.new()
+	var lt := XRControllerTracker.new()
+	lt.name = &"left_hand"
+	lt.type = XRServer.TRACKER_CONTROLLER
+	lt.hand = XRPositionalTracker.TRACKER_HAND_LEFT
+	lt.set_pose(&"aim", Transform3D(Basis.IDENTITY, Vector3(-0.3, 1.2, -0.4)), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	XRServer.add_tracker(lt)
+
+	var rt := XRControllerTracker.new()
+	rt.name = &"right_hand"
+	rt.type = XRServer.TRACKER_CONTROLLER
+	rt.hand = XRPositionalTracker.TRACKER_HAND_RIGHT
+	rt.set_pose(&"aim", Transform3D(Basis.IDENTITY, Vector3(0.3, 1.2, -0.4)), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	XRServer.add_tracker(rt)
+
+	main_node._xr_interface_override = mock_xr
+	main_node._set_vr_mode(true, false, false)
+
+	# CRITICAL #1: End-to-end VRInputRouter.process_frame() secondary eyes-free flick in Edit Mode -> edit_secondary ("knife_cut")
+	main_node.node_graph.set_graph_visible(false)
+	wm.set_panel_visible("vse_editor", false)
+	main_node._on_local_object_selected("WCCube", false)
+	main_node._in_edit_mode = true
+	main_node._active_blender_ui_mode = "edit"
+	main_node._active_tool = "select"
+	var fired: Array[String] = []
+	var cb_r := func(a: String) -> void: fired.append(a)
+	wp.context_radial_action.connect(cb_r)
+	ir.process_frame(0.016)
+	lt.set_input(&"trigger", 0.9); ir.process_frame(0.016)
+	rt.set_input(&"ax_button", true); ir.process_frame(0.016)
+	rt.set_input(&"primary", Vector2(0.0, 0.95)); ir.process_frame(0.016)
+	rt.set_input(&"ax_button", false); ir.process_frame(0.016)
+	wp.context_radial_action.disconnect(cb_r)
+	lt.set_input(&"trigger", 0.0); rt.set_input(&"primary", Vector2.ZERO); ir.process_frame(0.016)
+	var c1: bool = ("knife_cut" in fired) and (not ("extrude" in fired)) \
+		and ContextRadialMenu.resolve_secondary_kind("edit_secondary") == "edit_secondary" \
+		and main_node._resolve_active_radial_context_kind(false) == "edit"
+	_check(c1, "WaveC Review CRITICAL #1: Edit Mode secondary eyes-free flick resolves edit_secondary ('knife_cut') without double-conversion")
+	main_node._in_edit_mode = false
+	main_node._active_blender_ui_mode = "object"
+
+	# CRITICAL #2: fmodifier_state_received preserves editor_inspector_panel._cached_panels["vse"] untouched
+	insp.apply_editor_inspector_state({"editor": "vse", "panels": [{"id": "vse_comp", "label": "Strip: HeroClip", "rna_path": "vse_strip:HeroClip", "props": []}]})
+	main_node.network.fmodifier_state_received.emit({"type": "fmodifier_state", "object_id": "WCCube", "modifiers": []})
+	var vse_panels: Variant = insp._cached_panels.get("vse", [])
+	var c2: bool = false
+	if vse_panels is Array:
+		for p in vse_panels as Array:
+			if p is Dictionary and str((p as Dictionary).get("label", "")) == "Strip: HeroClip":
+				c2 = true
+	_check(c2, "WaveC Review CRITICAL #2: fmodifier_state_received preserves VSE _cached_panels untouched")
+
+	# IMPORTANT #1: Tracker removal / cancel_active_interaction closes open 3D radial & blocks untracked paint strokes
+	wp.open_context_radial(Transform3D.IDENTITY, "object", Vector3(0.0, 1.4, 1.2))
+	var rad_was_open: bool = wp.context_radial.is_open()
+	XRServer.remove_tracker(rt)
+	var rad_closed_on_drop: bool = not wp.context_radial.is_open()
+	rt.invalidate_pose(&"aim")
+	XRServer.add_tracker(rt)
+	rt.set_input(&"trigger", 0.95)
+	ir.set_active_interaction_mode("texture_paint")
+	var stroke_hits: Array[int] = [0]
+	var cb_s := func(_o: Vector3, _d: Vector3, _p: float, _m: String) -> void: stroke_hits[0] += 1
+	ir.primary_stroke_started.connect(cb_s)
+	ir.process_frame(0.016)
+	ir.primary_stroke_started.disconnect(cb_s)
+	rt.set_input(&"trigger", 0.0)
+	ir.set_active_interaction_mode("object")
+	XRServer.remove_tracker(rt)
+	_check(rad_was_open and rad_closed_on_drop and stroke_hits[0] == 0, "WaveC Review IMPORTANT #1: tracker drop closes open 3D radial & untracked dom_pose blocks primary_stroke_started")
+
+	# IMPORTANT #2: Desktop programmatic cancel_active_modal(false) skips undo; explicit cancel_active_modal(true) emits undo
+	main_node._set_vr_mode(false, false, false)
+	var undo_count: Array[int] = [0]
+	var cb_u := func(a: String) -> void:
+		if a == "undo":
+			undo_count[0] += 1
+	dc.quick_action_requested.connect(cb_u)
+	dc._gizmo_dragging = true; dc._gizmo_drag_mode = "move"
+	dc._gizmo_drag_is_subobject = true; dc._gizmo_drag_armature_mode = ""
+	dc._gizmo_drag_streamed = true; dc._selected_object_id = "WCCube"
+	dc.cancel_active_modal(false)
+	var c4a: bool = (undo_count[0] == 0)
+	dc._gizmo_dragging = true; dc._gizmo_drag_mode = "move"
+	dc._gizmo_drag_is_subobject = true; dc._gizmo_drag_armature_mode = ""
+	dc._gizmo_drag_streamed = true; dc._selected_object_id = "WCCube"
+	dc.cancel_active_modal(true)
+	var c4b: bool = (undo_count[0] == 1)
+	dc.quick_action_requested.disconnect(cb_u)
+	_check(c4a and c4b, "WaveC Review IMPORTANT #2: programmatic cancel_active_modal(false) skips undo; explicit cancel_active_modal(true) emits undo")
+
+	# IMPORTANT #4: clip_mask_mode / clip_track_mode set meta & resolve radial context cleanly
+	wm.set_panel_visible("motion_track", true)
+	main_node._in_edit_mode = false
+	main_node._active_blender_ui_mode = "object"
+	var disp := _WC_ActionDispatcher.new(main_node)
+	disp.dispatch("clip_mask_mode")
+	var c5a: bool = bool(main_node.get_meta(&"clip_mask_mode", false)) and main_node._resolve_active_radial_context_kind(false) == "clip_mask"
+	disp.dispatch("clip_track_mode")
+	var c5b: bool = (not bool(main_node.get_meta(&"clip_mask_mode", true))) and main_node._resolve_active_radial_context_kind(false) == "clip_track"
+	wm.set_panel_visible("motion_track", false)
+	_check(c5a and c5b, "WaveC Review IMPORTANT #4: clip_mask_mode/clip_track_mode toggle meta & resolve clip radial contexts")
+
+	# IMPORTANT #5: Selection change dispatches get_fcurves 0x while hidden, 1x on show, 1x (not 2x) while visible
+	var spy := WaveCSpyNetworkClient.new()
+	root.add_child(spy)
+	main_node.network = spy
+	tl.select_editor_tab("graph")
+	tl.set_board_visible(false)
+	tl.set_target_object("")
+	spy.sent_cmds.clear()
+	main_node._on_local_object_selected("WCSphere", false)
+	var c6a: bool = (spy.find_op("get_fcurves").size() == 0)
+	tl.set_board_visible(true)
+	var c6b: bool = (spy.find_op("get_fcurves").size() == 1)
+	spy.sent_cmds.clear()
+	main_node._on_local_object_selected("WCCube", false)
+	var c6c: bool = (spy.find_op("get_fcurves").size() == 1)
+	_check(c6a and c6b and c6c, "WaveC Review IMPORTANT #5: Timeline get_fcurves emits 0x when hidden, 1x on show, 1x (never 2x) while visible")
+
+	main_node.network = orig_net
+	tl.set_board_visible(false)
+	spy.free()
+	XRServer.remove_tracker(lt)
+	main_node._set_vr_mode(false, false, false)
+	main_node._xr_interface_override = null
+	mock_xr.uninitialize()
+
+
+func _wd_remove_tree(dir_path: String) -> void:
+	var da: DirAccess = DirAccess.open(dir_path)
+	if da == null:
+		return
+	da.list_dir_begin()
+	var entry: String = da.get_next()
+	while not entry.is_empty():
+		if entry != "." and entry != "..":
+			var full: String = dir_path.path_join(entry)
+			if da.current_is_dir():
+				_wd_remove_tree(full)
+			else:
+				DirAccess.remove_absolute(full)
+		entry = da.get_next()
+	da.list_dir_end()
+	DirAccess.remove_absolute(dir_path)
+
+
+func test_phase2_wave_d_p1_51(main_node: Node) -> void:
+	# 1. resolve_default_saves_dir()
+	var default_saves: String = UIFileMenu.resolve_default_saves_dir()
+	_check(
+		(not default_saves.is_empty()) and default_saves == default_saves.simplify_path() and default_saves.ends_with("/saves"),
+		"WaveD P1-51: resolve_default_saves_dir() returns simplified .../saves path (%s)" % default_saves
+	)
+
+	# 2. Android always resolves under user_data_dir
+	var android_res: String = UIFileMenu._resolve_writable_subdir_for_env("saves", true, false, "/fake/exe", "/tmp/sb_user")
+	_check(android_res == "/tmp/sb_user/saves", "WaveD P1-51: Android resolves saves under user_data_dir (got %s)" % android_res)
+
+	# 3. Editor resolves repo-relative saves
+	var editor_res: String = UIFileMenu._resolve_writable_subdir_for_env("saves", false, true, "/fake/exe", "/tmp/sb_user")
+	var editor_expected: String = ProjectSettings.globalize_path("res://../saves").simplify_path()
+	_check(editor_res == editor_expected, "WaveD P1-51: Editor resolves repo-relative saves (got %s)" % editor_res)
+
+	# 4. Exported desktop standalone writable vs unwritable exe_dir fallback
+	var tmp_root: String = ProjectSettings.globalize_path("res://.godot/_wd_p1_51_test").simplify_path()
+	_wd_remove_tree(tmp_root)
+	DirAccess.make_dir_recursive_absolute(tmp_root)
+	var writable_exe_dir: String = tmp_root.path_join("exe_writable")
+	DirAccess.make_dir_recursive_absolute(writable_exe_dir)
+	var user_dir: String = tmp_root.path_join("user_data")
+	DirAccess.make_dir_recursive_absolute(user_dir)
+	var blocker_file: String = tmp_root.path_join("blocker_file")
+	var blocker_f: FileAccess = FileAccess.open(blocker_file, FileAccess.WRITE)
+	if blocker_f != null:
+		blocker_f.store_string("block")
+		blocker_f.close()
+
+	var desktop_writable: String = UIFileMenu._resolve_writable_subdir_for_env("saves", false, false, writable_exe_dir, user_dir)
+	_check(
+		desktop_writable == writable_exe_dir.path_join("saves").simplify_path(),
+		"WaveD P1-51: Exported desktop prefers writable exe_dir/saves (got %s)" % desktop_writable
+	)
+	_check(
+		not FileAccess.file_exists(writable_exe_dir.path_join("saves/.sb_write_probe_%d" % OS.get_process_id())),
+		"WaveD P1-51: Writable-dir probe file is cleaned up after check"
+	)
+
+	var desktop_unwritable: String = UIFileMenu._resolve_writable_subdir_for_env("saves", false, false, blocker_file, user_dir)
+	_check(
+		desktop_unwritable == user_dir.path_join("saves").simplify_path(),
+		"WaveD P1-51: Exported desktop falls back to user_data_dir/saves when exe_dir unwritable (got %s)" % desktop_unwritable
+	)
+
+	# 5. UIRenderLookDevPanel local render copy success & error toasts
+	var lookdev: UIRenderLookDevPanel = main_node.render_lookdev
+	_check(lookdev != null, "WaveD P1-51: main_node.render_lookdev mounted")
+	if lookdev != null:
+		var captured_msgs: Array[String] = []
+		var captured_cols: Array[Color] = []
+		var spy := func(msg: String, col: Color) -> void:
+			captured_msgs.append(msg)
+			captured_cols.append(col)
+		lookdev.status_toast.connect(spy)
+
+		var orig_img: Image = lookdev._last_render_image
+		var renders_dir: String = tmp_root.path_join("renders_out")
+		DirAccess.make_dir_recursive_absolute(renders_dir)
+
+		# Success save_png path
+		captured_msgs.clear()
+		captured_cols.clear()
+		lookdev._last_render_image = Image.create(4, 4, false, Image.FORMAT_RGBA8)
+		var err_ok: Error = lookdev._save_local_render_copy_to_dir(renders_dir)
+		_check(
+			err_ok == OK and captured_msgs.size() == 1 and captured_msgs[0].begins_with("Saved copy ->") and captured_cols[0].g > 0.8,
+			"WaveD P1-51: _save_local_render_copy_to_dir emits green toast on OK save (err=%d)" % int(err_ok)
+		)
+
+		# save_png error path (empty 0x0 image)
+		captured_msgs.clear()
+		captured_cols.clear()
+		lookdev._last_render_image = Image.new()
+		var err_bad: Error = lookdev._save_local_render_copy_to_dir(renders_dir)
+		_check(
+			err_bad != OK and captured_msgs.size() == 1 and captured_msgs[0].contains("Failed to save render copy (err") and captured_cols[0].r > 0.8,
+			"WaveD P1-51: save_png failure emits red error toast (err=%d, msgs=%s)" % [int(err_bad), str(captured_msgs)]
+		)
+
+		# Unwritable directory error path (blocker file)
+		captured_msgs.clear()
+		captured_cols.clear()
+		lookdev._last_render_image = Image.create(4, 4, false, Image.FORMAT_RGBA8)
+		var err_dir: Error = lookdev._save_local_render_copy_to_dir(blocker_file)
+		_check(
+			err_dir != OK and captured_msgs.size() == 1 and captured_msgs[0].contains("Failed to save render copy (err") and captured_cols[0].r > 0.8,
+			"WaveD P1-51: unwritable render dir emits red error toast (err=%d, msgs=%s)" % [int(err_dir), str(captured_msgs)]
+		)
+
+		lookdev._last_render_image = orig_img
+		lookdev.status_toast.disconnect(spy)
+
+	# 6. Source hygiene: no bare res://../renders in ui_render_lookdev.gd, helper used in ui_file_menu.gd
+	var fm_src: String = FileAccess.get_file_as_string("res://scripts/ui_file_menu.gd")
+	var ld_src: String = FileAccess.get_file_as_string("res://scripts/ui_render_lookdev.gd")
+	_check(
+		fm_src.contains("resolve_default_saves_dir") and not ld_src.contains("ProjectSettings.globalize_path(\"res://../renders\")"),
+		"WaveD P1-51: ui_file_menu.gd & ui_render_lookdev.gd use exported-safe writable subdir resolution"
+	)
+
+	_wd_remove_tree(tmp_root)

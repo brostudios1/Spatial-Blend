@@ -239,12 +239,13 @@ func _commit_lasso_drag() -> void:
 	var poly: Array = []
 	for pt in _lasso_points:
 		poly.append([clampf(pt.x / vp_sz.x, 0.0, 1.0), clampf(pt.y / vp_sz.y, 0.0, 1.0)])
-	var cxf: Transform3D = camera.global_transform
+	var cxf: Transform3D = (_world_root.global_transform.affine_inverse() * camera.global_transform) if _world_root != null else camera.global_transform
+	var cbasis: Basis = cxf.basis.orthonormalized()
 	var cam_data: Dictionary = {
 		"cam_pos": [cxf.origin.x, cxf.origin.y, cxf.origin.z],
-		"cam_right": [cxf.basis.x.x, cxf.basis.x.y, cxf.basis.x.z],
-		"cam_up": [cxf.basis.y.x, cxf.basis.y.y, cxf.basis.y.z],
-		"cam_forward": [-cxf.basis.z.x, -cxf.basis.z.y, -cxf.basis.z.z],
+		"cam_right": [cbasis.x.x, cbasis.x.y, cbasis.x.z],
+		"cam_up": [cbasis.y.x, cbasis.y.y, cbasis.y.z],
+		"cam_forward": [-cbasis.z.x, -cbasis.z.y, -cbasis.z.z],
 		"fov_y_deg": camera.fov,
 		"aspect": vp_sz.x / maxf(vp_sz.y, 1.0),
 	}
@@ -253,6 +254,8 @@ func _commit_lasso_drag() -> void:
 
 # 3D Gizmo interactive handle dragging (Desktop mouse on Move / Rotate / Scale / Free handles)
 var _gizmo_dragging: bool = false
+var _gizmo_drag_streamed: bool = false
+var _last_subobj_transform_meta: Dictionary = {"space": "world"}
 var _gizmo_drag_mode: String = ""
 var _gizmo_drag_axis_id: String = ""
 var _gizmo_drag_axis_world: Vector3 = Vector3.UP
@@ -329,11 +332,47 @@ func set_active(enabled: bool) -> void:
 			if fo != null and not (fo is LineEdit or fo is TextEdit):
 				fo.release_focus()
 	else:
-		_cancel_desktop_gizmo_drag()
-		_cancel_modal_transform()
-		if _pie_menu != null and _pie_menu.is_open:
-			_pie_menu.is_open = false
-			_pie_menu.visible = false
+		cancel_active_modal()
+
+
+func cancel_active_modal(explicit_user_cancel: bool = false) -> void:
+	_cancel_desktop_gizmo_drag(explicit_user_cancel)
+	_cancel_modal_transform()
+	_lasso_dragging = false
+	_lasso_points.clear()
+	if _pie_menu != null and _pie_menu.is_open:
+		_pie_menu.cancel()
+	if bool(get_meta(&"_desktop_brush_dragging", false)):
+		set_meta(&"_desktop_brush_dragging", false)
+		desktop_brush_stroke_point.emit(Vector3.ZERO, Vector3.FORWARD, "end", false, false)
+
+
+func get_last_subobject_transform_meta() -> Dictionary:
+	return _last_subobj_transform_meta
+
+
+func _prepare_gizmo_subobj_scale_meta() -> void:
+	var orient: String = _gizmo.orientation.to_lower() if _gizmo != null else "global"
+	if orient == "global" or _gizmo_drag_axis_id == "free":
+		_last_subobj_transform_meta = {"space": "world"}
+	elif orient == "local":
+		_last_subobj_transform_meta = {"space": "local"}
+	else:
+		var bq: Quaternion = _gizmo_drag_start_basis_wr.orthonormalized().get_rotation_quaternion()
+		_last_subobj_transform_meta = {
+			"space": "world",
+			"basis_rot": [bq.x, bq.y, bq.z, bq.w],
+		}
+
+
+func _prepare_gizmo_subobj_rotate_quat(dq_wr: Quaternion) -> Quaternion:
+	var orient: String = _gizmo.orientation.to_lower() if _gizmo != null else "global"
+	if orient == "local" and _gizmo_drag_axis_id in ["x", "y", "z"]:
+		_last_subobj_transform_meta = {"space": "local"}
+		var inv_r: Quaternion = _gizmo_drag_start_rot.normalized().inverse()
+		return (inv_r * dq_wr * _gizmo_drag_start_rot.normalized()).normalized()
+	_last_subobj_transform_meta = {"space": "world"}
+	return dq_wr.normalized()
 
 
 func is_active() -> bool:
@@ -341,6 +380,11 @@ func is_active() -> bool:
 
 
 func set_active_tool(tool_name: String) -> void:
+	if _active_tool != tool_name:
+		if _gizmo_dragging and not (tool_name in ["move", "rotate", "scale"]):
+			_cancel_desktop_gizmo_drag()
+		if not _modal_mode.is_empty():
+			_cancel_modal_transform()
 	_active_tool = tool_name
 
 
@@ -538,7 +582,7 @@ func _unhandled_input(event: InputEvent) -> void:
 
 		if kev.pressed and not kev.echo:
 			if _gizmo_dragging and kev.keycode == KEY_ESCAPE:
-				_cancel_desktop_gizmo_drag()
+				_cancel_desktop_gizmo_drag(true)
 				get_viewport().set_input_as_handled()
 				return
 			_handle_hotkey(kev)
@@ -598,7 +642,7 @@ func _unhandled_input(event: InputEvent) -> void:
 				_commit_desktop_gizmo_drag()
 				get_viewport().set_input_as_handled()
 			elif bev.pressed and bev.button_index == MOUSE_BUTTON_RIGHT:
-				_cancel_desktop_gizmo_drag()
+				_cancel_desktop_gizmo_drag(true)
 				get_viewport().set_input_as_handled()
 			return
 
@@ -1338,9 +1382,17 @@ func _commit_modal_transform() -> void:
 						subobject_move_requested.emit(_selected_object_id, _modal_sub_delta, true)
 				"rotate":
 					if absf(_modal_sub_rot.get_angle()) > 1e-4:
-						subobject_rotate_requested.emit(_selected_object_id, _modal_sub_rot, true)
+						var rot_emit: Quaternion = _modal_sub_rot.normalized()
+						if _modal_axis_local and _modal_axis in ["x", "y", "z"]:
+							_last_subobj_transform_meta = {"space": "local"}
+							var inv_mr: Quaternion = _modal_start_rot.normalized().inverse()
+							rot_emit = (inv_mr * rot_emit * _modal_start_rot.normalized()).normalized()
+						else:
+							_last_subobj_transform_meta = {"space": "world"}
+						subobject_rotate_requested.emit(_selected_object_id, rot_emit, true)
 				"scale":
 					if _modal_sub_scale_vec.distance_to(Vector3.ONE) > 1e-4:
+						_last_subobj_transform_meta = {"space": "local" if _modal_axis_local else "world"}
 						subobject_scale_vec_requested.emit(_selected_object_id, _modal_sub_scale_vec, true)
 		elif _modal_multi_start.size() > 1:
 			var batch: Array = []
@@ -1625,6 +1677,7 @@ func _try_begin_desktop_gizmo_drag(screen_pos: Vector2) -> bool:
 	_gizmo_drag_accum_rot = Quaternion.IDENTITY
 	_gizmo_drag_accum_scale_vec = Vector3.ONE
 	_gizmo_drag_stream_accum = 0.0
+	_gizmo_drag_streamed = false
 	_gizmo.reset_angle_snap_counter()
 	_gizmo.set_hover_and_active_axis(aid, aid)
 	return true
@@ -1694,6 +1747,7 @@ func _update_desktop_gizmo_drag(mouse_pos: Vector2) -> void:
 				var bn_e: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 				var bp_e: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
 				if not bn_e.is_empty():
+					_gizmo_drag_streamed = true
 					bone_joint_moved.emit(_selected_object_id, bn_e, bp_e, _gizmo_drag_accum_delta, false)
 				_gizmo_drag_accum_delta = Vector3.ZERO
 		elif _gizmo_drag_armature_mode == "POSE":
@@ -1702,6 +1756,7 @@ func _update_desktop_gizmo_drag(mouse_pos: Vector2) -> void:
 				_gizmo_drag_stream_accum = 0.0
 				var bn_p: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 				if not bn_p.is_empty():
+					_gizmo_drag_streamed = true
 					bone_pose_transform_requested.emit(_selected_object_id, bn_p, _gizmo_drag_accum_delta, Quaternion.IDENTITY, Vector3.ONE, false, false)
 				_gizmo_drag_accum_delta = Vector3.ZERO
 		elif not _gizmo_drag_is_subobject and sel_mode == "object":
@@ -1718,11 +1773,13 @@ func _update_desktop_gizmo_drag(mouse_pos: Vector2) -> void:
 				_gizmo_drag_node.position = _gizmo_drag_start_pos + eff_d
 			if _gizmo_drag_stream_accum >= 0.04:
 				_gizmo_drag_stream_accum = 0.0
+				_gizmo_drag_streamed = true
 				_emit_desktop_gizmo_transforms(false)
 		else:
 			_gizmo_drag_accum_delta += d_wr
 			if _gizmo_drag_stream_accum >= 0.08 and _gizmo_drag_accum_delta.length_squared() > 1e-6:
 				_gizmo_drag_stream_accum = 0.0
+				_gizmo_drag_streamed = true
 				subobject_move_requested.emit(_selected_object_id, _gizmo_drag_accum_delta, false)
 				_gizmo_drag_accum_delta = Vector3.ZERO
 
@@ -1751,6 +1808,7 @@ func _update_desktop_gizmo_drag(mouse_pos: Vector2) -> void:
 				_gizmo_drag_stream_accum = 0.0
 				var bn_ps: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 				if not bn_ps.is_empty():
+					_gizmo_drag_streamed = true
 					bone_pose_transform_requested.emit(_selected_object_id, bn_ps, Vector3.ZERO, Quaternion.IDENTITY, _gizmo_drag_accum_scale_vec, false, false)
 				_gizmo_drag_accum_scale_vec = Vector3.ONE
 		elif _gizmo_drag_armature_mode == "EDIT":
@@ -1786,6 +1844,7 @@ func _update_desktop_gizmo_drag(mouse_pos: Vector2) -> void:
 						_gizmo_drag_node.position += inv_w_basis * pivot_drift_w
 			if _gizmo_drag_stream_accum >= 0.04:
 				_gizmo_drag_stream_accum = 0.0
+				_gizmo_drag_streamed = true
 				_emit_desktop_gizmo_transforms(false)
 		else:
 			_gizmo_drag_accum_scale_vec = Vector3(
@@ -1795,6 +1854,8 @@ func _update_desktop_gizmo_drag(mouse_pos: Vector2) -> void:
 			)
 			if _gizmo_drag_stream_accum >= 0.08 and _gizmo_drag_accum_scale_vec.distance_to(Vector3.ONE) > 0.008:
 				_gizmo_drag_stream_accum = 0.0
+				_gizmo_drag_streamed = true
+				_prepare_gizmo_subobj_scale_meta()
 				subobject_scale_vec_requested.emit(_selected_object_id, _gizmo_drag_accum_scale_vec, false)
 				_gizmo_drag_accum_scale_vec = Vector3.ONE
 
@@ -1816,6 +1877,7 @@ func _update_desktop_gizmo_drag(mouse_pos: Vector2) -> void:
 				_gizmo_drag_stream_accum = 0.0
 				var bp_r: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
 				if not bp_r.is_empty():
+					_gizmo_drag_streamed = true
 					bone_pose_transform_requested.emit(_selected_object_id, bp_r, Vector3.ZERO, _gizmo_drag_accum_rot, Vector3.ONE, false, false)
 				_gizmo_drag_accum_rot = Quaternion.IDENTITY
 		elif _gizmo_drag_armature_mode == "EDIT":
@@ -1834,6 +1896,7 @@ func _update_desktop_gizmo_drag(mouse_pos: Vector2) -> void:
 				_gizmo_drag_node.quaternion = (total_q * _gizmo_drag_start_rot).normalized()
 			if _gizmo_drag_stream_accum >= 0.04:
 				_gizmo_drag_stream_accum = 0.0
+				_gizmo_drag_streamed = true
 				_emit_desktop_gizmo_transforms(false)
 		else:
 			if absf(frame_ang) > 0.0005:
@@ -1841,7 +1904,9 @@ func _update_desktop_gizmo_drag(mouse_pos: Vector2) -> void:
 				_gizmo_drag_accum_rot = (dq_sub * _gizmo_drag_accum_rot).normalized()
 			if _gizmo_drag_stream_accum >= 0.08 and absf(_gizmo_drag_accum_rot.get_angle()) > 0.004:
 				_gizmo_drag_stream_accum = 0.0
-				subobject_rotate_requested.emit(_selected_object_id, _gizmo_drag_accum_rot, false)
+				_gizmo_drag_streamed = true
+				var dq_emit_s: Quaternion = _prepare_gizmo_subobj_rotate_quat(_gizmo_drag_accum_rot)
+				subobject_rotate_requested.emit(_selected_object_id, dq_emit_s, false)
 				_gizmo_drag_accum_rot = Quaternion.IDENTITY
 
 
@@ -1849,6 +1914,7 @@ func _commit_desktop_gizmo_drag() -> void:
 	if not _gizmo_dragging:
 		return
 	_gizmo_dragging = false
+	_gizmo_drag_streamed = false
 	if _gizmo != null:
 		_gizmo.set_live_metric_badge("", Vector3.ZERO, false)
 		_gizmo.set_hover_and_active_axis(_gizmo_hovered_axis_id, "")
@@ -1880,9 +1946,11 @@ func _commit_desktop_gizmo_drag() -> void:
 	elif _gizmo_drag_mode == "move" and _gizmo_drag_accum_delta.length_squared() > 1e-6:
 		subobject_move_requested.emit(_selected_object_id, _gizmo_drag_accum_delta, true)
 	elif _gizmo_drag_mode == "scale":
+		_prepare_gizmo_subobj_scale_meta()
 		subobject_scale_vec_requested.emit(_selected_object_id, _gizmo_drag_accum_scale_vec, true)
 	elif _gizmo_drag_mode == "rotate":
-		subobject_rotate_requested.emit(_selected_object_id, _gizmo_drag_accum_rot, true)
+		var dq_emit_c: Quaternion = _prepare_gizmo_subobj_rotate_quat(_gizmo_drag_accum_rot)
+		subobject_rotate_requested.emit(_selected_object_id, dq_emit_c, true)
 
 	for rel_id in _gizmo_drag_multi_start.keys():
 		object_lease_released.emit(str(rel_id))
@@ -1897,14 +1965,16 @@ func _commit_desktop_gizmo_drag() -> void:
 	_gizmo_drag_accum_scale_vec = Vector3.ONE
 
 
-func _cancel_desktop_gizmo_drag() -> void:
+func _cancel_desktop_gizmo_drag(explicit_user_cancel: bool = false) -> void:
 	if not _gizmo_dragging:
 		return
+	var was_streamed: bool = _gizmo_drag_streamed
 	_gizmo_dragging = false
+	_gizmo_drag_streamed = false
 	if _gizmo != null:
 		_gizmo.set_live_metric_badge("", Vector3.ZERO, false)
 		_gizmo.set_hover_and_active_axis("", "")
-	if not _gizmo_drag_is_subobject:
+	if not _gizmo_drag_is_subobject and _gizmo_drag_armature_mode.is_empty():
 		if _gizmo_drag_multi_start.size() > 1:
 			for oid in _gizmo_drag_multi_start.keys():
 				var rec: Dictionary = _gizmo_drag_multi_start[oid]
@@ -1917,6 +1987,30 @@ func _cancel_desktop_gizmo_drag() -> void:
 			_gizmo_drag_node.position = _gizmo_drag_start_pos
 			_gizmo_drag_node.quaternion = _gizmo_drag_start_rot
 			_gizmo_drag_node.scale = _gizmo_drag_start_scale
+		# Revert streamed object transforms back to Blender AND close open drag-undo transaction!
+		if was_streamed:
+			_emit_desktop_gizmo_transforms(true)
+	elif was_streamed:
+		# Close Blender's open drag-undo transaction and revert streamed subobject/armature deltas!
+		if _gizmo_drag_armature_mode == "EDIT":
+			var bn_ce: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+			var bp_ce: String = _armature_mgr.active_bone_part if _armature_mgr != null else "body"
+			if not bn_ce.is_empty():
+				bone_joint_moved.emit(_selected_object_id, bn_ce, bp_ce, Vector3.ZERO, true)
+		elif _gizmo_drag_armature_mode == "POSE":
+			var bn_cp: String = _armature_mgr.active_bone_name if _armature_mgr != null else ""
+			if not bn_cp.is_empty():
+				bone_pose_transform_requested.emit(_selected_object_id, bn_cp, Vector3.ZERO, Quaternion.IDENTITY, Vector3.ONE, false, true)
+		elif _gizmo_drag_mode == "move":
+			subobject_move_requested.emit(_selected_object_id, Vector3.ZERO, true)
+		elif _gizmo_drag_mode == "scale":
+			_prepare_gizmo_subobj_scale_meta()
+			subobject_scale_vec_requested.emit(_selected_object_id, Vector3.ONE, true)
+		elif _gizmo_drag_mode == "rotate":
+			_last_subobj_transform_meta = {"space": "world"}
+			subobject_rotate_requested.emit(_selected_object_id, Quaternion.IDENTITY, true)
+		if explicit_user_cancel:
+			quick_action_requested.emit("undo")
 	for rel_id in _gizmo_drag_multi_start.keys():
 		object_lease_released.emit(str(rel_id))
 	if not _selected_object_id.is_empty() and not _gizmo_drag_multi_start.has(_selected_object_id):
@@ -1991,8 +2085,77 @@ func _on_pie_slice_activated(slice_id: String) -> void:
 	if slice_id.begins_with("prim:"):
 		primitive_requested.emit(slice_id.substr(5))
 		return
-	if slice_id.begins_with("mode:") or slice_id.begins_with("shade:"):
+	if slice_id.begins_with("mode:") or slice_id.begins_with("shade:") or slice_id.begins_with("snap:") or slice_id.begins_with("orient:") or slice_id.begins_with("pivot:") or slice_id.begins_with("prop_falloff:"):
+		if slice_id.begins_with("orient:") and _gizmo != null:
+			var o_low: String = slice_id.substr(7).to_lower()
+			if o_low in ["global", "local", "normal", "cursor"]:
+				_gizmo.orientation = o_low
 		quick_action_requested.emit(slice_id)
+		return
+	if slice_id.begins_with("view:"):
+		var v_dir: String = slice_id.substr(5).to_lower()
+		match v_dir:
+			"top":
+				_exit_camera_view()
+				_snapping = false
+				_yaw = 0.0
+				_pitch = -1.46
+				_apply_orbit_transform()
+			"bottom":
+				_exit_camera_view()
+				_snapping = false
+				_yaw = 0.0
+				_pitch = 1.46
+				_apply_orbit_transform()
+			"front":
+				_exit_camera_view()
+				_snapping = false
+				_yaw = 0.0
+				_pitch = 0.0
+				_apply_orbit_transform()
+			"back":
+				_exit_camera_view()
+				_snapping = false
+				_yaw = PI
+				_pitch = 0.0
+				_apply_orbit_transform()
+			"right":
+				_exit_camera_view()
+				_snapping = false
+				_yaw = PI * 0.5
+				_pitch = 0.0
+				_apply_orbit_transform()
+			"left":
+				_exit_camera_view()
+				_snapping = false
+				_yaw = -PI * 0.5
+				_pitch = 0.0
+				_apply_orbit_transform()
+			"camera":
+				quick_action_requested.emit("snap_to_camera")
+			"frame_selected":
+				if not _selected_object_id.is_empty() and _mesh_builder != null:
+					focus_aabb(_mesh_builder.get_object_aabb_world(_selected_object_id))
+				else:
+					focus_aabb(AABB(Vector3(-0.8, 0.2, -0.8), Vector3(1.6, 1.6, 1.6)))
+		return
+	if slice_id.begins_with("tool:"):
+		var t_sub: String = slice_id.substr(5).to_lower()
+		match t_sub:
+			"select_box":
+				set_lasso_mode(false)
+				tool_selected_from_pie.emit("select")
+			"cursor":
+				quick_action_requested.emit("snap:cursor_to_selected")
+			"move", "rotate", "scale", "measure":
+				tool_selected_from_pie.emit(t_sub)
+			"annotate":
+				quick_action_requested.emit("toggle_annotations")
+			"add_cube":
+				primitive_requested.emit("cube")
+			_:
+				if not t_sub.is_empty() and not (":" in t_sub):
+					tool_selected_from_pie.emit(t_sub)
 		return
 	if slice_id.begins_with("act:"):
 		quick_action_requested.emit(slice_id.substr(4))

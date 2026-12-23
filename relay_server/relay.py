@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 import hashlib
 import hmac
@@ -27,6 +28,7 @@ import math
 import os
 import secrets
 import signal
+import socket
 import ssl
 import struct
 import time
@@ -62,10 +64,20 @@ OP_PING = 0x9
 OP_PONG = 0xA
 
 DEFAULT_LEASE_TTL = 15.0
+DEFAULT_IDLE_PING_SEC = 20.0
+DEFAULT_IDLE_TIMEOUT_SEC = 45.0
 MAX_PAYLOAD_BYTES = 32 * 1024 * 1024  # 32 MiB max single mesh packet
-SEND_QUEUE_LIMIT = 256
+SEND_QUEUE_LIMIT = 2048
+LOSSY_QUEUE_LIMIT = 256
+MAX_ROOM_TEXTURE_CACHE_BYTES = 48 * 1024 * 1024  # 48 MiB per-room LRU cap for SBTX texture cache
+MAX_LEASES_PER_PEER = 64
 MAX_ROOMS = max(1, int(os.environ.get("SPATIALBLEND_MAX_ROOMS", "64")))
 MAX_PEERS_PER_ROOM = max(2, int(os.environ.get("SPATIALBLEND_MAX_PEERS", "16")))
+MAX_CONNECTIONS_PER_IP = max(4, int(os.environ.get("SPATIALBLEND_MAX_CONN_PER_IP", "64")))
+AUTH_LOCKOUT_THRESHOLD = 5
+AUTH_BACKOFF_BASE_SEC = 0.5
+AUTH_BACKOFF_MAX_SEC = 30.0
+AUTH_FAIL_WINDOW_RESET_SEC = 300.0
 MIN_AVATAR_SCALE = 0.1
 MAX_AVATAR_SCALE = 10.0
 MAX_DISPLAY_NAME_LEN = 24
@@ -313,7 +325,6 @@ LEASE_GUARDED_OPS = frozenset({
     "set_panel_rna_prop",
     "physics_toggle",
     "dispatch_f3_op",
-    "repeat_last",
     "viewport_action_op",
     "insert_keyframe_keyingset",
     "clear_keyframes",
@@ -341,6 +352,8 @@ MULTI_OBJECT_LEASE_OPS = frozenset({
     "curve_bridge_loft",
     "copy_modifier_to_selected",
     "constraint_copy_to_selected",
+    "parent_to_armature",
+    "blend_data_ops",
 })
 
 # File-wide destructive ops restricted to the session host (and blocked while others hold leases).
@@ -350,11 +363,31 @@ HOST_ONLY_FILE_OPS = frozenset({
     "prepare_gui_handoff",
 })
 
+# Host disk/process ops restricted to the session host.
+HOST_ONLY_DISK_PROCESS_OPS = frozenset({
+    "save_blend",
+    "save_as",
+    "export_asset",
+    "export_glb",
+    "import_export_ext",
+    "render_queue_start",
+    "render_cancel",
+})
+
+# Privileged blend_data_ops actions restricted to the session host.
+HOST_ONLY_BLEND_DATA_ACTIONS = frozenset({
+    "revert",
+    "save_incremental",
+    "unpack_resources",
+    "autosave_list",
+})
+
 # Room-wide history/redo ops blocked while another peer holds an active object lease.
 ROOM_HISTORY_OPS = frozenset({
     "undo",
     "redo",
     "adjust_last_op",
+    "repeat_last",
 })
 
 HOST_BROADCAST_EVENTS = frozenset({
@@ -657,17 +690,32 @@ class WebSocketConnection:
         peername = writer.get_extra_info("peername")
         self.remote_addr = remote_ip or peername
         self.closed = False
-        self._send_queue: asyncio.Queue[bytes | None] = asyncio.Queue(
-            maxsize=SEND_QUEUE_LIMIT
-        )
+        self.last_rx_monotonic: float = time.monotonic()
+        self._lossless_queue: deque[bytes] = deque()
+        self._lossy_queue: deque[bytes] = deque()
+        self._close_frame: bytes | None = None
+        self._closing_enqueued: bool = False
+        self._send_event: asyncio.Event = asyncio.Event()
         self._writer_task: asyncio.Task[None] = asyncio.create_task(self._writer_loop())
 
     async def _writer_loop(self) -> None:
         try:
             while True:
-                frame = await self._send_queue.get()
-                if frame is None:
+                if self._lossless_queue:
+                    frame = self._lossless_queue.popleft()
+                elif self._closing_enqueued:
+                    if self._close_frame is not None:
+                        self.writer.write(self._close_frame)
+                        await self.writer.drain()
                     break
+                elif self._lossy_queue:
+                    frame = self._lossy_queue.popleft()
+                else:
+                    self._send_event.clear()
+                    if self._lossless_queue or self._lossy_queue or self._closing_enqueued:
+                        continue
+                    await self._send_event.wait()
+                    continue
                 self.writer.write(frame)
                 await self.writer.drain()
         except (ConnectionError, OSError, asyncio.CancelledError):
@@ -682,25 +730,27 @@ class WebSocketConnection:
 
     def enqueue_frame(self, opcode: int, payload: bytes, drop_if_full: bool = False) -> None:
         """Queue an outgoing WebSocket frame without blocking the caller."""
-        if self.closed:
+        if self.closed or self._closing_enqueued:
             return
         frame = encode_ws_frame(opcode, payload)
-        try:
-            self._send_queue.put_nowait(frame)
-        except asyncio.QueueFull:
-            if drop_if_full:
+        if drop_if_full:
+            if len(self._lossy_queue) >= LOSSY_QUEUE_LIMIT:
                 return
-            # Evict oldest frame to keep latency low for real-time VR clients.
-            try:
-                self._send_queue.get_nowait()
-                self._send_queue.put_nowait(frame)
-            except (asyncio.QueueEmpty, asyncio.QueueFull):
-                pass
+            self._lossy_queue.append(frame)
+            self._send_event.set()
+            return
+        if len(self._lossless_queue) >= SEND_QUEUE_LIMIT:
+            # Drop lossy frames first before ever evicting from the lossless queue.
+            self._lossy_queue.clear()
+            if len(self._lossless_queue) >= SEND_QUEUE_LIMIT:
+                self._lossless_queue.popleft()
+        self._lossless_queue.append(frame)
+        self._send_event.set()
 
     async def wait_for_queue_space(self, timeout: float = 30.0) -> None:
         """Let the writer catch up so bulk replay never evicts queued frames."""
         deadline = time.monotonic() + timeout
-        while not self.closed and self._send_queue.qsize() >= SEND_QUEUE_LIMIT // 2:
+        while not self.closed and len(self._lossless_queue) >= SEND_QUEUE_LIMIT // 2:
             if time.monotonic() >= deadline:
                 raise asyncio.TimeoutError("Peer too slow during join replay")
             await asyncio.sleep(0.005)
@@ -713,15 +763,19 @@ class WebSocketConnection:
         self.enqueue_frame(OP_BINARY, data, drop_if_full=False)
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
-        if self.closed:
+        if self.closed and self._closing_enqueued:
             return
         payload = struct.pack("!H", code) + reason.encode("utf-8")[:123]
-        try:
-            self._send_queue.put_nowait(encode_ws_frame(OP_CLOSE, payload))
-            self._send_queue.put_nowait(None)
-        except asyncio.QueueFull:
-            pass
+        self._lossy_queue.clear()
+        if len(self._lossless_queue) > 16:
+            # Preserve recent control/error frames while discarding stale backlog so OP_CLOSE flushes promptly.
+            tail = list(self._lossless_queue)[-4:]
+            self._lossless_queue.clear()
+            self._lossless_queue.extend(tail)
+        self._close_frame = encode_ws_frame(OP_CLOSE, payload)
+        self._closing_enqueued = True
         self.closed = True
+        self._send_event.set()
         try:
             await asyncio.wait_for(self._writer_task, timeout=1.0)
         except Exception:
@@ -736,28 +790,32 @@ class WebSocketConnection:
         while True:
             try:
                 hdr = await self.reader.readexactly(2)
+                self.last_rx_monotonic = time.monotonic()
+                b1, b2 = hdr[0], hdr[1]
+                fin = bool(b1 & 0x80)
+                opcode = b1 & 0x0F
+                masked = bool(b2 & 0x80)
+                length = b2 & 0x7F
+
+                if length == 126:
+                    ext = await self.reader.readexactly(2)
+                    length = struct.unpack("!H", ext)[0]
+                elif length == 127:
+                    ext = await self.reader.readexactly(8)
+                    length = struct.unpack("!Q", ext)[0]
+
+                if length > self.max_payload_bytes:
+                    await self.close(1009, "Message too large")
+                    raise WebSocketClosed("Payload exceeded maximum size")
+
+                mask_key = await self.reader.readexactly(4) if masked else b""
+                payload = await self.reader.readexactly(length) if length > 0 else b""
+                self.last_rx_monotonic = time.monotonic()
+            except WebSocketClosed:
+                raise
             except (asyncio.IncompleteReadError, ConnectionError, OSError) as exc:
                 raise WebSocketClosed() from exc
 
-            b1, b2 = hdr[0], hdr[1]
-            fin = bool(b1 & 0x80)
-            opcode = b1 & 0x0F
-            masked = bool(b2 & 0x80)
-            length = b2 & 0x7F
-
-            if length == 126:
-                ext = await self.reader.readexactly(2)
-                length = struct.unpack("!H", ext)[0]
-            elif length == 127:
-                ext = await self.reader.readexactly(8)
-                length = struct.unpack("!Q", ext)[0]
-
-            if length > self.max_payload_bytes:
-                await self.close(1009, "Message too large")
-                raise WebSocketClosed("Payload exceeded maximum size")
-
-            mask_key = await self.reader.readexactly(4) if masked else b""
-            payload = await self.reader.readexactly(length) if length > 0 else b""
             if masked:
                 payload = unmask_payload(payload, mask_key)
 
@@ -794,6 +852,56 @@ class WebSocketConnection:
             if fin:
                 return message_opcode, b"".join(fragments)
 
+    async def recv_message_with_idle(
+        self, idle_ping_s: float, idle_timeout_s: float
+    ) -> tuple[int, bytes]:
+        """Receive next data message, sending RFC-6455 OP_PING when idle and closing on timeout."""
+        if idle_timeout_s <= 0.0:
+            return await self.recv_message()
+        ping_interval = (
+            max(0.05, min(idle_ping_s, idle_timeout_s * 0.5))
+            if idle_ping_s > 0.0
+            else idle_timeout_s
+        )
+        recv_task = asyncio.create_task(self.recv_message())
+        last_ping_sent = 0.0
+        try:
+            while True:
+                now = time.monotonic()
+                idle_for = now - self.last_rx_monotonic
+                remaining_to_timeout = idle_timeout_s - idle_for
+                if remaining_to_timeout <= 0.0:
+                    recv_task.cancel()
+                    try:
+                        await recv_task
+                    except (asyncio.CancelledError, WebSocketClosed, Exception):
+                        pass
+                    await self.close(1001, "Idle heartbeat timeout")
+                    raise WebSocketClosed("Idle heartbeat timeout")
+
+                if idle_ping_s > 0.0 and idle_for >= ping_interval and (now - last_ping_sent) >= ping_interval:
+                    self.enqueue_frame(OP_PING, b"hb")
+                    last_ping_sent = now
+
+                next_check = remaining_to_timeout
+                if idle_ping_s > 0.0:
+                    wait_idle = ping_interval - idle_for
+                    wait_since_ping = (ping_interval - (now - last_ping_sent)) if last_ping_sent > 0.0 else 0.0
+                    next_ping = max(0.01, wait_idle, wait_since_ping)
+                    next_check = min(next_check, next_ping)
+
+                done, _ = await asyncio.wait({recv_task}, timeout=max(0.01, next_check))
+                if recv_task in done:
+                    return recv_task.result()
+        except BaseException:
+            if not recv_task.done():
+                recv_task.cancel()
+            try:
+                await recv_task
+            except (asyncio.CancelledError, WebSocketClosed, Exception):
+                pass
+            raise
+
 
 # ---------------------------------------------------------------------------
 # Room, Peer, and Soft Lease State
@@ -812,6 +920,8 @@ class Peer:
     mode: str = "DESKTOP"
     avatar_scale: float = 1.0
     kicked: bool = False
+    authed_password_bytes: bytes = b""
+    authed_host_token_bytes: bytes = b""
     joined_at: float = field(default_factory=time.time)
 
     def public_info(self) -> dict[str, Any]:
@@ -860,10 +970,70 @@ class Room:
         self.last_scene_state: dict[str, Any] | None = None
         self.mesh_cache: dict[str, bytes] = {}
         self.topology_cache: dict[str, bytes] = {}
-        self.texture_cache: dict[int, bytes] = {}  # asset_hash -> latest FULL_TEXTURE / HDRI_PREVIEW SBTX
+        self.texture_cache: OrderedDict[int, bytes] = OrderedDict()  # asset_hash -> latest FULL_TEXTURE / HDRI_PREVIEW SBTX
+        self.texture_cache_bytes: int = 0
         self.texture_meta_cache: dict[int, dict[str, Any]] = {}  # asset_hash -> sbtx_meta dict
+        self.texture_hash_to_object: dict[int, str] = {}  # asset_hash -> object_id (from sbtx_meta)
         self.dirty_texture_hashes: set[int] = set()
+        self.pending_revert_req_ids: set[str] = set()
         self._color_index = 0
+
+    def clear_texture_caches(self) -> None:
+        self.texture_cache.clear()
+        self.texture_cache_bytes = 0
+        self.texture_meta_cache.clear()
+        self.texture_hash_to_object.clear()
+        self.dirty_texture_hashes.clear()
+
+    def evict_texture_hash(self, asset_hash: int) -> None:
+        old = self.texture_cache.pop(asset_hash, None)
+        if old is not None:
+            self.texture_cache_bytes = max(0, self.texture_cache_bytes - len(old))
+        self.texture_meta_cache.pop(asset_hash, None)
+        self.texture_hash_to_object.pop(asset_hash, None)
+        self.dirty_texture_hashes.discard(asset_hash)
+
+    def cache_texture_packet(self, asset_hash: int, payload: bytes) -> None:
+        cap = max(0, int(MAX_ROOM_TEXTURE_CACHE_BYTES))
+        old = self.texture_cache.pop(asset_hash, None)
+        if old is not None:
+            self.texture_cache_bytes = max(0, self.texture_cache_bytes - len(old))
+        if len(payload) > cap:
+            self.texture_meta_cache.pop(asset_hash, None)
+            self.texture_hash_to_object.pop(asset_hash, None)
+            self.dirty_texture_hashes.discard(asset_hash)
+            return
+        while self.texture_cache and (self.texture_cache_bytes + len(payload) > cap):
+            evicted_hash, evicted_data = self.texture_cache.popitem(last=False)
+            self.texture_cache_bytes = max(0, self.texture_cache_bytes - len(evicted_data))
+            self.texture_meta_cache.pop(evicted_hash, None)
+            self.texture_hash_to_object.pop(evicted_hash, None)
+            self.dirty_texture_hashes.discard(evicted_hash)
+        self.texture_cache[asset_hash] = payload
+        self.texture_cache_bytes += len(payload)
+        self.dirty_texture_hashes.discard(asset_hash)
+
+    def prune_textures_for_live_objects(
+        self, live_ids: set[str], removed_ids: set[str] | None = None
+    ) -> None:
+        removed = removed_ids or set()
+        to_evict: list[int] = []
+        for ahash, oid in list(self.texture_hash_to_object.items()):
+            if not oid or oid == "__WORLD_HDRI__":
+                continue
+            if oid in removed or oid not in live_ids:
+                to_evict.append(ahash)
+        for ahash in to_evict:
+            self.evict_texture_hash(ahash)
+
+    def get_live_object_ids(self) -> set[str] | None:
+        if self.last_scene_state is None:
+            return None
+        return {
+            str(o.get("object_id"))
+            for o in (self.last_scene_state.get("objects") or [])
+            if isinstance(o, dict) and o.get("object_id")
+        }
 
     def next_color(self) -> str:
         color = PEER_COLORS[self._color_index % len(PEER_COLORS)]
@@ -905,11 +1075,18 @@ class Room:
             else:
                 peer.conn.send_binary(data)
 
-    def acquire_lease(self, peer: Peer, object_id: str) -> tuple[bool, ObjectLease]:
+    def acquire_lease(self, peer: Peer, object_id: str) -> tuple[bool, ObjectLease | None]:
         now = time.time()
         existing = self.leases.get(object_id)
         if existing and existing.expires_at > now and existing.owner_id != peer.peer_id:
             return False, existing
+        already_owned = existing is not None and existing.expires_at > now and existing.owner_id == peer.peer_id
+        if not already_owned:
+            active_owned = sum(
+                1 for l in self.leases.values() if l.owner_id == peer.peer_id and l.expires_at > now
+            )
+            if active_owned >= MAX_LEASES_PER_PEER:
+                return False, None
 
         lease = ObjectLease(
             object_id=object_id,
@@ -989,18 +1166,67 @@ class SpatialBlendRelay:
         tls_cert: str = "",
         tls_key: str = "",
         host_token: str = "",
+        idle_ping_s: float = DEFAULT_IDLE_PING_SEC,
+        idle_timeout_s: float = DEFAULT_IDLE_TIMEOUT_SEC,
+        max_connections_per_ip: int | None = None,
+        auth_lockout_threshold: int = AUTH_LOCKOUT_THRESHOLD,
+        auth_backoff_base_s: float = AUTH_BACKOFF_BASE_SEC,
+        trust_proxy: bool | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.lease_ttl = lease_ttl
+        self.idle_ping_s = max(0.0, float(idle_ping_s))
+        self.idle_timeout_s = max(0.0, float(idle_timeout_s))
+        self._max_connections_per_ip = max_connections_per_ip
+        self._auth_lockout_threshold = max(1, int(auth_lockout_threshold))
+        self._auth_backoff_base_s = max(0.05, float(auth_backoff_base_s))
+        if trust_proxy is None:
+            self.trust_proxy = bool(
+                os.environ.get("FLY_APP_NAME")
+                or os.environ.get("FLY_ALLOC_ID")
+                or os.environ.get("SPATIALBLEND_TRUST_PROXY") == "1"
+            )
+        else:
+            self.trust_proxy = bool(trust_proxy)
         self._password_bytes: bytes = password.encode("utf-8") if password else b""
         self._host_token_bytes: bytes = host_token.strip().encode("utf-8") if host_token.strip() else b""
         self.tls_cert = tls_cert.strip()
         self.tls_key = tls_key.strip()
         self.rooms: dict[str, Room] = {}
+        self._ip_connections: dict[str, int] = {}
+        self._auth_failures: dict[tuple[str, str], tuple[int, float, float]] = {}
         self.started_at = time.time()
         self._server: asyncio.AbstractServer | None = None
         self._janitor_task: asyncio.Task[None] | None = None
+
+    def _is_auth_locked(self, client_ip: str, room_name: str) -> bool:
+        rec = self._auth_failures.get((client_ip, room_name))
+        if rec is None:
+            return False
+        fails, locked_until, _last_ts = rec
+        return fails >= self._auth_lockout_threshold and time.monotonic() < locked_until
+
+    def _record_auth_failure(self, client_ip: str, room_name: str) -> int:
+        now_m = time.monotonic()
+        key = (client_ip, room_name)
+        prev = self._auth_failures.get(key)
+        if prev is not None and (now_m - prev[2]) <= AUTH_FAIL_WINDOW_RESET_SEC:
+            fails = prev[0] + 1
+        else:
+            fails = 1
+        locked_until = 0.0
+        if fails >= self._auth_lockout_threshold:
+            backoff = min(
+                AUTH_BACKOFF_MAX_SEC,
+                self._auth_backoff_base_s * (2 ** (fails - self._auth_lockout_threshold)),
+            )
+            locked_until = now_m + backoff
+        self._auth_failures[key] = (fails, locked_until, now_m)
+        return fails
+
+    def _clear_auth_failures(self, client_ip: str, room_name: str) -> None:
+        self._auth_failures.pop((client_ip, room_name), None)
 
     def get_or_create_room(self, room_name: str) -> Room:
         room = self.rooms.get(room_name)
@@ -1059,11 +1285,28 @@ class SpatialBlendRelay:
             now = time.time()
             for room in list(self.rooms.values()):
                 room.expire_stale_leases(now)
+            now_m = time.monotonic()
+            for key, (_fails, locked_until, last_ts) in list(self._auth_failures.items()):
+                if now_m >= locked_until and (now_m - last_ts) > AUTH_FAIL_WINDOW_RESET_SEC:
+                    self._auth_failures.pop(key, None)
 
     async def _handle_tcp_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         """Perform HTTP -> RFC-6455 WebSocket upgrade (or answer GET /health)."""
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                if hasattr(socket, "TCP_KEEPIDLE"):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 20)
+                if hasattr(socket, "TCP_KEEPINTVL"):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+                if hasattr(socket, "TCP_KEEPCNT"):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+            except OSError:
+                pass
+
         try:
             raw_headers = await asyncio.wait_for(
                 reader.readuntil(b"\r\n\r\n"), timeout=10.0
@@ -1092,6 +1335,7 @@ class SpatialBlendRelay:
                 headers[k.strip().lower()] = v.strip()
 
         # Lightweight HTTP health endpoint for Docker/Fly.io/VPS liveness probes.
+        # Redact active room names and per-room password status from unauthenticated responses.
         if method == "GET" and parsed_url.path in ("/health", "/") and "sec-websocket-key" not in headers:
             body = json.dumps({
                 "status": "ok",
@@ -1099,15 +1343,8 @@ class SpatialBlendRelay:
                 "tls_enabled": bool(self.tls_cert and self.tls_key),
                 "auth_required": bool(self._password_bytes),
                 "uptime_sec": round(time.time() - self.started_at, 2),
-                "rooms": {
-                    rname: {
-                        "peers": len(r.peers),
-                        "host_connected": r.host is not None,
-                        "password_protected": bool(self._password_bytes or r.password_bytes),
-                        "cached_meshes": len(r.mesh_cache),
-                    }
-                    for rname, r in self.rooms.items()
-                },
+                "rooms_count": len(self.rooms),
+                "peers_total": sum(len(r.peers) for r in self.rooms.values()),
             }).encode("utf-8")
             response = (
                 b"HTTP/1.1 200 OK\r\n"
@@ -1129,6 +1366,28 @@ class SpatialBlendRelay:
             writer.close()
             return
 
+        peername = writer.get_extra_info("peername")
+        peer_ip = str(peername[0]) if isinstance(peername, (tuple, list)) and peername else "unknown"
+        forwarded_ip = ""
+        if self.trust_proxy:
+            forwarded_ip = (
+                headers.get("fly-client-ip")
+                or headers.get("x-forwarded-for", "").split(",")[0].strip()
+            )
+        client_ip = forwarded_ip or peer_ip
+
+        ip_cap = (
+            self._max_connections_per_ip
+            if self._max_connections_per_ip is not None
+            else MAX_CONNECTIONS_PER_IP
+        )
+        if self._ip_connections.get(client_ip, 0) >= max(1, int(ip_cap)):
+            logger.warning("Rejected connection from %s: per-IP cap (%d) reached", client_ip, ip_cap)
+            writer.write(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            return
+
         accept_digest = hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
         accept_key = base64.b64encode(accept_digest).decode("ascii")
         handshake = (
@@ -1144,14 +1403,20 @@ class SpatialBlendRelay:
         query = parse_qs(parsed_url.query)
         default_room = (query.get("room") or ["default"])[0].strip() or "default"
 
-        forwarded_ip = (
-            headers.get("fly-client-ip")
-            or headers.get("x-forwarded-for", "").split(",")[0].strip()
-        )
-        conn = WebSocketConnection(reader, writer, remote_ip=forwarded_ip)
-        await self._run_peer_session(conn, default_room)
+        self._ip_connections[client_ip] = self._ip_connections.get(client_ip, 0) + 1
+        try:
+            conn = WebSocketConnection(reader, writer, remote_ip=forwarded_ip)
+            await self._run_peer_session(conn, default_room, client_ip=client_ip)
+        finally:
+            remaining = self._ip_connections.get(client_ip, 1) - 1
+            if remaining <= 0:
+                self._ip_connections.pop(client_ip, None)
+            else:
+                self._ip_connections[client_ip] = remaining
 
-    async def _run_peer_session(self, conn: WebSocketConnection, default_room: str) -> None:
+    async def _run_peer_session(
+        self, conn: WebSocketConnection, default_room: str, client_ip: str = "unknown"
+    ) -> None:
         peer: Peer | None = None
         room: Room | None = None
 
@@ -1176,19 +1441,32 @@ class SpatialBlendRelay:
                 return
 
             room_name = str(hello.get("room") or default_room).strip()[:64] or "default"
+            if self._is_auth_locked(client_ip, room_name):
+                logger.warning("Rate-limited auth attempt from %s (room='%s')", client_ip, room_name)
+                conn.send_json({
+                    "type": "error",
+                    "code": "auth_rate_limited",
+                    "message": "Too many failed auth attempts; try again later",
+                })
+                await conn.close(4001, "Too many failed auth attempts")
+                return
+
             existing_room = self.rooms.get(room_name)
             if existing_room is None and len(self.rooms) >= MAX_ROOMS:
                 conn.send_json({"type": "error", "code": "server_full", "message": "Relay room capacity reached"})
                 await conn.close(4008, "Relay room capacity reached")
                 return
-            if existing_room is not None and len(existing_room.peers) >= MAX_PEERS_PER_ROOM:
-                conn.send_json({"type": "error", "code": "room_full", "message": "Room is full"})
-                await conn.close(4008, "Room is full")
-                return
+            if existing_room is not None:
+                replacing_existing_host = (role == "host" and existing_room.host is not None)
+                if not replacing_existing_host and len(existing_room.peers) >= MAX_PEERS_PER_ROOM:
+                    conn.send_json({"type": "error", "code": "room_full", "message": "Room is full"})
+                    await conn.close(4008, "Room is full")
+                    return
             required_pw_bytes = self._password_bytes or (
                 existing_room.password_bytes if existing_room is not None else b""
             )
 
+            authed_pw_bytes = b""
             # Optional HMAC-SHA256 challenge-response authentication (never sends password in plaintext).
             if required_pw_bytes:
                 nonce = secrets.token_hex(32)
@@ -1197,9 +1475,11 @@ class SpatialBlendRelay:
                     auth_op, auth_raw = await asyncio.wait_for(conn.recv_message(), timeout=12.0)
                     auth_msg = json.loads(auth_raw.decode("utf-8")) if auth_op == OP_TEXT else {}
                 except Exception:
+                    self._record_auth_failure(client_ip, room_name)
                     await conn.close(4001, "Authentication timed out")
                     return
                 if not isinstance(auth_msg, dict) or auth_msg.get("type") != "auth":
+                    self._record_auth_failure(client_ip, room_name)
                     await asyncio.sleep(0.35)
                     conn.send_json({"type": "error", "code": "auth_failed", "message": "Authentication required"})
                     await conn.close(4001, "Authentication required")
@@ -1211,36 +1491,136 @@ class SpatialBlendRelay:
                     hashlib.sha256,
                 ).hexdigest()
                 if not proof or not hmac.compare_digest(expected, proof):
+                    self._record_auth_failure(client_ip, room_name)
                     logger.warning("Rejected unauthenticated %s from %s (room='%s')", role, conn.remote_addr, room_name)
                     await asyncio.sleep(0.35)
                     conn.send_json({"type": "error", "code": "auth_failed", "message": "Invalid host password"})
                     await conn.close(4001, "Invalid host password")
                     return
+                authed_pw_bytes = required_pw_bytes
+                self._clear_auth_failures(client_ip, room_name)
 
-            room = self.get_or_create_room(room_name)
+            # Atomic capacity re-check after auth awaits (prevents TOCTOU race on MAX_ROOMS/MAX_PEERS_PER_ROOM).
+            existing_room_now = self.rooms.get(room_name)
+            if existing_room_now is None:
+                if len(self.rooms) >= MAX_ROOMS:
+                    conn.send_json({"type": "error", "code": "server_full", "message": "Relay room capacity reached"})
+                    await conn.close(4008, "Relay room capacity reached")
+                    return
+            else:
+                replacing_existing_host = (role == "host" and existing_room_now.host is not None)
+                if not replacing_existing_host and len(existing_room_now.peers) >= MAX_PEERS_PER_ROOM:
+                    conn.send_json({"type": "error", "code": "room_full", "message": "Room is full"})
+                    await conn.close(4008, "Room is full")
+                    return
+
+            # Re-verify room password if a host registered one while this peer was completing hello/auth.
+            if existing_room_now is not None:
+                live_pw = self._password_bytes or existing_room_now.password_bytes
+                if live_pw and not (authed_pw_bytes and hmac.compare_digest(authed_pw_bytes, live_pw)):
+                    conn.send_json({"type": "error", "code": "auth_failed", "message": "Room password required"})
+                    await conn.close(4001, "Room password required")
+                    return
 
             # Once a host token exists, only its holder may claim the host role or configure room secrets.
-            required_host_tok = self._host_token_bytes or room.host_token_bytes
-            if role == "host" and required_host_tok:
-                offered_tok = str(hello.get("host_token") or "").strip().encode("utf-8")
-                if not hmac.compare_digest(required_host_tok, offered_tok):
+            existing_host_tok = self._host_token_bytes or (
+                existing_room_now.host_token_bytes if existing_room_now is not None else b""
+            )
+            offered_tok = str(hello.get("host_token") or "").strip().encode("utf-8")
+            if role == "host" and existing_host_tok:
+                if not hmac.compare_digest(existing_host_tok, offered_tok):
+                    self._record_auth_failure(client_ip, room_name)
                     logger.warning("Rejected host without valid token (room='%s')", room_name)
-                    self.cleanup_room_if_empty(room_name)
                     conn.send_json({"type": "error", "code": "host_forbidden", "message": "Valid host token required"})
                     await conn.close(4003, "Valid host token required")
                     return
+                self._clear_auth_failures(client_ip, room_name)
+
+            room = self.get_or_create_room(room_name)
 
             if role == "host" and not self._password_bytes and not room.password_bytes:
                 req_room_pw = str(hello.get("room_password") or "").strip()
                 if req_room_pw:
                     room.password_bytes = req_room_pw.encode("utf-8")
+                    authed_pw_bytes = room.password_bytes
             if role == "host" and not self._host_token_bytes:
                 req_host_tok = str(hello.get("host_token") or "").strip()
                 if req_host_tok and not room.host_token_bytes:
                     room.host_token_bytes = req_host_tok.encode("utf-8")
 
+            # Enforce room_password and host_token retroactively on any pre-existing non-host peers.
+            if role == "host":
+                active_pw = self._password_bytes or room.password_bytes
+                active_tok = self._host_token_bytes or room.host_token_bytes
+                for existing_peer in list(room.peers.values()):
+                    if existing_peer.role == "host":
+                        continue
+                    has_valid_host_tok = bool(
+                        active_tok
+                        and existing_peer.authed_host_token_bytes
+                        and hmac.compare_digest(existing_peer.authed_host_token_bytes, active_tok)
+                    )
+                    if has_valid_host_tok:
+                        # Legitimate Cloud Host client connected slightly ahead of Blender with matching host_token.
+                        if active_pw:
+                            existing_peer.authed_password_bytes = active_pw
+                        if not existing_peer.is_host:
+                            existing_peer.is_host = True
+                            room.session_host_id = existing_peer.peer_id
+                            room.broadcast_json({
+                                "type": "peer_role_updated",
+                                "peer_id": existing_peer.peer_id,
+                                "is_host": True,
+                            })
+                        elif room.session_host_id is None:
+                            room.session_host_id = existing_peer.peer_id
+                        continue
+                    if active_pw and not (
+                        existing_peer.authed_password_bytes
+                        and hmac.compare_digest(existing_peer.authed_password_bytes, active_pw)
+                    ):
+                        logger.warning(
+                            "Evicting unauthenticated pre-host peer %s from room '%s' after password registration",
+                            existing_peer.peer_id,
+                            room_name,
+                        )
+                        existing_peer.is_host = False
+                        existing_peer.kicked = True
+                        room.peers.pop(existing_peer.peer_id, None)
+                        if room.session_host_id == existing_peer.peer_id:
+                            room.session_host_id = None
+                        room.release_all_leases_for(existing_peer.peer_id)
+                        existing_peer.conn.send_json({
+                            "type": "error",
+                            "code": "auth_failed",
+                            "message": "Room password required",
+                        })
+                        room.broadcast_json({
+                            "type": "peer_left",
+                            "peer_id": existing_peer.peer_id,
+                            "role": existing_peer.role,
+                            "host_connected": True,
+                        })
+                        asyncio.create_task(existing_peer.conn.close(4001, "Room password required"))
+                        continue
+                    if active_tok and existing_peer.is_host:
+                        logger.warning(
+                            "Revoking pre-host authority from peer %s in room '%s' (missing valid host_token)",
+                            existing_peer.peer_id,
+                            room_name,
+                        )
+                        existing_peer.is_host = False
+                        if room.session_host_id == existing_peer.peer_id:
+                            room.session_host_id = None
+                        room.broadcast_json({
+                            "type": "peer_role_updated",
+                            "peer_id": existing_peer.peer_id,
+                            "is_host": False,
+                        })
+
             # Enforce single active host per room (allow takeover if previous host closed).
             if role == "host" and room.host is not None:
+                room.clear_texture_caches()
                 if room.host.conn.closed:
                     room.peers.pop(room.host.peer_id, None)
                     room.host = None
@@ -1272,16 +1652,21 @@ class SpatialBlendRelay:
             init_scale = clamp_avatar_scale(hello.get("avatar_scale", 1.0))
 
             effective_host_tok = self._host_token_bytes or room.host_token_bytes
+            authed_tok_bytes = b""
             if role == "host":
                 is_host_auth = True
+                authed_tok_bytes = effective_host_tok or offered_tok
             elif effective_host_tok:
-                provided_tok = str(hello.get("host_token") or "").strip().encode("utf-8")
-                is_host_auth = bool(provided_tok) and hmac.compare_digest(effective_host_tok, provided_tok)
+                is_host_auth = bool(offered_tok) and hmac.compare_digest(effective_host_tok, offered_tok)
+                if is_host_auth:
+                    authed_tok_bytes = effective_host_tok
             else:
                 # Without an explicit --host-token, the first client claiming host controls kicks.
                 if room.session_host_id is not None and room.session_host_id not in room.peers:
                     room.session_host_id = None
                 is_host_auth = (room.session_host_id is None) and (hello.get("is_host", True) is not False)
+                if offered_tok:
+                    authed_tok_bytes = offered_tok
 
             if role == "client" and is_host_auth:
                 room.session_host_id = peer_id
@@ -1296,6 +1681,8 @@ class SpatialBlendRelay:
                 is_host=is_host_auth,
                 mode=init_mode,
                 avatar_scale=init_scale,
+                authed_password_bytes=authed_pw_bytes,
+                authed_host_token_bytes=authed_tok_bytes,
             )
             room.peers[peer_id] = peer
             if role == "host":
@@ -1364,7 +1751,9 @@ class SpatialBlendRelay:
 
             # Main message pump.
             while not peer.kicked:
-                opcode, payload = await conn.recv_message()
+                opcode, payload = await conn.recv_message_with_idle(
+                    self.idle_ping_s, self.idle_timeout_s
+                )
                 if peer.kicked:
                     break
                 if opcode == OP_BINARY:
@@ -1391,6 +1780,7 @@ class SpatialBlendRelay:
                 was_present = room.peers.pop(peer.peer_id, None) is not None
                 if room.host is peer:
                     room.host = None
+                    room.clear_texture_caches()
                 if room.session_host_id == peer.peer_id:
                     room.session_host_id = None
                 if was_present:
@@ -1453,8 +1843,7 @@ class SpatialBlendRelay:
                 if sbtx_hdr is not None:
                     flags, _enc, asset_hash, _rx, _ry, _rw, _rh = sbtx_hdr
                     if flags & (SBTX_FLAG_FULL_TEXTURE | SBTX_FLAG_HDRI_PREVIEW):
-                        room.texture_cache[asset_hash] = payload
-                        room.dirty_texture_hashes.discard(asset_hash)
+                        room.cache_texture_packet(asset_hash, payload)
                     elif flags & SBTX_FLAG_DIRTY_TILE:
                         room.dirty_texture_hashes.add(asset_hash)
 
@@ -1538,15 +1927,26 @@ class SpatialBlendRelay:
             object_id = str(msg.get("object_id") or "").strip()
             if not object_id:
                 return
+            live_ids = room.get_live_object_ids()
+            if live_ids is not None and object_id not in live_ids:
+                sender.conn.send_json({
+                    "type": "lease_denied",
+                    "object_id": object_id,
+                    "owner_id": None,
+                    "owner_name": "Object not found",
+                    "owner_color": None,
+                    "expires_at": 0.0,
+                })
+                return
             ok, lease = room.acquire_lease(sender, object_id)
             if not ok:
                 sender.conn.send_json({
                     "type": "lease_denied",
                     "object_id": object_id,
-                    "owner_id": lease.owner_id,
-                    "owner_name": lease.owner_name,
-                    "owner_color": lease.owner_color,
-                    "expires_at": lease.expires_at,
+                    "owner_id": lease.owner_id if lease is not None else None,
+                    "owner_name": lease.owner_name if lease is not None else f"Lease limit ({MAX_LEASES_PER_PEER}) reached",
+                    "owner_color": lease.owner_color if lease is not None else None,
+                    "expires_at": lease.expires_at if lease is not None else 0.0,
                 })
             return
 
@@ -1564,11 +1964,14 @@ class SpatialBlendRelay:
             if sender.role != "host":
                 return
             room.last_scene_state = msg
+            removed_ids: set[str] = set()
             for removed_id in msg.get("removed") or []:
-                room.mesh_cache.pop(str(removed_id), None)
-                room.topology_cache.pop(str(removed_id), None)
-                room.release_lease("", str(removed_id), force=True)
-            # Prune stale mesh/topology cache entries that are no longer in the authoritative manifest.
+                rid = str(removed_id)
+                removed_ids.add(rid)
+                room.mesh_cache.pop(rid, None)
+                room.topology_cache.pop(rid, None)
+                room.release_lease("", rid, force=True)
+            # Prune stale mesh/topology/texture cache entries and leases no longer in the authoritative manifest.
             live_ids = {
                 str(o.get("object_id"))
                 for o in (msg.get("objects") or [])
@@ -1580,12 +1983,29 @@ class SpatialBlendRelay:
             for cached_id in list(room.topology_cache.keys()):
                 if cached_id not in live_ids:
                     room.topology_cache.pop(cached_id, None)
+            for leased_id in list(room.leases.keys()):
+                if leased_id not in live_ids:
+                    room.release_lease("", leased_id, force=True)
+            room.prune_textures_for_live_objects(live_ids, removed_ids)
             room.broadcast_json(msg, exclude_id=sender.peer_id, only_role="client")
             return
 
         if mtype == "cmd_ack":
             if sender.role != "host":
                 return
+            ack_req_id = str(msg.get("req_id") or "")
+            was_revert_req = ack_req_id in room.pending_revert_req_ids
+            room.pending_revert_req_ids.discard(ack_req_id)
+            if msg.get("ok") is True:
+                ack_op = str(msg.get("op") or "").strip().lower()
+                ack_action = str(msg.get("action") or "").strip().lower()
+                ack_msg = str(msg.get("message") or "").strip().lower()
+                if (
+                    ack_op in ("new_scene", "open_blend")
+                    or was_revert_req
+                    or (ack_op == "blend_data_ops" and (ack_action == "revert" or "revert" in ack_msg))
+                ):
+                    room.clear_texture_caches()
             room.broadcast_json(msg, exclude_id=sender.peer_id, only_role="client")
             return
 
@@ -1593,10 +2013,16 @@ class SpatialBlendRelay:
             if sender.role != "host":
                 return
             if mtype == "sbtx_meta" and "asset_hash" in msg:
-                try:
-                    room.texture_meta_cache[int(msg["asset_hash"])] = msg
-                except (TypeError, ValueError):
-                    pass
+                kind = str(msg.get("kind") or "").strip().lower()
+                oid = str(msg.get("object_id") or "").strip()
+                if kind != "render_result" and oid != "__RENDER_RESULT__":
+                    try:
+                        ahash = int(msg["asset_hash"])
+                        room.texture_meta_cache[ahash] = msg
+                        if oid:
+                            room.texture_hash_to_object[ahash] = oid
+                    except (TypeError, ValueError):
+                        pass
             room.broadcast_json(msg, exclude_id=sender.peer_id, only_role="client")
             return
 
@@ -1709,7 +2135,30 @@ class SpatialBlendRelay:
 
         # The host lowercases op names, so compare the same way here.
         op = op.lower()
-        if op.startswith("portal_") and not sender.is_host:
+        raw_params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        # Resolve dispatch_f3_op inner target so F3 cannot bypass host-only, history, or lease guards.
+        effective_op = op
+        effective_params = raw_params
+        if op == "dispatch_f3_op":
+            f3_op = str(raw_params.get("f3_op") or raw_params.get("op_id") or "").strip().lower()
+            inner_params = raw_params.get("params") if isinstance(raw_params.get("params"), dict) else {}
+            if f3_op == "dispatch_f3_op" or f3_op.startswith("portal_"):
+                sender.conn.send_json({
+                    "type": "cmd_ack",
+                    "req_id": req_id,
+                    "sender_id": sender.peer_id,
+                    "ok": False,
+                    "op": op,
+                    "object_id": object_id,
+                    "message": f"Operator '{f3_op}' is not allowed via F3 dispatch",
+                })
+                return
+            if f3_op and "." not in f3_op:
+                effective_op = f3_op
+                effective_params = inner_params
+
+        if effective_op.startswith("portal_") and not sender.is_host:
             sender.conn.send_json({
                 "type": "cmd_ack",
                 "req_id": req_id,
@@ -1721,10 +2170,17 @@ class SpatialBlendRelay:
             })
             return
 
-        raw_params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        op_action = str(raw_params.get("action") or "").strip().lower()
-        is_revert = (op == "blend_data_ops" and op_action == "revert")
-        if op in HOST_ONLY_FILE_OPS or is_revert:
+        op_action = str(effective_params.get("action") or "").strip().lower()
+        is_revert = (effective_op == "blend_data_ops" and op_action == "revert")
+        is_batch_rename = (effective_op == "blend_data_ops" and op_action == "batch_rename")
+        is_host_only_blend_data = (
+            effective_op == "blend_data_ops" and op_action in HOST_ONLY_BLEND_DATA_ACTIONS
+        )
+        if (
+            effective_op in HOST_ONLY_FILE_OPS
+            or effective_op in HOST_ONLY_DISK_PROCESS_OPS
+            or is_host_only_blend_data
+        ):
             if not sender.is_host:
                 sender.conn.send_json({
                     "type": "cmd_ack",
@@ -1733,13 +2189,18 @@ class SpatialBlendRelay:
                     "ok": False,
                     "op": op,
                     "object_id": object_id,
-                    "message": f"Only the session host can execute '{op}'",
+                    "message": f"Only the session host can execute '{effective_op}'",
                 })
                 return
 
         now_l = time.time()
-        # Room-level guard: global file/history ops cannot run while another peer holds an active lease.
-        if op in HOST_ONLY_FILE_OPS or op in ROOM_HISTORY_OPS or is_revert:
+        # Room-level guard: global file/history/batch-rename ops cannot run while another peer holds an active lease.
+        if (
+            effective_op in HOST_ONLY_FILE_OPS
+            or effective_op in ROOM_HISTORY_OPS
+            or is_revert
+            or is_batch_rename
+        ):
             for l_oid, cur_lease in list(room.leases.items()):
                 if cur_lease.expires_at <= now_l:
                     room.release_lease("", l_oid, force=True)
@@ -1751,30 +2212,41 @@ class SpatialBlendRelay:
                         "ok": False,
                         "op": op,
                         "object_id": l_oid,
-                        "message": f"Cannot run '{op}' while '{l_oid}' is currently leased by {cur_lease.owner_name}",
+                        "message": f"Cannot run '{effective_op}' while '{l_oid}' is currently leased by {cur_lease.owner_name}",
                     })
                     return
 
         # Soft-lock check on object-mutating operations (single object or multi-object batch).
-        if op in LEASE_GUARDED_OPS:
+        if effective_op in LEASE_GUARDED_OPS:
             lease_targets: list[str] = []
             if object_id:
                 lease_targets.append(object_id)
-            if op in MULTI_OBJECT_LEASE_OPS:
-                t_items = raw_params.get("transforms")
+            param_oid = str(effective_params.get("object_id") or "").strip()
+            if param_oid and param_oid not in lease_targets:
+                lease_targets.append(param_oid)
+            if effective_op in MULTI_OBJECT_LEASE_OPS:
+                t_items = effective_params.get("transforms")
                 if isinstance(t_items, list):
                     for rec in t_items:
                         if isinstance(rec, dict):
                             tid = str(rec.get("object_id") or "").strip()
                             if tid and tid not in lease_targets:
                                 lease_targets.append(tid)
-                for list_key in ("object_ids", "source_ids", "selected_objects"):
-                    oid_list = raw_params.get(list_key)
-                    if isinstance(oid_list, list):
+                for list_key in ("object_ids", "source_ids", "selected_objects", "targets"):
+                    oid_list = effective_params.get(list_key)
+                    if isinstance(oid_list, str):
+                        tid = oid_list.strip()
+                        if tid and tid not in lease_targets:
+                            lease_targets.append(tid)
+                    elif isinstance(oid_list, list):
                         for tid_raw in oid_list:
                             tid = str(tid_raw or "").strip()
                             if tid and tid not in lease_targets:
                                 lease_targets.append(tid)
+                for single_key in ("armature_name", "armature_id", "mesh_id", "object_name"):
+                    tid = str(effective_params.get(single_key) or "").strip()
+                    if tid and tid not in lease_targets:
+                        lease_targets.append(tid)
             for l_oid in lease_targets:
                 cur_lease = room.leases.get(l_oid)
                 if cur_lease is not None:
@@ -1791,9 +2263,17 @@ class SpatialBlendRelay:
                             "message": f"Object '{l_oid}' is currently leased by {cur_lease.owner_name}",
                         })
                         return
+            live_ids = room.get_live_object_ids()
             for l_oid in lease_targets:
+                if live_ids is not None and l_oid not in live_ids:
+                    continue
                 ok, lease = room.acquire_lease(sender, l_oid)
                 if not ok:
+                    msg_text = (
+                        f"Object '{l_oid}' is currently leased by {lease.owner_name}"
+                        if lease is not None
+                        else f"Peer lease limit ({MAX_LEASES_PER_PEER}) reached"
+                    )
                     sender.conn.send_json({
                         "type": "cmd_ack",
                         "req_id": req_id,
@@ -1801,14 +2281,24 @@ class SpatialBlendRelay:
                         "ok": False,
                         "op": op,
                         "object_id": l_oid,
-                        "message": f"Object '{l_oid}' is currently leased by {lease.owner_name}",
+                        "message": msg_text,
                     })
                     return
+
+        if is_revert:
+            if len(room.pending_revert_req_ids) >= 64:
+                room.pending_revert_req_ids.clear()
+            room.pending_revert_req_ids.add(req_id)
 
         clean_params = {
             k: v for k, v in raw_params.items()
             if k not in ("_sender_id", "_sender_is_host", "sender_is_host")
         }
+        if op == "dispatch_f3_op" and isinstance(clean_params.get("params"), dict):
+            clean_params["params"] = {
+                k: v for k, v in clean_params["params"].items()
+                if k not in ("_sender_id", "_sender_is_host", "sender_is_host")
+            }
         forwarded = {
             "type": "cmd",
             "req_id": req_id,
@@ -1849,12 +2339,22 @@ async def _run_server(
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
-    for sig_name in ("SIGINT", "SIGTERM"):
+    saved_handlers: list[tuple[int, Any]] = []
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         sig = getattr(signal, sig_name, None)
-        if sig is not None:
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
             try:
-                loop.add_signal_handler(sig, stop_event.set)
-            except NotImplementedError:
+                prev = signal.getsignal(sig)
+                signal.signal(
+                    sig,
+                    lambda _signum, _frame: None if loop.is_closed() else loop.call_soon_threadsafe(stop_event.set),
+                )
+                saved_handlers.append((sig, prev))
+            except (ValueError, OSError):
                 pass
 
     try:
@@ -1862,6 +2362,11 @@ async def _run_server(
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
+        for sig, prev in saved_handlers:
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
         await relay.stop()
 
 

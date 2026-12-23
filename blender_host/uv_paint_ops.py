@@ -14,10 +14,14 @@ Features:
 
 from __future__ import annotations
 
+import logging
 import math
 import struct
+import zlib
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger("spatialblend.uv_paint")
 
 try:
     import numpy as np
@@ -110,6 +114,42 @@ def parse_sbtx_packet(data: bytes) -> tuple[dict[str, int], bytes] | None:
     )
 
 
+def encode_rgba8_to_png(width: int, height: int, rgba8: bytes, level: int = 1) -> bytes:
+    """Encode top-down RGBA8 bytes to a valid 8-bit RGBA PNG using stdlib zlib (zero external deps)."""
+    w = int(width)
+    h = int(height)
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Invalid PNG dimensions: {w}x{h}")
+    expected = w * h * 4
+    if len(rgba8) != expected:
+        raise ValueError(f"Expected {expected} RGBA8 bytes for {w}x{h}, got {len(rgba8)}")
+
+    if HAS_NUMPY:
+        arr = np.frombuffer(rgba8, dtype=np.uint8).reshape((h, w * 4))
+        rows = np.empty((h, w * 4 + 1), dtype=np.uint8)
+        rows[:, 0] = 0
+        rows[:, 1:] = arr
+        raw_scanlines = rows.tobytes()
+    else:
+        stride = w * 4
+        chunks: list[bytes] = []
+        for y in range(h):
+            chunks.append(b"\x00")
+            chunks.append(rgba8[y * stride : (y + 1) * stride])
+        raw_scanlines = b"".join(chunks)
+
+    def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag)
+        crc = zlib.crc32(payload, crc) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    idat = zlib.compress(raw_scanlines, int(level))
+    if len(idat) > 15 * 1024 * 1024 and level < 6:
+        idat = zlib.compress(raw_scanlines, 6)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
 # ---------------------------------------------------------------------------
 # Pure NumPy (with Pure-Python Fallback) Paint Buffer & Stroke Undo Ring
 # ---------------------------------------------------------------------------
@@ -182,8 +222,8 @@ class PaintCanvasBuffer:
         if pack:
             try:
                 img.pack()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to pack Blender image '%s': %s", getattr(img, "name", "?"), exc)
 
     def extract_rgba8_rect(self, rx: int, ry: int, rw: int, rh: int) -> bytes:
         """Extract top-down RGBA8 bytes for Godot Image.create_from_data (flips Blender bottom-up Y)."""
@@ -292,7 +332,17 @@ class PaintCanvasBuffer:
             rad_px = max(1.5, float(dab.get("radius_uv", 0.03)) * float(max(self.width, self.height)))
             strength = max(0.01, min(1.0, float(dab.get("strength", 0.8))))
             hardness = max(0.05, min(0.99, float(dab.get("hardness", 0.65))))
-            mode = str(dab.get("blend_mode", "draw")).lower()
+            raw_mode = str(dab.get("blend_mode", "draw")).strip().lower().replace("-", "_").replace(" ", "_")
+            mode = {
+                "erase_alpha": "erase",
+                "erase": "erase",
+                "eraser": "erase",
+                "mix": "draw",
+                "draw": "draw",
+                "soften": "soften",
+                "blur": "soften",
+                "smear": "smear",
+            }.get(raw_mode, raw_mode)
             col = dab.get("rgba") or [1.0, 0.4, 0.1, 1.0]
             r_c = float(col[0])
             g_c = float(col[1])
@@ -1175,6 +1225,26 @@ class UVPaintOpsHandler:
             "kind": "texture",
         }
 
+    def _pack_full_texture_sbtx(self, asset_hash: int, canvas: PaintCanvasBuffer) -> bytes:
+        rgba8 = canvas.extract_rgba8_rect(0, 0, canvas.width, canvas.height)
+        png_bytes = encode_rgba8_to_png(canvas.width, canvas.height, rgba8)
+        return pack_sbtx_packet(
+            SBTX_FLAG_FULL_TEXTURE,
+            SBTX_ENC_PNG,
+            asset_hash,
+            0,
+            0,
+            canvas.width,
+            canvas.height,
+            png_bytes,
+        )
+
+    def _pack_tile_sbtx(self, asset_hash: int, rx: int, ry: int, rw: int, rh: int, rgba8: bytes) -> bytes:
+        if len(rgba8) > 1024 * 1024:
+            png_bytes = encode_rgba8_to_png(rw, rh, rgba8)
+            return pack_sbtx_packet(SBTX_FLAG_DIRTY_TILE, SBTX_ENC_PNG, asset_hash, rx, ry, rw, rh, png_bytes)
+        return pack_sbtx_packet(SBTX_FLAG_DIRTY_TILE, SBTX_ENC_RAW_RGBA8, asset_hash, rx, ry, rw, rh, rgba8)
+
     def _emit_full_texture_result(self, op: str, obj: Any, img: Any, message: str) -> Any:
         from mesh_ops import OpResult
 
@@ -1184,17 +1254,11 @@ class UVPaintOpsHandler:
             canvas.load_from_blender_image(img)
             self._canvases[img.name] = canvas
         ahash = compute_asset_hash(obj.name)
-        rgba8 = canvas.extract_rgba8_rect(0, 0, canvas.width, canvas.height)
-        pkt = pack_sbtx_packet(
-            SBTX_FLAG_FULL_TEXTURE,
-            SBTX_ENC_RAW_RGBA8,
-            ahash,
-            0,
-            0,
-            canvas.width,
-            canvas.height,
-            rgba8,
-        )
+        try:
+            pkt = self._pack_full_texture_sbtx(ahash, canvas)
+        except Exception as exc:
+            logger.error("Failed to pack full-texture SBTX for '%s': %s", obj.name, exc)
+            return OpResult(False, op, obj.name, f"Failed to pack SBTX texture: {exc}", self.engine.revision, [], [])
         self.engine.revision += 1
         return OpResult(
             True,
@@ -1241,17 +1305,11 @@ class UVPaintOpsHandler:
             canvas.load_from_blender_image(img)
             self._canvases[img.name] = canvas
         ahash = compute_asset_hash(obj.name)
-        rgba8 = canvas.extract_rgba8_rect(0, 0, canvas.width, canvas.height)
-        pkt = pack_sbtx_packet(
-            SBTX_FLAG_FULL_TEXTURE,
-            SBTX_ENC_RAW_RGBA8,
-            ahash,
-            0,
-            0,
-            canvas.width,
-            canvas.height,
-            rgba8,
-        )
+        try:
+            pkt = self._pack_full_texture_sbtx(ahash, canvas)
+        except Exception as exc:
+            logger.error("Failed to pack serialized SBTX for '%s': %s", obj.name, exc)
+            return None
         return self._sbtx_meta_event(obj.name, ahash, img.name, canvas.width, canvas.height), pkt
 
     def op_paint_new_texture(self, object_id: str, params: dict[str, Any]) -> Any:
@@ -1319,7 +1377,8 @@ class UVPaintOpsHandler:
         stroke_id = str(params.get("stroke_id", ""))
         is_end = bool(params.get("is_end", False))
         had_canvas = any(
-            k.startswith(f"Paint_{obj.name}") for k in self._canvases.keys()
+            k == f"Paint_{obj.name}" or k.startswith(f"Paint_{obj.name}_")
+            for k in self._canvases.keys()
         )
         img, canvas = self._ensure_paint_image_and_canvas(obj)
         newly_created = (not had_canvas) and (img.name in self._canvases)
@@ -1330,11 +1389,14 @@ class UVPaintOpsHandler:
         canvas.write_to_blender_image(img, pack=is_end)
         rx, ry, rw, rh, rgba8 = tile
         ahash = compute_asset_hash(obj.name)
-        if newly_created or is_end:
-            full_rgba = canvas.extract_rgba8_rect(0, 0, canvas.width, canvas.height)
-            pkt = pack_sbtx_packet(SBTX_FLAG_FULL_TEXTURE, SBTX_ENC_RAW_RGBA8, ahash, 0, 0, canvas.width, canvas.height, full_rgba)
-        else:
-            pkt = pack_sbtx_packet(SBTX_FLAG_DIRTY_TILE, SBTX_ENC_RAW_RGBA8, ahash, rx, ry, rw, rh, rgba8)
+        try:
+            if newly_created or is_end:
+                pkt = self._pack_full_texture_sbtx(ahash, canvas)
+            else:
+                pkt = self._pack_tile_sbtx(ahash, rx, ry, rw, rh, rgba8)
+        except Exception as exc:
+            logger.error("Failed to pack paint_dabs SBTX for '%s': %s", obj.name, exc)
+            return OpResult(False, "paint_dabs", obj.name, f"Failed to pack SBTX packet: {exc}", self.engine.revision, [], [])
         self.engine.revision += 1
         return OpResult(
             True,
@@ -1360,7 +1422,11 @@ class UVPaintOpsHandler:
         rx, ry, rw, rh, rgba8 = canvas.flood_fill(rgba, stroke_id=str(params.get("stroke_id", "flood")))
         canvas.write_to_blender_image(img, pack=True)
         ahash = compute_asset_hash(obj.name)
-        pkt = pack_sbtx_packet(SBTX_FLAG_FULL_TEXTURE, SBTX_ENC_RAW_RGBA8, ahash, rx, ry, rw, rh, rgba8)
+        try:
+            pkt = self._pack_full_texture_sbtx(ahash, canvas)
+        except Exception as exc:
+            logger.error("Failed to pack flood_fill SBTX for '%s': %s", obj.name, exc)
+            return OpResult(False, "paint_flood_fill", obj.name, f"Failed to pack SBTX packet: {exc}", self.engine.revision, [], [])
         self.engine.revision += 1
         return OpResult(
             True,
@@ -1386,9 +1452,13 @@ class UVPaintOpsHandler:
         if tile is None:
             return OpResult(False, op_name, obj.name, "Nothing to redo" if is_redo else "Nothing to undo", self.engine.revision, [], [])
         canvas.write_to_blender_image(img)
-        rx, ry, rw, rh, rgba8 = tile
+        rx, ry, rw, rh, _rgba8 = tile
         ahash = compute_asset_hash(obj.name)
-        pkt = pack_sbtx_packet(SBTX_FLAG_DIRTY_TILE, SBTX_ENC_RAW_RGBA8, ahash, rx, ry, rw, rh, rgba8)
+        try:
+            pkt = self._pack_full_texture_sbtx(ahash, canvas)
+        except Exception as exc:
+            logger.error("Failed to pack %s SBTX for '%s': %s", op_name, obj.name, exc)
+            return OpResult(False, op_name, obj.name, f"Failed to pack SBTX packet: {exc}", self.engine.revision, [], [])
         return OpResult(
             True,
             op_name,
@@ -1446,12 +1516,16 @@ class UVPaintOpsHandler:
                     for b in mod.object.data.bones:
                         if b.name not in obj.vertex_groups:
                             obj.vertex_groups.new(name=b.name)
-            gname = obj.vertex_groups[0].name if len(obj.vertex_groups) > 0 else "Group"
+            if obj.vertex_groups.active is not None:
+                gname = obj.vertex_groups.active.name
+            elif len(obj.vertex_groups) > 0:
+                gname = obj.vertex_groups[0].name
+            else:
+                gname = "Group"
 
         vg = obj.vertex_groups.get(gname) or obj.vertex_groups.new(name=gname)
         obj.vertex_groups.active_index = vg.index
         self._active_weight_group[obj.name] = vg.name
-        self.engine._record_drag_undo("weight_paint", f"{obj.name}:{vg.name}", bool(params.get("record_undo", True)))
         self.engine.revision += 1
         return OpResult(
             True,
@@ -1472,6 +1546,9 @@ class UVPaintOpsHandler:
             return OpResult(False, "weight_paint_stroke", object_id, f"Mesh '{object_id}' not found", self.engine.revision, [], [])
         hits_g = params.get("hits") or params.get("points") or []
         if not hits_g:
+            if bool(params.get("record_undo", False)) and ("weight_paint", obj.name) in getattr(self.engine, "_open_drag_undo", set()):
+                self.engine._open_drag_undo.discard(("weight_paint", obj.name))
+                return OpResult(True, "weight_paint_stroke", obj.name, "Closed weight paint stroke", self.engine.revision, [], [])
             return OpResult(False, "weight_paint_stroke", object_id, "No weight hits provided", self.engine.revision, [], [])
 
         try:
@@ -1498,8 +1575,20 @@ class UVPaintOpsHandler:
         if not local_hits:
             return OpResult(False, "weight_paint_stroke", object_id, "No valid 3D weight hits provided", self.engine.revision, [], [])
 
-        gname = str(params.get("group_name") or self._active_weight_group.get(obj.name) or "Group")
-        self.engine._record_drag_undo("weight_paint", f"{obj.name}:{gname}", bool(params.get("record_undo", True)))
+        req_gname = str(params.get("group_name") or "").strip()
+        if req_gname:
+            gname = req_gname
+        else:
+            cached_g = self._active_weight_group.get(obj.name, "")
+            if cached_g and obj.vertex_groups.get(cached_g) is not None:
+                gname = cached_g
+            elif obj.vertex_groups.active is not None:
+                gname = obj.vertex_groups.active.name
+            elif len(obj.vertex_groups) > 0:
+                gname = obj.vertex_groups[0].name
+            else:
+                gname = "Group"
+        self.engine._record_drag_undo("weight_paint", obj.name, bool(params.get("record_undo", True)))
         vg = obj.vertex_groups.get(gname) or obj.vertex_groups.new(name=gname)
         obj.vertex_groups.active_index = vg.index
         self._active_weight_group[obj.name] = vg.name
@@ -1557,25 +1646,46 @@ class UVPaintOpsHandler:
                 neighbors.setdefault(a, []).append(b)
                 neighbors.setdefault(b, []).append(a)
 
+        # Evaluate posed/deformed vertex positions when Armature/shape-key deformers are active (P1-41 / VRS-08)
+        use_eval = (
+            any(m.type == "ARMATURE" and m.show_viewport and getattr(m, "object", None) is not None for m in obj.modifiers)
+            or (getattr(obj.data, "shape_keys", None) is not None and len(obj.data.shape_keys.key_blocks) > 1)
+        )
+        vert_coords: list[Any] | None = None
+        if use_eval:
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            depsgraph.update()
+            eval_obj = obj.evaluated_get(depsgraph)
+            eval_mesh = None
+            try:
+                eval_mesh = eval_obj.to_mesh()
+                if eval_mesh is not None and len(eval_mesh.vertices) == len(obj.data.vertices):
+                    vert_coords = [v.co.copy() for v in eval_mesh.vertices]
+            finally:
+                if eval_mesh is not None:
+                    eval_obj.to_mesh_clear()
+        if vert_coords is None:
+            vert_coords = [v.co.copy() for v in obj.data.vertices]
+
         auto_normalize = bool(params.get("auto_normalize", False))
         touched_verts: set[int] = set()
         updated = 0
         for sx, sy, sz in mirror_combos:
             for lh in local_hits:
                 center = Vector((lh.x * sx, lh.y * sy, lh.z * sz))
-                for v in obj.data.vertices:
-                    d2 = (v.co - center).length_squared
+                for vi, vco in enumerate(vert_coords):
+                    d2 = (vco - center).length_squared
                     if d2 >= rad_sq:
                         continue
                     t = 1.0 - (math.sqrt(d2) / rad_local)
                     falloff = (t * t * (3.0 - 2.0 * t)) * strength
-                    old_w = cur_weights[v.index]
+                    old_w = cur_weights[vi]
                     if mode == "ADD":
                         new_w = min(1.0, old_w + target_w * falloff)
                     elif mode == "SUB":
                         new_w = max(0.0, old_w - target_w * falloff)
                     elif mode == "BLUR":
-                        nbrs = neighbors.get(v.index, [])
+                        nbrs = neighbors.get(vi, [])
                         if nbrs:
                             avg_w = sum(cur_weights[ni] for ni in nbrs) / float(len(nbrs))
                             new_w = old_w * (1.0 - falloff) + avg_w * falloff
@@ -1583,9 +1693,9 @@ class UVPaintOpsHandler:
                             new_w = old_w
                     else:
                         new_w = old_w * (1.0 - falloff) + target_w * falloff
-                    cur_weights[v.index] = max(0.0, min(1.0, new_w))
-                    vg.add([v.index], cur_weights[v.index], "REPLACE")
-                    touched_verts.add(v.index)
+                    cur_weights[vi] = max(0.0, min(1.0, new_w))
+                    vg.add([vi], cur_weights[vi], "REPLACE")
+                    touched_verts.add(vi)
                     updated += 1
 
         if auto_normalize and touched_verts and len(obj.vertex_groups) > 1:

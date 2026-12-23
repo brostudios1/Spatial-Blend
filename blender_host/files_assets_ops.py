@@ -8,7 +8,16 @@ import os
 import re
 from typing import Dict, Any, List, Optional, Tuple
 from mesh_ops import OpResult
-from file_ops import EXPORTS_DIR, SAVES_DIR, filter_io_options, safe_blend_subpath, safe_host_path
+from file_ops import (
+    EXPORTS_DIR,
+    SAVES_DIR,
+    filter_io_options,
+    get_handoff_original_filepath,
+    is_path_in_handoff_dir,
+    safe_blend_subpath,
+    safe_host_path,
+    set_handoff_original_filepath,
+)
 
 
 class FilesAssetsOpsHandler:
@@ -19,6 +28,8 @@ class FilesAssetsOpsHandler:
         
     def op_import_export_ext(self, object_id: str, params: Dict[str, Any]) -> OpResult:
         """Handle all 11 Blender 5.3 import/export formats"""
+        if params.get("_sender_is_host") is False:
+            return OpResult(False, 'import_export_ext', object_id, 'Only the session host can import or export files.', self.engine.revision, [], [], data=[])
         direction = params.get("direction", "import")
         filepath = params.get("filepath", "")
         fmt = params.get("format", "")
@@ -105,31 +116,64 @@ class FilesAssetsOpsHandler:
         except Exception as e:
             return OpResult(False, 'import_export_ext', object_id, f'Error: {str(e)}', self.engine.revision, [], [], data=[])
     
+    _HOST_ONLY_BLEND_DATA_ACTIONS: frozenset[str] = frozenset({
+        "revert", "save_incremental", "unpack_resources", "autosave_list",
+    })
+
     def op_blend_data_ops(self, object_id: str, params: Dict[str, Any]) -> OpResult:
         """Blend file data operations"""
         action = params.get("action", "")
+        if action in self._HOST_ONLY_BLEND_DATA_ACTIONS and params.get("_sender_is_host") is False:
+            return OpResult(
+                False,
+                'blend_data_ops',
+                object_id,
+                f"Only the session host can execute blend_data_ops '{action}'.",
+                self.engine.revision,
+                [],
+                [],
+                data=[],
+            )
         
         try:
             if action == "save_incremental":
-                src = bpy.data.filepath
-                if not src:
+                cur_fp = str(getattr(bpy.data, "filepath", "") or "").strip()
+                if cur_fp and is_path_in_handoff_dir(cur_fp):
+                    restored = get_handoff_original_filepath()
+                    if not restored or is_path_in_handoff_dir(restored):
+                        return OpResult(False, 'blend_data_ops', object_id, 'No saved user .blend filepath to increment from after handoff', self.engine.revision, [], [], data=[])
+                    src = safe_host_path(restored, base_dir=SAVES_DIR)
+                elif cur_fp:
+                    src = safe_host_path(cur_fp, base_dir=SAVES_DIR)
+                else:
                     return OpResult(False, 'blend_data_ops', object_id, 'No filepath to increment from', self.engine.revision, [], [], data=[])
-                src = safe_host_path(src, base_dir=SAVES_DIR)
                 root, ext = os.path.splitext(src)
                 base = re.sub(r"_\d{3,}$", "", root)
                 n = 1
                 while os.path.exists(f"{base}_{n:03d}{ext}"):
                     n += 1
                 candidate = safe_host_path(f"{base}_{n:03d}{ext}", base_dir=SAVES_DIR, create_parent=True)
+                if is_path_in_handoff_dir(candidate):
+                    return OpResult(False, 'blend_data_ops', object_id, 'Cannot save incremental .blend inside internal .handoff directory', self.engine.revision, [], [], data=[])
                 bpy.ops.wm.save_as_mainfile(filepath=candidate, copy=True)
                 return OpResult(True, 'blend_data_ops', object_id, f'Saved incremental: {candidate}', self.engine.revision, [], [], data=[candidate])
             
             elif action == "revert":
-                if not bpy.data.filepath:
+                cur_fp = str(getattr(bpy.data, "filepath", "") or "").strip()
+                if not cur_fp:
                     return OpResult(False, 'blend_data_ops', object_id, 'No saved .blend file to revert', self.engine.revision, [], [], data=[])
-                safe_host_path(bpy.data.filepath, base_dir=SAVES_DIR, must_exist=True)
-                self.engine.clear_undo_stacks()
-                bpy.ops.wm.revert_mainfile(use_scripts=False)
+                if is_path_in_handoff_dir(cur_fp):
+                    restored = get_handoff_original_filepath()
+                    if not restored or is_path_in_handoff_dir(restored):
+                        return OpResult(False, 'blend_data_ops', object_id, 'No saved user .blend file to revert after handoff', self.engine.revision, [], [], data=[])
+                    target_fp = safe_host_path(restored, base_dir=SAVES_DIR, must_exist=True)
+                    self.engine.clear_undo_stacks()
+                    bpy.ops.wm.open_mainfile(filepath=target_fp, use_scripts=False)
+                    set_handoff_original_filepath("")
+                else:
+                    safe_host_path(cur_fp, base_dir=SAVES_DIR, must_exist=True)
+                    self.engine.clear_undo_stacks()
+                    bpy.ops.wm.revert_mainfile(use_scripts=False)
                 self.engine.file_ops._reset_engine_caches()
                 self.engine.revision += 1
                 dirty = [o.name for o in self.engine._get_mesh_objects()]
@@ -203,8 +247,22 @@ class FilesAssetsOpsHandler:
             elif action == "autosave_list":
                 import tempfile
                 tmp = tempfile.gettempdir()
-                files = [fn for fn in os.listdir(tmp) if fn.lower().endswith(".blend")] if os.path.isdir(tmp) else []
-                return OpResult(True, 'blend_data_ops', object_id, f'Found {len(files)} autosaves', self.engine.revision, [], [], data={'tempdir': tmp, 'files': files})
+                files: List[str] = []
+                entries: List[Dict[str, Any]] = []
+                if os.path.isdir(tmp):
+                    for fn in sorted(os.listdir(tmp)):
+                        if not fn.lower().endswith(".blend"):
+                            continue
+                        full_p = os.path.join(tmp, fn)
+                        if not os.path.isfile(full_p):
+                            continue
+                        files.append(fn)
+                        try:
+                            st = os.stat(full_p)
+                            entries.append({"filename": fn, "size": int(st.st_size), "mtime": int(st.st_mtime)})
+                        except OSError:
+                            entries.append({"filename": fn, "size": 0, "mtime": 0})
+                return OpResult(True, 'blend_data_ops', object_id, f'Found {len(files)} autosaves', self.engine.revision, [], [], data={'files': files, 'entries': entries})
 
             elif action == "asset_catalog_list":
                 assets = []
@@ -294,13 +352,57 @@ class FilesAssetsOpsHandler:
                 bpy.ops.wm.link(filepath=safe_fp, directory=safe_dir, filename=fname)
             
             elif action == "make_override":
-                bpy.ops.object.make_override_library()
+                tname = str(params.get("object_name") or object_id or "").strip()
+                obj = bpy.data.objects.get(tname) if tname else bpy.context.active_object
+                if obj is None:
+                    return OpResult(False, 'library_link_append', object_id, f"Object not found: {tname or '(active)'}", self.engine.revision, [], [], data=[])
+                if getattr(obj, "library", None) is None:
+                    if getattr(obj, "override_library", None) is not None:
+                        return OpResult(True, 'library_link_append', obj.name, f"Object '{obj.name}' is already a library override", self.engine.revision, [], [], data={'override': obj.name})
+                    return OpResult(True, 'library_link_append', obj.name, f"Object '{obj.name}' is local (no library override needed)", self.engine.revision, [], [], data={'local': True})
+                do_full = bool(params.get("do_fully_editable", False))
+                ov = obj.override_hierarchy_create(
+                    bpy.context.scene,
+                    bpy.context.view_layer,
+                    do_fully_editable=do_full,
+                )
+                if ov is None:
+                    ov = obj.override_create(remap_local_usages=True)
+                self.engine.revision += 1
+                ov_name = ov.name if ov is not None else obj.name
+                return OpResult(True, 'library_link_append', ov_name, f'Success: make_override ({ov_name})', self.engine.revision, [ov_name], [], data={'override': ov_name})
             
             elif action == "make_local":
-                bpy.ops.object.make_local(type='SELECT_OBJECT')
+                tname = str(params.get("object_name") or object_id or "").strip()
+                if tname:
+                    obj = bpy.data.objects.get(tname)
+                    targets = [obj] if obj is not None else []
+                else:
+                    targets = list(bpy.context.selected_objects)
+                    if not targets and bpy.context.active_object is not None:
+                        targets = [bpy.context.active_object]
+                if not targets:
+                    return OpResult(False, 'library_link_append', object_id, f"No target object for make_local: {tname or '(selection)'}", self.engine.revision, [], [], data=[])
+                clear_ov = bool(params.get("clear_liboverride", False))
+                include_data = bool(params.get("include_data", True))
+                localized: List[str] = []
+                for tgt in targets:
+                    local_obj = tgt.make_local(clear_proxy=True, clear_liboverride=clear_ov)
+                    res_obj = local_obj if local_obj is not None else tgt
+                    if include_data and getattr(res_obj, "data", None) is not None and getattr(res_obj.data, "library", None) is not None:
+                        res_obj.data.make_local(clear_proxy=True, clear_liboverride=clear_ov)
+                    localized.append(res_obj.name)
+                self.engine.revision += 1
+                return OpResult(True, 'library_link_append', localized[0], f"Success: make_local ({', '.join(localized)})", self.engine.revision, localized, [], data={'localized': localized})
             
             elif action == "reload_libraries":
-                bpy.ops.wm.lib_reload()
+                reloaded = 0
+                for lib in list(bpy.data.libraries):
+                    lib.reload()
+                    reloaded += 1
+                self.engine.revision += 1
+                dirty = [o.name for o in self.engine._get_mesh_objects()]
+                return OpResult(True, 'library_link_append', object_id, f'Success: reload_libraries ({reloaded} reloaded)', self.engine.revision, dirty, [], full_sync=True, data={'reloaded': reloaded})
             
             else:
                 return OpResult(False, 'library_link_append', object_id, f'Unknown action: {action}', self.engine.revision, [], [], data=[])

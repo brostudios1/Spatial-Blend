@@ -18,11 +18,13 @@ signal stack_status_changed(status_text: String, is_running: bool)
 const CONFIG_PATH: String = "user://spatialblend_launcher.cfg"
 const TLS_DIR_USER: String = "user://tls"
 const BLENDER_DOWNLOAD_URL: String = "https://www.blender.org/download/"
-const APP_VERSION: String = "0.1.0-alpha.14"
+const APP_VERSION: String = "0.1.0-alpha.15"
 const PASSWORD_ALPHABET: String = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%"
+const PID_ALIVE_CACHE_TTL_MS: int = 1500
 
 var _relay_pid: int = -1
 var _blender_pid: int = -1
+var _blender_is_flatpak: bool = false
 var _session_host_token: String = ""
 var _preserve_on_exit: bool = false
 var _last_deps: Dictionary = {}
@@ -34,6 +36,7 @@ var _last_password: String = ""
 var _last_tls_cert: String = ""
 var _last_tls_insecure: bool = false
 var _last_is_remote_host: bool = false
+var _pid_alive_cache: Dictionary = {}
 
 
 func _ready() -> void:
@@ -63,6 +66,7 @@ func get_stack_pids() -> Dictionary:
 
 
 func adopt_existing_pids(relay_pid: int, blender_pid: int) -> void:
+	_invalidate_pid_cache()
 	if relay_pid > 0 and _is_pid_alive(relay_pid):
 		_relay_pid = relay_pid
 	if blender_pid > 0 and _is_pid_alive(blender_pid):
@@ -97,6 +101,7 @@ func get_launch_config() -> Dictionary:
 		"tls_cert": _last_tls_cert,
 		"tls_insecure": _last_tls_insecure,
 		"is_remote_host": _last_is_remote_host,
+		"is_flatpak": _blender_is_flatpak,
 	}
 
 
@@ -122,6 +127,8 @@ func adopt_launch_config(cfg: Dictionary) -> void:
 		_last_tls_insecure = bool(cfg.get("tls_insecure", _last_tls_insecure))
 	if cfg.has("is_remote_host"):
 		_last_is_remote_host = bool(cfg.get("is_remote_host", _last_is_remote_host))
+	if cfg.has("is_flatpak"):
+		_blender_is_flatpak = bool(cfg.get("is_flatpak", _blender_is_flatpak))
 
 
 static func build_blender_launch_args(
@@ -135,7 +142,8 @@ static func build_blender_launch_args(
 	host_token: String = "",
 	password: String = "",
 	tls_cert: String = "",
-	tls_insecure: bool = false
+	tls_insecure: bool = false,
+	original_filepath: String = ""
 ) -> Dictionary:
 	var b_exec: String = blender_path
 	var b_args := PackedStringArray()
@@ -159,6 +167,10 @@ static func build_blender_launch_args(
 		b_args.append("--keep-scene")
 		b_args.append("--handoff-cleanup")
 		b_args.append(clean_handoff)
+		var clean_original: String = original_filepath.strip_edges()
+		if not clean_original.is_empty():
+			b_args.append("--original-filepath")
+			b_args.append(clean_original)
 	if not host_token.is_empty():
 		b_args.append("--host-token")
 		b_args.append(host_token)
@@ -402,38 +414,54 @@ func start_local_stack(
 	if clean_room.is_empty():
 		clean_room = "studio-1"
 
-	# 1. Start relay_server/relay.py if port is free (skip if already running externally).
+	# 1. Start relay_server/relay.py on a free local port (avoid reusing unknown relays with mismatched tokens).
 	var bind_host: String = "127.0.0.1" if local_only else "0.0.0.0"
-	var relay_msg: String = "Relay reused on :%d" % port
+	var relay_msg: String = "Relay active on :%d" % port
+	var spawned_relay_now: bool = false
 	if not _is_pid_alive(_relay_pid):
-		if not is_local_port_in_use(port):
-			_session_host_token = generate_random_password(24)
-			var py_args := PackedStringArray([
-				str(deps["relay_script"]),
-				"--host", bind_host,
-				"--port", str(port),
-				"--host-token", _session_host_token,
-			])
-			if not clean_pw.is_empty():
-				py_args.append("--password")
-				py_args.append(clean_pw)
-			if tls_active:
-				py_args.append("--tls-cert")
-				py_args.append(tls_cert)
-				py_args.append("--tls-key")
-				py_args.append(tls_key)
-			_relay_pid = OS.create_process(str(deps["python_path"]), py_args, false)
-			if _relay_pid <= 0:
-				var err_r: String = "Failed to launch Relay Server (%s)" % str(deps["python_path"])
-				stack_status_changed.emit(err_r, false)
-				return {"ok": false, "message": err_r}
-			relay_msg = "Relay started on :%d" % port
+		if is_local_port_in_use(port):
+			var fallback_port: int = -1
+			var scan_end: int = mini(port + 10, 65535)
+			for cand_port: int in range(port + 1, scan_end + 1):
+				if not is_local_port_in_use(cand_port):
+					fallback_port = cand_port
+					break
+			if fallback_port <= 0:
+				var err_port: String = "Local relay port :%d (and %d-%d) are all in use." % [port, port + 1, scan_end]
+				stack_status_changed.emit(err_port, false)
+				return {"ok": false, "message": err_port}
+			port = fallback_port
+			local_ws = "%s://127.0.0.1:%d" % [scheme, port]
+		_session_host_token = generate_random_password(24)
+		var py_args := PackedStringArray([
+			str(deps["relay_script"]),
+			"--host", bind_host,
+			"--port", str(port),
+			"--host-token", _session_host_token,
+		])
+		if not clean_pw.is_empty():
+			py_args.append("--password")
+			py_args.append(clean_pw)
+		if tls_active:
+			py_args.append("--tls-cert")
+			py_args.append(tls_cert)
+			py_args.append("--tls-key")
+			py_args.append(tls_key)
+		_relay_pid = OS.create_process(str(deps["python_path"]), py_args, false)
+		if _relay_pid <= 0:
+			var err_r: String = "Failed to launch Relay Server (%s)" % str(deps["python_path"])
+			stack_status_changed.emit(err_r, false)
+			return {"ok": false, "message": err_r}
+		_invalidate_pid_cache(_relay_pid)
+		spawned_relay_now = true
+		relay_msg = "Relay started on :%d" % port
 
 	# 2. Start Blender host worker (GUI or headless background).
 	if not _is_pid_alive(_blender_pid):
+		_blender_is_flatpak = bool(deps.get("blender_is_flatpak", false))
 		var launch: Dictionary = build_blender_launch_args(
 			str(deps["blender_path"]),
-			bool(deps.get("blender_is_flatpak", false)),
+			_blender_is_flatpak,
 			str(deps["host_script"]),
 			local_ws,
 			clean_room,
@@ -448,9 +476,13 @@ func start_local_stack(
 		var b_args: PackedStringArray = launch.get("args", PackedStringArray())
 		_blender_pid = OS.create_process(b_exec, b_args, false)
 		if _blender_pid <= 0:
+			if spawned_relay_now and _relay_pid > 0:
+				_terminate_process_tree(_relay_pid, false)
+				_relay_pid = -1
 			var err_b: String = "Failed to launch Blender Host (%s)" % b_exec
 			stack_status_changed.emit(err_b, is_stack_running())
 			return {"ok": false, "message": err_b}
+		_invalidate_pid_cache(_blender_pid)
 
 	_last_show_blender_gui = show_blender_gui
 	_last_relay_url = local_ws
@@ -510,9 +542,10 @@ func start_remote_host_blender(
 	_session_host_token = generate_random_password(24)
 
 	if not _is_pid_alive(_blender_pid):
+		_blender_is_flatpak = bool(deps.get("blender_is_flatpak", false))
 		var launch: Dictionary = build_blender_launch_args(
 			str(deps["blender_path"]),
-			bool(deps.get("blender_is_flatpak", false)),
+			_blender_is_flatpak,
 			str(deps["host_script"]),
 			target_url,
 			clean_room,
@@ -530,6 +563,7 @@ func start_remote_host_blender(
 			var err_b: String = "Failed to launch Blender Host (%s)" % b_exec
 			stack_status_changed.emit(err_b, is_stack_running())
 			return {"ok": false, "message": err_b}
+		_invalidate_pid_cache(_blender_pid)
 
 	_last_show_blender_gui = show_blender_gui
 	_last_relay_url = target_url
@@ -554,7 +588,7 @@ func start_remote_host_blender(
 	}
 
 
-func swap_blender_gui_mode(show_gui: bool, handoff_blend_path: String = "") -> Dictionary:
+func swap_blender_gui_mode(show_gui: bool, handoff_blend_path: String = "", original_filepath: String = "") -> Dictionary:
 	if is_standalone_vr_client():
 		return {"ok": false, "message": "Standalone VR builds are Client-only (join a PC Host)."}
 	var deps: Dictionary = detect_dependencies()
@@ -579,12 +613,14 @@ func swap_blender_gui_mode(show_gui: bool, handoff_blend_path: String = "") -> D
 	# Do NOT stop _relay_pid so connected peers stay in the room across the swap.
 	if _blender_pid > 0:
 		if _is_pid_alive(_blender_pid):
-			OS.kill(_blender_pid)
+			_terminate_process_tree(_blender_pid, _blender_is_flatpak)
+		_invalidate_pid_cache(_blender_pid)
 		_blender_pid = -1
 
+	_blender_is_flatpak = bool(deps.get("blender_is_flatpak", false))
 	var launch: Dictionary = build_blender_launch_args(
 		str(deps["blender_path"]),
-		bool(deps.get("blender_is_flatpak", false)),
+		_blender_is_flatpak,
 		str(deps["host_script"]),
 		_last_relay_url,
 		_last_room,
@@ -593,7 +629,8 @@ func swap_blender_gui_mode(show_gui: bool, handoff_blend_path: String = "") -> D
 		_session_host_token,
 		_last_password,
 		_last_tls_cert,
-		_last_tls_insecure
+		_last_tls_insecure,
+		original_filepath
 	)
 	var b_exec: String = str(launch.get("exec", ""))
 	var b_args: PackedStringArray = launch.get("args", PackedStringArray())
@@ -602,6 +639,7 @@ func swap_blender_gui_mode(show_gui: bool, handoff_blend_path: String = "") -> D
 		var err_b: String = "Failed to relaunch Blender Host (%s)" % b_exec
 		stack_status_changed.emit(err_b, is_stack_running())
 		return {"ok": false, "message": err_b}
+	_invalidate_pid_cache(_blender_pid)
 
 	_last_show_blender_gui = show_gui
 	var ok_msg: String = "Swapped Blender to Desktop GUI" if show_gui else "Swapped Blender to Headless (VRAM Saver)"
@@ -619,14 +657,17 @@ func stop_local_stack() -> void:
 	var stopped_any: bool = false
 	if _blender_pid > 0:
 		if _is_pid_alive(_blender_pid):
-			OS.kill(_blender_pid)
+			_terminate_process_tree(_blender_pid, _blender_is_flatpak)
 			stopped_any = true
+		_invalidate_pid_cache(_blender_pid)
 		_blender_pid = -1
 	if _relay_pid > 0:
 		if _is_pid_alive(_relay_pid):
-			OS.kill(_relay_pid)
+			_terminate_process_tree(_relay_pid, false)
 			stopped_any = true
+		_invalidate_pid_cache(_relay_pid)
 		_relay_pid = -1
+	_invalidate_pid_cache()
 	if stopped_any:
 		stack_status_changed.emit("Local Studio Stopped", false)
 
@@ -637,11 +678,12 @@ func launch_blender_installer() -> String:
 	if os_name == "Windows":
 		var winget_path: String = _which_executable("winget")
 		if not winget_path.is_empty():
-			OS.create_process("cmd.exe", PackedStringArray([
+			var pid: int = OS.create_process("cmd.exe", PackedStringArray([
 				"/k",
 				"echo Installing Blender via winget... && winget install --id BlenderFoundation.Blender --accept-source-agreements --accept-package-agreements && echo. && echo Done! Return to SpatialBlend and click Re-Check.",
-			]), false)
-			return "Opened winget installer terminal for Blender — click Re-Check once finished."
+			]), true)
+			if pid > 0:
+				return "Opened winget installer terminal for Blender — click Re-Check once finished."
 		OS.shell_open(BLENDER_DOWNLOAD_URL)
 		return "Opened blender.org/download in your browser."
 	elif os_name == "Linux":
@@ -680,17 +722,85 @@ func _has_backend_scripts(dir_path: String) -> bool:
 	)
 
 
+func _invalidate_pid_cache(pid: int = -1) -> void:
+	if pid <= 0:
+		_pid_alive_cache.clear()
+	else:
+		_pid_alive_cache.erase(pid)
+
+
+static func _tasklist_csv_contains_pid(lines: Array, pid: int) -> bool:
+	var target: String = str(pid)
+	for entry in lines:
+		for raw_line in str(entry).split("\n"):
+			var line: String = raw_line.strip_edges()
+			if line.is_empty() or not line.begins_with("\""):
+				continue
+			var cols: PackedStringArray = line.split("\",\"")
+			if cols.size() >= 2 and cols[1].strip_edges() == target:
+				return true
+	return false
+
+
+func _terminate_process_tree(pid: int, is_flatpak_blender: bool = false) -> void:
+	if pid <= 0:
+		return
+	_invalidate_pid_cache(pid)
+	var os_name: String = OS.get_name()
+	if os_name == "Windows":
+		var tk_out: Array = []
+		OS.execute("taskkill", PackedStringArray(["/T", "/F", "/PID", str(pid)]), tk_out, true)
+		_invalidate_pid_cache(pid)
+		if _is_pid_alive(pid):
+			OS.kill(pid)
+	elif os_name == "Linux":
+		if is_flatpak_blender:
+			var fp_out: Array = []
+			OS.execute("flatpak", PackedStringArray(["kill", "org.blender.Blender"]), fp_out, true)
+		var pk_out: Array = []
+		OS.execute("pkill", PackedStringArray(["-TERM", "-P", str(pid)]), pk_out, true)
+		var pk_kill_out: Array = []
+		OS.execute("pkill", PackedStringArray(["-KILL", "-P", str(pid)]), pk_kill_out, true)
+		OS.kill(pid)
+	else:
+		var pk_out: Array = []
+		OS.execute("pkill", PackedStringArray(["-TERM", "-P", str(pid)]), pk_out, true)
+		var pk_kill_out: Array = []
+		OS.execute("pkill", PackedStringArray(["-KILL", "-P", str(pid)]), pk_kill_out, true)
+		OS.kill(pid)
+	_invalidate_pid_cache(pid)
+
+
 func _is_pid_alive(pid: int) -> bool:
 	if pid <= 0:
 		return false
 	if OS.is_process_running(pid):
+		_pid_alive_cache[pid] = {"alive": true, "ts_ms": Time.get_ticks_msec()}
 		return true
-	if OS.get_name() == "Linux":
-		return DirAccess.dir_exists_absolute("/proc/%d" % pid)
-	if OS.get_name() == "macOS":
+	var now_ms: int = Time.get_ticks_msec()
+	if _pid_alive_cache.has(pid):
+		var cached: Dictionary = _pid_alive_cache[pid]
+		var ts_ms: int = int(cached.get("ts_ms", 0))
+		if now_ms - ts_ms < PID_ALIVE_CACHE_TTL_MS:
+			return bool(cached.get("alive", false))
+	var os_name: String = OS.get_name()
+	var alive: bool = false
+	if os_name == "Windows":
 		var out_arr: Array = []
-		return OS.execute("kill", PackedStringArray(["-0", str(pid)]), out_arr, false) == 0
-	return false
+		var rc: int = OS.execute(
+			"tasklist",
+			PackedStringArray(["/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"]),
+			out_arr,
+			true
+		)
+		alive = (rc == 0) and _tasklist_csv_contains_pid(out_arr, pid)
+	elif os_name == "Linux":
+		alive = DirAccess.dir_exists_absolute("/proc/%d" % pid)
+	elif os_name == "macOS":
+		var out_arr: Array = []
+		alive = OS.execute("kill", PackedStringArray(["-0", str(pid)]), out_arr, false) == 0
+	_pid_alive_cache[pid] = {"alive": alive, "ts_ms": now_ms}
+	return alive
 
 
 func _find_blender() -> Dictionary:

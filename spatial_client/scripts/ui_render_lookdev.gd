@@ -14,6 +14,7 @@ signal status_toast(message: String, color: Color)
 signal keyboard_requested(purpose: String, prompt: String, initial_text: String)
 
 const SBTX_HEADER_SIZE: int = 32
+const SBTX_MAX_DIM: int = 8192
 const SBTX_FLAG_RENDER_RESULT: int = 0x04
 const SBTX_FLAG_HDRI_PREVIEW: int = 0x08
 const SBTX_ENC_RAW_RGBA8: int = 0
@@ -301,6 +302,53 @@ func enqueue_sbtx_packet(packet: PackedByteArray, anchor_xform: Transform3D) -> 
 		_thread.start(_decode_loop)
 
 
+## Bounds-validated synchronous SBTX decoder (immune to signed-64 overflow and null/empty images).
+static func decode_sbtx_packet(pkt: PackedByteArray) -> Dictionary:
+	if pkt.size() < SBTX_HEADER_SIZE:
+		return {"ok": false}
+	var flags: int = pkt.decode_u16(4)
+	var enc: int = pkt.decode_u16(6)
+	var rx: int = pkt.decode_u32(16)
+	var ry: int = pkt.decode_u32(20)
+	var rw: int = pkt.decode_u32(24)
+	var rh: int = pkt.decode_u32(28)
+	if rx < 0 or ry < 0 or rx > SBTX_MAX_DIM or ry > SBTX_MAX_DIM:
+		return {"ok": false}
+	var payload: PackedByteArray = pkt.slice(SBTX_HEADER_SIZE)
+	if payload.is_empty():
+		return {"ok": false}
+
+	var img: Image = null
+	if enc == SBTX_ENC_PNG:
+		var png_img := Image.new()
+		if png_img.load_png_from_buffer(payload) != OK or png_img.is_empty():
+			return {"ok": false}
+		var pw: int = png_img.get_width()
+		var ph: int = png_img.get_height()
+		if pw <= 0 or ph <= 0 or pw > SBTX_MAX_DIM or ph > SBTX_MAX_DIM:
+			return {"ok": false}
+		img = png_img
+	elif enc == SBTX_ENC_RAW_RGBA8:
+		# Enforce strict dimension & offset bounds BEFORE any multiplication to prevent 64-bit signed overflow!
+		if rw <= 0 or rh <= 0 or rw > SBTX_MAX_DIM or rh > SBTX_MAX_DIM:
+			return {"ok": false}
+		if rx + rw > SBTX_MAX_DIM or ry + rh > SBTX_MAX_DIM:
+			return {"ok": false}
+		var expected_bytes: int = rw * rh * 4
+		if expected_bytes <= 0 or payload.size() < expected_bytes:
+			return {"ok": false}
+		var raw_img: Image = Image.create_from_data(rw, rh, false, Image.FORMAT_RGBA8, payload.slice(0, expected_bytes))
+		if raw_img == null or raw_img.is_empty() or raw_img.get_width() != rw or raw_img.get_height() != rh:
+			return {"ok": false}
+		img = raw_img
+	else:
+		return {"ok": false}
+
+	if img == null or img.is_empty():
+		return {"ok": false}
+	return {"ok": true, "flags": flags, "image": img}
+
+
 func _decode_loop() -> void:
 	while true:
 		_mutex.lock()
@@ -311,26 +359,21 @@ func _decode_loop() -> void:
 		var pkt: PackedByteArray = _queue.pop_front()
 		_mutex.unlock()
 
-		var flags: int = pkt.decode_u16(4)
-		var enc: int = pkt.decode_u16(6)
-		var rw: int = pkt.decode_u32(24)
-		var rh: int = pkt.decode_u32(28)
-		var payload: PackedByteArray = pkt.slice(SBTX_HEADER_SIZE)
-
-		var img: Image = Image.new()
-		var ok: bool = false
-		if enc == SBTX_ENC_PNG:
-			ok = (img.load_png_from_buffer(payload) == OK)
-		elif enc == SBTX_ENC_RAW_RGBA8 and rw > 0 and rh > 0 and payload.size() >= rw * rh * 4:
-			img = Image.create_from_data(rw, rh, false, Image.FORMAT_RGBA8, payload.slice(0, rw * rh * 4))
-			ok = true
-
-		if ok:
-			call_deferred("_apply_decoded_image_on_main", flags, img)
+		var res: Dictionary = decode_sbtx_packet(pkt)
+		if bool(res.get("ok", false)):
+			var img: Image = res.get("image", null) as Image
+			if img != null and not img.is_empty():
+				call_deferred("_apply_decoded_image_on_main", int(res["flags"]), img)
 
 
 func _apply_decoded_image_on_main(flags: int, img: Image) -> void:
+	if img == null or img.is_empty():
+		return
+	if img.get_width() <= 0 or img.get_height() <= 0 or img.get_width() > SBTX_MAX_DIM or img.get_height() > SBTX_MAX_DIM:
+		return
 	var tex: ImageTexture = ImageTexture.create_from_image(img)
+	if tex == null:
+		return
 	if (flags & SBTX_FLAG_HDRI_PREVIEW) != 0:
 		if _world_env != null and _world_env.environment != null:
 			var sky := Sky.new()
@@ -400,7 +443,9 @@ func display_base64_preview(png_b64: String, saved_path: String, anchor_xform: T
 		set_result_quad_visible(true)
 		return
 	var img := Image.new()
-	if img.load_png_from_buffer(raw) != OK:
+	if raw.is_empty() or img.load_png_from_buffer(raw) != OK or img.is_empty():
+		return
+	if img.get_width() <= 0 or img.get_height() <= 0 or img.get_width() > SBTX_MAX_DIM or img.get_height() > SBTX_MAX_DIM:
 		return
 	_last_decoded_png_bytes = raw.size()
 	_last_decoded_png_msec = now_ms
@@ -607,12 +652,25 @@ func _save_local_render_copy() -> void:
 	if _last_render_image == null:
 		status_toast.emit("No rendered image yet", Color(1.0, 0.72, 0.28))
 		return
-	var out_dir: String = ProjectSettings.globalize_path("res://../renders")
-	DirAccess.make_dir_recursive_absolute(out_dir)
+	var out_dir: String = UIFileMenu.resolve_writable_subdir("renders")
+	_save_local_render_copy_to_dir(out_dir)
+
+
+func _save_local_render_copy_to_dir(out_dir: String) -> Error:
+	if _last_render_image == null:
+		status_toast.emit("No rendered image yet", Color(1.0, 0.72, 0.28))
+		return ERR_UNAVAILABLE
+	var mk_err: Error = DirAccess.make_dir_recursive_absolute(out_dir)
+	if mk_err != OK and not DirAccess.dir_exists_absolute(out_dir):
+		status_toast.emit("Failed to save render copy (err %d)" % int(mk_err), Color(1.0, 0.36, 0.36))
+		return mk_err
 	var out_path: String = out_dir.path_join("vr_copy_%d.png" % int(Time.get_unix_time_from_system()))
 	var err: Error = _last_render_image.save_png(out_path)
 	if err == OK:
 		status_toast.emit("Saved copy -> " + out_path.get_file(), Color(0.28, 0.96, 0.68))
+	else:
+		status_toast.emit("Failed to save render copy (err %d)" % int(err), Color(1.0, 0.36, 0.36))
+	return err
 
 
 # ---------------------------------------------------------------------------

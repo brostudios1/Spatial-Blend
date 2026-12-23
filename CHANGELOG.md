@@ -4,6 +4,35 @@ All notable changes to **SpatialBlend** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH-alpha.N` while in alpha).
 
+## [0.1.0-alpha.15] — 2026-12-23
+
+> **Platform Note:** Standalone packages are built for **Windows (x64)**, **Linux (x64)**, **Meta Quest (ARM64 Android APK, Client-Only)**, and **Steam Frame (Linux ARM64, Untested, Client-Only)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).
+
+### Added
+- **Expanded Whole-Scene Undo/Redo Snapshot Engine (`mesh_ops.py`):**
+  - Extended `_SceneSnapshot` to capture and restore object parenting (`parent_type`, `parent_bone`, `matrix_parent_inverse`), object and pose-bone constraints, Shader/Geometry/Compositor node trees (including nested `NodeGroup` datablocks and non-Mesh Geometry Nodes), full Light datablocks, and Blender 5.3 Slotted Actions (channelbags, F-Curves, handles, F-Modifiers, NLA tracks/strips, and Drivers) with zero orphan datablock leaks.
+  - Emitted relay-allowlisted secondary-editor refresh events (`timeline_state`, `node_tree_state`, `fcurve_state`, `nla_state`, `driver_state`) on Undo/Redo so Godot editors refresh immediately.
+- **Analytical `MeshBuilder.raycast_meshes()`, Cross-Platform Packaging Tests & CI (`mesh_builder.gd`, `tests/test_build_release.py`, `.gitattributes`, `.github/workflows/ci.yml`):**
+  - Added analytical triangle + AABB raycasting on `MeshBuilder` powering the VR 3D Cursor Snap chord (`Sup X + Sup Trigger`) with `world_root`-local coordinate conversion and `TransformGizmo.set_3d_cursor()` synchronization.
+  - Added `.gitattributes` (`*.sh text eol=lf`), monotonic Android `versionCode` / `export_presets.cfg` version syncing in `scripts/build_release.py`, `.godot/extension_list.cfg` stale Android extension pruning, and the permanent `tests/test_build_release.py` verification suite wired into CI.
+  - Expanded automated regression suites to **95** Blender 5.3 workflow tests, **522** Godot 4.7 headless assertions (exiting cleanly with code `0`), **13** async Relay auth/security test groups, and **5** build/release packaging test suites.
+
+### Changed
+- **Relay Security, Transport Heartbeats & Process Lifecycle (`relay.py`, `Dockerfile`, `host_worker.py`, `local_stack_manager.gd`, `network_client.gd`, `render_ops.py`):**
+  - Redacted room enumeration from public `/health`, added `trust_proxy`-gated client IP extraction, per-IP connection caps, auth backoff/lockout, atomic capacity checks, pre-host peer eviction/promotion when a host registers `room_password`/`host_token`, LRU-capped `texture_cache` pruning, split control/lossy send queues (`2048`/`256`), and `exec python` PID 1 handling in `relay_server/Dockerfile` for graceful `SIGTERM` shutdown.
+  - Added non-spinning WebSocket idle ping/pong timeouts and TCP keepalive across Relay, Blender Host, and Godot Client; guarded Windows adopted-PID tracking with cached strict-CSV `tasklist` fallback and non-blocking render subprocess cancellation/cleanup across Windows, Linux, and Flatpak.
+  - Separated Desktop **`F8`** (`Toggle VR <-> Desktop Mode`) from **`F9`** (`Adjust Last Operation` Redo panel) across `project.godot`, `main.gd`, `desktop_controller.gd`, UI badges, and `README.md`, and aligned all 5 previously missing `apply_*` panel sync handlers plus 11 host extension signals and `gui_handoff_ready`.
+
+### Fixed
+- **Critical Crashes, Security Bypasses & Data-Loss Fixes (`P0-01` – `P0-20`):**
+  - Preserved original `.blend` filepaths across `F7` GUI handoff (`save_blend`, `save_incremental`, `revert`) so `Ctrl+S` never saves into deleted `.handoff/` files.
+  - Closed `dispatch_f3_op`, `repeat_last`, `blend_data_ops`, `view_layer_op`, and `cycles_bake` guest lease and host-privilege bypasses; guarded `host_worker.py` GUI `_timer_callback` against uncaught exceptions; rolled back partial mutations on unhandled command exceptions.
+  - Fixed 2048x2048 `SBTX` disconnect loops via PNG `SBTX` packing, 33 MiB client WS buffer, `paint_undo` full-texture refresh, and strict `SBTX` 64-bit integer overflow / OOM / `DIRTY_TILE` bounds validation in both `spatial_uv_paint.gd` and `ui_render_lookdev.gd`.
+  - Fixed VR floating `F9` window input deadlock and `F9UndoBtn` dispatch, `F9` `adjust_last_op` canonical parameter keys (`offset`/`amount`/`iterations`) + multi-material/seam preservation + `_push_undo` guard, Weight Paint `record_undo` drag coalescing & active vertex group preservation, Compositor editing with empty `owner_object_id`, Blender 5.3 `Bone.select` removal in `convert_rotation_mode`, targetless constraint serialization, `apply_modifier_as_shapekey` depsgraph evaluation & `try/finally` visibility restore, and all zero-scale `.matrix_world.inverted_safe()` crash sites.
+- **Blender 5.3 API, Headless Safety, VR Core & Packaging Fixes (`P1-01` – `P1-56`):**
+  - Fixed Blender 5.3 RNA/Modifier/Constraint/BMesh/Sculpt/Hair Curves/Rigging/GP3/VSE/MovieClip/Freestyle/Light Linking/Audio Mixdown/PointCloud/LightProbe/DynamicPaint/NodeGroup/F3 catalog/Inspector `rna_path` write-back bugs, posed evaluated geometry in Weight Paint, and empty commit markers in `op_sculpt_stroke`.
+  - Fixed VR object-grab reachability (`_try_begin_object_grab`), `_laser_beam` hiding, VR Input Router priority collisions, secondary eyes-free radial flicks, `OpenXRCompositionLayerQuad` hole-punch depth ordering, `OpenXRInterface` lifecycle & tracking-loss/`is_finite()` pose guards, VR/Desktop subobject coordinate spaces, `align_camera_to_view`, `SBTP` multi-user overlay isolation, `Edit`/`Paint`/`GP3` mode validation & exit cleanup, Texture Paint erase (`erase_alpha`), Node Graph socket validation, Timeline playback/target/Onion-Skin `world_root` alignment, and standalone exported `saves/`/`renders/` paths + LF executable `start_host.sh`.
+
 ## [0.1.0-alpha.14] — 2026-12-20
 
 > **Platform Note:** Standalone packages are built for **Windows (x64)**, **Linux (x64)**, **Meta Quest (ARM64 Android APK, Client-Only)**, and **Steam Frame (Linux ARM64, Untested, Client-Only)**. A **macOS** release will be done on request since this project is still small and early (macOS users can also run from source — see `README.md`).

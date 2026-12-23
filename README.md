@@ -50,8 +50,10 @@ No Godot or separate Python installation is required—only **Blender 5.3+** (Sp
 
 1. **Install Blender 5.3+** from [blender.org/download](https://www.blender.org/download/) *(or `flatpak install flathub org.blender.Blender` on Linux / `winget install BlenderFoundation.Blender` on Windows)*.
 2. **Download the latest alpha package** from **[GitHub Releases](https://github.com/brostudios1/Spatial-Blend/releases)**:
-   - **Windows (x64):** Extract `SpatialBlend-v0.1.0-alpha.7-windows-x64.zip` and double-click **`SpatialBlend.exe`**
-   - **Linux (x64):** Extract `SpatialBlend-v0.1.0-alpha.7-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
+   - **Windows (x64):** Extract `SpatialBlend-v<version>-windows-x64.zip` and double-click **`SpatialBlend.exe`**
+   - **Linux (x64):** Extract `SpatialBlend-v<version>-linux-x64.tar.gz` and run **`./SpatialBlend.sh`** *(optionally run `./install-desktop-entry.sh` to add it to your app menu)*
+   - **Meta Quest (Android ARM64, Client-Only):** Sideload `SpatialBlend-v<version>-quest-arm64.apk` and connect to a PC Host over LAN or Cloud Relay
+   - **Standalone Linux ARM64 Headset (Untested, Client-Only):** Extract `SpatialBlend-v<version>-steam-frame-arm64-untested.tar.gz` and run **`./SpatialBlend.sh`**
    - **macOS:** A macOS release will be provided on request since this project is still small and early (macOS users can also run from source below).
 3. **Network Config & Server/Client Setup:** On launch, the **Server & Client Setup** panel stays open in the upper-left corner until you click **OK**. Reopen it anytime by clicking **Network Config ▾** next to **SPATIALBLEND** at the top-left:
    - **Host Local (Single-User / LAN):** Default single-user mode (`127.0.0.1` loopback with local self-signed TLS). Uncheck **Use Locally Only** to allow collaborators on your **same Wi-Fi / LAN** (`LAN URL (Same Wi-Fi Only)`).
@@ -141,8 +143,8 @@ Left-handed mode swaps Support and Dominant hands cleanly from the Settings pane
 | `A` / `Alt+A` / `H` / `Alt+H` / `L` | Select All / Clear Selection / Hide / Unhide / Select Linked |
 | `O` / `Shift+Tab` / `X` | Proportional Editing / Snap Toggle / Delete |
 | `Ctrl+P` / `Ctrl+J` / `Ctrl+A` | Bind Auto Weights (or Parent Bone in Edit) / Join Meshes / Apply Transforms |
-| `T` / `N` / `F3` / `F9` / `Space` / `Ctrl+S` | Toolbar / Properties / Search / Adjust Last Op / Play-Pause / Save |
-| `F9` / `F12` | Toggle VR ↔ Desktop Mode / Render Still |
+| `T` / `N` / `F3` / `F9` / `Space` / `Ctrl+S` | Toolbar / Properties / Search / Adjust Last Operation (Redo) / Play-Pause / Save |
+| `F8` / `F12` | Toggle VR ↔ Desktop Mode / Render Still |
 
 ---
 

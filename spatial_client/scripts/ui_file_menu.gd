@@ -35,7 +35,7 @@ func setup(window_mgr: SpatialWindowManager) -> void:
 
 
 func _load_default_directory() -> void:
-	var fallback: String = ProjectSettings.globalize_path("res://../saves").simplify_path()
+	var fallback: String = resolve_default_saves_dir()
 	DirAccess.make_dir_recursive_absolute(fallback)
 	var cfg := ConfigFile.new()
 	if cfg.load(SETTINGS_CFG_PATH) == OK:
@@ -47,6 +47,63 @@ func _load_default_directory() -> void:
 	else:
 		_default_project_dir = fallback
 	_current_dir = _default_project_dir
+
+
+static func resolve_default_saves_dir() -> String:
+	return resolve_writable_subdir("saves")
+
+
+static func resolve_writable_subdir(subdir: String) -> String:
+	return _resolve_writable_subdir_for_env(
+		subdir,
+		OS.has_feature("android") or OS.get_name() == "Android",
+		OS.has_feature("editor"),
+		OS.get_executable_path().get_base_dir(),
+		OS.get_user_data_dir()
+	)
+
+
+static func _is_dir_writable(dir_path: String) -> bool:
+	if dir_path.is_empty():
+		return false
+	var mk_err: Error = DirAccess.make_dir_recursive_absolute(dir_path)
+	if mk_err != OK and not DirAccess.dir_exists_absolute(dir_path):
+		return false
+	if not DirAccess.dir_exists_absolute(dir_path):
+		return false
+	var probe_path: String = dir_path.path_join(".sb_write_probe_%d" % OS.get_process_id())
+	var probe: FileAccess = FileAccess.open(probe_path, FileAccess.WRITE)
+	if probe == null:
+		return false
+	probe.store_string("probe")
+	probe.close()
+	var rm_err: Error = DirAccess.remove_absolute(probe_path)
+	return rm_err == OK
+
+
+static func _resolve_writable_subdir_for_env(
+	subdir: String,
+	is_android: bool,
+	is_editor: bool,
+	exe_dir: String,
+	user_data_dir: String
+) -> String:
+	var clean_sub: String = subdir.strip_edges()
+	while clean_sub.begins_with("/") or clean_sub.begins_with("\\"):
+		clean_sub = clean_sub.substr(1)
+	clean_sub = clean_sub.strip_edges()
+	if clean_sub.is_empty():
+		clean_sub = "saves"
+	var user_candidate: String = user_data_dir.path_join(clean_sub).simplify_path()
+	if is_android:
+		return user_candidate
+	if is_editor:
+		return ProjectSettings.globalize_path("res://../" + clean_sub).simplify_path()
+	if not exe_dir.is_empty():
+		var standalone_candidate: String = exe_dir.path_join(clean_sub).simplify_path()
+		if _is_dir_writable(standalone_candidate):
+			return standalone_candidate
+	return user_candidate
 
 
 func set_default_project_directory(dir_path: String) -> bool:

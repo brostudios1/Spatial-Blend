@@ -167,8 +167,11 @@ func wire_signals() -> void:
 	m.network.fmodifier_state_received.connect(func(st: Dictionary) -> void:
 		if m.spatial_timeline != null and m.spatial_timeline.has_method(&"apply_fmodifier_state"):
 			m.spatial_timeline.call(&"apply_fmodifier_state", st)
-		if m.editor_inspector_panel != null and m.editor_inspector_panel.has_method(&"apply_editor_inspector_state"):
-			m.editor_inspector_panel.call(&"apply_editor_inspector_state", st)
+		if m.editor_inspector_panel != null:
+			var inspector_open: bool = (m.window_mgr != null and m.window_mgr.is_panel_visible("editor_inspector")) or (m.window_mgr == null and m.editor_inspector_panel.visible)
+			if inspector_open and str(m.editor_inspector_panel.get("_active_editor")) == "graph":
+				var target_oid: String = str(st.get("object_id", m._selected_object_id))
+				m.network.send_command("get_editor_inspector", target_oid, {"editor": "graph"})
 	)
 	m.network.freestyle_state_received.connect(func(st: Dictionary) -> void:
 		if m.properties_panel != null and m.properties_panel.has_method(&"apply_freestyle_state"):
@@ -182,6 +185,7 @@ func wire_signals() -> void:
 		if m.node_graph != null and m.node_graph.has_method(&"apply_node_catalog"):
 			m.node_graph.call(&"apply_node_catalog", st)
 	)
+	_wire_host_extension_signals()
 	m.network.onion_skin_received.connect(func(st: Dictionary) -> void:
 		m.spatial_timeline.apply_onion_skin_state(st, m.mesh_builder)
 	)
@@ -424,8 +428,15 @@ func wire_signals() -> void:
 			m.mesh_builder.set_camera_proxy_hidden("", false)
 	)
 	m.desktop_ctrl.modal_hint_changed.connect(func(txt: String) -> void:
-		m._modal_banner.text = txt
-		m._modal_banner.visible = not txt.is_empty()
+		if m._modal_banner != null:
+			m._modal_banner.text = txt
+			m._modal_banner.visible = not txt.is_empty()
+		if m.workspace_palette != null:
+			if txt.strip_edges().is_empty():
+				if m.workspace_palette.has_method(&"is_modal_prompt_active") and bool(m.workspace_palette.call(&"is_modal_prompt_active")):
+					m.workspace_palette.call(&"clear_modal_prompt")
+			elif m.workspace_palette.has_method(&"set_modal_prompt"):
+				m.workspace_palette.call(&"set_modal_prompt", txt)
 	)
 
 	# Wire SpatialBlend v2 Phase 1-4 Panels, Input Router, Gizmo, Nodes, Timeline & Armature!
@@ -465,54 +476,63 @@ func wire_v2_signals() -> void:
 				m._show_toast("Summoned panel '%s'" % summoned, Color(0.32, 0.92, 1.0))
 		)
 		ir.context_radial_requested.connect(func(anchor: Transform3D) -> void:
-			var kind: String = m._resolve_active_radial_context_kind()
+			var kind: String = _resolve_radial_context_kind(false)
 			var cam_p: Vector3 = m.vr_rig.xr_camera.global_position if m.vr_rig.xr_camera != null else Vector3.ZERO
 			m.workspace_palette.open_context_radial(anchor, kind, cam_p)
 		)
 		ir.secondary_radial_requested.connect(func(anchor: Transform3D) -> void:
-			var base_kind: String = m._resolve_active_radial_context_kind()
-			var sec_map: Dictionary = {
-				"edit": "edit_secondary",
-				"sculpt": "sculpt_secondary",
-				"weight_paint": "weight_secondary",
-				"pose": "pose_secondary",
-				"armature_pose": "pose_secondary",
-				"gp3": "gp3_secondary",
-			}
-			var sec_kind: String = str(sec_map.get(base_kind, "object_secondary"))
+			var sec_kind: String = _resolve_radial_context_kind(true)
 			var cam_p: Vector3 = m.vr_rig.xr_camera.global_position if m.vr_rig.xr_camera != null else Vector3.ZERO
 			m.workspace_palette.open_context_radial(anchor, sec_kind, cam_p)
 		)
 		ir.repeat_last_requested.connect(func() -> void:
-			m._handle_quick_action("repeat_last")
+			m._handle_v2_action("repeat_last")
 		)
 		ir.quick_favorites_requested.connect(func() -> void:
-			m._handle_quick_action("open_quick_favorites")
+			m._handle_v2_action("open_quick_favorites")
 		)
 		ir.cursor_snap_requested.connect(func(aim_orig: Vector3, aim_dir: Vector3) -> void:
 			var hit_p: Vector3 = aim_orig + aim_dir.normalized() * 1.2
-			var hit_d: Dictionary = m.mesh_builder.raycast_meshes(aim_orig, aim_dir, 25.0)
-			if not hit_d.is_empty() and hit_d.has("position"):
-				hit_p = hit_d["position"] as Vector3
-			m.set_meta(&"cursor_3d_pos", hit_p)
-			m.network.send_command("scene_object_ext", "", {"action": "set_cursor", "location": [hit_p.x, -hit_p.z, hit_p.y]})
-			m._show_toast("3D Cursor snapped to (%.2f, %.2f, %.2f)" % [hit_p.x, hit_p.y, hit_p.z], Color(1.0, 0.72, 0.35))
+			if m.mesh_builder != null and m.mesh_builder.has_method(&"raycast_meshes"):
+				var hit_d: Dictionary = m.mesh_builder.call(&"raycast_meshes", aim_orig, aim_dir, 25.0) as Dictionary
+				if not hit_d.is_empty() and hit_d.has("position") and bool(hit_d.get("hit", true)):
+					hit_p = hit_d["position"] as Vector3
+			var local_p: Vector3 = m.world_root.global_transform.affine_inverse() * hit_p if m.world_root != null else hit_p
+			m.set_meta(&"cursor_3d_pos", local_p)
+			if m.transform_gizmo != null and m.transform_gizmo.has_method(&"set_3d_cursor"):
+				m.transform_gizmo.set_3d_cursor(hit_p)
+			m.network.send_command("scene_object_ext", "", {"action": "set_cursor", "location": [local_p.x, -local_p.z, local_p.y]})
+			m._show_toast("3D Cursor snapped to (%.2f, %.2f, %.2f)" % [local_p.x, -local_p.z, local_p.y], Color(1.0, 0.72, 0.35))
 		)
 		ir.dom_stick_clicked.connect(func() -> void:
 			if m.transform_gizmo != null and m.transform_gizmo.has_method(&"cycle_axis_constraint"):
 				m.transform_gizmo.call(&"cycle_axis_constraint")
 			else:
-				m._handle_quick_action("open_viewport_popovers")
+				m._handle_v2_action("open_viewport_popovers")
 		)
 		ir.modal_step_delta.connect(func(step_d: int) -> void:
 			m.set_meta(&"modal_step_count", maxi(1, int(m.get_meta(&"modal_step_count", 1)) + step_d))
 		)
 		ir.context_radial_flicked.connect(func(open_xf: Transform3D, rel_xf: Transform3D, stick_peak: Vector2) -> void:
-			var kind: String = m._resolve_active_radial_context_kind()
+			var is_sec: bool = bool(ir.get(&"_a_secondary_active")) or ir.is_secondary_radial_modifier_held()
+			if (not is_sec) and ir.has_method(&"is_secondary_radial_flick_active"):
+				is_sec = bool(ir.call(&"is_secondary_radial_flick_active"))
+			if (not is_sec) and ir.has_method(&"is_secondary_radial_active"):
+				is_sec = bool(ir.call(&"is_secondary_radial_active"))
+			var kind: String = _resolve_radial_context_kind(is_sec)
 			var cam_p: Vector3 = m.vr_rig.xr_camera.global_position if m.vr_rig.xr_camera != null else Vector3.ZERO
 			m.workspace_palette.resolve_eyes_free_flick(open_xf, rel_xf, kind, cam_p, stick_peak)
 		)
 		ir.context_radial_closed.connect(m.workspace_palette.close_context_radial)
+		m.workspace_palette.context_radial_closed.connect(func(_act: String, _aborted: bool) -> void:
+			if m.vr_rig != null and m.vr_rig.input_router != null:
+				var ir_ref: VRInputRouter = m.vr_rig.input_router
+				if ir_ref.has_method(&"notify_radial_closed"):
+					ir_ref.call(&"notify_radial_closed")
+				else:
+					ir_ref.set(&"_a_toggle_open", false)
+					ir_ref.set(&"_a_radial_visual_open", false)
+		)
 		ir.shading_radial_requested.connect(func(anchor: Transform3D) -> void:
 			var cam_p: Vector3 = m.vr_rig.xr_camera.global_position if m.vr_rig.xr_camera != null else Vector3.ZERO
 			m.workspace_palette.open_context_radial(anchor, "shading", cam_p)
@@ -585,6 +605,8 @@ func wire_v2_signals() -> void:
 	)
 	m.vr_rig.single_shot_modal_committed.connect(func(op_name: String, oid: String, amount: float) -> void:
 		if oid.is_empty() or not m.network.is_connected_and_ready():
+			if m.workspace_palette != null and m.workspace_palette.has_method(&"clear_modal_prompt"):
+				m.workspace_palette.call(&"clear_modal_prompt")
 			return
 		var params: Dictionary = m.mesh_builder.get_selection_params()
 		match op_name:
@@ -597,10 +619,16 @@ func wire_v2_signals() -> void:
 				params["offset"] = absf(amount)
 				params["segments"] = 2
 		m.network.send_command(op_name, oid, params)
-		m._show_toast("Committed %s (%.2fm) — returned to %s" % [op_name.capitalize(), amount, m._active_tool], Color(0.32, 0.96, 0.78))
+		var commit_msg: String = "Committed %s (%.2fm) — returned to %s" % [op_name.capitalize(), amount, m._active_tool]
+		m._show_toast(commit_msg, Color(0.32, 0.96, 0.78))
+		if m.workspace_palette != null and m.workspace_palette.has_method(&"clear_modal_prompt"):
+			m.workspace_palette.call(&"clear_modal_prompt", commit_msg)
 	)
 	m.vr_rig.single_shot_modal_cancelled.connect(func(op_name: String) -> void:
-		m._show_toast("Cancelled %s — returned to %s" % [op_name.capitalize(), m._active_tool], Color(0.84, 0.88, 0.94))
+		var cancel_msg: String = "Cancelled %s — returned to %s" % [op_name.capitalize(), m._active_tool]
+		m._show_toast(cancel_msg, Color(0.84, 0.88, 0.94))
+		if m.workspace_palette != null and m.workspace_palette.has_method(&"clear_modal_prompt"):
+			m.workspace_palette.call(&"clear_modal_prompt", cancel_msg)
 	)
 	m.vr_rig.tool_auto_restored.connect(func(tname: String) -> void:
 		m._set_active_tool(tname)
@@ -637,7 +665,10 @@ func wire_v2_signals() -> void:
 			var has_sel: bool = (not target_oid.is_empty()) and (m._selection_mode == "object" or m._get_active_subobject_selection_count(target_oid) > 0)
 			if has_sel:
 				m.vr_rig.begin_single_shot_modal(act_id, m._active_tool)
-				m._show_toast("%s Modal: Drag hand • Trigger=Confirm • B/SupTrig=Cancel" % act_id.capitalize(), Color(0.32, 0.94, 1.0))
+				var modal_msg: String = "%s Modal: Drag hand • Trigger=Confirm • B/SupTrig=Cancel" % act_id.capitalize()
+				m._show_toast(modal_msg, Color(0.32, 0.94, 1.0))
+				if m.workspace_palette != null and m.workspace_palette.has_method(&"set_modal_prompt"):
+					m.workspace_palette.call(&"set_modal_prompt", modal_msg)
 				return
 		m._handle_v2_action(act_id)
 	)
@@ -786,10 +817,15 @@ func wire_v2_signals() -> void:
 		m._show_toast("Pinned Shape Key '%s' to Y/B Hold Radial Puppet! (Click again to unpin)" % kname, Color(0.32, 0.96, 0.84))
 	)
 	m.properties_panel.weight_group_selected.connect(func(oid: String, gname: String) -> void:
-		m.uv_paint.set_weight_group(gname)
-		m.topo_overlay.set_weight_overlay_enabled(true)
-		m.network.send_command("weight_set_active_group", oid, {"group_name": gname})
-		m._show_toast("Weight Group '%s' active on '%s'" % [gname, oid], Color(0.28, 0.92, 1.0))
+		if m.uv_paint != null:
+			m.uv_paint.weight_group_name = gname
+		var is_wp: bool = (m._active_blender_ui_mode == "weight_paint") or (m.uv_paint != null and m.uv_paint.active_mode == "weight_paint")
+		if m.topo_overlay != null and is_wp:
+			m.topo_overlay.set_weight_overlay_enabled(true)
+		var target_oid: String = oid if not oid.is_empty() else (m.uv_paint.target_object_id if m.uv_paint != null else "")
+		if not target_oid.is_empty():
+			m.network.send_command("weight_set_active_group", target_oid, {"group_name": gname})
+		m._show_toast("Weight Group '%s' active on '%s'" % [gname, target_oid], Color(0.28, 0.92, 1.0))
 	)
 	m.properties_panel.weight_mode_selected.connect(func(wmode: String) -> void:
 		m.uv_paint.weight_mode = wmode
@@ -954,4 +990,175 @@ func wire_v2_signals() -> void:
 		if m.vr_rig.input_router != null:
 			m.vr_rig.input_router.trigger_haptic(true, 220.0, 0.35, 0.02)
 		m._show_toast("Angle Snap: %.0f°" % deg, Color(0.42, 0.90, 1.0))
+	)
+
+
+func _resolve_radial_context_kind(secondary: bool = false) -> String:
+	var base_kind: String = ""
+	var mode: String = str(m._active_blender_ui_mode).to_lower()
+	var tool: String = str(m._active_tool).to_lower()
+	if mode == "gp3_draw" or mode == "gp3" or tool == "gp3_draw" or tool == "gp3":
+		base_kind = "gp3"
+	elif mode == "vertex_paint" or tool == "vertex_paint":
+		base_kind = "vertex_paint"
+	elif mode == "curves_sculpt" or tool == "curves_sculpt":
+		base_kind = "curves_sculpt"
+	elif mode == "particle_edit" or tool == "particle_edit":
+		base_kind = "particle_edit"
+	if base_kind.is_empty() and (m._in_edit_mode or mode == "edit"):
+		if m.mesh_builder != null and not str(m._selected_object_id).is_empty():
+			var meta: Dictionary = m.mesh_builder.get_object_meta(m._selected_object_id)
+			var obj_type: String = str(meta.get("obj_type", "")).to_upper()
+			if obj_type == "CURVE" or obj_type == "SURFACE":
+				base_kind = "curve_edit"
+	if base_kind.is_empty() and m.window_mgr != null:
+		if m.window_mgr.is_panel_visible("vse_editor"):
+			base_kind = "vse"
+		elif m.window_mgr.is_panel_visible("motion_track"):
+			base_kind = "clip_mask" if (mode == "clip_mask" or bool(m.get_meta(&"clip_mask_mode", false))) else "clip_track"
+		elif m.window_mgr.is_panel_visible("uv_editor"):
+			base_kind = "uv_editor"
+		elif m.window_mgr.is_panel_visible("image_editor"):
+			base_kind = "image_editor"
+	if base_kind.is_empty():
+		base_kind = _resolve_base_radial_kind_from_main()
+	if secondary:
+		return ContextRadialMenu.resolve_secondary_kind(base_kind)
+	return base_kind
+
+
+func _resolve_base_radial_kind_from_main() -> String:
+	for mi in m.get_method_list():
+		if mi is Dictionary and str((mi as Dictionary).get("name", "")) == "_resolve_active_radial_context_kind":
+			var margs: Variant = (mi as Dictionary).get("args", [])
+			if margs is Array and (margs as Array).size() >= 1:
+				return str(m.call(&"_resolve_active_radial_context_kind", false))
+			break
+	return str(m.call(&"_resolve_active_radial_context_kind"))
+
+
+func _wire_host_extension_signals() -> void:
+	m.network.gui_handoff_ready_received.connect(func(info: Dictionary) -> void:
+		var target_lbl: String = "GUI" if bool(info.get("target_gui", true)) else "Headless"
+		var banner: String = "Host switching Blender to %s mode..." % target_lbl
+		if m.workspace_palette != null and m.workspace_palette.has_method(&"set_status_text"):
+			m.workspace_palette.set_status_text(banner)
+		m._show_toast(banner, Color(0.42, 0.90, 1.0))
+	)
+	m.network.gp3_layers_state_received.connect(func(st: Dictionary) -> void:
+		m.set_meta(&"last_gp3_layers_state", st)
+		if m.properties_panel != null and m.properties_panel.has_method(&"apply_gp3_layers_state"):
+			m.properties_panel.call(&"apply_gp3_layers_state", st)
+		if m.outliner_panel != null and m.outliner_panel.has_method(&"apply_gp3_layers_state"):
+			m.outliner_panel.call(&"apply_gp3_layers_state", st)
+		var layers_v: Variant = st.get("layers", [])
+		if layers_v is Array and not (layers_v as Array).is_empty():
+			m._show_toast("GP3 Layers synced (%d)" % (layers_v as Array).size(), Color(0.42, 0.90, 1.0))
+	)
+	m.network.mask_list_received.connect(func(st: Dictionary) -> void:
+		m.set_meta(&"last_mask_list", st)
+		if m.motion_track_panel != null and m.motion_track_panel.has_method(&"apply_mask_list"):
+			m.motion_track_panel.call(&"apply_mask_list", st)
+		if m.image_editor_panel != null and m.image_editor_panel.has_method(&"apply_mask_list"):
+			m.image_editor_panel.call(&"apply_mask_list", st)
+		var masks_v: Variant = st.get("masks", [])
+		if masks_v is Array and not (masks_v as Array).is_empty():
+			m._show_toast("Masks synced (%d)" % (masks_v as Array).size(), Color(0.42, 0.90, 1.0))
+	)
+	m.network.light_linking_state_received.connect(func(st: Dictionary) -> void:
+		m.set_meta(&"last_light_linking_state", st)
+		if m.properties_panel != null and m.properties_panel.has_method(&"apply_light_linking_state"):
+			m.properties_panel.call(&"apply_light_linking_state", st)
+		if m.render_lookdev != null and m.render_lookdev.has_method(&"apply_light_linking_state"):
+			m.render_lookdev.call(&"apply_light_linking_state", st)
+		var emitter_s: String = str(st.get("emitter", ""))
+		var coll_s: String = str(st.get("collection", ""))
+		var detail: String = coll_s if not coll_s.is_empty() else emitter_s
+		m._show_toast("Light Linking updated%s" % ((": " + detail) if not detail.is_empty() else ""), Color(0.42, 0.90, 1.0))
+	)
+	m.network.bake_result_received.connect(func(st: Dictionary) -> void:
+		m.set_meta(&"last_bake_result", st)
+		if m.render_lookdev != null and m.render_lookdev.has_method(&"apply_bake_result"):
+			m.render_lookdev.call(&"apply_bake_result", st)
+		if m.uv_editor != null and m.uv_editor.has_method(&"apply_bake_result"):
+			m.uv_editor.call(&"apply_bake_result", st)
+		if m.image_editor_panel != null and m.image_editor_panel.has_method(&"apply_bake_result"):
+			m.image_editor_panel.call(&"apply_bake_result", st)
+		var btype: String = str(st.get("bake_type", st.get("object_id", "ok")))
+		m._show_toast("Bake complete: %s" % btype, Color(0.28, 0.96, 0.72))
+	)
+	m.network.blend_contents_state_received.connect(func(st: Dictionary) -> void:
+		m.set_meta(&"last_blend_contents_state", st)
+		if m.asset_browser_panel != null and m.asset_browser_panel.has_method(&"apply_blend_contents_state"):
+			m.asset_browser_panel.call(&"apply_blend_contents_state", st)
+		if m.file_menu != null and m.file_menu.has_method(&"apply_blend_contents_state"):
+			m.file_menu.call(&"apply_blend_contents_state", st)
+		var fpath: String = str(st.get("filepath", st.get("filename", "")))
+		m._show_toast("Blend library loaded: %s" % fpath.get_file(), Color(0.42, 0.90, 1.0))
+	)
+	m.network.bone_collections_state_received.connect(func(st: Dictionary) -> void:
+		m.set_meta(&"last_bone_collections_state", st)
+		if m.properties_panel != null and m.properties_panel.has_method(&"apply_bone_collections_state"):
+			m.properties_panel.call(&"apply_bone_collections_state", st)
+		if m.armature_mgr != null and m.armature_mgr.has_method(&"apply_bone_collections_state"):
+			m.armature_mgr.call(&"apply_bone_collections_state", st)
+		var colls_v: Variant = st.get("collections", [])
+		var cnt: int = (colls_v as Array).size() if colls_v is Array else 0
+		m._show_toast("Bone Collections (%d)" % cnt, Color(0.42, 0.90, 1.0))
+	)
+	m.network.pose_assets_state_received.connect(func(st: Dictionary) -> void:
+		m.set_meta(&"last_pose_assets_state", st)
+		if m.asset_browser_panel != null and m.asset_browser_panel.has_method(&"apply_pose_assets_state"):
+			m.asset_browser_panel.call(&"apply_pose_assets_state", st)
+		if m.properties_panel != null and m.properties_panel.has_method(&"apply_pose_assets_state"):
+			m.properties_panel.call(&"apply_pose_assets_state", st)
+		var assets_v: Variant = st.get("pose_assets", st.get("assets", []))
+		var cnt: int = (assets_v as Array).size() if assets_v is Array else 0
+		m._show_toast("Pose Assets (%d)" % cnt, Color(0.42, 0.90, 1.0))
+	)
+	m.network.keying_sets_state_received.connect(func(st: Dictionary) -> void:
+		m.set_meta(&"last_keying_sets_state", st)
+		if m.spatial_timeline != null and m.spatial_timeline.has_method(&"apply_keying_sets_state"):
+			m.spatial_timeline.call(&"apply_keying_sets_state", st)
+		if m.properties_panel != null and m.properties_panel.has_method(&"apply_keying_sets_state"):
+			m.properties_panel.call(&"apply_keying_sets_state", st)
+		var ks_v: Variant = st.get("keying_sets", [])
+		var cnt: int = (ks_v as Array).size() if ks_v is Array else 0
+		m._show_toast("Keying Sets (%d)" % cnt, Color(0.42, 0.90, 1.0))
+	)
+	m.network.timeline_markers_received.connect(func(st: Dictionary) -> void:
+		m.set_meta(&"last_timeline_markers", st)
+		if m.spatial_timeline != null and m.spatial_timeline.has_method(&"apply_timeline_markers"):
+			m.spatial_timeline.call(&"apply_timeline_markers", st)
+		if m.vse_panel != null and m.vse_panel.has_method(&"apply_timeline_markers"):
+			m.vse_panel.call(&"apply_timeline_markers", st)
+		var mk_v: Variant = st.get("markers", [])
+		var cnt: int = int(st.get("count", (mk_v as Array).size() if mk_v is Array else 0))
+		m._show_toast("Timeline Markers (%d)" % cnt, Color(0.42, 0.90, 1.0))
+	)
+	m.network.reload_strips_received.connect(func(st: Dictionary) -> void:
+		m.set_meta(&"last_reload_strips", st)
+		if m.vse_panel != null and m.vse_panel.has_method(&"apply_reload_strips"):
+			m.vse_panel.call(&"apply_reload_strips", st)
+		var cnt: int = int(st.get("reloaded", 0))
+		m._show_toast("VSE strips reloaded (%d)" % cnt, Color(0.42, 0.90, 1.0))
+	)
+	m.network.host_event_received.connect(func(ev_type: String, st: Dictionary) -> void:
+		m.set_meta(&"last_host_event", {"type": ev_type, "data": st})
+		match ev_type:
+			"mask_state":
+				if m.motion_track_panel != null and m.motion_track_panel.has_method(&"apply_mask_state"):
+					m.motion_track_panel.call(&"apply_mask_state", st)
+			"markers_state":
+				if m.spatial_timeline != null and m.spatial_timeline.has_method(&"apply_markers_state"):
+					m.spatial_timeline.call(&"apply_markers_state", st)
+			"view_layer_state":
+				if m.properties_panel != null and m.properties_panel.has_method(&"apply_view_layer_state"):
+					m.properties_panel.call(&"apply_view_layer_state", st)
+			"asset_catalogs_state":
+				if m.asset_browser_panel != null and m.asset_browser_panel.has_method(&"apply_asset_catalogs_state"):
+					m.asset_browser_panel.call(&"apply_asset_catalogs_state", st)
+			"recovery_files_state":
+				if m.file_menu != null and m.file_menu.has_method(&"apply_recovery_files_state"):
+					m.file_menu.call(&"apply_recovery_files_state", st)
 	)

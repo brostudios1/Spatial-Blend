@@ -44,7 +44,11 @@ class ObjectTypesOpsHandler:
         if isinstance(raw, Vector):
             return raw
         if isinstance(raw, dict):
-            return godot_vec_to_blender(raw)
+            return Vector(
+                godot_vec_to_blender(
+                    (float(raw.get("x", 0.0)), float(raw.get("y", 0.0)), float(raw.get("z", 0.0)))
+                )
+            )
         return Vector((float(raw[0]), float(raw[1]), float(raw[2])))
 
     def _rev(self, bump: bool = False) -> int:
@@ -248,8 +252,8 @@ class ObjectTypesOpsHandler:
         count = max(1, int(params.get("count", 16)))
         radius = float(params.get("radius", 0.05))
         spread = float(params.get("spread", 1.0))
-        if hasattr(pc, "points") and hasattr(pc.points, "add"):
-            pc.points.add(count)
+        if hasattr(pc, "resize"):
+            pc.resize(count)
             for i in range(count):
                 a = (math.pi * 2.0) * (i / max(1, count))
                 pc.points[i].co = Vector((math.cos(a) * spread, math.sin(a) * spread, 0.0))
@@ -294,10 +298,16 @@ class ObjectTypesOpsHandler:
         obj = bpy.data.objects.new(name, probe)
         if ptype == "SPHERE":
             probe.influence_distance = float(params.get("influence_distance", 1.0))
+            if hasattr(probe, "clip_start"):
+                probe.clip_start = float(params.get("clip_start", 0.1))
+            if hasattr(probe, "clip_end"):
+                probe.clip_end = float(params.get("clip_end", 10.0))
         elif ptype == "PLANE":
             probe.influence_distance = float(params.get("influence_distance", 1.0))
-            probe.clip_start = float(params.get("clip_start", 0.1))
-            probe.clip_end = float(params.get("clip_end", 10.0))
+            if hasattr(probe, "clip_start"):
+                probe.clip_start = float(params.get("clip_start", 0.1))
+            if hasattr(probe, "clip_end"):
+                probe.clip_end = float(params.get("clip_end", 10.0))
         elif ptype == "VOLUME":
             probe.influence_distance = float(params.get("influence_distance", 1.0))
         return obj

@@ -300,7 +300,16 @@ class PhysicsExtOpsHandler:
                 role = "CANVAS"
             dp_mod.ui_type = role
 
-            if role == "CANVAS" and dp_mod.canvas_settings is not None:
+            if role == "CANVAS" and dp_mod.canvas_settings is None:
+                with self._ctx(active_obj=obj, selected=[obj]):
+                    bpy.ops.dpaint.type_toggle(type="CANVAS")
+            elif role == "BRUSH" and dp_mod.brush_settings is None:
+                with self._ctx(active_obj=obj, selected=[obj]):
+                    bpy.ops.dpaint.type_toggle(type="BRUSH")
+
+            if role == "CANVAS":
+                if dp_mod.canvas_settings is None:
+                    return self._fail(op_name, object_id, "Failed to initialize Dynamic Paint canvas settings")
                 canvas = params.get("canvas_settings") or {}
                 surfaces = dp_mod.canvas_settings.canvas_surfaces
                 if len(surfaces) == 0:
@@ -313,10 +322,15 @@ class PhysicsExtOpsHandler:
                 if len(surfaces) > 0:
                     surface = surfaces[0]
                     if "surface_type" in canvas:
-                        surface.surface_type = str(canvas["surface_type"]).upper()
+                        stype = str(canvas["surface_type"]).upper()
+                        if stype == "WAVES":
+                            stype = "WAVE"
+                        surface.surface_type = stype
                     if "surface_format" in canvas:
                         surface.surface_format = str(canvas["surface_format"]).upper()
-            elif role == "BRUSH" and dp_mod.brush_settings is not None:
+            elif role == "BRUSH":
+                if dp_mod.brush_settings is None:
+                    return self._fail(op_name, object_id, "Failed to initialize Dynamic Paint brush settings")
                 brush = params.get("brush_settings") or {}
                 if "color" in brush:
                     dp_mod.brush_settings.paint_color = tuple(brush["color"])[:3]
@@ -337,11 +351,13 @@ class PhysicsExtOpsHandler:
             if "gravity" in params:
                 scene.gravity = tuple(params["gravity"])[:3]
 
-            ftype = str(params.get("field_type") or params.get("type") or "FORCE").upper()
+            raw_ftype = str(params.get("field_type") or params.get("type") or "FORCE").upper()
+            effector_type = "FLUID" if raw_ftype in ("FLUID", "FLUID_FLOW") else raw_ftype
+            field_type = "FLUID_FLOW" if raw_ftype in ("FLUID", "FLUID_FLOW") else raw_ftype
             obj = bpy.data.objects.get(object_id) if object_id else None
             if obj is None:
                 with self._ctx():
-                    bpy.ops.object.effector_add(type=ftype)
+                    bpy.ops.object.effector_add(type=effector_type)
                 obj = bpy.context.active_object
                 if object_id and obj is not None:
                     obj.name = object_id
@@ -353,7 +369,7 @@ class PhysicsExtOpsHandler:
                 return self._fail(op_name, object_id, "Force field object unavailable")
 
             field = obj.field
-            field.type = ftype
+            field.type = field_type
             for key in (
                 "strength", "flow", "noise", "falloff_type", "falloff_power",
                 "use_min_distance", "distance_min", "use_max_distance", "distance_max",
@@ -363,7 +379,7 @@ class PhysicsExtOpsHandler:
                     setattr(field, key, params[key])
 
             self._bump()
-            return self._ok(op_name, obj.name, f"Force field '{ftype}' configured", [obj.name])
+            return self._ok(op_name, obj.name, f"Force field '{field_type}' configured", [obj.name])
         except Exception as exc:
             return self._fail(op_name, object_id, f"Force field error: {exc}")
 

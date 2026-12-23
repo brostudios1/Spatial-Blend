@@ -24,6 +24,8 @@ var _header_label: Label3D
 var _texture: ImageTexture = null
 var _last_trigger: bool = false
 var _last_right_btn: bool = false
+var _last_u: float = 0.5
+var _last_v: float = 0.5
 var _move_throttle: float = 0.0
 var _wheel_throttle: float = 0.0
 
@@ -58,10 +60,21 @@ func open_in_front_of(cam_world_xform: Transform3D) -> void:
 	rotate_object_local(Vector3.UP, PI)
 
 
+func _release_held_buttons() -> void:
+	if _last_trigger:
+		_last_trigger = false
+		portal_input_event.emit("up", _last_u, _last_v, "left", 0)
+	if _last_right_btn:
+		_last_right_btn = false
+		portal_input_event.emit("up", _last_u, _last_v, "right", 0)
+
+
 func close_portal() -> void:
+	_release_held_buttons()
 	is_portal_open = false
 	visible = false
-	_pointer_dot.visible = false
+	if _pointer_dot != null:
+		_pointer_dot.visible = false
 
 
 func apply_sbvp_frame(packet: PackedByteArray) -> void:
@@ -103,11 +116,13 @@ func process_pointer_ray(
 
 	if absf(local_dir.z) < 0.001:
 		_pointer_dot.visible = false
+		_release_held_buttons()
 		return {"hit": false, "hit_pos": Vector3.ZERO}
 
 	var t_hit: float = -local_orig.z / local_dir.z
 	if t_hit <= 0.0 or t_hit > 6.0:
 		_pointer_dot.visible = false
+		_release_held_buttons()
 		return {"hit": false, "hit_pos": Vector3.ZERO}
 
 	var local_hit: Vector3 = local_orig + local_dir * t_hit
@@ -118,12 +133,13 @@ func process_pointer_ray(
 
 	if absf(local_hit.x) > hw or absf(local_hit.y) > hh:
 		_pointer_dot.visible = false
-		_last_trigger = trigger_pressed
-		_last_right_btn = right_btn_pressed
+		_release_held_buttons()
 		return {"hit": false, "hit_pos": Vector3.ZERO}
 
 	var u: float = clampf((local_hit.x + hw) / qsize.x, 0.0, 1.0)
 	var v: float = clampf(1.0 - ((local_hit.y + hh) / qsize.y), 0.0, 1.0)
+	_last_u = u
+	_last_v = v
 	var world_hit: Vector3 = global_transform * local_hit
 
 	_pointer_dot.visible = true

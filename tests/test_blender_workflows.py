@@ -12,6 +12,7 @@ deformation. Exits with code 1 on any failure.
 from __future__ import annotations
 
 import faulthandler
+import logging
 import math
 import os
 import struct
@@ -29,7 +30,7 @@ if BLENDER_HOST_DIR not in sys.path:
     sys.path.insert(0, BLENDER_HOST_DIR)
 
 import bpy  # type: ignore
-from mathutils import Euler, Quaternion, Vector  # type: ignore
+from mathutils import Euler, Matrix, Quaternion, Vector  # type: ignore
 
 from mesh_ops import (
     BlenderMeshEngine,
@@ -2952,6 +2953,14 @@ def test_overnight_wave6_vse_clip_mask_render_projects() -> None:
     ]:
         r = eng.execute_command("mask_op", "", {"action": mop, **mparams})
         _assert(r.ok, f"mask_op {mop} failed: {r.message}")
+    r_dm_missing = eng.execute_command("mask_op", "", {"action": "delete_mask", "mask_name": "NoSuchMask"})
+    _assert(not r_dm_missing.ok, "mask_op delete_mask should fail cleanly on nonexistent mask")
+    r_dm = eng.execute_command("mask_op", "", {"action": "delete_mask", "mask_name": "W6Mask"})
+    _assert(r_dm.ok and "W6Mask" not in bpy.data.masks, f"mask_op delete_mask failed: {r_dm.message}")
+    _assert(
+        any(isinstance(ev, dict) and ev.get("type") == "mask_list" and all(m["name"] != "W6Mask" for m in ev.get("masks", [])) for ev in r_dm.extra_events),
+        f"mask_op delete_mask missing updated mask_list event: {r_dm.extra_events}",
+    )
 
     # Batch 23: Render passes/AOVs/Cryptomatte/Workbench/DoF/Compositor/Anim/Audio + Projects/Assets/CopyAttrs/SysInfo
     _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "W6Obj1"}).ok, "W6Obj1 failed")
@@ -3372,6 +3381,3282 @@ def test_post_audit_headless_gui_handoff() -> None:
             os.remove(handoff_path)
 
 
+def test_phase2_wave_a_batch2_handoff_and_timer() -> None:
+    """Phase 2 Wave A Batch 2 (P0-01, P0-07): F7 handoff filepath restore, stale cleanup, host-only file ops & GUI timer resilience."""
+    import file_ops
+    import host_worker
+    import time
+
+    eng = _fresh_engine()
+
+    # --- P0-01: F7 handoff original_filepath restore + scene prop backup + unsaved scene + stale cleanup + host checks ---
+    orig_name = "_sb_b2_orig.blend"
+    orig_path = os.path.join(file_ops.SAVES_DIR, orig_name)
+    handoff_path = ""
+    handoff_path2 = ""
+    handoff_u = ""
+    unsaved_created = ""
+    stale_old = ""
+    stale_fresh = ""
+    try:
+        os.makedirs(file_ops.SAVES_DIR, exist_ok=True)
+        r_save = eng.execute_command("save_blend", "", {"path": orig_name})
+        _assert(r_save.ok and os.path.isfile(orig_path), f"save_blend orig failed: {r_save}")
+
+        res = eng.execute_command(
+            "prepare_gui_handoff", "", {"_sender_is_host": True, "target_gui": True, "shutdown": False}
+        )
+        _assert(res.ok and isinstance(res.data, dict), f"prepare_gui_handoff failed: {res!r}")
+        handoff_path = str(res.data.get("handoff_path") or "")
+        reported_orig = str(res.data.get("original_filepath") or "")
+        _assert(bool(handoff_path) and os.path.isfile(handoff_path), f"handoff_path missing: {handoff_path!r}")
+        _assert(
+            os.path.normcase(os.path.realpath(reported_orig)) == os.path.normcase(os.path.realpath(orig_path)),
+            f"original_filepath mismatch: {reported_orig!r} vs {orig_path!r}",
+        )
+
+        # Simulate relaunched Blender opening handoff .blend, deleting it, and passing --original-filepath
+        bpy.ops.wm.open_mainfile(filepath=handoff_path, use_scripts=False)
+        _assert(file_ops.cleanup_handoff_blend(handoff_path) is True, "cleanup_handoff_blend failed")
+        file_ops.set_handoff_original_filepath(reported_orig)
+
+        r_save2 = eng.execute_command("save_blend", "", {})
+        _assert(r_save2.ok, f"save_blend after handoff failed: {r_save2}")
+        saved_ev = [ev for ev in (r_save2.extra_events or []) if isinstance(ev, dict) and ev.get("type") == "file_saved"]
+        _assert(len(saved_ev) == 1, f"expected file_saved event: {r_save2.extra_events!r}")
+        saved_path = str(saved_ev[0].get("path") or "")
+        norm_handoff_dir = os.path.normcase(os.path.realpath(file_ops.HANDOFF_DIR)).rstrip(os.sep) + os.sep
+        _assert(
+            os.path.normcase(os.path.realpath(saved_path)) == os.path.normcase(os.path.realpath(orig_path)),
+            f"save_blend must restore original_filepath ({orig_path!r}), got {saved_path!r}",
+        )
+        _assert(
+            not os.path.normcase(os.path.realpath(saved_path)).startswith(norm_handoff_dir),
+            f"save_blend must NEVER save inside HANDOFF_DIR: {saved_path!r}",
+        )
+
+        # Verify scene custom property backup when --original-filepath is omitted
+        res2 = eng.execute_command(
+            "prepare_gui_handoff", "", {"_sender_is_host": True, "target_gui": False, "shutdown": False}
+        )
+        _assert(res2.ok and isinstance(res2.data, dict), f"second handoff failed: {res2!r}")
+        handoff_path2 = str(res2.data.get("handoff_path") or "")
+        bpy.ops.wm.open_mainfile(filepath=handoff_path2, use_scripts=False)
+        _assert(file_ops.cleanup_handoff_blend(handoff_path2) is True, "cleanup second handoff failed")
+        file_ops.set_handoff_original_filepath("")
+        r_save3 = eng.execute_command("save_blend", "", {})
+        _assert(r_save3.ok, f"save_blend via scene prop backup failed: {r_save3}")
+        saved_ev3 = [ev for ev in (r_save3.extra_events or []) if isinstance(ev, dict) and ev.get("type") == "file_saved"]
+        _assert(
+            len(saved_ev3) == 1 and os.path.normcase(os.path.realpath(str(saved_ev3[0].get("path") or ""))) == os.path.normcase(os.path.realpath(orig_path)),
+            f"scene custom prop backup failed to restore orig_path: {saved_ev3!r}",
+        )
+
+        # Unsaved-scene handoff must save into SAVES_DIR, never HANDOFF_DIR
+        _assert(eng.execute_command("new_scene", "", {"add_starter_cube": False}).ok, "new_scene failed")
+        res_u = eng.execute_command(
+            "prepare_gui_handoff", "", {"_sender_is_host": True, "target_gui": True, "shutdown": False}
+        )
+        _assert(res_u.ok and isinstance(res_u.data, dict), f"unsaved handoff failed: {res_u!r}")
+        handoff_u = str(res_u.data.get("handoff_path") or "")
+        bpy.ops.wm.open_mainfile(filepath=handoff_u, use_scripts=False)
+        _assert(file_ops.cleanup_handoff_blend(handoff_u) is True, "cleanup unsaved handoff failed")
+        file_ops.set_handoff_original_filepath("")
+        r_save_u = eng.execute_command("save_blend", "", {})
+        _assert(r_save_u.ok, f"unsaved save_blend failed: {r_save_u}")
+        ev_u = [ev for ev in (r_save_u.extra_events or []) if isinstance(ev, dict) and ev.get("type") == "file_saved"]
+        unsaved_created = str(ev_u[0].get("path") or "") if ev_u else ""
+        norm_saves = os.path.normcase(os.path.realpath(file_ops.SAVES_DIR)).rstrip(os.sep) + os.sep
+        _assert(
+            bool(unsaved_created)
+            and os.path.normcase(os.path.realpath(unsaved_created)).startswith(norm_saves)
+            and not os.path.normcase(os.path.realpath(unsaved_created)).startswith(norm_handoff_dir),
+            f"unsaved post-handoff save landed in wrong dir: {unsaved_created!r}",
+        )
+
+        # Stale handoff cleanup strictly scoped to HANDOFF_DIR
+        os.makedirs(file_ops.HANDOFF_DIR, exist_ok=True)
+        stale_old = os.path.join(file_ops.HANDOFF_DIR, "_sb_b2_stale_old.blend")
+        stale_fresh = os.path.join(file_ops.HANDOFF_DIR, "_sb_b2_stale_fresh.blend")
+        with open(stale_old, "wb") as fh:
+            fh.write(b"old")
+        with open(stale_fresh, "wb") as fh:
+            fh.write(b"fresh")
+        old_t = time.time() - 120.0
+        os.utime(stale_old, (old_t, old_t))
+        removed = file_ops.cleanup_stale_handoff_blends(max_age_seconds=60.0)
+        _assert(removed >= 1 and not os.path.exists(stale_old) and os.path.exists(stale_fresh),
+                f"cleanup_stale_handoff_blends mismatch: removed={removed}")
+
+        # Defense-in-depth host checks (reject ONLY when _sender_is_host is False)
+        for op_name in ("new_scene", "open_blend", "save_blend", "export_asset"):
+            r_deny = eng.execute_command(op_name, "", {"_sender_is_host": False})
+            _assert(not r_deny.ok, f"{op_name} must reject _sender_is_host=False: {r_deny!r}")
+        _assert(eng.execute_command("new_scene", "", {"add_starter_cube": False}).ok,
+                "new_scene must still allow direct local calls with omitted _sender_is_host")
+    finally:
+        for p in (orig_path, handoff_path, handoff_path2, handoff_u, unsaved_created, stale_old, stale_fresh):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+    # --- P0-07: host_worker._timer_callback survives malformed portal_start / portal_input ---
+    bridge = host_worker.BlenderHostBridge(
+        relay_url="ws://127.0.0.1:1", room="r", name="h", keep_scene=True
+    )
+    sent: list[dict] = []
+    bridge.send_json = lambda payload: sent.append(payload)  # type: ignore[assignment]
+    orig_find_hwnds = host_worker.find_blender_hwnds
+    try:
+        host_worker.find_blender_hwnds = lambda: [(12345, "MainBlender"), (67890, "ShaderWindow")]  # type: ignore[assignment]
+        bridge.register_gui_timer()
+        cb = getattr(bridge, "_gui_timer_cb", None)
+        _assert(callable(cb), "bridge._gui_timer_cb must be exposed and callable")
+
+        bridge._portal_hwnd = 12345
+        bridge._inbound_queue.put({"type": "cmd", "req_id": "bad1", "op": "portal_start", "params": {"fps": "bad"}})
+        bridge._inbound_queue.put({"type": "cmd", "req_id": "bad2", "op": "portal_input", "params": {"wheel_delta": None}})
+        bridge._inbound_queue.put({
+            "type": "cmd", "req_id": "ok1", "op": "add_primitive",
+            "params": {"primitive": "cube", "name": "SurvivedCube"},
+        })
+
+        ret = cb()
+        _assert(ret == 0.01, f"_timer_callback must return 0.01 after malformed commands, got {ret!r}")
+        _assert("SurvivedCube" in bpy.data.objects, "Subsequent command must still execute after malformed portal cmds")
+        bad1_acks = [m for m in sent if isinstance(m, dict) and m.get("req_id") == "bad1"]
+        bad2_acks = [m for m in sent if isinstance(m, dict) and m.get("req_id") == "bad2"]
+        ok1_acks = [m for m in sent if isinstance(m, dict) and m.get("req_id") == "ok1"]
+        _assert(len(bad1_acks) == 1 and bad1_acks[0].get("ok") is False, f"Expected ok=False ack for bad1: {bad1_acks!r}")
+        _assert(len(bad2_acks) == 1 and bad2_acks[0].get("ok") is False, f"Expected ok=False ack for bad2: {bad2_acks!r}")
+        _assert(len(ok1_acks) == 1 and ok1_acks[0].get("ok") is True, f"Expected ok=True ack for ok1: {ok1_acks!r}")
+    finally:
+        host_worker.find_blender_hwnds = orig_find_hwnds  # type: ignore[assignment]
+        try:
+            bridge.stop()
+        except Exception:
+            pass
+
+
+def test_phase2_wave_a_batch2_render_world_and_worker() -> None:
+    """Phase 2 Wave A Batch 2 (P0-10, P1-13, P1-14, P1-49, P1-50): render shutdown/cancel, world_set_mode safety & host_worker lifecycle."""
+    import asyncio
+    import json
+    import subprocess
+    import threading
+    import time
+    import host_worker
+
+    eng = _fresh_engine()
+    bridge = host_worker.BlenderHostBridge(
+        relay_url="ws://127.0.0.1:1", room="r", name="h", keep_scene=True
+    )
+    tmp_files: list[str] = []
+    created_handlers: list = []
+
+    class _FakeStdout:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakePopen:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.killed = False
+            self.stdout = _FakeStdout()
+            self._waited = False
+
+        def poll(self) -> int | None:
+            return -9 if self.killed else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.killed = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            if self.killed:
+                return -9
+            if not self._waited:
+                self._waited = True
+                raise subprocess.TimeoutExpired("blender", timeout or 1)
+            return -9
+
+    try:
+        # --- P0-10: shutdown() kills stuck proc, closes stdout, unlinks tmp_blend ---
+        fh = tempfile.NamedTemporaryFile(suffix=".blend", delete=False)
+        tmp_blend = fh.name
+        fh.close()
+        tmp_files.append(tmp_blend)
+        fake_proc = _FakePopen()
+        eng.render_ops._proc = fake_proc
+        eng.render_ops._active_tmp_blend = tmp_blend
+        eng.render_ops.shutdown()
+        _assert(fake_proc.terminated, "shutdown must terminate proc")
+        _assert(fake_proc.killed, "shutdown must escalate to kill on timeout")
+        _assert(fake_proc.stdout.closed, "shutdown must close proc stdout")
+        _assert(eng.render_ops._proc is None, "shutdown must clear _proc")
+        _assert(not os.path.exists(tmp_blend), "shutdown must unlink active tmp_blend")
+
+        # --- P0-10: render_cancel stops live worker thread & unlinks tmp_blend cleanly ---
+        fh2 = tempfile.NamedTemporaryFile(suffix=".blend", delete=False)
+        tmp_blend2 = fh2.name
+        fh2.close()
+        tmp_files.append(tmp_blend2)
+        eng.render_ops._render_cancel_flag.clear()
+        cmd = [sys.executable, "-c", "import time, sys; print('Sample 1/10', flush=True); time.sleep(30)"]
+        t = threading.Thread(
+            target=eng.render_ops._render_worker_thread,
+            args=(cmd, tmp_blend2, os.path.join(tempfile.gettempdir(), "sb_render_"), 1, "CYCLES", 64, 64),
+            daemon=True,
+        )
+        t.start()
+        deadline = time.monotonic() + 3.0
+        while eng.render_ops._proc is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        _assert(eng.render_ops._proc is not None, "worker thread must publish _proc")
+        res = eng.execute_command("render_cancel", "", {})
+        _assert(res.ok, f"render_cancel must succeed: {res}")
+        t.join(timeout=6.0)
+        _assert(not t.is_alive(), "worker thread must exit cleanly after cancel")
+        _assert(eng.render_ops._proc is None, "worker thread must clear _proc")
+        _assert(not os.path.exists(tmp_blend2), "worker thread must remove tmp_blend2")
+
+        # --- P1-13: world_set_mode validates HDRI path BEFORE wiping World shader nodes ---
+        res_sky = eng.execute_command("world_set_mode", "", {"mode": "NISHITA"})
+        _assert(res_sky.ok, f"NISHITA world_set_mode failed: {res_sky}")
+        world = bpy.context.scene.world
+        _assert(world is not None and world.node_tree is not None, "world node tree missing")
+        _assert(any(n.bl_idname == "ShaderNodeTexSky" for n in world.node_tree.nodes), "ShaderNodeTexSky missing")
+
+        outside_fh = tempfile.NamedTemporaryFile(suffix=".hdr", delete=False)
+        outside_hdr = outside_fh.name
+        outside_fh.close()
+        tmp_files.append(outside_hdr)
+        saved_roots = os.environ.pop("SPATIALBLEND_ALLOWED_ROOTS", None)
+        try:
+            res_bad = eng.execute_command("world_set_mode", "", {"mode": "HDRI", "hdri_path": outside_hdr})
+        finally:
+            if saved_roots is not None:
+                os.environ["SPATIALBLEND_ALLOWED_ROOTS"] = saved_roots
+        _assert(not res_bad.ok, f"HDRI outside allowed roots must fail: {res_bad}")
+        _assert(eng.render_ops._world_mode == "NISHITA", f"failed HDRI mutated _world_mode: {eng.render_ops._world_mode}")
+        _assert(
+            any(n.bl_idname == "ShaderNodeTexSky" for n in bpy.context.scene.world.node_tree.nodes),
+            "failed HDRI wiped existing World ShaderNodeTexSky nodes",
+        )
+
+        # --- P1-14, P1-49 & P1-50: terminal errors stop bridge, peer_left stops portal, stop() removes depsgraph ---
+        class _FakeWS:
+            def __init__(self, msgs: list[dict]) -> None:
+                self._msgs = list(msgs)
+                self.closed = False
+
+            async def recv_message(self) -> tuple[int, bytes]:
+                if not self._msgs:
+                    raise ConnectionError("eof")
+                return (1, json.dumps(self._msgs.pop(0)).encode("utf-8"))
+
+            async def send_json(self, _payload: dict) -> None:
+                return None
+
+        for code in ("host_replaced", "auth_failed", "host_forbidden"):
+            bridge._stop_event.clear()
+            ws = _FakeWS([{"type": "error", "code": code, "message": "terminal"}])
+            try:
+                asyncio.run(bridge._receiver_loop(ws))
+            except ConnectionError:
+                pass
+            _assert(bridge._stop_event.is_set(), f"terminal error '{code}' must set _stop_event")
+
+        # P1-49: peer_left forwarded to inbound queue and stops active portal for that peer
+        bridge._stop_event.clear()
+        while True:
+            try:
+                bridge._inbound_queue.get_nowait()
+            except Exception:
+                break
+        ws_pl = _FakeWS([{"type": "peer_left", "peer_id": "peer-7"}])
+        try:
+            asyncio.run(bridge._receiver_loop(ws_pl))
+        except ConnectionError:
+            pass
+        _assert(bridge._inbound_queue.qsize() >= 1, "peer_left was dropped by _receiver_loop")
+        bridge._portal_active = True
+        bridge._portal_owner_peer_id = "peer-7"
+        bridge.process_pending_on_main_thread()
+        _assert(bridge._portal_active is False, "peer_left must stop active portal owned by departed peer")
+
+        # P1-50: register_gui_timer stores depsgraph handler and stop() removes it
+        bridge.register_gui_timer()
+        h_ref = getattr(bridge, "_depsgraph_handler", None)
+        _assert(h_ref is not None and h_ref in bpy.app.handlers.depsgraph_update_post,
+                "register_gui_timer must store & register _depsgraph_handler")
+        created_handlers.append(h_ref)
+        bridge.stop()
+        _assert(getattr(bridge, "_depsgraph_handler", None) is None, "stop() must clear _depsgraph_handler")
+        _assert(h_ref not in bpy.app.handlers.depsgraph_update_post, "stop() must remove handler from depsgraph_update_post")
+    finally:
+        for h in created_handlers:
+            try:
+                if h in bpy.app.handlers.depsgraph_update_post:
+                    bpy.app.handlers.depsgraph_update_post.remove(h)
+            except Exception:
+                pass
+        try:
+            bridge.stop()
+        except Exception:
+            pass
+        if hasattr(eng.render_ops, "shutdown"):
+            try:
+                eng.render_ops.shutdown()
+            except Exception:
+                pass
+        for p in tmp_files:
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+
+def test_phase2_wave_a_batch2_review_fixes() -> None:
+    """Phase 2 Wave A Batch 2 Review Fixes: TERMINAL_CLOSE_CODES, _portal_gen race, render non-host/non-blocking/post-Popen race & cross-thread stop()."""
+    import asyncio
+    import subprocess
+    import threading
+    import time
+    import host_worker
+    import render_ops as render_ops_mod
+
+    eng = _fresh_engine()
+    created_handlers: list = []
+    tmp_files: list[str] = []
+    saved_ws = host_worker.AsyncWebSocketClient
+    saved_popen = render_ops_mod.subprocess.Popen
+    saved_capture = host_worker.capture_hwnd_sbvp
+
+    try:
+        # 1. TERMINAL_CLOSE_CODES (4000, 4001, 4003) halt _network_supervisor after 1 connect
+        for code in (4000, 4001, 4003):
+            bridge = host_worker.BlenderHostBridge(
+                relay_url="ws://127.0.0.1:1", room="r", name="h", keep_scene=True
+            )
+            state = {"connect_calls": 0}
+
+            class _FakeWS:
+                def __init__(self, *_a, **_k) -> None:
+                    self.closed = False
+                    self.last_close_code = None
+                    self.last_close_reason = ""
+
+                async def connect(self) -> None:
+                    state["connect_calls"] += 1
+
+                async def recv_message(self) -> tuple[int, bytes]:
+                    self.last_close_code = code
+                    self.closed = True
+                    raise ConnectionError(f"closed {code}")
+
+                async def send_json(self, _p: dict) -> None:
+                    return None
+
+                async def send_frame(self, _o: int, _p: bytes) -> None:
+                    return None
+
+                async def close(self) -> None:
+                    self.closed = True
+
+            host_worker.AsyncWebSocketClient = _FakeWS
+            try:
+                asyncio.run(bridge._network_supervisor())
+            finally:
+                host_worker.AsyncWebSocketClient = saved_ws
+            _assert(state["connect_calls"] == 1, f"code {code}: expected 1 connect, got {state['connect_calls']}")
+            _assert(bridge._stop_event.is_set(), f"code {code}: _stop_event must be set")
+
+        # 2. _portal_gen thread race prevention
+        bridge2 = host_worker.BlenderHostBridge(
+            relay_url="ws://127.0.0.1:1", room="r", name="h", keep_scene=True
+        )
+        host_worker.capture_hwnd_sbvp = lambda *_a, **_k: None
+        with bridge2._portal_lock:
+            bridge2._portal_gen += 1
+            gen1 = bridge2._portal_gen
+            ev1 = threading.Event()
+            bridge2._portal_stop_ev = ev1
+            bridge2._portal_active = True
+        t_cap = threading.Thread(
+            target=bridge2._portal_capture_loop,
+            args=(gen1, ev1, 123, 5.0, 320),
+            daemon=True,
+        )
+        t_cap.start()
+        with bridge2._portal_lock:
+            bridge2._portal_gen += 1
+        ev1.set()
+        t_cap.join(timeout=2.0)
+        _assert(not t_cap.is_alive(), "stale portal capture thread must exit after gen bump + stop_ev")
+        ev2 = threading.Event()
+        with bridge2._portal_lock:
+            bridge2._portal_stop_ev = ev2
+            bridge2._portal_active = True
+            prev_gen = bridge2._portal_gen
+        bridge2._stop_portal_capture()
+        _assert(bridge2._portal_gen == prev_gen + 1, "_stop_portal_capture must increment _portal_gen")
+        _assert(ev2.is_set() and not bridge2._portal_active, "_stop_portal_capture must set active _portal_stop_ev")
+
+        # 3. Defense-in-depth non-host rejection on render_queue_start & render_cancel
+        r_deny_start = eng.execute_command("render_queue_start", "", {"_sender_is_host": False})
+        _assert(not r_deny_start.ok, f"render_queue_start must reject _sender_is_host=False: {r_deny_start}")
+        r_deny_cancel = eng.execute_command("render_cancel", "", {"_sender_is_host": False})
+        _assert(not r_deny_cancel.ok, f"render_cancel must reject _sender_is_host=False: {r_deny_cancel}")
+
+        # 4a. Non-blocking op_render_cancel (must NOT block main thread waiting on proc.wait)
+        class _SlowWaitPopen:
+            def __init__(self) -> None:
+                self.terminated = False
+                self.killed = False
+                self.stdout = None
+
+            def poll(self) -> int | None:
+                return -9 if self.killed else None
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self.killed = True
+
+            def wait(self, timeout: float | None = None) -> int:
+                time.sleep(2.5)
+                return -9
+
+        slow = _SlowWaitPopen()
+        eng.render_ops._render_cancel_flag.clear()
+        eng.render_ops._proc = slow
+        t0 = time.monotonic()
+        r_can = eng.execute_command("render_cancel", "", {})
+        elapsed = time.monotonic() - t0
+        eng.render_ops._proc = None
+        _assert(r_can.ok, f"render_cancel must succeed: {r_can}")
+        _assert(elapsed < 0.5, f"op_render_cancel blocked main thread for {elapsed:.2f}s (must be non-blocking)")
+        _assert(slow.terminated is True, "op_render_cancel must call proc.terminate()")
+
+        # 4b. Post-Popen cancel race: if cancel arrives during Popen(), exit without reading stdout
+        cancel_ev = threading.Event()
+        race_state = {"stdout_iterated": False, "terminated": False, "killed": False, "stdout_closed": False}
+
+        class _RaceStdout:
+            def __iter__(self):
+                race_state["stdout_iterated"] = True
+                raise AssertionError("stdout must not be read when cancelled right after Popen")
+
+            def close(self) -> None:
+                race_state["stdout_closed"] = True
+
+        class _RacePopen:
+            def __init__(self, *_a, **_k) -> None:
+                self.stdout = _RaceStdout()
+                cancel_ev.set()
+
+            def poll(self) -> int | None:
+                return -9 if (race_state["terminated"] or race_state["killed"]) else None
+
+            def terminate(self) -> None:
+                race_state["terminated"] = True
+
+            def kill(self) -> None:
+                race_state["killed"] = True
+
+            def wait(self, timeout: float | None = None) -> int:
+                return -9
+
+        fh = tempfile.NamedTemporaryFile(suffix=".blend", delete=False)
+        tmp_blend = fh.name
+        fh.close()
+        tmp_files.append(tmp_blend)
+        render_ops_mod.subprocess.Popen = _RacePopen
+        try:
+            eng.render_ops._render_worker_thread(
+                ["blender", "-b"], tmp_blend, os.path.join(tempfile.gettempdir(), "sb_race_"),
+                1, "CYCLES", 64, 64, cancel_ev=cancel_ev,
+            )
+        finally:
+            render_ops_mod.subprocess.Popen = saved_popen
+        _assert(race_state["terminated"] or race_state["killed"], "post-Popen cancel must terminate/kill subprocess")
+        _assert(race_state["stdout_closed"], "post-Popen cancel must close stdout")
+        _assert(not race_state["stdout_iterated"], "post-Popen cancel must NOT iterate proc.stdout")
+
+        # 5. Cross-thread bridge.stop() must NOT mutate bpy.app.handlers from worker thread
+        bridge3 = host_worker.BlenderHostBridge(
+            relay_url="ws://127.0.0.1:1", room="r", name="h", keep_scene=True
+        )
+        bridge3.register_gui_timer()
+        h = bridge3._depsgraph_handler
+        cb = bridge3._gui_timer_cb
+        _assert(h is not None and h in bpy.app.handlers.depsgraph_update_post, "depsgraph handler must be registered")
+        created_handlers.append(h)
+        stopper = threading.Thread(target=bridge3.stop, daemon=True)
+        stopper.start()
+        stopper.join(timeout=5.0)
+        _assert(not stopper.is_alive(), "worker-thread bridge.stop() must finish")
+        _assert(h in bpy.app.handlers.depsgraph_update_post, "worker-thread stop() must NOT mutate bpy.app.handlers")
+        ret = cb()
+        _assert(ret is None, f"_gui_timer_cb must return None after stop(), got {ret!r}")
+        _assert(h not in bpy.app.handlers.depsgraph_update_post, "main-thread _gui_timer_cb must remove depsgraph handler")
+    finally:
+        host_worker.AsyncWebSocketClient = saved_ws
+        host_worker.capture_hwnd_sbvp = saved_capture
+        render_ops_mod.subprocess.Popen = saved_popen
+        try:
+            eng.render_ops.shutdown()
+        except Exception:
+            pass
+        for h in created_handlers:
+            try:
+                if h in bpy.app.handlers.depsgraph_update_post:
+                    bpy.app.handlers.depsgraph_update_post.remove(h)
+            except Exception:
+                pass
+        for p in tmp_files:
+            try:
+                if os.path.isfile(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+
+def test_phase2_wb3a_p0_13_undo_redo_snapshot_expansion() -> None:
+    """Phase 2 WB3A (P0-13): Undo/Redo snapshots for Parenting, Constraints, Node Trees, Animation (Slotted/NLA/Drivers) & Refresh Events."""
+    import importlib.util
+    from anim_ops import _get_existing_channelbag
+
+    eng = _fresh_engine()
+
+    # Load HOST_BROADCAST_EVENTS from relay_server/relay.py without mutating global module state
+    _relay_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "relay_server", "relay.py")
+    _spec = importlib.util.spec_from_file_location("_p0_13_relay_probe", _relay_path)
+    _assert(_spec is not None and _spec.loader is not None, "P0-13: relay.py spec load failed")
+    _relay_mod = importlib.util.module_from_spec(_spec)
+    sys.modules[_spec.name] = _relay_mod
+    try:
+        _spec.loader.exec_module(_relay_mod)
+    finally:
+        sys.modules.pop(_spec.name, None)
+    host_broadcast_events = set(getattr(_relay_mod, "HOST_BROADCAST_EVENTS", set()))
+    _assert(len(host_broadcast_events) > 0, "P0-13: HOST_BROADCAST_EVENTS empty")
+
+    def _check_events(res: Any, label: str) -> None:
+        for ev in res.extra_events:
+            if isinstance(ev, dict):
+                etype = ev.get("type")
+                _assert(etype in host_broadcast_events, f"P0-13 {label}: event '{etype}' not in HOST_BROADCAST_EVENTS")
+
+    def _nt_ev(res: Any, kind: str, oid_hint: str = "") -> dict[str, Any]:
+        for ev in res.extra_events:
+            if isinstance(ev, dict) and ev.get("type") == "node_tree_state" and ev.get("tree_kind") == kind:
+                if not oid_hint or ev.get("object_id") == oid_hint:
+                    return ev
+        return {}
+
+    def _ev_by_type(res: Any, etype: str, oid_hint: str = "") -> dict[str, Any]:
+        for ev in res.extra_events:
+            if isinstance(ev, dict) and ev.get("type") == etype:
+                if not oid_hint or ev.get("object_id") == oid_hint:
+                    return ev
+        return {}
+
+    def _find_node(ev: dict[str, Any], name: str) -> dict[str, Any] | None:
+        return next((n for n in ev.get("nodes", []) if n.get("name") == name), None)
+
+    def _find_link(ev: dict[str, Any], fn: str, tn: str) -> dict[str, Any] | None:
+        return next((lk for lk in ev.get("links", []) if lk.get("from_node") == fn and lk.get("to_node") == tn), None)
+
+    # ================= 1. Parenting (object, bone, unparent, non-mesh) =================
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "ParentA", "pos": [2.0, 0.0, 0.0]}).ok, "P0-13: add ParentA")
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "ChildA", "pos": [0.0, 1.0, 0.0]}).ok, "P0-13: add ChildA")
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "PropB", "pos": [0.0, 0.0, 2.0]}).ok, "P0-13: add PropB")
+    _assert(eng.execute_command("add_armature", "", {"preset": "single_bone", "name": "RigA", "pos": [-2.0, 0.0, 0.0]}).ok, "P0-13: add RigA")
+    _assert(eng.execute_command("add_light", "", {"light_type": "POINT", "name": "LampA", "energy": 80.0}).ok, "P0-13: add LampA")
+    bone_name = bpy.data.objects["RigA"].data.bones[0].name
+
+    mw_child_orig = tuple(round(v, 4) for row in bpy.data.objects["ChildA"].matrix_world for v in row)
+    r = eng.execute_command("parent_object", "ChildA", {"parent_id": "ParentA"})
+    _assert(r.ok, f"P0-13: parent ChildA failed: {r.message}")
+    child = bpy.data.objects["ChildA"]
+    _assert(child.parent is not None and child.parent.name == "ParentA" and child.parent_type == "OBJECT", "P0-13: ChildA parent not set")
+    mpi_before = tuple(round(v, 4) for row in child.matrix_parent_inverse for v in row)
+    mw_before = tuple(round(v, 4) for row in child.matrix_world for v in row)
+
+    r = eng.execute_command("undo", "", {})
+    _assert(r.ok, f"P0-13: undo parent failed: {r.message}")
+    _check_events(r, "undo parent")
+    child = bpy.data.objects["ChildA"]
+    _assert(child.parent is None, "P0-13: undo did not clear ChildA parent")
+    _assert(tuple(round(v, 4) for row in child.matrix_world for v in row) == mw_child_orig, "P0-13: undo parent shifted ChildA world transform")
+
+    r = eng.execute_command("redo", "", {})
+    _assert(r.ok, f"P0-13: redo parent failed: {r.message}")
+    _check_events(r, "redo parent")
+    child = bpy.data.objects["ChildA"]
+    _assert(child.parent is not None and child.parent.name == "ParentA" and child.parent_type == "OBJECT", "P0-13: redo lost ChildA parent")
+    _assert(tuple(round(v, 4) for row in child.matrix_parent_inverse for v in row) == mpi_before, "P0-13: redo matrix_parent_inverse mismatch")
+    _assert(tuple(round(v, 4) for row in child.matrix_world for v in row) == mw_before, "P0-13: redo matrix_world mismatch")
+
+    # Bone parenting
+    r = eng.execute_command("parent_to_bone", "PropB", {"armature_id": "RigA", "bone_name": bone_name})
+    _assert(r.ok, f"P0-13: parent_to_bone failed: {r.message}")
+    prop = bpy.data.objects["PropB"]
+    _assert(prop.parent is not None and prop.parent.name == "RigA" and prop.parent_type == "BONE" and prop.parent_bone == bone_name, "P0-13: PropB bone parent mismatch")
+    prop_mpi = tuple(round(v, 4) for row in prop.matrix_parent_inverse for v in row)
+    prop_mw = tuple(round(v, 4) for row in prop.matrix_world for v in row)
+
+    _assert(eng.execute_command("undo", "", {}).ok, "P0-13: undo bone parent")
+    prop = bpy.data.objects["PropB"]
+    _assert(prop.parent is None and prop.parent_bone == "", "P0-13: undo did not clear bone parent")
+    _assert(eng.execute_command("redo", "", {}).ok, "P0-13: redo bone parent")
+    prop = bpy.data.objects["PropB"]
+    _assert(prop.parent is not None and prop.parent.name == "RigA" and prop.parent_type == "BONE" and prop.parent_bone == bone_name, "P0-13: redo lost bone parent")
+    _assert(tuple(round(v, 4) for row in prop.matrix_parent_inverse for v in row) == prop_mpi, "P0-13: redo bone matrix_parent_inverse mismatch")
+    _assert(tuple(round(v, 4) for row in prop.matrix_world for v in row) == prop_mw, "P0-13: redo bone matrix_world mismatch")
+
+    # Unparent undo/redo
+    _assert(eng.execute_command("parent_object", "ChildA", {"parent_id": ""}).ok, "P0-13: unparent ChildA")
+    _assert(bpy.data.objects["ChildA"].parent is None, "P0-13: unparent did not clear parent")
+    _assert(eng.execute_command("undo", "", {}).ok, "P0-13: undo unparent")
+    _assert(bpy.data.objects["ChildA"].parent is not None and bpy.data.objects["ChildA"].parent.name == "ParentA", "P0-13: undo unparent did not restore parent")
+    _assert(eng.execute_command("redo", "", {}).ok, "P0-13: redo unparent")
+    _assert(bpy.data.objects["ChildA"].parent is None, "P0-13: redo unparent did not clear parent")
+
+    # Non-mesh (light) parenting undo/redo
+    _assert(eng.execute_command("parent_object", "LampA", {"parent_id": "ParentA"}).ok, "P0-13: parent LampA")
+    _assert(bpy.data.objects["LampA"].parent is not None and bpy.data.objects["LampA"].parent.name == "ParentA", "P0-13: LampA parent not set")
+    _assert(eng.execute_command("undo", "", {}).ok, "P0-13: undo LampA parent")
+    _assert(bpy.data.objects["LampA"].parent is None, "P0-13: undo LampA parent not cleared")
+    _assert(eng.execute_command("redo", "", {}).ok, "P0-13: redo LampA parent")
+    _assert(bpy.data.objects["LampA"].parent is not None and bpy.data.objects["LampA"].parent.name == "ParentA", "P0-13: redo LampA parent lost")
+
+    # ================= 2. Constraints (Object + PoseBone) =================
+    _assert(eng.execute_command("constraint_add", "ChildA", {"ctype": "TRACK_TO", "name": "LookAtParent", "target_obj": "ParentA"}).ok, "P0-13: constraint_add TRACK_TO")
+    _assert(eng.execute_command("constraint_update", "ChildA", {"name": "LookAtParent", "influence": 0.55, "track_axis": "TRACK_Y"}).ok, "P0-13: constraint_update TRACK_TO")
+    con = bpy.data.objects["ChildA"].constraints.get("LookAtParent")
+    _assert(con is not None and abs(con.influence - 0.55) < 1e-4 and con.track_axis == "TRACK_Y", "P0-13: TRACK_TO props not set")
+
+    _assert(eng.execute_command("undo", "", {}).ok, "P0-13: undo constraint_update")
+    con = bpy.data.objects["ChildA"].constraints.get("LookAtParent")
+    _assert(con is not None and abs(con.influence - 1.0) < 1e-4, "P0-13: undo did not revert constraint influence")
+    _assert(eng.execute_command("undo", "", {}).ok, "P0-13: undo constraint_add")
+    _assert(bpy.data.objects["ChildA"].constraints.get("LookAtParent") is None, "P0-13: undo did not remove object constraint")
+    _assert(eng.execute_command("redo", "", {}).ok, "P0-13: redo constraint_add")
+    con = bpy.data.objects["ChildA"].constraints.get("LookAtParent")
+    _assert(con is not None and con.target is not None and con.target.name == "ParentA", "P0-13: redo object constraint target lost")
+    _assert(eng.execute_command("redo", "", {}).ok, "P0-13: redo constraint_update")
+    con = bpy.data.objects["ChildA"].constraints.get("LookAtParent")
+    _assert(con is not None and abs(con.influence - 0.55) < 1e-4 and con.track_axis == "TRACK_Y", "P0-13: redo object constraint props lost")
+
+    _assert(eng.execute_command("constraint_add", "RigA", {"owner_type": "BONE", "bone_name": bone_name, "ctype": "COPY_LOCATION", "name": "BoneFollow", "target_obj": "ParentA"}).ok, "P0-13: pose constraint_add")
+    _assert(eng.execute_command("constraint_update", "RigA", {"owner_type": "BONE", "bone_name": bone_name, "name": "BoneFollow", "influence": 0.4}).ok, "P0-13: pose constraint_update")
+    _assert(eng.execute_command("undo", "", {}).ok, "P0-13: undo pose constraint_update")
+    pcon = bpy.data.objects["RigA"].pose.bones[bone_name].constraints.get("BoneFollow")
+    _assert(pcon is not None and abs(pcon.influence - 1.0) < 1e-4, "P0-13: undo did not revert pose constraint influence")
+    _assert(eng.execute_command("undo", "", {}).ok, "P0-13: undo pose constraint_add")
+    _assert(bpy.data.objects["RigA"].pose.bones[bone_name].constraints.get("BoneFollow") is None, "P0-13: undo did not remove pose constraint")
+    _assert(eng.execute_command("redo", "", {}).ok, "P0-13: redo pose constraint_add")
+    pcon = bpy.data.objects["RigA"].pose.bones[bone_name].constraints.get("BoneFollow")
+    _assert(pcon is not None and pcon.target is not None and pcon.target.name == "ParentA", "P0-13: redo pose constraint target lost")
+    _assert(eng.execute_command("redo", "", {}).ok, "P0-13: redo pose constraint_update")
+    pcon = bpy.data.objects["RigA"].pose.bones[bone_name].constraints.get("BoneFollow")
+    _assert(pcon is not None and abs(pcon.influence - 0.4) < 1e-4, "P0-13: redo pose constraint influence lost")
+
+    # ================= 3. Node Trees (Shader, Geometry, Compositor) =================
+    oid = "Cube"
+    _assert(eng.execute_command("unpack_node_tree", oid, {"tree_kind": "SHADER"}).ok, "P0-13: unpack SHADER")
+    r_sn = eng.execute_command("add_node", oid, {"tree_kind": "SHADER", "idname": "ShaderNodeTexNoise"})
+    _assert(r_sn.ok, f"P0-13: add ShaderNodeTexNoise failed: {r_sn.message}")
+    ev_s = _nt_ev(r_sn, "SHADER", oid)
+    noise = next((n for n in ev_s.get("nodes", []) if n.get("idname") == "ShaderNodeTexNoise"), None)
+    bsdf = next((n for n in ev_s.get("nodes", []) if n.get("idname") == "ShaderNodeBsdfPrincipled"), None)
+    _assert(noise is not None and bsdf is not None, "P0-13: shader noise/bsdf missing")
+    nname, bname = noise["name"], bsdf["name"]
+    orig_scale = float(bpy.data.objects[oid].active_material.node_tree.nodes[nname].inputs["Scale"].default_value)
+
+    _assert(eng.execute_command("set_node_props", oid, {"tree_kind": "SHADER", "node_name": nname, "label": "NoiseHero", "mute": True, "use_custom_color": True, "color": [0.2, 0.6, 0.8]}).ok, "P0-13: set_node_props SHADER")
+    _assert(eng.execute_command("set_node_input", oid, {"tree_kind": "SHADER", "node_name": nname, "socket": "Scale", "value": 12.5}).ok, "P0-13: set_node_input Scale")
+    _assert(eng.execute_command("link_sockets", oid, {"tree_kind": "SHADER", "from_node": nname, "from_socket": "Color", "to_node": bname, "to_socket": "Base Color"}).ok, "P0-13: link SHADER")
+
+    r_u1 = eng.execute_command("undo", "", {})
+    _assert(r_u1.ok, "P0-13: undo shader link")
+    _check_events(r_u1, "undo shader link")
+    ev_u1 = _nt_ev(r_u1, "SHADER", oid)
+    _assert(bool(ev_u1) and _find_link(ev_u1, nname, bname) is None, f"P0-13: shader link not removed / event missing: {ev_u1}")
+
+    r_u2 = eng.execute_command("undo", "", {})
+    _assert(r_u2.ok, "P0-13: undo shader scale")
+    cur_scale = float(bpy.data.objects[oid].active_material.node_tree.nodes[nname].inputs["Scale"].default_value)
+    _assert(abs(cur_scale - orig_scale) < 1e-3, f"P0-13: shader Scale not reverted ({cur_scale} vs {orig_scale})")
+
+    r_u3 = eng.execute_command("undo", "", {})
+    _assert(r_u3.ok, "P0-13: undo shader props")
+    nd_s = bpy.data.objects[oid].active_material.node_tree.nodes[nname]
+    _assert(nd_s.label == "" and nd_s.mute is False and nd_s.use_custom_color is False, "P0-13: shader props not reverted")
+
+    r_u4 = eng.execute_command("undo", "", {})
+    _assert(r_u4.ok, "P0-13: undo shader add_node")
+    ev_u4 = _nt_ev(r_u4, "SHADER", oid)
+    _assert(nname not in bpy.data.objects[oid].active_material.node_tree.nodes and _find_node(ev_u4, nname) is None, "P0-13: shader node not removed on undo")
+
+    for step_i in range(4):
+        r_rd = eng.execute_command("redo", "", {})
+        _assert(r_rd.ok, f"P0-13: redo shader step {step_i}")
+        _check_events(r_rd, f"redo shader {step_i}")
+    ev_r4 = _nt_ev(r_rd, "SHADER", oid)
+    nd_s = bpy.data.objects[oid].active_material.node_tree.nodes.get(nname)
+    _assert(nd_s is not None and nd_s.label == "NoiseHero" and nd_s.mute is True and nd_s.use_custom_color is True, "P0-13: redo shader props lost")
+    _assert(abs(float(nd_s.inputs["Scale"].default_value) - 12.5) < 1e-3, "P0-13: redo shader Scale lost")
+    _assert(bool(ev_r4) and _find_link(ev_r4, nname, bname) is not None, "P0-13: redo shader link lost")
+
+    # Geometry Nodes
+    _assert(eng.execute_command("unpack_node_tree", oid, {"tree_kind": "GEOMETRY"}).ok, "P0-13: unpack GEOMETRY")
+    r_gn = eng.execute_command("add_node", oid, {"tree_kind": "GEOMETRY", "idname": "GeometryNodeTransform"})
+    _assert(r_gn.ok, f"P0-13: add GeometryNodeTransform failed: {r_gn.message}")
+    ev_g = _nt_ev(r_gn, "GEOMETRY", oid)
+    xf = next((n for n in ev_g.get("nodes", []) if n.get("idname") == "GeometryNodeTransform"), None)
+    gin = next((n for n in ev_g.get("nodes", []) if n.get("idname") == "NodeGroupInput"), None)
+    gout = next((n for n in ev_g.get("nodes", []) if n.get("idname") == "NodeGroupOutput"), None)
+    _assert(xf is not None and gin is not None and gout is not None, "P0-13: GeoNodes nodes missing")
+    xname = xf["name"]
+
+    _assert(eng.execute_command("set_node_input", oid, {"tree_kind": "GEOMETRY", "node_name": xname, "socket": "Scale", "value": [2.0, 2.0, 2.0]}).ok, "P0-13: geo set Scale")
+    _assert(eng.execute_command("link_sockets", oid, {"tree_kind": "GEOMETRY", "from_node": gin["name"], "from_socket": "Geometry", "to_node": xname, "to_socket": "Geometry"}).ok, "P0-13: geo link 1")
+    _assert(eng.execute_command("link_sockets", oid, {"tree_kind": "GEOMETRY", "from_node": xname, "from_socket": "Geometry", "to_node": gout["name"], "to_socket": "Geometry"}).ok, "P0-13: geo link 2")
+
+    r_gu1 = eng.execute_command("undo", "", {})
+    _assert(r_gu1.ok, "P0-13: undo geo link 2")
+    _check_events(r_gu1, "undo geo link 2")
+    ev_gu1 = _nt_ev(r_gu1, "GEOMETRY", oid)
+    _assert(bool(ev_gu1) and _find_link(ev_gu1, xname, gout["name"]) is None, "P0-13: geo link 2 not removed on undo")
+    for _ in range(3):
+        r_gu_n = eng.execute_command("undo", "", {})
+        _assert(r_gu_n.ok, "P0-13: undo geo chain")
+    ev_gu4 = _nt_ev(r_gu_n, "GEOMETRY", oid)
+    _assert(bool(ev_gu4) and _find_node(ev_gu4, xname) is None, "P0-13: geo transform node not removed on undo")
+
+    for _ in range(4):
+        r_gr = eng.execute_command("redo", "", {})
+        _assert(r_gr.ok, "P0-13: redo geo chain")
+    ev_gr = _nt_ev(r_gr, "GEOMETRY", oid)
+    _assert(bool(ev_gr) and _find_node(ev_gr, xname) is not None, "P0-13: redo geo node missing")
+    _assert(_find_link(ev_gr, gin["name"], xname) is not None and _find_link(ev_gr, xname, gout["name"]) is not None, "P0-13: redo geo links missing")
+    gn_mod = next((m for m in bpy.data.objects[oid].modifiers if m.type == "NODES"), None)
+    _assert(gn_mod is not None and gn_mod.node_group is not None, "P0-13: GeoNodes modifier missing after redo")
+    sc_val = tuple(round(float(v), 3) for v in gn_mod.node_group.nodes[xname].inputs["Scale"].default_value)
+    _assert(sc_val == (2.0, 2.0, 2.0), f"P0-13: redo geo Scale mismatch: {sc_val}")
+
+    # Compositor (`scene.compositing_node_group`)
+    _assert(eng.execute_command("unpack_node_tree", "", {"tree_kind": "COMPOSITOR"}).ok, "P0-13: unpack COMPOSITOR")
+    r_cn = eng.execute_command("add_node", "", {"tree_kind": "COMPOSITOR", "idname": "CompositorNodeBlur"})
+    _assert(r_cn.ok, f"P0-13: add CompositorNodeBlur failed: {r_cn.message}")
+    ev_c = _nt_ev(r_cn, "COMPOSITOR")
+    blur = next((n for n in ev_c.get("nodes", []) if n.get("idname") == "CompositorNodeBlur"), None)
+    _assert(blur is not None, "P0-13: blur node missing")
+    blur_name = blur["name"]
+    _assert(eng.execute_command("set_node_props", "", {"tree_kind": "COMPOSITOR", "node_name": blur_name, "label": "SoftBlur"}).ok, "P0-13: set_node_props COMPOSITOR")
+
+    r_cu1 = eng.execute_command("undo", "", {})
+    _assert(r_cu1.ok, "P0-13: undo compositor label")
+    _check_events(r_cu1, "undo compositor label")
+    ev_cu1 = _nt_ev(r_cu1, "COMPOSITOR")
+    _assert(bool(ev_cu1) and bpy.context.scene.compositing_node_group.nodes[blur_name].label == "", "P0-13: compositor label not reverted")
+
+    r_cu2 = eng.execute_command("undo", "", {})
+    _assert(r_cu2.ok, "P0-13: undo compositor add_node")
+    ev_cu2 = _nt_ev(r_cu2, "COMPOSITOR")
+    _assert(bool(ev_cu2) and blur_name not in bpy.context.scene.compositing_node_group.nodes, "P0-13: compositor node not removed on undo")
+
+    _assert(eng.execute_command("redo", "", {}).ok, "P0-13: redo compositor add_node")
+    r_cr2 = eng.execute_command("redo", "", {})
+    _assert(r_cr2.ok, "P0-13: redo compositor label")
+    _assert(bpy.context.scene.compositing_node_group.nodes[blur_name].label == "SoftBlur", "P0-13: redo compositor label lost")
+
+    # ================= 4. Animation (Slotted F-Curves, Handles, F-Modifiers, NLA, Drivers) & Refresh Events =================
+    bpy.context.view_layer.objects.active = bpy.data.objects[oid]
+    _assert(eng.execute_command("insert_keyframe", oid, {"frame": 1}).ok, "P0-13: kf 1")
+    _assert(eng.execute_command("transform", oid, {"pos": [2.0, 0.0, 0.0]}).ok, "P0-13: transform Cube")
+    _assert(eng.execute_command("insert_keyframe", oid, {"frame": 20}).ok, "P0-13: kf 20")
+
+    cbag0 = _get_existing_channelbag(bpy.data.objects[oid])
+    _assert(cbag0 is not None, "P0-13: missing channelbag after insert_keyframe")
+    fc0 = cbag0.fcurves.find("location", index=0)
+    orig_hr_y = float(fc0.keyframe_points[0].handle_right[1])
+
+    _assert(eng.execute_command("set_fcurve_handle", oid, {"data_path": "location", "array_index": 0, "key_index": 0, "handle_type": "FREE", "handle_right": [6.0, 1.25]}).ok, "P0-13: set_fcurve_handle")
+    _assert(eng.execute_command("fmodifier_op", oid, {"action": "add", "data_path": "location", "array_index": 0, "type": "NOISE"}).ok, "P0-13: fmodifier_op add NOISE")
+
+    r_ufm = eng.execute_command("undo", "", {})
+    _assert(r_ufm.ok, "P0-13: undo fmodifier_op")
+    _check_events(r_ufm, "undo fmodifier_op")
+    _assert(bool(_ev_by_type(r_ufm, "timeline_state")), "P0-13: undo must emit timeline_state")
+    _assert(bool(_ev_by_type(r_ufm, "fcurve_state", oid)), "P0-13: undo must emit fcurve_state")
+    _assert(bool(_ev_by_type(r_ufm, "nla_state", oid)), "P0-13: undo must emit nla_state")
+    _assert(bool(_ev_by_type(r_ufm, "driver_state", oid)), "P0-13: undo must emit driver_state")
+    fc_chk = _get_existing_channelbag(bpy.data.objects[oid]).fcurves.find("location", index=0)
+    _assert(len(fc_chk.modifiers) == 0, "P0-13: undo did not remove NOISE F-modifier")
+
+    r_uh = eng.execute_command("undo", "", {})
+    _assert(r_uh.ok, "P0-13: undo set_fcurve_handle")
+    fc_chk = _get_existing_channelbag(bpy.data.objects[oid]).fcurves.find("location", index=0)
+    _assert(abs(float(fc_chk.keyframe_points[0].handle_right[1]) - orig_hr_y) < 0.05, f"P0-13: undo handle_right not reverted: {fc_chk.keyframe_points[0].handle_right}")
+
+    _assert(eng.execute_command("redo", "", {}).ok, "P0-13: redo set_fcurve_handle")
+    r_rfm = eng.execute_command("redo", "", {})
+    _assert(r_rfm.ok, "P0-13: redo fmodifier_op")
+    _check_events(r_rfm, "redo fmodifier_op")
+    fc_chk = _get_existing_channelbag(bpy.data.objects[oid]).fcurves.find("location", index=0)
+    _assert(abs(float(fc_chk.keyframe_points[0].handle_right[1]) - 1.25) < 0.05, f"P0-13: redo handle_right lost: {fc_chk.keyframe_points[0].handle_right}")
+    _assert(len(fc_chk.modifiers) == 1 and fc_chk.modifiers[0].type == "NOISE", "P0-13: redo NOISE F-modifier lost")
+
+    # NLA Tracks & Strips
+    r_nla = eng.execute_command("nla_op", oid, {"action": "push_down", "start_frame": 5})
+    _assert(r_nla.ok, f"P0-13: nla push_down failed: {r_nla.message}")
+    sname = _ev_by_type(r_nla, "nla_state", oid)["tracks"][0]["strips"][0]["name"]
+    _assert(eng.execute_command("nla_op", oid, {"action": "edit_strip", "strip_name": sname, "blend_type": "ADD", "scale": 1.5, "repeat": 2.0, "mute": True}).ok, "P0-13: nla edit_strip")
+
+    r_unla1 = eng.execute_command("undo", "", {})
+    _assert(r_unla1.ok, "P0-13: undo nla edit_strip")
+    _check_events(r_unla1, "undo nla edit_strip")
+    st_u1 = bpy.data.objects[oid].animation_data.nla_tracks[0].strips[0]
+    _assert(st_u1.blend_type == "REPLACE" and abs(st_u1.scale - 1.0) < 1e-3 and st_u1.mute is False, f"P0-13: undo NLA strip edit failed: {st_u1.blend_type}/{st_u1.scale}/{st_u1.mute}")
+
+    r_unla2 = eng.execute_command("undo", "", {})
+    _assert(r_unla2.ok, "P0-13: undo nla push_down")
+    _assert(len(bpy.data.objects[oid].animation_data.nla_tracks) == 0, "P0-13: undo did not remove NLA track")
+    ev_nla0 = _ev_by_type(r_unla2, "nla_state", oid)
+    _assert(bool(ev_nla0) and len(ev_nla0.get("tracks", [])) == 0, f"P0-13: undo nla_state should report 0 tracks: {ev_nla0}")
+
+    _assert(eng.execute_command("redo", "", {}).ok, "P0-13: redo nla push_down")
+    r_rnla2 = eng.execute_command("redo", "", {})
+    _assert(r_rnla2.ok, "P0-13: redo nla edit_strip")
+    st_r2 = bpy.data.objects[oid].animation_data.nla_tracks[0].strips[0]
+    _assert(st_r2.blend_type == "ADD" and abs(st_r2.scale - 1.5) < 1e-3 and abs(st_r2.repeat - 2.0) < 1e-3 and st_r2.mute is True, "P0-13: redo NLA strip edit lost")
+
+    # Drivers (with variable + target object)
+    r_drv = eng.execute_command("driver_op", oid, {"action": "add", "data_path": "location", "array_index": 2, "expression": "var * 0.5 + 1.0", "target_object": "ParentA", "var_name": "var", "transform_type": "LOC_X"})
+    _assert(r_drv.ok, f"P0-13: driver_op add failed: {r_drv.message}")
+    r_udrv = eng.execute_command("undo", "", {})
+    _assert(r_udrv.ok, "P0-13: undo driver add")
+    _check_events(r_udrv, "undo driver add")
+    _assert(len(bpy.data.objects[oid].animation_data.drivers) == 0, "P0-13: undo did not remove driver")
+    ev_drv0 = _ev_by_type(r_udrv, "driver_state", oid)
+    _assert(bool(ev_drv0) and len(ev_drv0.get("drivers", [])) == 0, f"P0-13: undo driver_state should report 0 drivers: {ev_drv0}")
+
+    r_rdrv = eng.execute_command("redo", "", {})
+    _assert(r_rdrv.ok, "P0-13: redo driver add")
+    _check_events(r_rdrv, "redo driver add")
+    drvs = bpy.data.objects[oid].animation_data.drivers
+    _assert(len(drvs) == 1 and drvs[0].driver.expression == "var * 0.5 + 1.0", "P0-13: redo driver expression lost")
+    _assert(len(drvs[0].driver.variables) == 1 and drvs[0].driver.variables[0].name == "var", "P0-13: redo driver variable lost")
+    tgt0 = drvs[0].driver.variables[0].targets[0]
+    _assert(tgt0.id is not None and tgt0.id.name == "ParentA" and tgt0.transform_type == "LOC_X", "P0-13: redo driver target lost")
+
+    # ================= 5. Clean Zero-Keyframe Undo & Zero Orphan Datablocks =================
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "AnimClean", "pos": [4.0, 0.0, 0.0]}).ok, "P0-13: add AnimClean")
+    _assert(eng.execute_command("insert_keyframe", "AnimClean", {"frame": 1}).ok, "P0-13: AnimClean kf 1")
+    _assert(eng.execute_command("undo", "", {}).ok, "P0-13: undo AnimClean kf 1")
+    ac = bpy.data.objects["AnimClean"]
+    _assert(ac.animation_data is None or ac.animation_data.action is None, "P0-13: undo did not clear AnimClean action")
+    _assert(sum(1 for a in bpy.data.actions if a.users == 0) == 0, "P0-13: orphan action leaked after undo AnimClean keyframe")
+    _assert(eng.execute_command("redo", "", {}).ok, "P0-13: redo AnimClean kf 1")
+    _assert(_get_existing_channelbag(bpy.data.objects["AnimClean"]) is not None, "P0-13: redo did not restore AnimClean channelbag")
+    _assert(sum(1 for a in bpy.data.actions if a.users == 0) == 0, "P0-13: orphan action leaked after redo AnimClean keyframe")
+
+    # Clean up scene & assert zero orphan leaks across all datablocks
+    for oname in [o.name for o in list(bpy.context.scene.objects)]:
+        _assert(eng.execute_command("delete", oname, {}).ok, f"P0-13: delete {oname}")
+    bpy.context.scene.compositing_node_group = None
+    eng.clear_undo_stacks()
+    eng._purge_orphan_datablocks(preserve_redo_ngs=False)
+    for col_name in ("objects", "meshes", "materials", "node_groups", "actions", "armatures"):
+        orphans = [it.name for it in getattr(bpy.data, col_name) if int(getattr(it, "users", 0)) == 0]
+        _assert(len(orphans) == 0, f"P0-13: orphan {col_name} leaked: {orphans}")
+
+    # Verify Compositor creation -> undo -> abandoned redo purges zero-user compositor node_group cleanly
+    eng2 = _fresh_engine()
+    _assert(eng2.execute_command("add_node", "", {"tree_kind": "COMPOSITOR", "idname": "CompositorNodeBlur"}).ok, "P0-13: eng2 compositor add_node")
+    _assert(bpy.context.scene.compositing_node_group is not None, "P0-13: eng2 compositor group missing")
+    r_uc = eng2.execute_command("undo", "", {})
+    _assert(r_uc.ok and bpy.context.scene.compositing_node_group is None, "P0-13: undo did not clear newly created compositor group")
+    _assert(eng2.execute_command("add_primitive", "", {"primitive": "plane", "name": "BranchPlane"}).ok, "P0-13: branch after compositor undo")
+    comp_orphans = [ng.name for ng in bpy.data.node_groups if ng.users == 0]
+    _assert(len(comp_orphans) == 0, f"P0-13: abandoned compositor redo leaked node_groups: {comp_orphans}")
+
+
+def test_phase2_wb3b_paint_weight_and_zero_scale() -> None:
+    """Phase 2 WB3B-1 (P0-04, P0-08, P1-07, P0-14, P1-41, P0-20): 2K PNG SBTX, paint_undo FULL_TEXTURE, erase_alpha, weight_paint undo/vgroup/posed eval, zero-scale inverted_safe."""
+    from uv_paint_ops import (
+        parse_sbtx_packet,
+        SBTX_FLAG_FULL_TEXTURE,
+        SBTX_ENC_PNG,
+        PaintCanvasBuffer,
+    )
+
+    eng = _fresh_engine()
+
+    # ---- 1. P0-04 & P0-08: 2K PNG SBTX (<16 MiB) + paint_undo FULL_TEXTURE ----
+    _assert(eng.execute_command("add_primitive", "", {"name": "Tex2KCube", "primitive": "cube"}).ok, "Tex2KCube add failed")
+    r_new = eng.execute_command("paint_new_texture", "Tex2KCube", {"width": 2048, "height": 2048})
+    _assert(r_new.ok and len(r_new.extra_binary_packets) == 1, f"P0-04: 2K paint_new_texture failed: {r_new.message}")
+    pkt_new = r_new.extra_binary_packets[0]
+    parsed_new = parse_sbtx_packet(pkt_new)
+    _assert(parsed_new is not None, "P0-04: parse_sbtx_packet failed")
+    hdr_new, payload_new = parsed_new
+    _assert((hdr_new["flags"] & SBTX_FLAG_FULL_TEXTURE) != 0, "P0-04: missing FULL_TEXTURE flag")
+    _assert(hdr_new["encoding"] == SBTX_ENC_PNG, f"P0-04: 2K full texture must use SBTX_ENC_PNG, got {hdr_new['encoding']}")
+    _assert(payload_new[:8] == b"\x89PNG\r\n\x1a\n", "P0-04: PNG signature missing")
+    _assert(hdr_new["rect_w"] == 2048 and hdr_new["rect_h"] == 2048, f"P0-04: bad 2K dims {hdr_new}")
+    _assert(len(pkt_new) < 16 * 1024 * 1024, f"P0-04: 2K packet exceeds 16 MiB ({len(pkt_new)} bytes)")
+
+    r_dab = eng.execute_command("paint_dabs", "Tex2KCube", {
+        "dabs": [{"u": 0.5, "v": 0.5, "radius_uv": 0.04, "strength": 1.0, "hardness": 0.9, "blend_mode": "draw", "rgba": [1.0, 0.1, 0.1, 1.0]}],
+        "stroke_id": "s_wb3b_u1",
+        "is_end": True,
+    })
+    _assert(r_dab.ok and len(r_dab.extra_binary_packets) == 1, "P0-04: 2K paint_dabs failed")
+    _assert(len(r_dab.extra_binary_packets[0]) < 16 * 1024 * 1024, "P0-04: 2K paint_dabs end packet exceeds 16 MiB")
+
+    r_undo = eng.execute_command("paint_undo", "Tex2KCube", {})
+    _assert(r_undo.ok and len(r_undo.extra_binary_packets) == 1, f"P0-08: paint_undo failed: {r_undo.message}")
+    pkt_u = r_undo.extra_binary_packets[0]
+    uhdr, upayload = parse_sbtx_packet(pkt_u)
+    _assert((uhdr["flags"] & SBTX_FLAG_FULL_TEXTURE) != 0, f"P0-08: paint_undo must emit FULL_TEXTURE SBTX, got flags={uhdr['flags']}")
+    _assert(uhdr["encoding"] == SBTX_ENC_PNG and upayload[:8] == b"\x89PNG\r\n\x1a\n", "P0-08: paint_undo must use PNG encoding")
+    _assert(uhdr["rect_x"] == 0 and uhdr["rect_y"] == 0 and uhdr["rect_w"] == 2048 and uhdr["rect_h"] == 2048, f"P0-08: bad undo rect {uhdr}")
+    _assert(len(pkt_u) < 16 * 1024 * 1024, f"P0-08: paint_undo packet exceeds 16 MiB ({len(pkt_u)} bytes)")
+
+    # ---- 2. P1-07: ERASE_ALPHA / erase case-insensitive blend mode ----
+    _assert(eng.execute_command("add_primitive", "", {"name": "EraseCube", "primitive": "cube"}).ok, "EraseCube add failed")
+    _assert(eng.execute_command("paint_new_texture", "EraseCube", {"width": 256, "height": 256, "color": [1.0, 0.2, 0.2, 1.0]}).ok, "EraseCube tex failed")
+    r_er = eng.execute_command("paint_dabs", "EraseCube", {
+        "dabs": [{"u": 0.5, "v": 0.5, "radius_uv": 0.1, "strength": 1.0, "hardness": 0.9, "blend_mode": "ERASE_ALPHA"}],
+        "stroke_id": "s_er1",
+        "is_end": True,
+    })
+    _assert(r_er.ok, f"P1-07: ERASE_ALPHA paint_dabs failed: {r_er.message}")
+    er_canvas = next(c for k, c in eng.uv_paint._canvases.items() if "EraseCube" in k)
+    er_alpha = er_canvas.extract_rgba8_rect(128, 128, 1, 1)[3]
+    _assert(er_alpha < 128, f"P1-07: ERASE_ALPHA did not erase alpha (got {er_alpha})")
+
+    for bm_name in ("erase_alpha", "ERASE_ALPHA", "ERASE", "erase"):
+        sb = PaintCanvasBuffer(32, 32, (1.0, 0.0, 0.0, 1.0))
+        sb.apply_dabs([{"u": 0.5, "v": 0.5, "radius_uv": 0.18, "strength": 1.0, "hardness": 0.9, "blend_mode": bm_name}])
+        _assert(sb.extract_rgba8_rect(16, 16, 1, 1)[3] < 128, f"P1-07: standalone blend_mode='{bm_name}' did not erase")
+
+    # ---- 3. P0-14: weight_paint_stroke record_undo & active vertex group preservation ----
+    _assert(eng.execute_command("add_primitive", "", {"name": "WpCube", "primitive": "cube"}).ok, "WpCube add failed")
+    wp_obj = bpy.data.objects["WpCube"]
+    wp_obj.vertex_groups.new(name="Spine")
+    vg_arm = wp_obj.vertex_groups.new(name="Arm_L")
+    wp_obj.vertex_groups.active_index = vg_arm.index
+    v0 = wp_obj.matrix_world @ wp_obj.data.vertices[0].co
+    hit = [v0.x, v0.z, -v0.y]
+    base_undo = len(eng._undo_stack)
+    for _ in range(5):
+        rt = eng.execute_command("weight_paint_stroke", "WpCube", {
+            "hits": [hit], "radius": 0.5, "weight": 1.0, "strength": 1.0, "record_undo": False,
+        })
+        _assert(rt.ok, f"P0-14: streaming tick failed: {rt.message}")
+    rc_end = eng.execute_command("weight_paint_stroke", "WpCube", {
+        "hits": [hit], "radius": 0.5, "weight": 1.0, "strength": 1.0, "record_undo": True, "group_name": "",
+    })
+    _assert(rc_end.ok, f"P0-14: commit tick failed: {rc_end.message}")
+    _assert("Group" not in wp_obj.vertex_groups, f"P0-14: spurious 'Group' created: {[g.name for g in wp_obj.vertex_groups]}")
+    _assert(wp_obj.vertex_groups.active is not None and wp_obj.vertex_groups.active.name == "Arm_L", "P0-14: active vgroup changed from Arm_L")
+    arm_w = next((g.weight for g in wp_obj.data.vertices[0].groups if g.group == vg_arm.index), 0.0)
+    _assert(arm_w > 0.5, f"P0-14: Arm_L did not receive painted weight ({arm_w})")
+    _assert(len(eng._undo_stack) - base_undo == 1, f"P0-14: expected 1 undo push for continuous stroke, got {len(eng._undo_stack) - base_undo}")
+
+    u_before_cyc = len(eng._undo_stack)
+    _assert(eng.execute_command("weight_set_active_group", "WpCube", {"cycle": True}).ok, "P0-14: cycle failed")
+    _assert(len(eng._undo_stack) == u_before_cyc, "P0-14: weight_set_active_group must not push undo snapshot")
+
+    _assert(eng.execute_command("add_primitive", "", {"name": "EmptyVgCube", "primitive": "cube"}).ok, "EmptyVgCube add failed")
+    eobj = bpy.data.objects["EmptyVgCube"]
+    ev0 = eobj.matrix_world @ eobj.data.vertices[0].co
+    _assert(eng.execute_command("weight_paint_stroke", "EmptyVgCube", {
+        "hits": [[ev0.x, ev0.z, -ev0.y]], "radius": 0.5, "weight": 1.0, "strength": 1.0, "group_name": "",
+    }).ok, "P0-14: EmptyVgCube stroke failed")
+    _assert("Group" in eobj.vertex_groups, "P0-14: EmptyVgCube with 0 groups should create 'Group'")
+
+    # ---- 4. P1-41: weight_paint_stroke evaluates posed/deformed mesh ----
+    _assert(eng.execute_command("add_primitive", "", {"name": "PosedMesh", "primitive": "cube", "pos": [0.0, 0.5, 0.0], "size": 1.0}).ok, "PosedMesh add failed")
+    _assert(eng.execute_command("add_armature", "", {"name": "PoseArm", "preset": "single_bone", "pos": [0.0, 0.0, 0.0]}).ok, "PoseArm add failed")
+    _assert(eng.execute_command("parent_to_armature", "PosedMesh", {"armature_id": "PoseArm", "object_ids": ["PosedMesh", "PoseArm"]}).ok, "parent_to_armature failed")
+    pmesh = bpy.data.objects["PosedMesh"]
+    arm = bpy.data.objects["PoseArm"]
+    pb = arm.pose.bones[0]
+    pb.rotation_mode = "QUATERNION"
+    pb.rotation_quaternion = Quaternion((1.0, 0.0, 0.0), math.pi / 2.0)
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+    dg.update()
+    ev_obj = pmesh.evaluated_get(dg)
+    ev_me = ev_obj.to_mesh()
+    try:
+        # Pick vertex with largest displacement from rest pose
+        best_vi = max(
+            range(len(pmesh.data.vertices)),
+            key=lambda i: ((ev_obj.matrix_world @ ev_me.vertices[i].co) - (pmesh.matrix_world @ pmesh.data.vertices[i].co)).length,
+        )
+        rest_w = pmesh.matrix_world @ pmesh.data.vertices[best_vi].co
+        posed_w = ev_obj.matrix_world @ ev_me.vertices[best_vi].co
+    finally:
+        ev_obj.to_mesh_clear()
+    _assert((posed_w - rest_w).length > 0.25, f"P1-41: pose did not move vertex enough ({(posed_w - rest_w).length:.3f}m)")
+    r_pw = eng.execute_command("weight_paint_stroke", "PosedMesh", {
+        "hits": [[posed_w.x, posed_w.z, -posed_w.y]],
+        "radius": 0.15,
+        "group_name": "PosedGroup",
+        "weight": 1.0,
+        "strength": 1.0,
+        "mode": "MIX",
+    })
+    _assert(r_pw.ok, f"P1-41: posed weight_paint_stroke failed: {r_pw.message}")
+    pg = pmesh.vertex_groups.get("PosedGroup")
+    _assert(pg is not None, "P1-41: PosedGroup missing")
+    pw_val = next((g.weight for g in pmesh.data.vertices[best_vi].groups if g.group == pg.index), 0.0)
+    _assert(pw_val > 0.5, f"P1-41: posed vertex #{best_vi} did not receive weight ({pw_val:.3f}) — stroke tested rest pose instead of evaluated mesh!")
+    # Generative modifier fallback (vertex count mismatch must not crash)
+    sub_mod = pmesh.modifiers.new(name="TestSubsurf", type="SUBSURF")
+    sub_mod.levels = 1
+    r_pw_fb = eng.execute_command("weight_paint_stroke", "PosedMesh", {
+        "hits": [[rest_w.x, rest_w.z, -rest_w.y]],
+        "radius": 0.3,
+        "group_name": "PosedGroup",
+        "weight": 0.8,
+        "strength": 1.0,
+    })
+    _assert(r_pw_fb.ok, f"P1-41: generative modifier fallback failed: {r_pw_fb.message}")
+
+    # ---- 5. P0-20: zero-scale inverted_safe across mesh_ops, scene_tree, sculpt_draw_ops ----
+    _assert(eng.execute_command("add_primitive", "", {"name": "ZeroScaleCube", "primitive": "cube"}).ok, "ZeroScaleCube add failed")
+    _assert(eng.execute_command("add_primitive", "", {"name": "ChildCube", "primitive": "cube", "pos": [1.0, 0.0, 0.0]}).ok, "ChildCube add failed")
+    zobj = bpy.data.objects["ZeroScaleCube"]
+    zobj.scale = (1.0, 0.0, 1.0)
+    bpy.context.view_layer.update()
+    sbms = eng.serialize_object_mesh(zobj)
+    _assert(len(sbms) >= 64 and sbms[:4] == SBMS_MAGIC, "P0-20: serialize_object_mesh failed on zero-scale object")
+    _assert(eng.execute_command("parent_object", "ChildCube", {"parent_id": "ZeroScaleCube"}).ok, "P0-20: parent_object failed on zero-scale parent")
+    _assert(eng.execute_command("sculpt_stroke", "ZeroScaleCube", {
+        "brush": "DRAW", "points": [[0.0, 0.0, 0.0]], "radius": 0.5, "strength": 0.5,
+    }).ok, "P0-20: sculpt_stroke failed on zero-scale object")
+
+
+def test_phase2_wb3b_f9_modes_rollback_and_repeat() -> None:
+    """Phase 2 WB3B-2 (P0-15, P0-16, P1-06, P1-13, P1-17): F9 schemas & undo guard, mode validation/mapping & override reconcile, exception rollback, SBTX surfacing & repeat_last."""
+    import uv_paint_ops
+
+    eng = _fresh_engine()
+
+    # ---- 1. P0-15: F9 Adjust Last Op schemas, aliases, no Bevel fallback & _push_undo guard ----
+    for op_name, expected_prop in (("bevel", "offset"), ("extrude", "amount"), ("smooth", "iterations")):
+        rs = eng.execute_command("get_last_op_schema", "", {"op": op_name})
+        _assert(rs.ok, f"P0-15: get_last_op_schema({op_name}) failed")
+        ev = rs.extra_events[0]
+        _assert(ev["type"] == "last_op_schema_state", "P0-15: wrong event type")
+        names = [p["prop"] for p in ev["props"]]
+        _assert(expected_prop in names, f"P0-15: {op_name} schema missing canonical prop '{expected_prop}': {names}")
+
+    rs_bad = eng.execute_command("get_last_op_schema", "", {"op": "unmapped_custom_op"})
+    ev_bad = rs_bad.extra_events[0]
+    _assert(ev_bad["props"] == [], f"P0-15: unmapped op fell back to Bevel props: {ev_bad['props']}")
+    _assert(ev_bad.get("supported") is False, f"P0-15: unmapped op must set supported=False: {ev_bad}")
+
+    _assert(eng.execute_command("add_primitive", "", {"name": "F9Cube", "primitive": "cube"}).ok, "F9Cube add failed")
+    _assert(eng.execute_command("bevel", "F9Cube", {"offset": 0.04, "segments": 1}).ok, "F9 bevel failed")
+    undo_len = len(eng._undo_stack)
+    verts_after_1 = len(bpy.data.objects["F9Cube"].data.vertices)
+    for upd in (
+        {"width": 0.12, "segments": 3, "profile": 0.25},
+        {"offset": 0.16, "segments": 2},
+        {"width": 0.10, "segments": 3},
+    ):
+        ra = eng.execute_command("adjust_last_op", "F9Cube", upd)
+        _assert(ra.ok, f"P0-15: adjust_last_op failed for {upd}: {ra.message}")
+    _assert(len(eng._undo_stack) == undo_len, f"P0-15: adjust_last_op pushed duplicate undo snapshots ({undo_len} -> {len(eng._undo_stack)})")
+    _assert(len(bpy.data.objects["F9Cube"].data.vertices) > verts_after_1, "P0-15: adjust_last_op bevel segments/width did not change geometry")
+    _assert(eng.execute_command("undo", "", {}).ok, "P0-15: single undo failed")
+    _assert(len(bpy.data.objects["F9Cube"].data.vertices) == 8, f"P0-15: single undo did not revert bevel (verts={len(bpy.data.objects['F9Cube'].data.vertices)})")
+
+    _assert(eng.execute_command("extrude", "F9Cube", {"selection_mode": "face", "selected_face_indices": [0], "amount": 0.1}).ok, "F9 extrude failed")
+    max_b = max(v.co.length for v in bpy.data.objects["F9Cube"].data.vertices)
+    undo_len2 = len(eng._undo_stack)
+    _assert(eng.execute_command("adjust_last_op", "F9Cube", {"distance": 0.8}).ok, "P0-15: extrude distance adjust failed")
+    max_a = max(v.co.length for v in bpy.data.objects["F9Cube"].data.vertices)
+    _assert(max_a > max_b + 0.2, f"P0-15: extrude distance alias did not move geometry ({max_b:.3f} -> {max_a:.3f})")
+    _assert(len(eng._undo_stack) == undo_len2, "P0-15: extrude adjust pushed undo snapshot")
+
+    _assert(eng.execute_command("smooth", "F9Cube", {"factor": 0.5, "iterations": 1}).ok, "F9 smooth failed")
+    undo_len3 = len(eng._undo_stack)
+    _assert(eng.execute_command("adjust_last_op", "F9Cube", {"repeat": 4}).ok, "P0-15: smooth repeat adjust failed")
+    _assert(len(eng._undo_stack) == undo_len3, "P0-15: smooth adjust pushed undo snapshot")
+
+    # ---- 2. P0-16 & P1-06: mode validation, TEXTURE_PAINT ui_mode & override reconcile ----
+    _assert(eng.execute_command("place_camera", "", {"name": "Camera"}).ok, "Camera setup failed")
+    _assert("Camera" in bpy.data.objects, "Camera missing")
+    for bad_mode in ("SCULPT", "WEIGHT_PAINT", "TEXTURE_PAINT", "EDIT", "POSE"):
+        rm = eng.execute_command("set_blender_mode", "Camera", {"mode": bad_mode})
+        _assert(not rm.ok, f"P0-16: set_blender_mode({bad_mode}) on Camera must return ok=False")
+        _assert(eng._explicit_mode_override == "", f"P0-16: _explicit_mode_override polluted after failed {bad_mode}: {eng._explicit_mode_override!r}")
+
+    for tp_mode in ("TEXTURE_PAINT", "PAINT_TEXTURE"):
+        rt = eng.execute_command("set_blender_mode", "Cube", {"mode": tp_mode})
+        _assert(rt.ok, f"P0-16: set_blender_mode({tp_mode}) on Cube failed: {rt.message}")
+        ctx_state = eng._build_blender_context_state()
+        _assert(ctx_state["ui_context_mode"] == "texture_paint", f"P0-16: {tp_mode} mapped to '{ctx_state['ui_context_mode']}' instead of 'texture_paint'")
+
+    _assert(eng.execute_command("select_objects", "Camera", {}).ok, "P1-06: select Camera failed")
+    _assert(eng._explicit_mode_override == "", f"P1-06: select_objects(Camera) left override stuck: {eng._explicit_mode_override!r}")
+
+    _assert(eng.execute_command("add_armature", "", {"name": "TempRig"}).ok, "TempRig add failed")
+    _assert(eng.execute_command("set_blender_mode", "TempRig", {"mode": "POSE"}).ok, "TempRig POSE failed")
+    _assert(eng.execute_command("undo", "", {}).ok, "TempRig undo failed")
+    _assert("TempRig" not in bpy.data.objects, "TempRig not deleted by undo")
+    _assert(eng._explicit_mode_override == "", f"P1-06: POSE override stuck after deleting TempRig: {eng._explicit_mode_override!r}")
+
+    _assert(eng.execute_command("add_primitive", "", {"name": "TempSculpt", "primitive": "cube"}).ok, "TempSculpt add failed")
+    _assert(eng.execute_command("set_blender_mode", "TempSculpt", {"mode": "SCULPT"}).ok, "TempSculpt SCULPT failed")
+    _assert(eng.execute_command("undo", "", {}).ok, "TempSculpt undo failed")
+    _assert("TempSculpt" not in bpy.data.objects, "TempSculpt not deleted by undo")
+    _assert(eng._explicit_mode_override == "", f"P1-06: SCULPT override stuck after deleting TempSculpt: {eng._explicit_mode_override!r}")
+
+    # ---- 3. P1-13: execute_command rollback on unhandled exception + SBTX pack error surfacing ----
+    bpy.data.objects["Cube"].location = Vector((0.0, 0.0, 0.0))
+    u0 = len(eng._undo_stack)
+
+    def _boom_no_push(_oid, _p):
+        bpy.data.objects["Cube"].location.x = 77.0
+        raise RuntimeError("boom1")
+
+    def _boom_with_push(_oid, _p):
+        eng._push_undo()
+        bpy.data.objects["Cube"].location.x = 88.0
+        raise RuntimeError("boom2")
+
+    for boom_fn in (_boom_no_push, _boom_with_push):
+        eng._op_handlers["test_boom_op"] = boom_fn
+        try:
+            rb = eng.execute_command("test_boom_op", "Cube", {})
+        finally:
+            eng._op_handlers.pop("test_boom_op", None)
+        _assert(not rb.ok, "P1-13: boom op must fail")
+        _assert(abs(bpy.data.objects["Cube"].location.x) < 1e-4, f"P1-13: partial mutation not rolled back (x={bpy.data.objects['Cube'].location.x})")
+        _assert(eng._pending_central_snap is None, "P1-13: _pending_central_snap leaked")
+        _assert(eng._handler_pushed_undo is False, "P1-13: _handler_pushed_undo not reset")
+        _assert(len(eng._undo_stack) == u0, f"P1-13: stale undo entry left on stack ({len(eng._undo_stack)} vs {u0})")
+
+    orig_pack = uv_paint_ops.pack_sbtx_packet
+
+    def _fail_pack(*_a, **_kw):
+        raise RuntimeError("sbtx pack fail")
+
+    uv_paint_ops.pack_sbtx_packet = _fail_pack
+    try:
+        r_pkf = eng.execute_command("paint_new_texture", "Cube", {"width": 256, "height": 256})
+    finally:
+        uv_paint_ops.pack_sbtx_packet = orig_pack
+    _assert(not r_pkf.ok, "P1-13: SBTX pack failure must return ok=False")
+    _assert("sbtx" in r_pkf.message.lower() or "pack" in r_pkf.message.lower(), f"P1-13: SBTX pack error not surfaced: {r_pkf.message!r}")
+
+    # ---- 4. P1-17: _op_repeat_last sender guard & disallowed ops + delete_global removed_objects ----
+    _assert(eng.execute_command("subdivide", "Cube", {"cuts": 1, "_sender_id": "host1", "_sender_is_host": True}).ok, "P1-17: subdivide failed")
+    rec_p = (eng._last_op_record or {}).get("params") or {}
+    _assert("_sender_is_host" not in rec_p and "_sender_id" not in rec_p, f"P1-17: sender metadata leaked into _last_op_record: {rec_p}")
+
+    r_rep_guest = eng.execute_command("repeat_last", "", {"_sender_id": "guest2", "_sender_is_host": False})
+    _assert(not r_rep_guest.ok, "P1-17: guest repeat_last with empty object_id must not replay another peer's target")
+
+    for bad_op in ("new_scene", "open_blend", "portal_start", "save_blend"):
+        eng._last_op_record = {"op": bad_op, "object_id": "", "params": {}}
+        r_dis = eng.execute_command("repeat_last", "", {"_sender_id": "guest2", "_sender_is_host": False})
+        _assert(not r_dis.ok, f"P1-17: repeat_last must block disallowed op '{bad_op}'")
+
+    _assert(eng.execute_command("add_primitive", "", {"name": "DelGlobalCube", "primitive": "cube"}).ok, "DelGlobalCube add failed")
+    r_dg = eng.execute_command("scene_object_ext", "DelGlobalCube", {"action": "delete_global"})
+    _assert(r_dg.ok, f"P1-17: delete_global failed: {r_dg.message}")
+    _assert("DelGlobalCube" in r_dg.removed_objects and "DelGlobalCube" not in r_dg.dirty_objects, f"P1-17: delete_global must report removed_objects only: dirty={r_dg.dirty_objects}, removed={r_dg.removed_objects}")
+
+
+def test_phase2_wb3b_inspector_transform_cam_autokey() -> None:
+    """Phase 2 WB3B-3 (P1-30, P1-34, P1-39, P1-44): 6 Inspector RNA write-backs, world-space rotate/scale elements, align_camera_to_view & auto-key timeline_state."""
+    from anim_ops import _get_existing_channelbag
+
+    eng = _fresh_engine()
+
+    def _insp_panels(res):
+        ev = next((e for e in res.extra_events if isinstance(e, dict) and e.get("type") == "editor_inspector_state"), None)
+        _assert(ev is not None, f"Missing editor_inspector_state in {res.extra_events}")
+        return ev["panels"]
+
+    # ---- 1. P1-30: All 6 Inspector-to-RNA write-back contracts ----
+    # (a) Graph F-Modifier
+    _assert(eng.execute_command("insert_keyframe", "Cube", {"frame": 1, "channels": ["location"]}).ok, "P1-30a: keyframe failed")
+    _assert(eng.execute_command("fmodifier_op", "Cube", {"action": "add", "type": "ENVELOPE", "data_path": "location", "array_index": 0}).ok, "P1-30a: fmod add failed")
+    rg = eng.execute_command("get_editor_inspector", "Cube", {"editor": "graph"})
+    g_panels = _insp_panels(rg)
+    _assert(len(g_panels) >= 1, "P1-30a: missing graph panel")
+    r_gw = eng.execute_command("set_panel_rna_prop", "Cube", {"rna_path": g_panels[0]["rna_path"], "prop": "reference_value", "value": 3.25})
+    _assert(r_gw.ok, f"P1-30a: graph fmodifier write failed ({g_panels[0]['rna_path']}): {r_gw.message}")
+    cbag = _get_existing_channelbag(bpy.data.objects["Cube"])
+    fc0 = cbag.fcurves.find("location", index=0)
+    _assert(abs(float(fc0.modifiers[0].reference_value) - 3.25) < 1e-4, f"P1-30a: reference_value mismatch: {fc0.modifiers[0].reference_value}")
+
+    # (b) NLA Strip
+    _assert(eng.execute_command("nla_op", "Cube", {"action": "push_down"}).ok, "P1-30b: nla push_down failed")
+    rn = eng.execute_command("get_editor_inspector", "Cube", {"editor": "nla"})
+    n_panels = _insp_panels(rn)
+    _assert(len(n_panels) >= 1, "P1-30b: missing nla panel")
+    r_nw = eng.execute_command("set_panel_rna_prop", "Cube", {"rna_path": n_panels[0]["rna_path"], "prop": "influence", "value": 0.42})
+    _assert(r_nw.ok, f"P1-30b: nla strip write failed ({n_panels[0]['rna_path']}): {r_nw.message}")
+    st0 = bpy.data.objects["Cube"].animation_data.nla_tracks[0].strips[0]
+    _assert(abs(float(st0.influence) - 0.42) < 1e-4, f"P1-30b: influence mismatch: {st0.influence}")
+
+    # (c) MovieClip Camera
+    tmp_png = os.path.join(tempfile.gettempdir(), "wb3b_clip_test.png")
+    clip = None
+    tmp_img = None
+    try:
+        tmp_img = bpy.data.images.new("wb3b_clip_img", width=8, height=8)
+        tmp_img.filepath_raw = tmp_png
+        tmp_img.file_format = "PNG"
+        tmp_img.save()
+        clip = bpy.data.movieclips.load(tmp_png)
+        rc = eng.execute_command("get_editor_inspector", "", {"editor": "clip"})
+        c_panels = _insp_panels(rc)
+        cam_p = next((p for p in c_panels if p.get("id") == "clip_cam"), None)
+        _assert(cam_p is not None, f"P1-30c: clip_cam panel missing: {c_panels}")
+        r_cw = eng.execute_command("set_panel_rna_prop", "", {"rna_path": cam_p["rna_path"], "prop": "focal_length", "value": 42.0})
+        _assert(r_cw.ok, f"P1-30c: clip camera write failed ({cam_p['rna_path']}): {r_cw.message}")
+        _assert(abs(float(clip.tracking.camera.focal_length) - 42.0) < 1e-3, f"P1-30c: focal_length mismatch: {clip.tracking.camera.focal_length}")
+    finally:
+        if clip is not None:
+            bpy.data.movieclips.remove(clip)
+        if tmp_img is not None:
+            bpy.data.images.remove(tmp_img)
+        if os.path.isfile(tmp_png):
+            try:
+                os.remove(tmp_png)
+            except OSError:
+                pass
+
+    # (d) Asset Metadata
+    bpy.data.objects["Cube"].asset_mark()
+    ra = eng.execute_command("get_editor_inspector", "Cube", {"editor": "asset"})
+    a_panels = _insp_panels(ra)
+    _assert(len(a_panels) >= 1, "P1-30d: missing asset panel")
+    r_aw = eng.execute_command("set_panel_rna_prop", "Cube", {"rna_path": a_panels[0]["rna_path"], "prop": "author", "value": "SpatialArtist"})
+    _assert(r_aw.ok, f"P1-30d: asset meta write failed ({a_panels[0]['rna_path']}): {r_aw.message}")
+    _assert(bpy.data.objects["Cube"].asset_data.author == "SpatialArtist", "P1-30d: asset author mismatch")
+
+    # (e) Outliner Filter
+    ro = eng.execute_command("get_editor_inspector", "Cube", {"editor": "outliner"})
+    o_panels = _insp_panels(ro)
+    _assert(len(o_panels) >= 1 and o_panels[0]["rna_path"] == "outliner_filter", "P1-30e: missing outliner_filter panel")
+    _assert(eng.execute_command("set_panel_rna_prop", "Cube", {"rna_path": "outliner_filter", "prop": "display_mode", "value": "ORPHAN_DATA"}).ok, "P1-30e: display_mode write failed")
+    _assert(eng.execute_command("set_panel_rna_prop", "Cube", {"rna_path": "outliner_filter", "prop": "show_restrict_holdout", "value": True}).ok, "P1-30e: show_restrict_holdout write failed")
+    ro2 = eng.execute_command("get_editor_inspector", "Cube", {"editor": "outliner"})
+    o_props = {p["prop"]: p["value"] for p in _insp_panels(ro2)[0]["props"]}
+    _assert(o_props.get("display_mode") == "ORPHAN_DATA" and o_props.get("show_restrict_holdout") is True, f"P1-30e: outliner_filter round-trip failed: {o_props}")
+
+    # (f) VSE Strip with dot in name ("Color.001")
+    _assert(eng.execute_command("vse_op", "", {"action": "add_strip", "strip_type": "COLOR", "name": "Color.001", "channel": 1, "frame_start": 1, "frame_end": 20}).ok, "P1-30f: add VSE Color.001 failed")
+    rv = eng.execute_command("get_editor_inspector", "", {"editor": "vse", "strip_name": "Color.001"})
+    v_panels = _insp_panels(rv)
+    sp = next((p for p in v_panels if p.get("id") == "vse_comp"), None)
+    tp = next((p for p in v_panels if p.get("id") == "vse_tf"), None)
+    _assert(sp is not None and tp is not None, f"P1-30f: missing VSE panels: {v_panels}")
+    r_vw1 = eng.execute_command("set_panel_rna_prop", "", {"rna_path": sp["rna_path"], "prop": "blend_alpha", "value": 0.55})
+    r_vw2 = eng.execute_command("set_panel_rna_prop", "", {"rna_path": tp["rna_path"], "prop": "offset_x", "value": 12.0})
+    _assert(r_vw1.ok and r_vw2.ok, f"P1-30f: dotted VSE strip writes failed: {r_vw1.message} / {r_vw2.message}")
+    sed = bpy.context.scene.sequence_editor
+    strips = getattr(sed, "strips", None) or getattr(sed, "sequences", None)
+    vst = strips.get("Color.001")
+    _assert(abs(float(vst.blend_alpha) - 0.55) < 1e-4 and abs(float(vst.transform.offset_x) - 12.0) < 1e-4, "P1-30f: VSE values did not persist")
+
+    # ---- 2. P1-34: World-space rotate_elements & scale_elements on rotated mesh ----
+    _assert(eng.execute_command("add_primitive", "", {"name": "RotMesh", "primitive": "cube", "size": 1.0, "pos": [0.0, 0.0, 0.0]}).ok, "RotMesh add failed")
+    robj = bpy.data.objects["RotMesh"]
+    robj.rotation_mode = "QUATERNION"
+    robj.rotation_quaternion = Quaternion((1.0, 0.0, 0.0), math.pi / 2.0)
+    bpy.context.view_layer.update()
+    w0 = [robj.matrix_world @ v.co for v in robj.data.vertices]
+    r_rot = eng.execute_command("rotate_elements", "RotMesh", {
+        "selection_mode": "vertex",
+        "selected_vert_indices": list(range(len(robj.data.vertices))),
+        "delta_rot": [0.0, math.sin(math.pi / 4.0), 0.0, math.cos(math.pi / 4.0)],
+        "space": "world",
+    })
+    _assert(r_rot.ok, f"P1-34: rotate_elements world failed: {r_rot.message}")
+    w1 = [robj.matrix_world @ v.co for v in robj.data.vertices]
+    max_dz = max(abs(a.z - b.z) for a, b in zip(w0, w1))
+    max_xy = max(math.hypot(a.x - b.x, a.y - b.y) for a, b in zip(w0, w1))
+    _assert(max_dz < 1e-3 and max_xy > 0.5, f"P1-34: world rotate did not rotate around world Z (max_dz={max_dz:.4f}, max_xy={max_xy:.4f})")
+
+    _assert(eng.execute_command("add_primitive", "", {"name": "ScaleRotMesh", "primitive": "cube", "size": 1.0, "pos": [0.0, 0.0, 0.0]}).ok, "ScaleRotMesh add failed")
+    sobj = bpy.data.objects["ScaleRotMesh"]
+    sobj.rotation_mode = "QUATERNION"
+    sobj.rotation_quaternion = Quaternion((1.0, 0.0, 0.0), math.pi / 2.0)
+    bpy.context.view_layer.update()
+
+    def _world_spans(o):
+        ws = [o.matrix_world @ v.co for v in o.data.vertices]
+        return (
+            max(p.x for p in ws) - min(p.x for p in ws),
+            max(p.y for p in ws) - min(p.y for p in ws),
+            max(p.z for p in ws) - min(p.z for p in ws),
+        )
+
+    sp0 = _world_spans(sobj)
+    r_scl = eng.execute_command("scale_elements", "ScaleRotMesh", {
+        "selection_mode": "vertex",
+        "selected_vert_indices": list(range(len(sobj.data.vertices))),
+        "scale_vec": [1.0, 2.0, 1.0],
+        "space": "world",
+    })
+    _assert(r_scl.ok, f"P1-34: scale_elements world failed: {r_scl.message}")
+    sp1 = _world_spans(sobj)
+    _assert(
+        abs(sp1[2] / sp0[2] - 2.0) < 0.05 and abs(sp1[0] / sp0[0] - 1.0) < 0.05 and abs(sp1[1] / sp0[1] - 1.0) < 0.05,
+        f"P1-34: world scale did not double world Z only (before={sp0}, after={sp1})",
+    )
+
+    # Local space backward compatibility
+    _assert(eng.execute_command("add_primitive", "", {"name": "ScaleLocMesh", "primitive": "cube", "size": 1.0, "pos": [0.0, 0.0, 0.0]}).ok, "ScaleLocMesh add failed")
+    lobj = bpy.data.objects["ScaleLocMesh"]
+    lobj.rotation_mode = "QUATERNION"
+    lobj.rotation_quaternion = Quaternion((1.0, 0.0, 0.0), math.pi / 2.0)
+    bpy.context.view_layer.update()
+    lz0 = max(v.co.z for v in lobj.data.vertices) - min(v.co.z for v in lobj.data.vertices)
+    _assert(eng.execute_command("scale_elements", "ScaleLocMesh", {
+        "selection_mode": "vertex",
+        "selected_vert_indices": list(range(len(lobj.data.vertices))),
+        "scale_vec": [1.0, 2.0, 1.0],
+        "space": "local",
+    }).ok, "P1-34: local scale failed")
+    lz1 = max(v.co.z for v in lobj.data.vertices) - min(v.co.z for v in lobj.data.vertices)
+    _assert(abs(lz1 / lz0 - 2.0) < 0.05, f"P1-34: local scale backward compat broke ({lz0} -> {lz1})")
+
+    # ---- 3. P1-39: align_camera_to_view / set_camera_props targets active camera + location & rotation ----
+    _assert(eng.execute_command("place_camera", "", {"name": "Camera"}).ok, "P1-39: Camera setup failed")
+    cam = bpy.context.scene.camera
+    _assert(cam is not None and cam.type == "CAMERA", "P1-39: active scene camera missing")
+    cube_loc0 = bpy.data.objects["Cube"].location.copy()
+    r_cam = eng.execute_command("set_camera_props", "Cube", {
+        "location": [4.0, -5.0, 3.0],
+        "rot": [0.0, math.sin(math.pi / 4.0), 0.0, math.cos(math.pi / 4.0)],
+    })
+    _assert(r_cam.ok, f"P1-39: set_camera_props with selected Mesh failed: {r_cam.message}")
+    _assert(r_cam.object_id == cam.name, f"P1-39: expected target '{cam.name}', got '{r_cam.object_id}'")
+    _assert((bpy.data.objects["Cube"].location - cube_loc0).length < 1e-5, "P1-39: Cube was modified instead of Camera!")
+    _assert((cam.location - Vector((4.0, -5.0, 3.0))).length < 1e-4, f"P1-39: Camera location mismatch: {cam.location}")
+    bpy.context.view_layer.update()
+    # Godot identity camera looks along -Z (= Blender +Y); +90 deg yaw around Godot +Y (= Blender +Z) points look along Blender -X!
+    cam_look_world = (cam.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+    _assert(cam_look_world.dot(Vector((-1.0, 0.0, 0.0))) > 0.98, f"P1-39: Camera rotation did not align look vector (got {cam_look_world})")
+
+    # ---- 4. P1-44: Auto-key emits timeline_state in extra_events ----
+    eng.anim_ops.auto_key = True
+    r_t1 = eng.execute_command("transform", "Cube", {"pos": [1.5, 0.5, 0.0], "record_undo": True})
+    _assert(r_t1.ok and any(isinstance(e, dict) and e.get("type") == "timeline_state" for e in r_t1.extra_events),
+            f"P1-44: auto-key _op_transform missing timeline_state in extra_events: {r_t1.extra_events}")
+    r_t2 = eng.execute_command("transform_multi", "Cube", {
+        "transforms": [{"object_id": "Cube", "pos": [2.0, 0.5, 0.0]}],
+        "record_undo": True,
+    })
+    _assert(r_t2.ok and any(isinstance(e, dict) and e.get("type") == "timeline_state" for e in r_t2.extra_events),
+            f"P1-44: auto-key _op_transform_multi missing timeline_state in extra_events: {r_t2.extra_events}")
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Wave B Batch 4A Consolidated Regression Tests (9 tests)
+# ---------------------------------------------------------------------------
+
+def _wb4a_add_cube(name: str = "Cube"):
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 0.0, 0.0))
+    obj = bpy.context.active_object
+    obj.name = name
+    return obj
+
+
+class _WB4ALogCapture(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    def messages(self) -> list[str]:
+        return [r.getMessage() for r in self.records]
+
+
+class _WB4AFailingOpsProxy:
+    """Proxy wrapping bpy to force a single bpy.ops.<ns>.<op> call to raise."""
+
+    def __init__(self, real_bpy, fail_ns: str, fail_op: str, exc: Exception) -> None:
+        self._real_bpy = real_bpy
+        self._fail_ns = fail_ns
+        self._fail_op = fail_op
+        self._exc = exc
+
+    def __getattr__(self, name: str):
+        if name == "ops":
+            return _WB4AOpsRootProxy(self._real_bpy.ops, self._fail_ns, self._fail_op, self._exc)
+        return getattr(self._real_bpy, name)
+
+
+class _WB4AOpsRootProxy:
+    def __init__(self, real_ops, fail_ns: str, fail_op: str, exc: Exception) -> None:
+        self._real_ops = real_ops
+        self._fail_ns = fail_ns
+        self._fail_op = fail_op
+        self._exc = exc
+
+    def __getattr__(self, name: str):
+        sub = getattr(self._real_ops, name)
+        if name == self._fail_ns:
+            return _WB4AOpsSubProxy(sub, self._fail_op, self._exc)
+        return sub
+
+
+class _WB4AOpsSubProxy:
+    def __init__(self, real_sub, fail_op: str, exc: Exception) -> None:
+        self._real_sub = real_sub
+        self._fail_op = fail_op
+        self._exc = exc
+
+    def __getattr__(self, name: str):
+        if name == self._fail_op:
+            def _raiser(*_args, **_kwargs):
+                raise self._exc
+            return _raiser
+        return getattr(self._real_sub, name)
+
+
+def test_phase2_wb4a_p0_18_serialize_targetless_constraints() -> None:
+    eng = _fresh_engine()
+    cube = _wb4a_add_cube("Cube")
+
+    targetless = (
+        "LIMIT_LOCATION",
+        "LIMIT_ROTATION",
+        "LIMIT_SCALE",
+        "MAINTAIN_VOLUME",
+        "ARMATURE",
+        "CAMERA_SOLVER",
+        "TRANSFORM_CACHE",
+    )
+    for ctype in targetless:
+        con = cube.constraints.new(type=ctype)
+        con.name = ctype
+
+    target = _wb4a_add_cube("Target")
+    copy_con = cube.constraints.new(type="COPY_LOCATION")
+    copy_con.name = "COPY_LOCATION"
+    copy_con.target = target
+
+    serialized = eng.deform_ops.serialize_constraints(cube)
+    _assert(len(serialized) == 8, f"Expected 8 serialized constraints, got {len(serialized)}")
+
+    by_name = {c["name"]: c for c in serialized}
+    for ctype in targetless:
+        _assert(ctype in by_name, f"Missing serialized constraint {ctype}")
+        _assert(
+            by_name[ctype]["target"] == "",
+            f"{ctype} target should be empty string, got {by_name[ctype]['target']!r}",
+        )
+
+    _assert(
+        by_name["COPY_LOCATION"]["target"] == "Target",
+        f"COPY_LOCATION target should be 'Target', got {by_name['COPY_LOCATION']['target']!r}",
+    )
+
+
+def test_phase2_wb4a_p0_19_apply_modifier_as_shapekey() -> None:
+    eng = _fresh_engine()
+    cube = _wb4a_add_cube("Cube")
+    subsurf = cube.modifiers.new(name="Subsurf", type="SUBSURF")
+    subsurf.levels = 1
+    subsurf.show_viewport = True
+    solidify = cube.modifiers.new(name="Solidify", type="SOLIDIFY")
+    solidify.show_viewport = True
+
+    res = eng.modifier_stack_ops.op_apply_modifier_as_shapekey(
+        cube.name, {"modifier_name": subsurf.name}
+    )
+    _assert(res.ok is False, f"Expected ok=False for SUBSURF, got {res.ok}")
+    _assert(
+        cube.data.shape_keys is None,
+        "No shape keys should be created when topology-changing modifier is rejected",
+    )
+    _assert(subsurf.show_viewport is True, "SUBSURF show_viewport must remain True after rejection")
+    _assert(solidify.show_viewport is True, "SOLIDIFY show_viewport must remain True after rejection")
+
+    eng = _fresh_engine()
+    cube = _wb4a_add_cube("Cube")
+    bpy.context.view_layer.objects.active = cube
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.subdivide(number_cuts=2)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    deform = cube.modifiers.new(name="SimpleDeform", type="SIMPLE_DEFORM")
+    deform.deform_method = "BEND"
+    deform.angle = 1.2
+    deform.show_viewport = True
+
+    solidify = cube.modifiers.new(name="Solidify", type="SOLIDIFY")
+    solidify.show_viewport = True
+
+    bpy.context.view_layer.update()
+    _ = bpy.context.evaluated_depsgraph_get()
+
+    res = eng.modifier_stack_ops.op_apply_modifier_as_shapekey(
+        cube.name, {"modifier_name": deform.name}
+    )
+    _assert(res.ok is True, f"Expected ok=True for SIMPLE_DEFORM, got {res.ok}: {res.message}")
+    _assert(cube.modifiers.get("SimpleDeform") is None, "SimpleDeform should be removed after apply")
+    _assert(solidify.show_viewport is True, "SOLIDIFY show_viewport must remain True after apply")
+    _assert(cube.data.shape_keys is not None, "Shape keys should exist after apply")
+
+    key_blocks = cube.data.shape_keys.key_blocks
+    basis = key_blocks.get("Basis")
+    _assert(basis is not None, "Basis shape key must exist")
+    sk = next((kb for kb in key_blocks if kb.name.startswith("SK_")), None)
+    _assert(sk is not None, "SK_* shape key must exist")
+
+    diffs = sum(1 for i in range(len(basis.data)) if (basis.data[i].co - sk.data[i].co).length > 1e-4)
+    _assert(diffs > 0, "SK_* shape key vertex coordinates must differ from Basis after depsgraph evaluation")
+
+
+def test_phase2_wb4a_p1_13_physics_no_silent_swallow() -> None:
+    import physics_ops as phys_mod
+
+    eng = _fresh_engine()
+    _wb4a_add_cube("Cube")
+
+    root_logger = logging.getLogger()
+    capture = _WB4ALogCapture()
+    root_logger.addHandler(capture)
+    orig_bpy = phys_mod.bpy
+    try:
+        rev_before = eng.revision
+        phys_mod.bpy = _WB4AFailingOpsProxy(orig_bpy, "ptcache", "free_bake_all", RuntimeError("bake locked"))
+        res = eng.physics_ops.op_physics_free_bake("", {})
+        _assert(res.ok is False, f"Expected ok=False on free_bake_all failure, got {res.ok}: {res.message}")
+        _assert(eng.revision == rev_before, f"Revision bumped on failure ({rev_before} -> {eng.revision})")
+        msgs = capture.messages()
+        _assert(
+            any("bake locked" in m or "free_bake" in m.lower() for m in msgs),
+            f"Expected warning log for free_bake_all failure, got {msgs}",
+        )
+    finally:
+        phys_mod.bpy = orig_bpy
+        root_logger.removeHandler(capture)
+
+    eng = _fresh_engine()
+    cube = _wb4a_add_cube("Cube")
+    _assert(bpy.context.scene.rigidbody_world is None, "Precondition: rigidbody_world must be None")
+
+    capture2 = _WB4ALogCapture()
+    root_logger.addHandler(capture2)
+    try:
+        rev_before = eng.revision
+        phys_mod.bpy = _WB4AFailingOpsProxy(orig_bpy, "rigidbody", "world_add", RuntimeError("world add fail"))
+        res = eng.physics_ops.op_physics_set_rigidbody(cube.name, {"enabled": True})
+        _assert(res.ok is False, f"Expected ok=False when world_add fails, got {res.ok}: {res.message}")
+        _assert(eng.revision == rev_before, f"Revision bumped when world_add failed ({rev_before} -> {eng.revision})")
+        msgs2 = capture2.messages()
+        _assert(
+            any("world add fail" in m or "world_add" in m.lower() for m in msgs2),
+            f"Expected warning log for world_add failure, got {msgs2}",
+        )
+    finally:
+        phys_mod.bpy = orig_bpy
+        root_logger.removeHandler(capture2)
+
+
+def test_phase2_wb4a_p1_19_slotted_keyframe_bone_rna_shaderfx() -> None:
+    eng = _fresh_engine()
+    scene = bpy.context.scene
+
+    cube = _wb4a_add_cube("Cube")
+    scene.frame_set(1)
+    r1 = eng.modifier_stack_ops.op_toggle_rna_keyframe(cube.name, {"target": "object", "data_path": "location"})
+    _assert(r1.ok, f"first toggle failed: {r1.message}")
+    r2 = eng.modifier_stack_ops.op_toggle_rna_keyframe(cube.name, {"target": "object", "data_path": "location"})
+    _assert(r2.ok, f"second toggle (unkey) failed: {r2.message}")
+    _assert("unkeyed" in r2.message, f"Expected unkeyed message, got {r2.message!r}")
+    scene.frame_set(10)
+    r3 = eng.modifier_stack_ops.op_toggle_rna_keyframe(cube.name, {"target": "object", "data_path": "location"})
+    _assert(r3.ok, f"third toggle (key@10) failed: {r3.message}")
+    _assert("keyed" in r3.message and "unkeyed" not in r3.message, f"Expected keyed message, got {r3.message!r}")
+
+    arm_data = bpy.data.armatures.new("Rig")
+    rig = bpy.data.objects.new("Rig", arm_data)
+    bpy.context.scene.collection.objects.link(rig)
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = arm_data.edit_bones.new("Bone")
+    eb.head = (0.0, 0.0, 0.0)
+    eb.tail = (0.0, 0.0, 1.0)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    rb1 = eng.modifier_stack_ops.op_toggle_rna_keyframe(
+        rig.name, {"target": "bone", "bone_name": "Bone", "data_path": "location"}
+    )
+    _assert(rb1.ok, f"bone key failed: {rb1.message}")
+    rb2 = eng.modifier_stack_ops.op_toggle_rna_keyframe(
+        rig.name, {"target": "bone", "bone_name": "Bone", "data_path": "location"}
+    )
+    _assert(rb2.ok, f"bone unkey failed: {rb2.message}")
+    _assert("unkeyed" in rb2.message, f"Expected bone unkeyed message, got {rb2.message!r}")
+
+    vl = bpy.context.view_layer
+    rf_empty = eng.modifier_stack_ops.op_set_struct_rna_prop(
+        "", {"target": "freestyle_linestyle", "prop": "thickness", "value": 2.5}
+    )
+    _assert(rf_empty.ok is False, f"expected clean failure with no freestyle lineset, got {rf_empty}")
+    ls = vl.freestyle_settings.linesets.new("LS")
+    if ls.linestyle is None:
+        ls.linestyle = bpy.data.linestyles.new("LineStyle")
+    rf = eng.modifier_stack_ops.op_set_struct_rna_prop(
+        "", {"target": "freestyle_linestyle", "prop": "thickness", "value": 2.5}
+    )
+    _assert(rf.ok, f"freestyle_linestyle set failed: {rf.message}")
+    _assert(abs(ls.linestyle.thickness - 2.5) < 1e-4, f"thickness={ls.linestyle.thickness}")
+
+    rs0 = eng.modifier_stack_ops.op_set_struct_rna_prop(
+        "", {"target": "strip_modifier", "modifier_name": "BC", "prop": "bright", "value": 5.0}
+    )
+    _assert(rs0.ok is False, f"expected clean failure before sequence_editor_create, got {rs0}")
+
+    se = scene.sequence_editor_create()
+    st = se.strips.new_effect(name="MyStrip", type="COLOR", channel=1, frame_start=1, length=10)
+    smod = st.modifiers.new(name="BC", type="BRIGHT_CONTRAST")
+    rs1 = eng.modifier_stack_ops.op_set_struct_rna_prop(
+        "",
+        {
+            "target": "strip_modifier",
+            "strip_name": "MyStrip",
+            "modifier_name": "BC",
+            "prop": "bright",
+            "value": 12.0,
+        },
+    )
+    _assert(rs1.ok, f"strip_modifier set failed: {rs1.message}")
+    _assert(abs(smod.bright - 12.0) < 1e-4, f"bright={smod.bright}")
+
+    scene.frame_set(1)
+    cube.keyframe_insert("location", frame=1)
+    fc = None
+    ad = cube.animation_data
+    if ad and ad.action:
+        for layer in ad.action.layers:
+            for strip in layer.strips:
+                for cb in strip.channelbags:
+                    for cand in cb.fcurves:
+                        if cand.data_path == "location" and cand.array_index == 0:
+                            fc = cand
+                            break
+    _assert(fc is not None, "location fcurve not found via slotted channelbag")
+    fmod = fc.modifiers.new(type="NOISE")
+    rfmod = eng.modifier_stack_ops.op_set_struct_rna_prop(
+        cube.name,
+        {
+            "target": "fmodifier",
+            "data_path": "location",
+            "array_index": 0,
+            "modifier_name": fmod.name or "NOISE",
+            "prop": "strength",
+            "value": 3.5,
+        },
+    )
+    _assert(rfmod.ok, f"fmodifier set failed: {rfmod.message}")
+    _assert(abs(fmod.strength - 3.5) < 1e-4, f"strength={fmod.strength}")
+
+    gp_data = bpy.data.grease_pencils.new("GP")
+    gp = bpy.data.objects.new("GP", gp_data)
+    bpy.context.scene.collection.objects.link(gp)
+    ra = eng.modifier_stack_ops.op_add_shader_fx(gp.name, {"fx_type": "FX_BLUR", "name": "Blur"})
+    _assert(ra.ok, f"add Blur failed: {ra.message}")
+    rb = eng.modifier_stack_ops.op_add_shader_fx(gp.name, {"fx_type": "FX_GLOW", "name": "Glow"})
+    _assert(rb.ok, f"add Glow failed: {rb.message}")
+    rm = eng.modifier_stack_ops.op_move_shader_fx(gp.name, {"fx_name": "Glow", "direction": "up"})
+    _assert(rm.ok, f"move Glow failed: {rm.message}")
+    _assert(gp.shader_effects[0].name == "Glow", f"order={[fx.name for fx in gp.shader_effects]}")
+
+
+def test_phase2_wb4a_p1_20_deform_constraint_ops() -> None:
+    eng = _fresh_engine()
+    cube = _wb4a_add_cube("Cube")
+    con = cube.constraints.new("CHILD_OF")
+    con.name = "ChildOf"
+    con.inverse_matrix = Matrix.Translation((1.0, 2.0, 3.0))
+
+    rd = eng.deform_ops.op_constraint_duplicate(cube.name, {"name": "ChildOf"})
+    _assert(rd.ok, f"duplicate failed: {rd.message}")
+    _assert(len(cube.constraints) == 2, f"constraint count={len(cube.constraints)}")
+
+    rh = eng.deform_ops.op_constraint_helper_op(cube.name, {"name": "ChildOf", "action": "clear_inverse"})
+    _assert(rh.ok, f"helper clear_inverse failed: {rh.message}")
+    _assert(con.set_inverse_pending is False, f"set_inverse_pending={con.set_inverse_pending}")
+    _assert(
+        all(abs(con.inverse_matrix[r][c] - (1.0 if r == c else 0.0)) < 1e-5 for r in range(4) for c in range(4)),
+        f"inverse_matrix not identity: {con.inverse_matrix}",
+    )
+
+    ra = eng.deform_ops.op_constraint_apply(cube.name, {"name": "ChildOf"})
+    _assert(ra.ok, f"apply failed: {ra.message}")
+    _assert(cube.constraints.get("ChildOf") is None, "ChildOf constraint still present after apply")
+
+
+def test_phase2_wb4a_p1_21_mesh_extra_symmetrize_wireframe_sharp() -> None:
+    eng = _fresh_engine()
+
+    cube = _wb4a_add_cube("Cube")
+    for v in cube.data.vertices:
+        if v.co.x > 0.5:
+            v.co.x += 0.5
+            break
+
+    res = eng.mesh_extra_ops.op_mesh_edit_ext(
+        cube.name,
+        {"action": "symmetrize", "direction": "negative_x", "threshold": 0.0001},
+    )
+    _assert(res.ok is True, f"symmetrize negative_x failed: {res.message!r}")
+    res_pos = eng.mesh_extra_ops.op_mesh_edit_ext(
+        cube.name,
+        {"action": "symmetrize", "direction": "positive_x", "threshold": 0.0001},
+    )
+    _assert(res_pos.ok is True, f"symmetrize positive_x failed: {res_pos.message!r}")
+
+    eng._selection_store[cube.name] = {"verts": set(), "edges": set(), "faces": {0, 1}}
+    vcount_before = len(cube.data.vertices)
+    res = eng.mesh_extra_ops.op_mesh_edit_ext(
+        cube.name, {"action": "wireframe_faces", "thickness": 0.02}
+    )
+    _assert(res.ok is True, f"wireframe_faces failed: {res.message!r}")
+    _assert(
+        len(cube.data.vertices) > vcount_before,
+        f"wireframe_faces did not add verts ({vcount_before} -> {len(cube.data.vertices)})",
+    )
+
+    bpy.ops.mesh.primitive_plane_add(size=2.0, location=(0.0, 0.0, 0.0))
+    plane = bpy.context.active_object
+    res = eng.mesh_extra_ops.op_mesh_select_ext(
+        plane.name, {"action": "sharp_edges", "angle": 30.0}
+    )
+    _assert(res.ok is True, f"sharp_edges failed on open Plane: {res.message!r}")
+
+
+def test_phase2_wb4a_p1_22_sculpt_paint_and_curves_ext() -> None:
+    eng = _fresh_engine()
+
+    cube = _wb4a_add_cube("Cube")
+    bpy.context.view_layer.objects.active = cube
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    bpy.ops.mesh.subdivide(number_cuts=2)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    positions_before = [tuple(v.co) for v in cube.data.vertices]
+    res = eng.sculpt_paint_ext_ops.op_sculpt_extended(
+        cube.name,
+        {
+            "brush_type": "inflate",
+            "falloff": "SHARP",
+            "location": [0.0, 0.0, 0.0],
+            "strength": 0.5,
+            "radius": 2.0,
+        },
+    )
+    _assert(res.ok is True, f"sculpt_extended inflate failed: {res.message!r}")
+    _assert(cube.mode == "OBJECT", f"sculpt_extended left mode={cube.mode!r}")
+
+    positions_after = [tuple(v.co) for v in cube.data.vertices]
+    moved = any(
+        abs(a[0] - b[0]) > 1e-6 or abs(a[1] - b[1]) > 1e-6 or abs(a[2] - b[2]) > 1e-6
+        for a, b in zip(positions_before, positions_after)
+    )
+    _assert(moved, "sculpt_extended inflate did not deform any vertex")
+
+    sculpt_ts = getattr(bpy.context.tool_settings, "sculpt", None)
+    brush = getattr(sculpt_ts, "brush", None) if sculpt_ts is not None else None
+    if brush is not None and hasattr(brush, "curve_distance_falloff_preset"):
+        _assert(
+            brush.curve_distance_falloff_preset == "SHARP",
+            f"falloff preset not applied: {brush.curve_distance_falloff_preset!r}",
+        )
+
+    def _run_action(action: str, extra: dict | None = None) -> None:
+        params = {"action": action}
+        if extra:
+            params.update(extra)
+        r = eng.sculpt_paint_ext_ops.op_sculpt_extended(cube.name, params)
+        _assert(r.ok is True, f"sculpt action {action!r} failed: {r.message!r}")
+        _assert(cube.mode == "OBJECT", f"sculpt action {action!r} left mode={cube.mode!r}")
+
+    cube.modifiers.new(name="Multires", type="MULTIRES")
+    _run_action("multires_subdivide")
+    mr = next((m for m in cube.modifiers if m.type == "MULTIRES"), None)
+    _assert(mr is not None and int(mr.total_levels) >= 1, f"multires total_levels={getattr(mr, 'total_levels', None)}")
+
+    _run_action("multires_set_level", {"level": 1})
+    _assert(int(mr.levels) == 1 and int(mr.sculpt_levels) == 1, f"multires levels={mr.levels}/{mr.sculpt_levels}")
+
+    me = cube.data
+    fset_attr = me.attributes.get(".sculpt_face_set") or me.attributes.new(
+        name=".sculpt_face_set", type="INT", domain="FACE"
+    )
+    for i in range(len(me.polygons)):
+        fset_attr.data[i].value = 2 if i == 0 else 1
+
+    def _count_fset(fid: int) -> int:
+        attr = me.attributes.get(".sculpt_face_set")
+        return sum(1 for i in range(len(me.polygons)) if attr.data[i].value == fid)
+
+    before_cnt = _count_fset(2)
+    _run_action("face_set_expand")
+    after_cnt = _count_fset(2)
+    _assert(after_cnt > before_cnt, f"face_set_expand did not grow face set 2 ({before_cnt} -> {after_cnt})")
+
+    _run_action("line_project", {"plane_co": [0.0, 0.0, 0.0], "plane_no": [1.0, 0.0, 0.0]})
+    for v in cube.data.vertices:
+        _assert(v.co.x <= 1e-4, f"line_project left vertex at x={v.co.x}")
+
+    _run_action("cloth_filter")
+    _run_action("trim_box")
+    _run_action("trim_lasso")
+    _run_action("dyntopo_config", {"detail_size": 8.0})
+    _assert(
+        abs(float(bpy.context.tool_settings.sculpt.detail_size) - 8.0) < 1e-4,
+        f"dyntopo detail_size={bpy.context.tool_settings.sculpt.detail_size}",
+    )
+
+    hair_data = bpy.data.hair_curves.new("Hair")
+    hair_data.add_curves([4])
+    hair_obj = bpy.data.objects.new("HairObj", hair_data)
+    bpy.context.scene.collection.objects.link(hair_obj)
+
+    pos_attr = hair_data.attributes.get("position")
+    _assert(pos_attr is not None, "hair curves missing position attribute")
+    before_pts = [tuple(pos_attr.data[i].vector) for i in range(len(pos_attr.data))]
+    rev_before = eng.revision
+    res_c = eng.sculpt_paint_ext_ops.op_curves_sculpt(
+        hair_obj.name,
+        {
+            "brush_type": "comb",
+            "location": [0.0, 0.0, 0.0],
+            "delta": [0.2, 0.0, 0.0],
+            "radius": 2.0,
+            "strength": 0.8,
+        },
+    )
+    _assert(res_c.ok is True, f"op_curves_sculpt failed: {res_c.message!r}")
+    _assert(eng.revision > rev_before, f"op_curves_sculpt did not bump revision ({rev_before} -> {eng.revision})")
+    after_pts = [tuple(pos_attr.data[i].vector) for i in range(len(pos_attr.data))]
+    moved_c = any(
+        abs(a[0] - b[0]) > 1e-6 or abs(a[1] - b[1]) > 1e-6 or abs(a[2] - b[2]) > 1e-6
+        for a, b in zip(before_pts, after_pts)
+    )
+    _assert(moved_c, "op_curves_sculpt did not move any hair curve points")
+
+
+def test_phase2_wb4a_p1_28_gn_panel_and_constraint_catalog() -> None:
+    import rna_introspector as ri
+
+    _fresh_engine()
+
+    cube = _wb4a_add_cube("Cube")
+    gn_mod = cube.modifiers.new(name="GN", type="NODES")
+    ng = bpy.data.node_groups.new("GN_Test", "GeometryNodeTree")
+    ng.interface.new_panel("Settings")
+    ng.interface.new_socket("Scale", in_out="INPUT", socket_type="NodeSocketFloat")
+    gn_mod.node_group = ng
+    card = ri.introspect_modifier_card(cube, gn_mod)
+    labels = [p["label"] for p in card["props"]]
+    _assert("Scale" in labels, f"GN socket 'Scale' missing from card props: {labels}")
+
+    obj_cat = ri.get_constraint_catalog(is_bone=False)
+    types = {c["type"] for c in obj_cat}
+    for bad in ("RIGID_BODY_JOINT", "IK", "SPLINE_IK"):
+        _assert(bad not in types, f"object catalog must not contain {bad}")
+    for good in ("GEOMETRY_ATTRIBUTE", "TRANSFORM_CACHE"):
+        _assert(good in types, f"object catalog missing {good}")
+    for t in types:
+        try:
+            cube.constraints.new(type=t)
+        except TypeError as exc:
+            raise AssertionError(f"object constraint {t} raised TypeError: {exc}") from exc
+
+    bone_cat = ri.get_constraint_catalog(is_bone=True)
+    btypes = {c["type"] for c in bone_cat}
+    _assert("RIGID_BODY_JOINT" not in btypes, "bone catalog must not contain RIGID_BODY_JOINT")
+    for good in ("IK", "SPLINE_IK", "GEOMETRY_ATTRIBUTE", "TRANSFORM_CACHE"):
+        _assert(good in btypes, f"bone catalog missing {good}")
+
+    bpy.ops.object.armature_add()
+    rig = bpy.context.active_object
+    if bpy.context.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    pbone = rig.pose.bones["Bone"]
+    for t in btypes:
+        try:
+            pbone.constraints.new(type=t)
+        except TypeError as exc:
+            raise AssertionError(f"bone constraint {t} raised TypeError: {exc}") from exc
+
+
+def test_phase2_wb4a_p1_29_dynamic_paint_and_force_field() -> None:
+    eng = _fresh_engine()
+
+    cube1 = _wb4a_add_cube("Cube1")
+    res = eng.physics_ext_ops.op_physics_dynamic_paint(
+        cube1.name,
+        {"role": "CANVAS", "canvas_settings": {"surface_type": "WAVE"}},
+    )
+    _assert(res.ok is True, f"canvas dynamic paint failed: {res.message}")
+    dp_mod = next(m for m in cube1.modifiers if m.type == "DYNAMIC_PAINT")
+    _assert(dp_mod.canvas_settings is not None, "canvas_settings is None")
+    surfaces = dp_mod.canvas_settings.canvas_surfaces
+    _assert(len(surfaces) >= 1, "no canvas surfaces created")
+    _assert(surfaces[0].surface_type == "WAVE", f"surface_type={surfaces[0].surface_type!r}")
+
+    cube2 = _wb4a_add_cube("Cube2")
+    res2 = eng.physics_ext_ops.op_physics_dynamic_paint(
+        cube2.name,
+        {"role": "BRUSH", "brush_settings": {"alpha": 0.5, "color": [0.2, 0.4, 0.8]}},
+    )
+    _assert(res2.ok is True, f"brush dynamic paint failed: {res2.message}")
+    dp_mod2 = next(m for m in cube2.modifiers if m.type == "DYNAMIC_PAINT")
+    _assert(dp_mod2.brush_settings is not None, "brush_settings is None")
+    _assert(abs(dp_mod2.brush_settings.paint_alpha - 0.5) < 1e-4, f"paint_alpha={dp_mod2.brush_settings.paint_alpha}")
+
+    r1 = eng.physics_ext_ops.op_add_force_field("", {"field_type": "FLUID"})
+    r2 = eng.physics_ext_ops.op_add_force_field("", {"field_type": "FLUID_FLOW"})
+    _assert(r1.ok is True, f"FLUID force field failed: {r1.message}")
+    _assert(r2.ok is True, f"FLUID_FLOW force field failed: {r2.message}")
+    o1 = bpy.data.objects[r1.object_id]
+    o2 = bpy.data.objects[r2.object_id]
+    _assert(o1.field is not None and o1.field.type == "FLUID_FLOW", f"o1.field.type={getattr(o1.field, 'type', None)}")
+    _assert(o2.field is not None and o2.field.type == "FLUID_FLOW", f"o2.field.type={getattr(o2.field, 'type', None)}")
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Wave B Batch 4B Consolidated Regression Tests (8 tests)
+# ---------------------------------------------------------------------------
+
+def _wb4b_iter_channelbag_fcurves(action) -> list:
+    out: list = []
+    if action is None:
+        return out
+    for layer in getattr(action, "layers", ()):
+        for strip in getattr(layer, "strips", ()):
+            for bag in getattr(strip, "channelbags", ()):
+                out.extend(list(getattr(bag, "fcurves", ())))
+    return out
+
+
+def _wb4b_make_armature(name: str, bones: list[tuple[str, Vector, Vector, str | None]]):
+    arm_data = bpy.data.armatures.new(name)
+    arm_obj = bpy.data.objects.new(name, arm_data)
+    bpy.context.scene.collection.objects.link(arm_obj)
+    bpy.context.view_layer.objects.active = arm_obj
+    arm_obj.select_set(True)
+    with bpy.context.temp_override(active_object=arm_obj, selected_objects=[arm_obj]):
+        bpy.ops.object.mode_set(mode="EDIT")
+        created: dict[str, object] = {}
+        for bname, head, tail, parent in bones:
+            eb = arm_data.edit_bones.new(bname)
+            eb.head = head
+            eb.tail = tail
+            if parent is not None:
+                eb.parent = created[parent]
+                eb.use_connect = False
+            created[bname] = eb
+        bpy.ops.object.mode_set(mode="OBJECT")
+    return arm_obj
+
+
+def test_phase2_wb4b_p0_02_convert_rotation_mode_posebone() -> None:
+    eng = _fresh_engine()
+    arm_obj = _wb4b_make_armature("Rig", [("Bone", Vector((0, 0, 0)), Vector((0, 0, 1)), None)])
+    pb = arm_obj.pose.bones["Bone"]
+    pb.rotation_mode = "QUATERNION"
+    pb.rotation_quaternion = Quaternion((1.0, 0.0, 0.0), math.radians(45.0))
+    arm_obj.keyframe_insert('pose.bones["Bone"].rotation_quaternion', frame=1)
+    pb.rotation_quaternion = Quaternion((0.0, 0.0, 1.0), math.radians(90.0))
+    arm_obj.keyframe_insert('pose.bones["Bone"].rotation_quaternion', frame=20)
+
+    act = arm_obj.animation_data.action
+    paths_before = [fc.data_path for fc in _wb4b_iter_channelbag_fcurves(act)]
+    _assert(any("rotation_quaternion" in p for p in paths_before), f"Precondition missing quat fcurves: {paths_before}")
+
+    res = eng.execute_command("convert_rotation_mode", "Rig", {"bone_name": "Bone", "mode": "XYZ", "bake": True})
+    _assert(res.ok, f"convert_rotation_mode failed: {res.message}")
+    _assert(pb.rotation_mode == "XYZ", f"Expected XYZ, got {pb.rotation_mode}")
+
+    fcurves_after = _wb4b_iter_channelbag_fcurves(act)
+    euler_fcs = [fc for fc in fcurves_after if fc.data_path == 'pose.bones["Bone"].rotation_euler']
+    _assert(len(euler_fcs) == 3, f"Expected 3 rotation_euler fcurves after conversion, got {[fc.data_path for fc in fcurves_after]}")
+    frames = sorted({round(kp.co.x) for kp in euler_fcs[0].keyframe_points})
+    _assert(1 in frames and 20 in frames, f"Expected keyframes at frames 1 and 20, got {frames}")
+
+
+def test_phase2_wb4b_p1_23_armature_ext_use_connect_and_bone_edit() -> None:
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "OtherCube"}).ok, "add cube failed")
+    arm_obj = _wb4b_make_armature(
+        "Rig",
+        [
+            ("Root", Vector((0.0, 0.0, 0.0)), Vector((0.0, 0.0, 1.0)), None),
+            ("Child", Vector((0.0, 0.0, 1.0)), Vector((0.0, 0.0, 2.0)), "Root"),
+            ("Side", Vector((1.0, 0.0, 0.0)), Vector((1.0, 0.0, 1.0)), None),
+        ],
+    )
+    bpy.context.view_layer.objects.active = bpy.data.objects["OtherCube"]
+
+    res = eng.execute_command("armature_ext", "Rig", {"op": "bone_settings", "bone_name": "Child", "use_connect": True})
+    _assert(res.ok, f"bone_settings use_connect failed: {res.message} {res.error}")
+    _assert(arm_obj.data.bones["Child"].use_connect is True, "Child.use_connect should be True")
+    _assert(arm_obj.mode == "OBJECT", f"Expected Rig OBJECT mode, got {arm_obj.mode}")
+
+    for op_name in ("switch_direction", "auto_name_lr", "flip_names", "split_bones"):
+        bpy.context.view_layer.objects.active = bpy.data.objects["OtherCube"]
+        bnames = [b.name for b in arm_obj.data.bones if b.name.startswith("Side")]
+        target_bn = bnames[0]
+        res = eng.execute_command("armature_ext", "Rig", {"op": "bone_edit", "edit_op": op_name, "bone_name": target_bn})
+        _assert(res.ok, f"bone_edit {op_name} failed: {res.message} {res.error}")
+        _assert(arm_obj.mode == "OBJECT", f"Rig mode should be OBJECT after {op_name}, got {arm_obj.mode}")
+
+    bpy.context.view_layer.objects.active = bpy.data.objects["OtherCube"]
+    res_sep = eng.execute_command("armature_ext", "Rig", {"op": "bone_edit", "edit_op": "separate_bones", "bone_name": "Child"})
+    _assert(res_sep.ok, f"separate_bones failed: {res_sep.message} {res_sep.error}")
+    arm_count = sum(1 for o in bpy.data.objects if o.type == "ARMATURE")
+    _assert(arm_count >= 2, f"Expected >= 2 armatures after separate_bones, got {arm_count}")
+
+
+def test_phase2_wb4b_p1_24_gp3_ext_ops() -> None:
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "OtherCube"}).ok, "add cube failed")
+    res1 = eng.execute_command(
+        "gp3_draw_shape",
+        "TestGP",
+        {"tool": "polyline", "vertices": [[0.0, 0.0, 0.0], [0.005, 0.0, 0.0], [0.5, 0.0, 0.0]], "radius_width": 0.05},
+    )
+    _assert(res1.ok, f"gp3_draw_shape 1 failed: {res1.message}")
+    res2 = eng.execute_command(
+        "gp3_draw_shape",
+        "TestGP",
+        {"tool": "polyline", "vertices": [[0.0, 0.2, 0.0], [0.4, 0.2, 0.0]], "radius_width": 0.10},
+    )
+    _assert(res2.ok, f"gp3_draw_shape 2 failed: {res2.message}")
+
+    gp = bpy.data.objects["TestGP"]
+    bpy.context.view_layer.objects.active = bpy.data.objects["OtherCube"]
+
+    res_grp = eng.execute_command("gp3_edit_ext", "TestGP", {"action": "layer_group_add", "name": "InkGrp"})
+    _assert(res_grp.ok, f"layer_group_add failed: {res_grp.message}")
+    _assert(
+        gp.data.layers.active.parent_group is not None and gp.data.layers.active.parent_group.name == "InkGrp",
+        f"Active layer not moved to InkGrp: parent_group={gp.data.layers.active.parent_group}",
+    )
+
+    res_norm = eng.execute_command("gp3_edit_ext", "TestGP", {"action": "normalize", "radius": 0.04, "opacity": 0.75})
+    _assert(res_norm.ok, f"normalize failed: {res_norm.message}")
+    drawing = gp.data.layers.active.frames[0].drawing
+    for st in drawing.strokes:
+        for p in st.points:
+            _assert(abs(p.radius - 0.04) < 1e-4, f"radius not normalized: {p.radius}")
+            _assert(abs(p.opacity - 0.75) < 1e-4, f"opacity not normalized: {p.opacity}")
+
+    for act_name, extra in (
+        ("merge", {"threshold": 0.02}),
+        ("reproject", {"type": "FRONT"}),
+        ("outline", {"type": "FRONT"}),
+    ):
+        bpy.context.view_layer.objects.active = bpy.data.objects["OtherCube"]
+        r = eng.execute_command("gp3_edit_ext", "TestGP", {"action": act_name, **extra})
+        _assert(r.ok, f"gp3_edit_ext {act_name} failed: {r.message} {r.error}")
+        _assert(gp.mode == "OBJECT", f"GP3 stuck in mode '{gp.mode}' after {act_name}")
+
+
+def test_phase2_wb4b_p1_25_vse_and_clip_ext() -> None:
+    eng = _fresh_engine()
+
+    _assert(
+        eng.execute_command(
+            "vse_ext", "", {"action": "add_color_strip", "name": "C1", "channel": 1, "frame_start": 1, "length": 40}
+        ).ok,
+        "add_color_strip C1 failed",
+    )
+    _assert(
+        eng.execute_command(
+            "vse_ext", "", {"action": "add_strip_full", "type": "SCENE", "name": "Sc1", "channel": 2, "frame_start": 1, "length": 40}
+        ).ok,
+        "add_strip_full SCENE Sc1 failed",
+    )
+
+    for eff_params in (
+        {"type": "GLOW", "input1": "C1", "channel": 3, "frame_start": 1, "length": 40},
+        {"type": "GAUSSIAN_BLUR", "strip1": "C1", "channel": 4, "frame_start": 1, "length": 40},
+        {"type": "SPEED", "input1": "Sc1", "channel": 5, "frame_start": 1, "length": 40},
+        {"type": "COLORMIX", "input1": "C1", "input2": "Sc1", "channel": 6, "frame_start": 1, "length": 40},
+        {"type": "ALPHA_OVER", "strip1": "C1", "strip2": "Sc1", "channel": 7, "frame_start": 1, "length": 40},
+    ):
+        r = eng.execute_command("vse_ext", "", {"action": "add_strip_full", **eff_params})
+        _assert(r.ok, f"add_strip_full {eff_params['type']} failed: {r.message} {r.error}")
+
+    r_ret = eng.execute_command("vse_ext", "", {"action": "retiming_add", "strip_name": "Sc1", "frame": 15, "speed": 1.5})
+    _assert(r_ret.ok, f"retiming_add failed: {r_ret.message} {r_ret.error}")
+    sc1 = bpy.context.scene.sequence_editor.strips["Sc1"]
+    _assert(len(sc1.retiming_keys) >= 2, f"Expected >=2 retiming keys on Sc1, got {len(sc1.retiming_keys)}")
+    _assert(any(int(k.timeline_frame) == 15 for k in sc1.retiming_keys), f"No retiming key at frame 15: {[k.timeline_frame for k in sc1.retiming_keys]}")
+
+    r_rel = eng.execute_command("vse_ext", "", {"action": "reload_strips"})
+    _assert(r_rel.ok, f"reload_strips failed: {r_rel.message}")
+    rel_ev = next((e for e in r_rel.extra_events if isinstance(e, dict) and e.get("type") == "reload_strips"), None)
+    _assert(rel_ev is not None and int(rel_ev.get("reloaded", 0)) > 0, f"reload_strips reloaded={rel_ev}")
+
+    r_meta = eng.execute_command("vse_ext", "", {"action": "meta_make", "name": "M1", "channel": 8, "frame_start": 1})
+    _assert(r_meta.ok and "M1" in bpy.context.scene.sequence_editor.strips, f"meta_make failed: {r_meta.message}")
+
+    with tempfile.TemporaryDirectory() as td:
+        img_path = os.path.join(td, "frame.png")
+        im = bpy.data.images.new("TmpFrame", width=32, height=32)
+        im.filepath_raw = img_path
+        im.file_format = "PNG"
+        im.save()
+        bpy.data.images.remove(im)
+
+        clip = bpy.data.movieclips.load(img_path)
+        for i in range(4):
+            trk = clip.tracking.tracks.new(name=f"T{i}", frame=1)
+            trk.markers.insert_frame(1, co=(0.2 + 0.2 * (i % 2), 0.2 + 0.2 * (i // 2)))
+
+        r_pt = eng.execute_command("clip_ext", "", {"action": "plane_track_add", "clip_name": clip.name, "name": "PlaneA"})
+        _assert(r_pt.ok, f"plane_track_add failed: {r_pt.message} {r_pt.error}")
+        _assert(len(clip.tracking.objects.active.plane_tracks) >= 1, "No plane track created")
+
+        r_del = eng.execute_command("clip_ext", "", {"action": "delete_track", "clip_name": clip.name, "track_name": "T0"})
+        _assert(r_del.ok, f"delete_track failed: {r_del.message} {r_del.error}")
+        t0 = clip.tracking.tracks.get("T0")
+        _assert(t0 is None or (len(t0.markers) == 0 and t0.hide), f"T0 not deleted or hidden: {t0}")
+
+        r_rec = eng.execute_command("clip_ext", "", {"action": "reconstruct_scene", "clip_name": clip.name})
+        blob = f"{r_rec.message} {r_rec.error}"
+        _assert("could not be found" not in blob and "has no attribute" not in blob, f"reconstruct_scene hit invalid operator/attr: {blob}")
+
+
+def test_phase2_wb4b_p1_26_render_ext_ops() -> None:
+    from file_ops import RENDERS_DIR
+
+    eng = _fresh_engine()
+
+    rev0 = eng.revision
+    r_add = eng.execute_command("view_layer_op", "", {"action": "add", "layer_name": "VL2"})
+    _assert(r_add.ok and r_add.revision > rev0, f"view_layer_op add failed or no revision bump: {r_add}")
+
+    rev1 = r_add.revision
+    r_act = eng.execute_command("view_layer_op", "", {"action": "set_active", "layer_name": "VL2"})
+    _assert(r_act.ok and r_act.revision > rev1, f"view_layer_op set_active failed or no revision bump: {r_act}")
+
+    r_lst = eng.execute_command("view_layer_op", "", {"action": "list"})
+    _assert(r_lst.ok, f"view_layer_op list failed: {r_lst.message} {r_lst.error}")
+    by_name = {entry["name"]: entry for entry in (r_lst.data or {}).get("layers", [])}
+    _assert(by_name.get("VL2", {}).get("active") is True, f"VL2 not active in list: {by_name}")
+    _assert(by_name.get("ViewLayer", {}).get("active") is False, f"ViewLayer should not be active: {by_name}")
+
+    r_fs_err = eng.execute_command(
+        "freestyle_op",
+        "",
+        {"action": "modifier", "layer_name": "VL2", "modifier_type": "ALPHA", "modifier_action": "add", "modifier_name": "ALONG_STROKE"},
+    )
+    _assert(not r_fs_err.ok and "NoneType" not in (r_fs_err.error or ""), f"Expected clean lineset guard, got {r_fs_err}")
+
+    r_ls = eng.execute_command(
+        "freestyle_op", "", {"action": "lineset", "lineset_action": "add", "layer_name": "VL2", "lineset_name": "LS1"}
+    )
+    _assert(r_ls.ok, f"freestyle lineset add failed: {r_ls}")
+    prev_rev = r_ls.revision
+    r_mod = eng.execute_command(
+        "freestyle_op",
+        "",
+        {"action": "modifier", "layer_name": "VL2", "modifier_type": "ALPHA", "modifier_action": "add", "modifier_name": "ALONG_STROKE"},
+    )
+    _assert(r_mod.ok and r_mod.revision > prev_rev, f"freestyle modifier add failed: {r_mod}")
+    ls1 = bpy.context.scene.view_layers["VL2"].freestyle_settings.linesets["LS1"]
+    _assert(len(ls1.linestyle.alpha_modifiers) == 1, "Expected 1 alpha modifier on LS1")
+
+    _assert(eng.execute_command("add_light", "", {"name": "KeyLight"}).ok, "add_light failed")
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "Cube"}).ok, "add Cube failed")
+    r_ll = eng.execute_command(
+        "light_linking_op", "KeyLight", {"action": "link_receiver", "target_name": "Cube", "link_state": "EXCLUDE"}
+    )
+    _assert(r_ll.ok, f"light_linking_op failed: {r_ll}")
+    coll = bpy.data.objects["KeyLight"].light_linking.receiver_collection
+    co_match = next((co for o, co in zip(coll.objects, coll.collection_objects) if o.name == "Cube"), None)
+    _assert(co_match is not None and co_match.light_linking.link_state == "EXCLUDE", f"CollectionObject light_linking not EXCLUDE: {co_match}")
+
+    for bad_codec in ("OPUS", "NONE"):
+        r_bad = eng.execute_command("view_layer_op", "", {"action": "audio_mixdown_config", "audio_codec": bad_codec})
+        _assert(not r_bad.ok, f"Expected audio_codec={bad_codec} to be rejected")
+
+    created_paths: list[str] = []
+    try:
+        prev_rev = eng.revision
+        p_aac = os.path.join(RENDERS_DIR, "wave4b_mix_aac.aac")
+        p_pcm = os.path.join(RENDERS_DIR, "wave4b_mix_pcm.wav")
+        created_paths.extend([p_aac, p_pcm])
+        r_aac = eng.execute_command(
+            "view_layer_op", "", {"action": "audio_mixdown_config", "audio_codec": "AAC", "execute": True, "filepath": p_aac}
+        )
+        _assert(r_aac.ok and r_aac.revision > prev_rev, f"AAC mixdown failed: {r_aac}")
+        prev_rev = r_aac.revision
+        r_pcm = eng.execute_command(
+            "view_layer_op", "", {"action": "audio_mixdown_config", "audio_codec": "PCM", "execute": True, "filepath": p_pcm}
+        )
+        _assert(r_pcm.ok and r_pcm.revision > prev_rev, f"PCM mixdown failed: {r_pcm}")
+    finally:
+        for p in created_paths:
+            if os.path.exists(p):
+                os.remove(p)
+
+    _assert(eng.execute_command("place_camera", "", {"name": "BakeCam"}).ok, "place_camera failed")
+    r_bake = eng.execute_command("cycles_bake", "BakeCam", {"bake_type": "DIFFUSE"})
+    _assert(not r_bake.ok and "MESH" in f"{r_bake.message} {r_bake.error}", f"Expected MESH guard on cycles_bake, got {r_bake}")
+
+
+def test_phase2_wb4b_p1_27_object_types_ops() -> None:
+    eng = _fresh_engine()
+
+    r_pl = eng.execute_command("add_blender_object", "", {"type": "LIGHT_PROBE", "probe_type": "PLANE", "name": "PlaneProbe"})
+    _assert(r_pl.ok and bpy.data.objects.get("PlaneProbe") is not None, f"PLANE light probe failed: {r_pl.message} {r_pl.error}")
+
+    r_sp = eng.execute_command(
+        "add_blender_object", "", {"type": "LIGHT_PROBE", "probe_type": "SPHERE", "name": "SphereProbe", "clip_end": 25.0}
+    )
+    _assert(r_sp.ok, f"SPHERE light probe failed: {r_sp.message} {r_sp.error}")
+    _assert(abs(bpy.data.objects["SphereProbe"].data.clip_end - 25.0) < 1e-4, "SphereProbe clip_end mismatch")
+
+    r_pc = eng.execute_command(
+        "add_blender_object", "", {"type": "POINTCLOUD", "name": "PC1", "count": 24, "spread": 2.0, "radius": 0.1}
+    )
+    _assert(r_pc.ok, f"POINTCLOUD failed: {r_pc.message} {r_pc.error}")
+    pc = bpy.data.objects["PC1"].data
+    _assert(len(pc.points) == 24, f"Expected 24 points, got {len(pc.points)}")
+    _assert(abs(pc.points[0].co.x - 2.0) < 1e-4, f"Expected point[0].co.x == 2.0, got {pc.points[0].co.x}")
+    _assert(abs(pc.points[0].radius - 0.1) < 1e-4, f"Expected point[0].radius == 0.1, got {pc.points[0].radius}")
+
+
+def test_phase2_wb4b_p1_43_fcurve_handle_drag_undo() -> None:
+    eng = _fresh_engine()
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "Box"}).ok, "add Box failed")
+    _assert(eng.execute_command("insert_keyframe", "Box", {"frame": 1}).ok, "insert keyframe 1 failed")
+    _assert(eng.execute_command("transform", "Box", {"pos": [2.0, 0.0, 0.0]}).ok, "transform failed")
+    _assert(eng.execute_command("insert_keyframe", "Box", {"frame": 20}).ok, "insert keyframe 20 failed")
+    _assert("set_fcurve_handle" in BlenderMeshEngine._STREAMING_DRAG_OPS, "set_fcurve_handle missing from _STREAMING_DRAG_OPS")
+
+    undo_before = len(eng._undo_stack)
+    for i in range(10):
+        r = eng.execute_command(
+            "set_fcurve_handle",
+            "Box",
+            {
+                "data_path": "location",
+                "array_index": 0,
+                "key_index": 0,
+                "handle_type": "FREE",
+                "handle_right": [3.0 + i * 0.2, 0.5],
+                "record_undo": False,
+            },
+        )
+        _assert(r.ok, f"set_fcurve_handle iter {i} failed: {r.message}")
+
+    r_end = eng.execute_command(
+        "set_fcurve_handle",
+        "Box",
+        {
+            "data_path": "location",
+            "array_index": 0,
+            "key_index": 0,
+            "handle_type": "FREE",
+            "handle_right": [5.0, 0.5],
+            "record_undo": True,
+        },
+    )
+    _assert(r_end.ok, f"final set_fcurve_handle failed: {r_end.message}")
+    pushed = len(eng._undo_stack) - undo_before
+    _assert(pushed == 1, f"Expected exactly 1 undo snapshot for drag sequence, got {pushed}")
+
+
+def test_phase2_wb4b_p1_44_pose_bone_scale_bone_filter_and_autokey_timeline() -> None:
+    eng = _fresh_engine()
+    _wb4b_make_armature(
+        "PoseRig",
+        [
+            ("Spine", Vector((0, 0, 0)), Vector((0, 0, 1)), None),
+            ("Head", Vector((0, 0, 1)), Vector((0, 0, 2)), "Spine"),
+        ],
+    )
+    eng.anim_ops.auto_key = True
+    _assert(eng.execute_command("set_frame", "", {"frame": 10}).ok, "set_frame 10 failed")
+
+    r_sp = eng.execute_command(
+        "set_pose_bone_transform", "PoseRig", {"bone_name": "Spine", "scale": [1.5, 1.5, 1.5], "record_undo": True}
+    )
+    _assert(r_sp.ok, f"set_pose_bone_transform Spine failed: {r_sp.message}")
+    _assert(
+        any(isinstance(e, dict) and e.get("type") == "timeline_state" for e in r_sp.extra_events),
+        f"Expected timeline_state in extra_events on auto-key, got {r_sp.extra_events}",
+    )
+    act = bpy.data.objects["PoseRig"].animation_data.action
+    paths = [fc.data_path for fc in _wb4b_iter_channelbag_fcurves(act)]
+    _assert('pose.bones["Spine"].scale' in paths, f"Expected Spine scale fcurve, got {paths}")
+
+    r_hd = eng.execute_command(
+        "set_pose_bone_transform", "PoseRig", {"bone_name": "Head", "delta_pos": [0.0, 0.2, 0.0], "record_undo": True}
+    )
+    _assert(r_hd.ok, f"set_pose_bone_transform Head failed: {r_hd.message}")
+
+    r_int = eng.execute_command(
+        "set_keyframe_interpolation", "PoseRig", {"frame": 10, "bone_name": "Head", "interpolation": "CONSTANT"}
+    )
+    _assert(r_int.ok, f"set_keyframe_interpolation Head failed: {r_int.message}")
+    for fc in _wb4b_iter_channelbag_fcurves(act):
+        if fc.data_path.startswith('pose.bones["Head"].'):
+            for kp in fc.keyframe_points:
+                if int(round(kp.co.x)) == 10:
+                    _assert(kp.interpolation == "CONSTANT", f"Head keyframe not CONSTANT: {kp.interpolation}")
+        elif fc.data_path.startswith('pose.bones["Spine"].'):
+            for kp in fc.keyframe_points:
+                if int(round(kp.co.x)) == 10:
+                    _assert(kp.interpolation == "BEZIER", f"Spine keyframe should stay BEZIER, got {kp.interpolation}")
+
+    r_del = eng.execute_command("delete_keyframe", "PoseRig", {"frame": 10, "bone_name": "Head"})
+    _assert(r_del.ok, f"delete_keyframe Head failed: {r_del.message}")
+    for fc in _wb4b_iter_channelbag_fcurves(act):
+        if fc.data_path.startswith('pose.bones["Head"].'):
+            _assert(
+                not any(int(round(kp.co.x)) == 10 for kp in fc.keyframe_points),
+                f"Head keyframe at frame 10 was not deleted on {fc.data_path}",
+            )
+        elif fc.data_path.startswith('pose.bones["Spine"].'):
+            _assert(
+                any(int(round(kp.co.x)) == 10 for kp in fc.keyframe_points),
+                f"Spine keyframe at frame 10 was wrongly wiped on {fc.data_path}",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Wave B Batch 4C Consolidated Regression Tests (8 tests)
+# ---------------------------------------------------------------------------
+
+def test_phase2_wb4c_p0_03_f3_dispatch_security_guards() -> None:
+    eng = _fresh_engine()
+    eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "GuardCube"})
+    _assert("GuardCube" in bpy.data.objects, "GuardCube setup failed")
+
+    host_only = [
+        "new_scene", "open_blend", "save_blend", "save_as", "export_asset",
+        "export_glb", "import_export_ext", "prepare_gui_handoff",
+        "render_queue_start", "render_cancel",
+    ]
+    for op in host_only:
+        res = eng.execute_command("dispatch_f3_op", "", {
+            "f3_op": op,
+            "_sender_is_host": False,
+            "_sender_id": "guest-1",
+            "params": {"_sender_is_host": True, "_sender_id": "host-spoof"},
+        })
+        _assert(not res.ok, f"Guest must be blocked on F3 host-only op '{op}', got: {res.message}")
+    _assert("GuardCube" in bpy.data.objects, "Guest F3 new_scene wiped the scene!")
+
+    history_ops = ["undo", "redo", "adjust_last_op", "repeat_last"]
+    for op in history_ops:
+        res = eng.execute_command("dispatch_f3_op", "", {
+            "f3_op": op,
+            "_sender_is_host": False,
+            "_sender_id": "guest-1",
+            "params": {"_sender_is_host": True},
+        })
+        _assert(not res.ok, f"Guest must be blocked on F3 room-history op '{op}', got: {res.message}")
+
+    privileged_bd = ["revert", "save_incremental", "unpack_resources", "autosave_list"]
+    for act in privileged_bd:
+        res = eng.execute_command("dispatch_f3_op", "", {
+            "f3_op": "blend_data_ops",
+            "_sender_is_host": False,
+            "_sender_id": "guest-1",
+            "params": {"action": act, "_sender_is_host": True},
+        })
+        _assert(not res.ok, f"Guest must be blocked on F3 blend_data_ops '{act}', got: {res.message}")
+
+    for blocked_always in ("dispatch_f3_op", "portal_start", "portal_input"):
+        res = eng.execute_command("dispatch_f3_op", "", {
+            "f3_op": blocked_always,
+            "_sender_is_host": True,
+        })
+        _assert(not res.ok, f"Host must also be blocked on '{blocked_always}' via F3 dispatch")
+
+
+def test_phase2_wb4c_p1_17_p0_01_blend_data_ops_and_handoff() -> None:
+    import file_ops  # type: ignore
+
+    eng = _fresh_engine()
+
+    for act in ("revert", "save_incremental", "unpack_resources", "autosave_list"):
+        res = eng.execute_command("blend_data_ops", "", {
+            "action": act,
+            "_sender_is_host": False,
+            "_sender_id": "guest-1",
+        })
+        _assert(not res.ok, f"Guest must be rejected on blend_data_ops '{act}', got: {res.message}")
+
+    res = eng.execute_command("blend_data_ops", "", {"action": "autosave_list", "_sender_is_host": True})
+    _assert(res.ok, f"Host autosave_list failed: {res.message}")
+    _assert(isinstance(res.data, dict), f"autosave_list data not dict: {res.data}")
+    _assert("tempdir" not in res.data, f"autosave_list leaked 'tempdir' key: {res.data}")
+    _assert(tempfile.gettempdir() not in repr(res.data), f"autosave_list leaked raw temp path: {res.data}")
+    _assert("files" in res.data, f"autosave_list missing 'files': {res.data}")
+
+    os.makedirs(file_ops.SAVES_DIR, exist_ok=True)
+    orig = os.path.join(file_ops.SAVES_DIR, "_test_4c_orig.blend")
+    inc = os.path.join(file_ops.SAVES_DIR, "_test_4c_orig_001.blend")
+    created: list[str] = []
+    try:
+        for p in (orig, inc):
+            if os.path.exists(p):
+                os.remove(p)
+
+        eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "OrigMarker"})
+        r_save = eng.execute_command("save_blend", "", {"path": "_test_4c_orig.blend", "_sender_is_host": True})
+        _assert(r_save.ok, f"Initial save_blend failed: {r_save.message}")
+        created.append(orig)
+
+        r_ho = eng.execute_command("prepare_gui_handoff", "", {"_sender_is_host": True})
+        _assert(r_ho.ok, f"prepare_gui_handoff failed: {r_ho.message}")
+        handoff_path = r_ho.data["handoff_path"]
+        _assert(file_ops.is_path_in_handoff_dir(handoff_path), "handoff_path not in HANDOFF_DIR")
+        created.append(handoff_path)
+
+        bpy.ops.wm.open_mainfile(filepath=handoff_path, use_scripts=False)
+        file_ops.set_handoff_original_filepath("")
+        _assert(file_ops.cleanup_handoff_blend(handoff_path), "cleanup_handoff_blend failed")
+        _assert(not os.path.exists(handoff_path), "handoff file still exists")
+        _assert(file_ops.is_path_in_handoff_dir(bpy.data.filepath), "bpy.data.filepath expected in HANDOFF_DIR")
+
+        eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "PostHandoffTemp"})
+        _assert("PostHandoffTemp" in bpy.data.objects, "PostHandoffTemp not created")
+
+        r_inc = eng.execute_command("blend_data_ops", "", {"action": "save_incremental", "_sender_is_host": True})
+        _assert(r_inc.ok, f"Post-handoff save_incremental failed: {r_inc.message}")
+        out_inc = r_inc.data[0] if isinstance(r_inc.data, list) and r_inc.data else ""
+        _assert(out_inc and not file_ops.is_path_in_handoff_dir(out_inc), f"save_incremental wrote into .handoff: {out_inc}")
+        _assert(os.path.exists(inc), f"Expected incremental file at {inc}, got {out_inc}")
+        created.append(inc)
+        created.append(out_inc)
+
+        r_rev = eng.execute_command("blend_data_ops", "", {"action": "revert", "_sender_is_host": True})
+        _assert(r_rev.ok, f"Post-handoff revert failed: {r_rev.message}")
+        _assert("OrigMarker" in bpy.data.objects, "Post-handoff revert lost OrigMarker")
+        _assert("PostHandoffTemp" not in bpy.data.objects, "Post-handoff revert kept PostHandoffTemp")
+        _assert(not file_ops.is_path_in_handoff_dir(bpy.data.filepath), f"bpy.data.filepath still in .handoff after revert: {bpy.data.filepath}")
+
+        eng2 = _fresh_engine()
+        r_ho2 = eng2.execute_command("prepare_gui_handoff", "", {"_sender_is_host": True})
+        _assert(r_ho2.ok, f"unsaved prepare_gui_handoff failed: {r_ho2.message}")
+        ho2 = r_ho2.data["handoff_path"]
+        created.append(ho2)
+        bpy.ops.wm.open_mainfile(filepath=ho2, use_scripts=False)
+        file_ops.set_handoff_original_filepath("")
+        file_ops.cleanup_handoff_blend(ho2)
+        r_inc2 = eng2.execute_command("blend_data_ops", "", {"action": "save_incremental", "_sender_is_host": True})
+        _assert(not r_inc2.ok, f"Unsaved handoff save_incremental must fail cleanly, got: {r_inc2.message}")
+        r_rev2 = eng2.execute_command("blend_data_ops", "", {"action": "revert", "_sender_is_host": True})
+        _assert(not r_rev2.ok, f"Unsaved handoff revert must fail cleanly, got: {r_rev2.message}")
+    finally:
+        file_ops.set_handoff_original_filepath("")
+        for p in set(created):
+            try:
+                if p and os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+
+def test_phase2_wb4c_p1_17_delete_global_removed_objects() -> None:
+    eng = _fresh_engine()
+    eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "DelMeGlobal"})
+    res = eng.execute_command("scene_object_ext", "DelMeGlobal", {"action": "delete_global"})
+    _assert(res.ok, f"delete_global failed: {res.message}")
+    _assert("DelMeGlobal" in res.removed_objects, f"Expected DelMeGlobal in removed_objects, got {res.removed_objects}")
+    _assert("DelMeGlobal" not in res.dirty_objects, f"DelMeGlobal must not be in dirty_objects, got {res.dirty_objects}")
+    _assert("DelMeGlobal" not in bpy.data.objects, "DelMeGlobal still in bpy.data.objects")
+
+
+def test_phase2_wb4c_p1_08_node_registry_ext() -> None:
+    from node_registry_ext import _resolve_tree  # type: ignore
+
+    eng = _fresh_engine()
+    eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "NodeCube"})
+    obj = bpy.data.objects["NodeCube"]
+    mat = bpy.data.materials.new("Mat4C")
+    mat.use_nodes = True
+    obj.data.materials.clear()
+    obj.data.materials.append(mat)
+    nt = mat.node_tree
+
+    grp = bpy.data.node_groups.new("Grp4C", "ShaderNodeTree")
+    grp.nodes.new("ShaderNodeValue")
+    gnode = nt.nodes.new("ShaderNodeGroup")
+    gnode.node_tree = grp
+    gnode.name = "GrpNode4C"
+
+    r_enter = eng.execute_command("node_group_nav", "NodeCube", {
+        "action": "enter", "tree_kind": "SHADER", "node_id": "GrpNode4C",
+    })
+    _assert(r_enter.ok, f"node_group_nav enter failed: {r_enter.message}")
+    ev_in = next((e for e in r_enter.extra_events if e.get("type") == "node_tree_state"), None)
+    _assert(ev_in is not None, "Missing node_tree_state on enter")
+    _assert("node_tree" not in ev_in, f"Payload must be top-level, not wrapped under 'node_tree': {list(ev_in.keys())}")
+    _assert(isinstance(ev_in.get("nodes"), list) and len(ev_in["nodes"]) >= 1, f"Missing top-level nodes: {ev_in}")
+    _assert(isinstance(ev_in.get("links"), list), f"Missing top-level links: {ev_in}")
+    _assert(isinstance(ev_in.get("breadcrumb"), list) and "Grp4C" in ev_in["breadcrumb"], f"Missing breadcrumb: {ev_in}")
+
+    r_exit = eng.execute_command("node_group_nav", "NodeCube", {"action": "exit", "tree_kind": "SHADER"})
+    _assert(r_exit.ok, f"node_group_nav exit failed: {r_exit.message}")
+    ev_out = next((e for e in r_exit.extra_events if e.get("type") == "node_tree_state"), None)
+    _assert(ev_out is not None and "node_tree" not in ev_out, f"Exit payload must be top-level: {ev_out}")
+    _assert(isinstance(ev_out.get("nodes"), list) and isinstance(ev_out.get("links"), list), "Exit missing top-level nodes/links")
+
+    tex = bpy.data.textures.new("TestProcTex4C", type="CLOUDS")
+    tex.use_nodes = True
+    _assert(bpy.data.objects.get("TestProcTex4C") is None, "Unexpected matching object")
+    owner, t_nt = _resolve_tree(eng, "TestProcTex4C", "TEXTURE")
+    _assert(owner is None and t_nt is not None and t_nt == tex.node_tree, f"_resolve_tree TEXTURE failed: {(owner, t_nt)}")
+
+    nt.links.clear()
+    v1 = nt.nodes.new("ShaderNodeValue")
+    v1.name = "ValA"
+    v2 = nt.nodes.new("ShaderNodeValue")
+    v2.name = "ValB"
+    bsdf = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
+    _assert(bsdf is not None, "Principled BSDF missing")
+    nt.links.new(v1.outputs[0], bsdf.inputs["Roughness"])
+    nt.links.new(v2.outputs[0], bsdf.inputs["Metallic"])
+
+    r_sw_nodes = eng.execute_command("node_wrangler_op", "NodeCube", {
+        "action": "swap_links", "tree_kind": "SHADER", "node_a": "ValA", "node_b": "ValB",
+    })
+    _assert(r_sw_nodes.ok, f"swap_links(node_a/node_b) failed: {r_sw_nodes.message}")
+    rough_src = next((lk.from_node.name for lk in nt.links if lk.to_socket.name == "Roughness"), "")
+    metal_src = next((lk.from_node.name for lk in nt.links if lk.to_socket.name == "Metallic"), "")
+    _assert(rough_src == "ValB" and metal_src == "ValA", f"node_a/node_b swap wrong: rough={rough_src}, metal={metal_src}")
+
+    r_sw_idx = eng.execute_command("node_wrangler_op", "NodeCube", {
+        "action": "swap_links", "tree_kind": "SHADER", "link_a": 0, "link_b": 1,
+    })
+    _assert(r_sw_idx.ok, f"swap_links(link_a/link_b) failed: {r_sw_idx.message}")
+    rough_src2 = next((lk.from_node.name for lk in nt.links if lk.to_socket.name == "Roughness"), "")
+    metal_src2 = next((lk.from_node.name for lk in nt.links if lk.to_socket.name == "Metallic"), "")
+    _assert(rough_src2 == "ValA" and metal_src2 == "ValB", f"link_a/link_b swap wrong: rough={rough_src2}, metal={metal_src2}")
+
+
+def test_phase2_wb4c_p1_09_f3_catalog_bridge_and_allowlist() -> None:
+    from outliner_prefs_f3_ops import OutlinerPrefsF3OpsHandler  # type: ignore
+
+    allowed = OutlinerPrefsF3OpsHandler._ALLOWED_F3_OPS
+    _assert("anim.marker_add" not in allowed, "Nonexistent 'anim.marker_add' must be removed from _ALLOWED_F3_OPS")
+    _assert("marker.add" in allowed, "'marker.add' must remain in _ALLOWED_F3_OPS")
+
+    eng = _fresh_engine()
+
+    img = bpy.data.images.new("UDIMTest4C", 8, 8)
+    r = eng.execute_command("dispatch_f3_op", "Cube", {
+        "f3_op": "uv.udim_tile", "params": {"image_name": img.name, "tile_number": 1002},
+    })
+    _assert(r.ok, f"uv.udim_tile failed: {r.message}")
+    _assert(any(t.number == 1002 for t in img.tiles), f"Tile 1002 missing: {[t.number for t in img.tiles]}")
+
+    timg = bpy.data.images.new("TraceImg4C", 8, 8)
+    px = [0.0, 0.0, 0.0, 1.0] * (8 * 8)
+    for y in range(2, 6):
+        for x in range(2, 6):
+            idx = (y * 8 + x) * 4
+            px[idx:idx + 4] = [1.0, 1.0, 1.0, 1.0]
+    timg.pixels = px
+    r = eng.execute_command("dispatch_f3_op", "", {
+        "f3_op": "gp3.trace_image", "params": {"image_name": timg.name},
+    })
+    _assert(r.ok, f"gp3.trace_image failed: {r.message}")
+    gp_objs = [o for o in bpy.data.objects if o.type == "GREASEPENCIL"]
+    _assert(len(gp_objs) >= 1, "gp3.trace_image did not create/populate a GREASEPENCIL object")
+
+    hc_data = bpy.data.hair_curves.new("HairCurvesData4C")
+    hc_obj = bpy.data.objects.new("HairCurves4C", hc_data)
+    bpy.context.scene.collection.objects.link(hc_obj)
+    r_hc = eng.execute_command("dispatch_f3_op", hc_obj.name, {"f3_op": "sculpt.hair_comb"})
+    _assert(r_hc.ok and "comb" in r_hc.message.lower(), f"sculpt.hair_comb failed: {r_hc.message}")
+    r_hc_bad = eng.execute_command("dispatch_f3_op", hc_obj.name, {"f3_op": "sculpt.hair_comb", "params": {"brush_type": "NOT_A_BRUSH"}})
+    _assert(not r_hc_bad.ok, "Expected invalid brush_type override to fail")
+
+    bpy.context.scene.render.engine = "CYCLES"
+    bpy.context.scene.view_settings.view_transform = "Standard"
+    r_agx = eng.execute_command("dispatch_f3_op", "", {"f3_op": "render.color_mgmt_agx"})
+    _assert(r_agx.ok, f"render.color_mgmt_agx failed: {r_agx.message}")
+    _assert(bpy.context.scene.view_settings.view_transform == "AgX", f"view_transform is {bpy.context.scene.view_settings.view_transform}")
+    _assert(bpy.context.scene.render.engine == "CYCLES", f"render engine clobbered to {bpy.context.scene.render.engine}")
+
+    ld = bpy.data.lights.new("LLLight4C", "POINT")
+    lo = bpy.data.objects.new("LLLight4C", ld)
+    bpy.context.scene.collection.objects.link(lo)
+    r_ll1 = eng.execute_command("dispatch_f3_op", lo.name, {"f3_op": "render.light_linking"})
+    _assert(r_ll1.ok, f"render.light_linking on light failed: {r_ll1.message}")
+    r_ll2 = eng.execute_command("dispatch_f3_op", lo.name, {"f3_op": "render.light_linking", "params": {"action": "list"}})
+    _assert(r_ll2.ok, f"render.light_linking list failed: {r_ll2.message}")
+    r_ll3 = eng.execute_command("dispatch_f3_op", "", {"f3_op": "render.light_linking"})
+    _assert(r_ll3.ok, f"render.light_linking empty object_id failed: {r_ll3.message}")
+
+    r_strip = eng.execute_command("vse_ext", "", {
+        "action": "add_color_strip", "name": "BaseStrip4C", "channel": 1, "frame_start": 1, "length": 30,
+    })
+    _assert(r_strip.ok, f"Setup VSE color strip failed: {r_strip.message}")
+
+    r_cf = eng.execute_command("dispatch_f3_op", "", {"f3_op": "vse.crossfade", "params": {"strip_name": "BaseStrip4C"}})
+    _assert(r_cf.ok, f"vse.crossfade failed: {r_cf.message}")
+
+    r_sm = eng.execute_command("dispatch_f3_op", "", {"f3_op": "vse.strip_modifier", "params": {"strip_name": "BaseStrip4C"}})
+    _assert(r_sm.ok, f"vse.strip_modifier failed: {r_sm.message}")
+    se = bpy.context.scene.sequence_editor
+    strips = getattr(se, "strips", None) or getattr(se, "sequences", None)
+    st = next((s for s in strips if s.name == "BaseStrip4C"), None)
+    _assert(st is not None and len(st.modifiers) >= 1, "vse.strip_modifier did not add modifier")
+
+    r_gl = eng.execute_command("dispatch_f3_op", "", {"f3_op": "vse.add_glow"})
+    _assert("Unsupported VSE op" not in (r_gl.message or ""), f"vse.add_glow hit unsupported op: {r_gl.message}")
+
+    r_pv = eng.execute_command("dispatch_f3_op", "", {"f3_op": "vse.preview"})
+    _assert("Unsupported VSE op" not in (r_pv.message or ""), f"vse.preview hit unsupported op: {r_pv.message}")
+
+    arm_data = bpy.data.armatures.new("BBoneArm4C")
+    arm_obj = bpy.data.objects.new("BBoneArm4C", arm_data)
+    bpy.context.scene.collection.objects.link(arm_obj)
+    bpy.context.view_layer.objects.active = arm_obj
+    arm_obj.select_set(True)
+    with eng._ctx_override(active_obj=arm_obj, selected_objs=[arm_obj]):
+        bpy.ops.object.mode_set(mode="EDIT")
+        eb = arm_data.edit_bones.new("Bone1")
+        eb.head = (0.0, 0.0, 0.0)
+        eb.tail = (0.0, 0.0, 1.0)
+        bpy.ops.object.mode_set(mode="OBJECT")
+    r_bb = eng.execute_command("dispatch_f3_op", arm_obj.name, {"f3_op": "armature.bendy_bones"})
+    _assert(r_bb.ok, f"armature.bendy_bones without bone_name failed: {r_bb.message}")
+    _assert(arm_data.bones["Bone1"].bbone_segments == 4, f"bbone_segments={arm_data.bones['Bone1'].bbone_segments}")
+
+
+def test_phase2_wb4c_p1_11_info_log_success_and_timestamp() -> None:
+    eng = _fresh_engine()
+    r_add = eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "LogCube"})
+    _assert(r_add.ok, f"add_primitive failed: {r_add.message}")
+    r_log = eng.execute_command("info_and_text_blocks", "", {"action": "get_info_log"})
+    _assert(r_log.ok, f"get_info_log failed: {r_log.message}")
+    ev = next((e for e in r_log.extra_events if e.get("type") == "info_log_state"), None)
+    _assert(ev is not None, "Missing info_log_state event")
+    entries = ev.get("entries", [])
+    add_entry = next((e for e in entries if e.get("op") == "add_primitive"), None)
+    _assert(add_entry is not None, f"add_primitive missing from info log: {entries}")
+    _assert(add_entry.get("success") is True, f"Expected success=True from _op_history['ok'], got: {add_entry}")
+
+
+def test_phase2_wb4c_p1_12_viewport_image_and_library_ops() -> None:
+    import file_ops  # type: ignore
+
+    eng = _fresh_engine()
+
+    cd = bpy.data.curves.new("ConvCurveData4C", "CURVE")
+    sp = cd.splines.new("POLY")
+    sp.points.add(2)
+    sp.points[0].co = (0, 0, 0, 1)
+    sp.points[1].co = (1, 0, 0, 1)
+    sp.points[2].co = (1, 1, 0, 1)
+    co = bpy.data.objects.new("ConvCurve4C", cd)
+    bpy.context.scene.collection.objects.link(co)
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    bpy.context.view_layer.objects.active = bpy.data.objects["Cube"]
+    bpy.data.objects["Cube"].select_set(True)
+    r_conv = eng.execute_command("scene_object_ext", "", {
+        "action": "convert_object", "object_name": "ConvCurve4C", "target_type": "MESH",
+    })
+    _assert(r_conv.ok, f"convert_object failed: {r_conv.message}")
+    _assert(bpy.data.objects["ConvCurve4C"].type == "MESH", f"ConvCurve4C type still {bpy.data.objects['ConvCurve4C'].type}")
+    _assert(bpy.data.objects["Cube"].type == "MESH", "Cube unexpectedly altered")
+
+    active = bpy.data.objects.new("LinkAct4C", bpy.data.meshes.new("LinkActM4C"))
+    target = bpy.data.objects.new("LinkTgt4C", bpy.data.meshes.new("LinkTgtM4C"))
+    bpy.context.scene.collection.objects.link(active)
+    bpy.context.scene.collection.objects.link(target)
+    active.modifiers.new("Mir", "MIRROR")
+    target.modifiers.new("M1", "SUBSURF")
+    target.modifiers.new("M2", "SOLIDIFY")
+    target.modifiers.new("M3", "BEVEL")
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    active.select_set(True)
+    target.select_set(True)
+    bpy.context.view_layer.objects.active = active
+    r_ld = eng.execute_command("scene_object_ext", "", {"action": "link_data", "data_types": ["modifiers"]})
+    _assert(r_ld.ok, f"link_data failed: {r_ld.message}")
+    mod_types = [m.type for m in target.modifiers]
+    _assert(mod_types == ["MIRROR"], f"Expected ['MIRROR'], got {mod_types} (skipped mods during iteration!)")
+
+    shared = bpy.data.meshes.new("SharedMesh4C")
+    o1 = bpy.data.objects.new("SUObj1", shared)
+    o2 = bpy.data.objects.new("SUObj2", shared)
+    bpy.context.scene.collection.objects.link(o1)
+    bpy.context.scene.collection.objects.link(o2)
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    bpy.context.view_layer.objects.active = bpy.data.objects["Cube"]
+    rev_before = eng.revision
+    r_su = eng.execute_command("scene_object_ext", "SUObj2", {"action": "make_single_user"})
+    _assert(r_su.ok, f"make_single_user failed: {r_su.message}")
+    _assert(o2.data != o1.data, "SUObj2 still shares mesh data with SUObj1 (shadowed duplicate ran!)")
+    _assert(eng.revision > rev_before, f"make_single_user did not bump revision ({rev_before} -> {eng.revision})")
+
+    unloaded = bpy.data.images.new("Unloaded4C", 4, 4)
+    unloaded.source = "FILE"
+    unloaded.filepath = os.path.join(tempfile.gettempdir(), "_does_not_exist_4c.png")
+    unloaded.reload()
+    _assert(unloaded.size[0] == 0 and unloaded.size[1] == 0, f"Expected 0x0 unloaded image, got {list(unloaded.size)}")
+    r_sc = eng.execute_command("image_editor_op", "", {"action": "compute_scopes", "image_name": unloaded.name})
+    _assert(r_sc.ok is False, f"Expected ok=False on 0x0 image, got: {r_sc.ok} / {r_sc.message}")
+    _assert("division by zero" not in (r_sc.message or "").lower(), f"compute_scopes hit ZeroDivisionError: {r_sc.message}")
+
+    r_rl0 = eng.execute_command("library_link_append", "", {"action": "reload_libraries"})
+    _assert(r_rl0.ok, f"reload_libraries with 0 libraries failed: {r_rl0.message}")
+
+    os.makedirs(file_ops.SAVES_DIR, exist_ok=True)
+    lib_blend = os.path.join(file_ops.SAVES_DIR, "_test_4c_lib.blend")
+    try:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.mesh.primitive_cube_add()
+        bpy.context.active_object.name = "LibAssetObj"
+        bpy.ops.wm.save_as_mainfile(filepath=lib_blend)
+
+        eng_lib = _fresh_engine()
+        with bpy.data.libraries.load(lib_blend, link=True) as (data_from, data_to):
+            data_to.objects = ["LibAssetObj"]
+        linked_obj = data_to.objects[0]
+        bpy.context.scene.collection.objects.link(linked_obj)
+        _assert(linked_obj.library is not None, "Expected linked object to have .library")
+
+        r_rl1 = eng_lib.execute_command("library_link_append", "", {"action": "reload_libraries"})
+        _assert(r_rl1.ok, f"reload_libraries on real library failed: {r_rl1.message}")
+
+        for o in bpy.context.view_layer.objects:
+            o.select_set(False)
+        r_ov = eng_lib.execute_command("library_link_append", "LibAssetObj", {"action": "make_override"})
+        _assert(r_ov.ok, f"make_override failed: {r_ov.message}")
+
+        with bpy.data.libraries.load(lib_blend, link=True) as (data_from, data_to):
+            data_to.objects = ["LibAssetObj"]
+        linked_target = next((o for o in bpy.data.objects if o.library is not None or o.override_library is not None), None)
+        _assert(linked_target is not None, "Expected linked or overridden object before make_local")
+        r_ml = eng_lib.execute_command("library_link_append", linked_target.name, {"action": "make_local", "clear_liboverride": True})
+        _assert(r_ml.ok, f"make_local failed: {r_ml.message}")
+        local_obj = bpy.data.objects.get(linked_target.name)
+        _assert(local_obj is not None and local_obj.library is None, f"Object still linked after make_local: {local_obj}")
+    finally:
+        try:
+            if os.path.exists(lib_blend):
+                os.remove(lib_blend)
+        except OSError:
+            pass
+
+
+def test_phase2_wb4c_p1_28_and_p1_42_node_ops() -> None:
+    eng = _fresh_engine()
+
+    comp_nt = bpy.data.node_groups.new("CompWithPanel4C", "CompositorNodeTree")
+    comp_nt.interface.new_panel("Settings")
+    bpy.context.scene.compositing_node_group = comp_nt
+    r_comp = eng.execute_command("unpack_node_tree", "", {"tree_kind": "COMPOSITOR"})
+    _assert(r_comp.ok, f"unpack_node_tree COMPOSITOR with panel failed: {r_comp.message}")
+    has_out_sock = any(
+        getattr(it, "item_type", "") == "SOCKET" and getattr(it, "in_out", "") == "OUTPUT"
+        for it in comp_nt.interface.items_tree
+    )
+    _assert(has_out_sock, "Compositor OUTPUT socket was not created (panel AttributeError swallowed!)")
+
+    eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "LinkTestCube"})
+    obj = bpy.data.objects["LinkTestCube"]
+    mat = bpy.data.materials.new("LinkMat4C")
+    mat.use_nodes = True
+    obj.data.materials.clear()
+    obj.data.materials.append(mat)
+    nt = mat.node_tree
+    bsdf1 = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
+    _assert(bsdf1 is not None, "Principled BSDF missing")
+    bsdf2 = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf2.name = "BSDF2"
+
+    r_bad = eng.execute_command("link_sockets", "LinkTestCube", {
+        "tree_kind": "SHADER",
+        "from_node": bsdf1.name,
+        "from_socket": "BSDF",
+        "to_node": bsdf2.name,
+        "to_socket": "Roughness",
+    })
+    _assert(not r_bad.ok, f"Incompatible SHADER->VALUE link must be rejected, got: {r_bad.message}")
+    invalid_links = [lk for lk in nt.links if not lk.is_valid]
+    _assert(len(invalid_links) == 0, f"Orphaned invalid links left behind: {len(invalid_links)}")
+
+    val = nt.nodes.new("ShaderNodeValue")
+    val.name = "GoodVal"
+    r_ok = eng.execute_command("link_sockets", "LinkTestCube", {
+        "tree_kind": "SHADER",
+        "from_node": val.name,
+        "from_socket": "Value",
+        "to_node": bsdf2.name,
+        "to_socket": "Roughness",
+    })
+    _assert(r_ok.ok, f"Valid VALUE->VALUE link failed: {r_ok.message}")
+    _assert(any(lk.is_valid and lk.from_node == val and lk.to_node == bsdf2 for lk in nt.links), "Valid link missing")
+
+
+def test_phase2_wb_review_fixes() -> None:
+    """Phase 2 Wave B fresh-eyes review fixes: _EXTERNAL_OPS, nested NodeGroup purge, Light data_copy_ref, F9 mesh attr preserve + 4 schemas, GP3 modes, object scale_vec undo coalescing & minor guards."""
+    eng = _fresh_engine()
+
+    # 1. CRITICAL #2: _EXTERNAL_OPS includes dispatch_f3_op & viewport_action_op; F3 read op pushes 0 undo
+    _assert("dispatch_f3_op" in BlenderMeshEngine._EXTERNAL_OPS, "dispatch_f3_op missing from _EXTERNAL_OPS")
+    _assert("viewport_action_op" in BlenderMeshEngine._EXTERNAL_OPS, "viewport_action_op missing from _EXTERNAL_OPS")
+    u_before = len(eng._undo_stack)
+    r_f3r = eng.execute_command("dispatch_f3_op", "", {"f3_op": "get_timeline"})
+    _assert(r_f3r.ok, f"dispatch_f3_op(get_timeline) failed: {r_f3r.message}")
+    _assert(len(eng._undo_stack) == u_before, f"read op via dispatch_f3_op pushed undo ({u_before} -> {len(eng._undo_stack)})")
+
+    # 2. CRITICAL #3 (P0-13): Nested NodeGroup Undo/Redo preservation + clean abandoned-redo purge
+    _assert(eng.execute_command("unpack_node_tree", "Cube", {"tree_kind": "SHADER"}).ok, "unpack SHADER failed")
+    mat = bpy.data.objects["Cube"].active_material
+    _assert(mat is not None and mat.node_tree is not None, "Cube material node_tree missing")
+    inner_ng = bpy.data.node_groups.new("WBRevInner", "ShaderNodeTree")
+    outer_ng = bpy.data.node_groups.new("WBRevOuter", "ShaderNodeTree")
+    outer_ng.nodes.new("ShaderNodeGroup").node_tree = inner_ng
+    eng._push_undo()
+    gn = mat.node_tree.nodes.new("ShaderNodeGroup")
+    gn.name = "OuterRef"
+    gn.node_tree = outer_ng
+
+    _assert(eng.execute_command("undo", "", {}).ok, "undo nested node group failed")
+    _assert("OuterRef" not in mat.node_tree.nodes, "undo must remove OuterRef")
+    _assert("WBRevOuter" in bpy.data.node_groups, "WBRevOuter must be preserved while redo is alive")
+    _assert("WBRevInner" in bpy.data.node_groups, "WBRevInner must be preserved while redo is alive")
+
+    _assert(eng.execute_command("redo", "", {}).ok, "redo nested node group failed")
+    _assert("OuterRef" in mat.node_tree.nodes, "redo must restore OuterRef")
+    ref_n = mat.node_tree.nodes["OuterRef"]
+    _assert(ref_n.node_tree is not None and ref_n.node_tree.name == "WBRevOuter", "redo must restore WBRevOuter reference")
+
+    _assert(eng.execute_command("undo", "", {}).ok, "second undo nested node group failed")
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "BranchBox"}).ok, "branching add_primitive failed")
+    _assert("WBRevOuter" not in bpy.data.node_groups, "abandoned redo must purge WBRevOuter")
+    _assert("WBRevInner" not in bpy.data.node_groups, "abandoned redo must purge nested WBRevInner")
+
+    # 3. IMPORTANT #2 (P0-13): Light data_copy_ref Undo/Redo (shape, size_y, use_shadow) + zero orphan leaks
+    _assert(eng.execute_command("add_light", "", {"name": "RevAreaLight", "light_type": "AREA"}).ok, "add_light AREA failed")
+    ldata = bpy.data.objects["RevAreaLight"].data
+    ldata.shape = "RECTANGLE"
+    ldata.size_y = 3.5
+    ldata.use_shadow = False
+
+    r_lsh = eng.execute_command("set_panel_rna_prop", "RevAreaLight", {"rna_path": "object.data", "prop": "shape", "value": "DISK"})
+    _assert(r_lsh.ok, f"set light shape DISK failed: {r_lsh.message}")
+    _assert(eng.execute_command("undo", "", {}).ok, "undo light shape failed")
+    ld_u = bpy.data.objects["RevAreaLight"].data
+    _assert(ld_u.shape == "RECTANGLE", f"undo did not restore shape RECTANGLE (got {ld_u.shape})")
+    _assert(abs(float(ld_u.size_y) - 3.5) < 1e-4, f"undo did not restore size_y 3.5 (got {ld_u.size_y})")
+    _assert(ld_u.use_shadow is False, f"undo did not restore use_shadow False (got {ld_u.use_shadow})")
+    _assert(eng.execute_command("redo", "", {}).ok, "redo light shape failed")
+    _assert(bpy.data.objects["RevAreaLight"].data.shape == "DISK", "redo did not restore DISK")
+
+    # 4. IMPORTANT #3 (P0-15): 4 loop/flatten schemas + F9 preserving mat_indices, seams, hide flags & shape keys
+    for op_name, req_props in (
+        ("relax_edge_loops", ("iterations", "factor")),
+        ("curve_edge_loops", ("factor",)),
+        ("space_edge_loops", ("factor",)),
+        ("flatten_elements", ("factor", "method")),
+    ):
+        rs = eng.execute_command("get_last_op_schema", "", {"op": op_name})
+        _assert(rs.ok and rs.extra_events, f"get_last_op_schema({op_name}) failed")
+        ev = rs.extra_events[0]
+        _assert(ev.get("supported") is True, f"{op_name} schema must be supported=True")
+        pnames = {p.get("prop") for p in ev.get("props", [])}
+        for rp in req_props:
+            _assert(rp in pnames, f"{op_name} schema missing '{rp}': {pnames}")
+
+    _assert(eng.execute_command("add_primitive", "", {"primitive": "cube", "name": "F9PresCube"}).ok, "F9PresCube add failed")
+    _assert(eng.execute_command("add_material_slot", "F9PresCube", {"name": "Slot2"}).ok, "add_material_slot failed")
+    f9_obj = bpy.data.objects["F9PresCube"]
+    f9_obj.data.polygons[0].material_index = 1
+    _assert(eng.execute_command("uv_mark_seam", "F9PresCube", {"selection_mode": "edge", "indices": [0]}).ok, "uv_mark_seam failed")
+    _assert(eng.execute_command("add_shape_key", "F9PresCube", {"name": "Basis"}).ok, "add Basis shape key failed")
+    _assert(eng.execute_command("add_shape_key", "F9PresCube", {"name": "Key1"}).ok, "add Key1 shape key failed")
+    _assert(eng.execute_command("smooth", "F9PresCube", {"factor": 0.3, "iterations": 1}).ok, "smooth F9PresCube failed")
+    r_adj = eng.execute_command("adjust_last_op", "F9PresCube", {"factor": 0.6, "iterations": 2})
+    _assert(r_adj.ok, f"adjust_last_op F9PresCube failed: {r_adj.message}")
+    f9_me = bpy.data.objects["F9PresCube"].data
+    _assert(f9_me.polygons[0].material_index == 1, f"F9 lost material_index (got {f9_me.polygons[0].material_index})")
+    _assert(f9_me.edges[0].use_seam is True, "F9 lost edge UV seam")
+    _assert(f9_me.shape_keys is not None and len(f9_me.shape_keys.key_blocks) >= 2, "F9 lost shape keys")
+
+    # 5. IMPORTANT #5 (P0-16): GP3 mode mapping
+    _assert(eng.execute_command("gp3_draw_shape", "RevGP", {"tool": "circle", "center": [0.0, 0.0, 0.0], "radius": 0.3}).ok, "add RevGP failed")
+    for raw_m, expected_ui in (
+        ("SCULPT_GREASE_PENCIL", "sculpt"),
+        ("VERTEX_GREASE_PENCIL", "vertex_paint"),
+        ("WEIGHT_GREASE_PENCIL", "weight_paint"),
+        ("PAINT_GREASE_PENCIL", "gp3_draw"),
+    ):
+        rm = eng.execute_command("set_blender_mode", "RevGP", {"mode": raw_m})
+        _assert(rm.ok, f"set_blender_mode({raw_m}) on RevGP failed: {rm.message}")
+        ui_m = eng._build_blender_context_state()["ui_context_mode"]
+        _assert(ui_m == expected_ui, f"GP3 mode {raw_m} mapped to '{ui_m}' instead of '{expected_ui}'")
+    _assert(eng.execute_command("set_blender_mode", "RevGP", {"mode": "OBJECT"}).ok, "RevGP back to OBJECT failed")
+
+    # 6. IMPORTANT #7: Object-mode scale_elements scale_vec drag undo coalescing
+    u0 = len(eng._undo_stack)
+    for _ in range(4):
+        _assert(eng.execute_command("scale_elements", "Cube", {
+            "selection_mode": "object", "scale_vec": [1.05, 1.0, 1.0], "record_undo": False,
+        }).ok, "object scale_vec streaming tick failed")
+    _assert(eng.execute_command("scale_elements", "Cube", {
+        "selection_mode": "object", "scale_vec": [1.05, 1.0, 1.0], "record_undo": True,
+    }).ok, "object scale_vec commit tick failed")
+    _assert(len(eng._undo_stack) - u0 == 1, f"object scale_vec drag should coalesce to 1 undo, got {len(eng._undo_stack) - u0}")
+
+    # 7. Minor safety: asset_meta:mesh lookup, NaN float rejection & Paint_Cube vs Paint_Cube.001 isolation
+    cube_me = bpy.data.objects["Cube"].data
+    cube_me.asset_mark()
+    r_am = eng.execute_command("set_panel_rna_prop", "Cube", {
+        "rna_path": f"asset_meta:mesh:{cube_me.name}", "prop": "author", "value": "MeshAuthor",
+    })
+    _assert(r_am.ok and cube_me.asset_data.author == "MeshAuthor", f"asset_meta:mesh write failed: {r_am.message}")
+    r_nan = eng.execute_command("set_panel_rna_prop", "Cube", {
+        "rna_path": "scene.view_settings", "prop": "exposure", "value": float("nan"),
+    })
+    _assert(not r_nan.ok, "set_panel_rna_prop must reject NaN float")
+
+    # Verify zero orphan lights after clearing undo stacks
+    eng.clear_undo_stacks()
+    eng._purge_orphan_datablocks(preserve_redo_ngs=False)
+    orphan_lights = [l.name for l in bpy.data.lights if l.users == 0]
+    _assert(len(orphan_lights) == 0, f"Orphan lights leaked after Light data_copy_ref undo/redo: {orphan_lights}")
+
+
+def test_phase2_wb_review_fixes_4abc() -> None:
+    """Phase 2 Wave B cross-batch review fixes: 4A sculpt grab + struct RNA guards, 4B host/bake/dict/undo, 4C wrangler/F3/VSE/node undo."""
+    from mesh_ops import godot_vec_to_blender
+
+    # ---------- Batch 4A ----------
+    eng = _fresh_engine()
+    cube = bpy.data.objects["Cube"]
+    bpy.context.view_layer.objects.active = cube
+    cube.select_set(True)
+    with bpy.context.temp_override(active_object=cube, selected_objects=[cube]):
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.mesh.subdivide(number_cuts=2)
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    # 1. sculpt_extended directional grab brush moves avg vertex X positively
+    avg_x_before = sum(v.co.x for v in cube.data.vertices) / len(cube.data.vertices)
+    r_grab = eng.sculpt_paint_ext_ops.op_sculpt_extended(
+        cube.name,
+        {
+            "brush_type": "grab",
+            "location": [0.0, 0.0, 0.0],
+            "delta": [0.8, 0.0, 0.0],
+            "radius": 3.0,
+            "strength": 1.0,
+            "pressure": 1.0,
+        },
+    )
+    _assert(r_grab.ok, f"sculpt_extended grab failed: {r_grab.message}")
+    _assert(cube.mode == "OBJECT", f"sculpt_extended grab left mode={cube.mode!r}")
+    avg_x_after = sum(v.co.x for v in cube.data.vertices) / len(cube.data.vertices)
+    _assert(
+        avg_x_after - avg_x_before > 0.1,
+        f"grab brush did not shift mesh along +X (dx={avg_x_after - avg_x_before:.5f})",
+    )
+
+    # 2. set_struct_rna_prop rejects NaN/Inf floats + non-host filepath, allows host filepath
+    r_nan = eng.modifier_stack_ops.op_set_struct_rna_prop(
+        cube.name, {"target": "object", "prop": "location[0]", "value": float("nan")}
+    )
+    _assert(not r_nan.ok, f"set_struct_rna_prop accepted NaN scalar: {r_nan}")
+    r_inf = eng.modifier_stack_ops.op_set_struct_rna_prop(
+        cube.name, {"target": "object", "prop": "location", "value": [0.0, float("inf"), 0.0]}
+    )
+    _assert(not r_inf.ok, f"set_struct_rna_prop accepted Inf vector: {r_inf}")
+    scene = bpy.context.scene
+    orig_fp = scene.render.filepath
+    blocked_fp = os.path.join(tempfile.gettempdir(), "sb_blocked_render_out")
+    allowed_fp = os.path.join(tempfile.gettempdir(), "sb_host_render_out")
+    try:
+        r_nh_fp = eng.modifier_stack_ops.op_set_struct_rna_prop(
+            "",
+            {
+                "target": "render",
+                "prop": "filepath",
+                "value": blocked_fp,
+                "_sender_id": "peer-2",
+                "_sender_is_host": False,
+            },
+        )
+        _assert(not r_nh_fp.ok, f"Non-host render.filepath must be rejected: {r_nh_fp}")
+        _assert(scene.render.filepath == orig_fp, f"Non-host write mutated render.filepath: {scene.render.filepath!r}")
+        r_h_fp = eng.modifier_stack_ops.op_set_struct_rna_prop(
+            "",
+            {
+                "target": "render",
+                "prop": "filepath",
+                "value": allowed_fp,
+                "_sender_id": "host-1",
+                "_sender_is_host": True,
+            },
+        )
+        _assert(r_h_fp.ok, f"Host render.filepath write failed: {r_h_fp.message}")
+        _assert(scene.render.filepath == allowed_fp, f"Host render.filepath not updated: {scene.render.filepath!r}")
+    finally:
+        scene.render.filepath = orig_fp
+
+    # ---------- Batch 4B ----------
+    # 1. view_layer_op execute=True and cycles_bake reject non-host without mutating scene
+    fs_before = scene.frame_start
+    r_ra = eng.execute_command(
+        "view_layer_op",
+        "",
+        {"action": "render_animation_config", "execute": True, "frame_start": 77, "_sender_is_host": False, "_sender_id": "guest-4b"},
+    )
+    _assert(not r_ra.ok, "Non-host render_animation_config execute=True must fail")
+    _assert(scene.frame_start == fs_before, f"Non-host render_animation_config mutated frame_start ({fs_before} -> {scene.frame_start})")
+
+    codec_before = scene.render.ffmpeg.audio_codec
+    r_am = eng.execute_command(
+        "view_layer_op",
+        "",
+        {"action": "audio_mixdown_config", "execute": True, "audio_codec": "PCM", "_sender_is_host": False, "_sender_id": "guest-4b"},
+    )
+    _assert(not r_am.ok, "Non-host audio_mixdown_config execute=True must fail")
+    _assert(scene.render.ffmpeg.audio_codec == codec_before, f"Non-host audio_mixdown_config mutated codec ({codec_before} -> {scene.render.ffmpeg.audio_codec})")
+
+    eng_before = scene.render.engine
+    r_bk_nh = eng.execute_command(
+        "cycles_bake", "Cube", {"bake_type": "EMIT", "image_name": "ClampBake4B", "_sender_is_host": False, "_sender_id": "guest-4b"}
+    )
+    _assert(not r_bk_nh.ok, "Non-host cycles_bake must fail")
+    _assert(scene.render.engine == eng_before, f"Non-host cycles_bake mutated render.engine to {scene.render.engine}")
+    _assert("ClampBake4B" not in bpy.data.images, "Non-host cycles_bake created image")
+
+    # Host cycles_bake clamps extreme width/height to 1..4096
+    if not cube.data.uv_layers:
+        cube.data.uv_layers.new(name="UVMap")
+    scene.cycles.samples = 1
+    r_bk_h = eng.execute_command(
+        "cycles_bake",
+        "Cube",
+        {"bake_type": "EMIT", "image_name": "ClampBake4B", "width": 99999, "height": -5, "_sender_is_host": True},
+    )
+    _assert(r_bk_h.ok, f"Host cycles_bake failed: {r_bk_h.message} {r_bk_h.error}")
+    _assert((r_bk_h.data or {}).get("dimensions") == [4096, 1], f"Expected clamped [4096, 1], got {r_bk_h.data}")
+    _assert("ClampBake4B" in bpy.data.images and list(bpy.data.images["ClampBake4B"].size) == [4096, 1], "Baked image size not clamped to [4096, 1]")
+
+    # 2. object_types_ops._vec3 / add_blender_object(EMPTY, location=dict)
+    r_emp = eng.execute_command(
+        "add_blender_object", "", {"type": "EMPTY", "name": "DictLocEmpty", "location": {"x": 1.0, "y": 2.0, "z": 3.0}}
+    )
+    _assert(r_emp.ok, f"add_blender_object EMPTY dict loc failed: {r_emp.message}")
+    emp = bpy.data.objects.get("DictLocEmpty")
+    _assert(emp is not None, "DictLocEmpty missing")
+    expected_b = Vector(godot_vec_to_blender((1.0, 2.0, 3.0)))
+    _assert((emp.location - expected_b).length < 1e-4, f"DictLocEmpty location mismatch: {tuple(emp.location)} vs {tuple(expected_b)}")
+
+    # 3. Rejected convert_rotation_mode & rig_ops (rename_bone/roll_bone) preserve _undo_stack & _redo_stack
+    _wb4b_make_armature("RevRig4B", [("Bone", Vector((0, 0, 0)), Vector((0, 0, 1)), None)])
+    _assert(eng.execute_command("transform", "Cube", {"pos": [0.5, 0.0, 0.0]}).ok, "seed transform 1 failed")
+    _assert(eng.execute_command("transform", "Cube", {"pos": [1.0, 0.0, 0.0]}).ok, "seed transform 2 failed")
+    _assert(eng.execute_command("undo", "", {}).ok, "seed undo failed")
+    _assert(len(eng._undo_stack) > 0 and len(eng._redo_stack) > 0, f"Stacks not both populated: u={len(eng._undo_stack)}, r={len(eng._redo_stack)}")
+    u0, r0 = len(eng._undo_stack), len(eng._redo_stack)
+    _assert(not eng.execute_command("convert_rotation_mode", "RevRig4B", {"bone_name": "NoSuchBone", "mode": "XYZ"}).ok, "Invalid bone should fail")
+    _assert(not eng.execute_command("convert_rotation_mode", "RevRig4B", {"bone_name": "Bone", "mode": "BOGUS_MODE"}).ok, "Invalid mode should fail")
+    _assert(not eng.execute_command("rename_bone", "RevRig4B", {"bone_name": "NoSuchBone", "new_name": "Renamed"}).ok, "rename_bone missing bone should fail")
+    _assert(not eng.execute_command("roll_bone", "RevRig4B", {"bone_name": "NoSuchBone", "roll": 0.5}).ok, "roll_bone missing bone should fail")
+    _assert(len(eng._undo_stack) == u0 and len(eng._redo_stack) == r0, f"Rejected 4B ops altered stacks: ({u0},{r0}) -> ({len(eng._undo_stack)},{len(eng._redo_stack)})")
+
+    # ---------- Batch 4C ----------
+    eng4c = _fresh_engine()
+    c4 = bpy.data.objects["Cube"]
+    mat4 = bpy.data.materials.new("NWMat4CRev")
+    mat4.use_nodes = True
+    c4.data.materials.clear()
+    c4.data.materials.append(mat4)
+    nt4 = mat4.node_tree
+    bsdf = next(n for n in nt4.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+    v1 = nt4.nodes.new("ShaderNodeValue"); v1.name = "NWVal1"; v1.select = True
+    v2 = nt4.nodes.new("ShaderNodeValue"); v2.name = "NWVal2"; v2.select = True
+    nt4.nodes.new("ShaderNodeValue").name = "NWUnused"
+    nt4.links.new(v1.outputs[0], bsdf.inputs["Roughness"])
+    nt4.links.new(v2.outputs[0], bsdf.inputs["Metallic"])
+
+    # 1. op_node_wrangler_op emits node_tree_state in extra_events
+    def _chk_nw(params_nw: dict, lbl: str) -> None:
+        r_nw = eng4c.execute_command("node_wrangler_op", c4.name, {"tree_kind": "SHADER", **params_nw})
+        _assert(r_nw.ok, f"node_wrangler_op {lbl} failed: {r_nw.message}")
+        ev = next((e for e in (r_nw.extra_events or []) if isinstance(e, dict) and e.get("type") == "node_tree_state"), None)
+        _assert(ev is not None and isinstance(ev.get("nodes"), list) and isinstance(ev.get("links"), list), f"node_wrangler_op {lbl} missing node_tree_state")
+
+    _chk_nw({"action": "preview_node", "node_id": bsdf.name}, "preview_node")
+    _chk_nw({"action": "lazy_mix"}, "lazy_mix")
+    _chk_nw({"action": "swap_links", "node_a": "NWVal1", "node_b": "NWVal2"}, "swap_links(node)")
+    _chk_nw({"action": "swap_links", "link_a": 0, "link_b": 1}, "swap_links(idx)")
+    _chk_nw({"action": "delete_unused"}, "delete_unused")
+    _chk_nw({"action": "principled_setup"}, "principled_setup")
+    _chk_nw({"action": "texture_setup"}, "texture_setup")
+    nt4.nodes.new("ShaderNodeMath").name = "NWDelNode"
+    _chk_nw({"action": "delete_reconnect", "node_name": "NWDelNode"}, "delete_reconnect")
+    _chk_nw({"action": "frame_selected", "node_names": [bsdf.name]}, "frame_selected")
+    _chk_nw({"action": "detach_from_frame", "node_names": [bsdf.name]}, "detach_from_frame")
+    _chk_nw({"action": "add_reroute", "location": [10.0, 20.0]}, "add_reroute")
+    _chk_nw({"action": "group_wrap", "group_name": "NWWrappedGrpRev"}, "group_wrap")
+
+    # 2. dispatch_f3_op vse.add_glow auto-resolves input1
+    _assert(
+        eng4c.execute_command("vse_ext", "", {"action": "add_color_strip", "name": "GlowBaseRev", "channel": 1, "frame_start": 1, "length": 30}).ok,
+        "Setup VSE color strip failed",
+    )
+    r_glow = eng4c.execute_command("dispatch_f3_op", "", {"f3_op": "vse.add_glow"})
+    _assert(r_glow.ok, f"vse.add_glow failed: {r_glow.message}")
+    strips = getattr(bpy.context.scene.sequence_editor, "strips", ())
+    _assert(any(getattr(s, "type", "") == "GLOW" for s in strips), "GLOW strip not created by vse.add_glow")
+
+    # 3. dispatch_f3_op guest security blocks + host object.delete undo + viewport_action_op read-only no undo
+    _assert(eng4c.execute_command("add_primitive", "", {"primitive": "cube", "name": "HostDelCube"}).ok, "add HostDelCube failed")
+    arm4c = _wb4b_make_armature("GuestArm4C", [("BoneA", Vector((0, 0, 0)), Vector((0, 0, 1)), None)])
+    lt4c = bpy.data.objects.new("GuestLight4C", bpy.data.lights.new("GuestLight4C", "POINT"))
+    bpy.context.scene.collection.objects.link(lt4c)
+    bpy.context.view_layer.objects.active = bpy.data.objects["HostDelCube"]
+    bpy.data.objects["HostDelCube"].select_set(True)
+
+    for oid, f3_op, sub_p in (
+        ("HostDelCube", "library_link_append", {"action": "reload_libraries"}),
+        ("HostDelCube", "cycles_bake", {"bake_type": "AO"}),
+        ("HostDelCube", "object.join", {}),
+        ("", "object.delete", {}),
+        ("", "armature.bendy_bones", {}),
+        ("", "render.light_linking", {}),
+    ):
+        r_blk = eng4c.execute_command("dispatch_f3_op", oid, {"f3_op": f3_op, "params": sub_p, "_sender_is_host": False, "_sender_id": "guest-9"})
+        _assert(not r_blk.ok, f"Guest must be blocked on ({oid!r}, {f3_op!r}): {r_blk.message}")
+    _assert("HostDelCube" in bpy.data.objects, "Guest F3 object.delete removed HostDelCube")
+    _assert(arm4c.data.bones["BoneA"].bbone_segments != 4, "Guest F3 armature.bendy_bones mutated GuestArm4C")
+
+    u_del0 = len(eng4c._undo_stack)
+    r_hdel = eng4c.execute_command("dispatch_f3_op", "HostDelCube", {"f3_op": "object.delete"})
+    _assert(r_hdel.ok and "HostDelCube" not in bpy.data.objects, f"Host F3 object.delete failed: {r_hdel.message}")
+    _assert(len(eng4c._undo_stack) == u_del0 + 1, f"Host F3 object.delete must push 1 undo snap ({u_del0} -> {len(eng4c._undo_stack)})")
+    _assert(eng4c.execute_command("undo", "", {}).ok and "HostDelCube" in bpy.data.objects, "Undo did not restore HostDelCube after F3 object.delete")
+
+    u_vp0 = len(eng4c._undo_stack)
+    _assert(eng4c.execute_command("viewport_action_op", "Cube", {"action": "cursor_to_world_origin"}).ok, "cursor_to_world_origin failed")
+    _assert(eng4c.execute_command("viewport_action_op", "Cube", {"action": "set_pivot_point", "pivot": "CURSOR"}).ok, "set_pivot_point failed")
+    _assert(len(eng4c._undo_stack) == u_vp0, f"Read-only viewport_action_op pushed bogus undo ({u_vp0} -> {len(eng4c._undo_stack)})")
+
+    # 4. op_link_sockets (invalid) and op_unlink_sockets (no match) preserve _undo_stack & _redo_stack
+    mat_u = bpy.data.materials.new("UndoNodeMatRev")
+    mat_u.use_nodes = True
+    c4.data.materials.clear()
+    c4.data.materials.append(mat_u)
+    nt_u = mat_u.node_tree
+    b1 = next(n for n in nt_u.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+    b1_name = b1.name
+    b2 = nt_u.nodes.new("ShaderNodeBsdfPrincipled"); b2.name = "BSDF2_Rev"
+    val_u = nt_u.nodes.new("ShaderNodeValue"); val_u.name = "Val_Rev"
+    r_lk_ok = eng4c.node_ops.op_link_sockets(
+        c4.name, {"tree_kind": "SHADER", "from_node": "Val_Rev", "from_socket": "Value", "to_node": "BSDF2_Rev", "to_socket": "Roughness"}
+    )
+    _assert(r_lk_ok.ok, f"Direct op_link_sockets failed: {r_lk_ok.message}")
+    _assert(eng4c.execute_command("undo", "", {}).ok, "Undo after direct op_link_sockets failed")
+    nt_after = bpy.data.objects["Cube"].active_material.node_tree
+    _assert(not any(lk.from_node.name == "Val_Rev" and lk.to_node.name == "BSDF2_Rev" for lk in nt_after.links), "Undo did not remove direct op_link_sockets link")
+    u_n0, r_n0 = len(eng4c._undo_stack), len(eng4c._redo_stack)
+    _assert(u_n0 > 0 and r_n0 > 0, f"Expected non-empty undo+redo before negative node_ops checks: u={u_n0}, r={r_n0}")
+    r_lk_bad = eng4c.node_ops.op_link_sockets(
+        c4.name, {"tree_kind": "SHADER", "from_node": b1_name, "from_socket": "BSDF", "to_node": "BSDF2_Rev", "to_socket": "Roughness"}
+    )
+    _assert(not r_lk_bad.ok, "Invalid SHADER->VALUE link must fail")
+    r_un_bad = eng4c.node_ops.op_unlink_sockets(
+        c4.name, {"tree_kind": "SHADER", "from_node": "NoSuchNode", "from_socket": "X", "to_node": "BSDF2_Rev", "to_socket": "Roughness"}
+    )
+    _assert(not r_un_bad.ok, "Unmatched op_unlink_sockets must fail")
+    _assert(len(eng4c._undo_stack) == u_n0 and len(eng4c._redo_stack) == r_n0, f"Failed node_ops mutated stacks: ({u_n0},{r_n0}) -> ({len(eng4c._undo_stack)},{len(eng4c._redo_stack)})")
+
+    # 5. Wave C CRITICAL #3: sculpt_stroke empty points + record_undo=True closes open drag-undo cleanly
+    u_sc0 = len(eng4c._undo_stack)
+    r_sc1 = eng4c.execute_command(
+        "sculpt_stroke",
+        "Cube",
+        {"brush": "draw", "points": [[0.0, 0.5, 0.0]], "normals": [[0.0, 1.0, 0.0]], "radius": 0.8, "strength": 0.3, "record_undo": False},
+    )
+    _assert(r_sc1.ok, f"Streaming sculpt_stroke packet 1 failed: {r_sc1.message}")
+    _assert(("sculpt_stroke", "Cube") in eng4c._open_drag_undo, "Streaming sculpt_stroke must open drag-undo transaction")
+    _assert(len(eng4c._undo_stack) == u_sc0 + 1, f"Expected +1 undo snap on first sculpt packet ({u_sc0} -> {len(eng4c._undo_stack)})")
+
+    # Empty points with record_undo=False or non-list points must still fail
+    r_sc_empty_no_undo = eng4c.execute_command("sculpt_stroke", "Cube", {"brush": "draw", "points": [], "record_undo": False})
+    _assert(not r_sc_empty_no_undo.ok, "Empty sculpt_stroke with record_undo=False must fail")
+    r_sc_bad_pts = eng4c.execute_command("sculpt_stroke", "Cube", {"brush": "draw", "points": "not_a_list", "record_undo": True})
+    _assert(not r_sc_bad_pts.ok, "Non-list sculpt_stroke points with record_undo=True must fail")
+
+    # Empty final commit marker closes open drag-undo cleanly without duplicating snapshot
+    r_sc_end = eng4c.execute_command("sculpt_stroke", "Cube", {"brush": "draw", "points": [], "record_undo": True})
+    _assert(r_sc_end.ok, f"sculpt_stroke empty commit marker failed: {r_sc_end.message}")
+    _assert(("sculpt_stroke", "Cube") not in eng4c._open_drag_undo, "Empty commit marker did not clear ('sculpt_stroke', 'Cube') from _open_drag_undo")
+    _assert(len(eng4c._undo_stack) == u_sc0 + 1, f"Empty commit marker pushed duplicate undo ({u_sc0 + 1} -> {len(eng4c._undo_stack)})")
+
+    # Subsequent stroke starts a separate undo step (does not merge into prior stroke!)
+    r_sc2 = eng4c.execute_command(
+        "sculpt_stroke",
+        "Cube",
+        {"brush": "draw", "points": [[0.0, 0.5, 0.0]], "normals": [[0.0, 1.0, 0.0]], "radius": 0.8, "strength": 0.3, "record_undo": False},
+    )
+    _assert(r_sc2.ok, f"Second sculpt_stroke packet failed: {r_sc2.message}")
+    _assert(len(eng4c._undo_stack) == u_sc0 + 2, f"Second sculpt stroke merged into prior undo step ({u_sc0 + 1} -> {len(eng4c._undo_stack)})")
+    r_sc2_end = eng4c.execute_command("sculpt_stroke", "Cube", {"brush": "draw", "points": [], "record_undo": True})
+    _assert(r_sc2_end.ok and ("sculpt_stroke", "Cube") not in eng4c._open_drag_undo, "Second empty commit marker failed")
+    # Redundant commit when no drag is open must not push a bogus empty undo snapshot
+    r_sc_redundant = eng4c.execute_command("sculpt_stroke", "Cube", {"brush": "draw", "points": [], "record_undo": True})
+    _assert(r_sc_redundant.ok and len(eng4c._undo_stack) == u_sc0 + 2, f"Redundant empty commit marker mutated undo stack ({u_sc0 + 2} -> {len(eng4c._undo_stack)})")
+
+
 def main() -> None:
     runner = TestRunner()
     runner.run("W1: Object & Scene Management", test_w1_object_and_scene_management)
@@ -3435,6 +6720,40 @@ def main() -> None:
     runner.run("Audit-Contract: Payload Contract, Radial Coverage & Duplicate Arms (SB-37)", test_audit_payload_contract_and_radial_coverage)
     runner.run("Audit-Sec5: Undo/Security/Selection/VSE/Payloads/NLA/Image/Revert Regressions", test_audit_section5_regressions)
     runner.run("PostAudit-F7: Headless Default, GUI Handoff .blend Round-Trip & Cleanup", test_post_audit_headless_gui_handoff)
+    runner.run("Phase2-WAB2-1: F7 Handoff Restore, Stale Cleanup, Host-Only File Ops & GUI Timer Resilience", test_phase2_wave_a_batch2_handoff_and_timer)
+    runner.run("Phase2-WAB2-2: Render Shutdown/Cancel, World Mode Validation & Host Worker Lifecycle", test_phase2_wave_a_batch2_render_world_and_worker)
+    runner.run("Phase2-WAB2-3: Review Fixes (Close Codes, Portal Gen, Non-Blocking Render Cancel & Cross-Thread Stop)", test_phase2_wave_a_batch2_review_fixes)
+    runner.run("Phase2-WB3A: P0-13 Undo/Redo Snapshot for Nodes, Animation (F-Curves/NLA/Drivers), Parenting & Constraints + Refresh Events", test_phase2_wb3a_p0_13_undo_redo_snapshot_expansion)
+    runner.run("Phase2-WB3B-1: 2K PNG SBTX, Paint Undo, Erase Alpha, Weight Paint Undo/VGroup/Posed Eval & Zero-Scale Safety", test_phase2_wb3b_paint_weight_and_zero_scale)
+    runner.run("Phase2-WB3B-2: F9 Schemas/Undo Guard, Mode Validation/Mapping, Exception Rollback, SBTX Surfacing & Repeat Last", test_phase2_wb3b_f9_modes_rollback_and_repeat)
+    runner.run("Phase2-WB3B-3: 6 Inspector RNA Write-Backs, World Rotate/Scale Elements, Camera Align & Auto-Key Timeline", test_phase2_wb3b_inspector_transform_cam_autokey)
+    runner.run("Phase2-WB4A-1: P0-18 deform_ops serialize_constraints targetless", test_phase2_wb4a_p0_18_serialize_targetless_constraints)
+    runner.run("Phase2-WB4A-2: P0-19 modifier_stack_ops apply_modifier_as_shapekey", test_phase2_wb4a_p0_19_apply_modifier_as_shapekey)
+    runner.run("Phase2-WB4A-3: P1-13 physics_ops no silent swallow", test_phase2_wb4a_p1_13_physics_no_silent_swallow)
+    runner.run("Phase2-WB4A-4: P1-19 slotted keyframe, bone, rna & shaderfx", test_phase2_wb4a_p1_19_slotted_keyframe_bone_rna_shaderfx)
+    runner.run("Phase2-WB4A-5: P1-20 deform_ops constraint dup/helper/apply", test_phase2_wb4a_p1_20_deform_constraint_ops)
+    runner.run("Phase2-WB4A-6: P1-21 mesh_extra_ops symmetrize/wireframe/sharp", test_phase2_wb4a_p1_21_mesh_extra_symmetrize_wireframe_sharp)
+    runner.run("Phase2-WB4A-7: P1-22 sculpt_paint_ext_ops & curves_sculpt", test_phase2_wb4a_p1_22_sculpt_paint_and_curves_ext)
+    runner.run("Phase2-WB4A-8: P1-28 rna_introspector GN panel & constraint catalog", test_phase2_wb4a_p1_28_gn_panel_and_constraint_catalog)
+    runner.run("Phase2-WB4A-9: P1-29 physics_ext_ops dynamic_paint & force_field", test_phase2_wb4a_p1_29_dynamic_paint_and_force_field)
+    runner.run("Phase2-WB4B-1: P0-02 convert_rotation_mode PoseBone 5.3 API", test_phase2_wb4b_p0_02_convert_rotation_mode_posebone)
+    runner.run("Phase2-WB4B-2: P1-23 armature_ext use_connect & bone_edit", test_phase2_wb4b_p1_23_armature_ext_use_connect_and_bone_edit)
+    runner.run("Phase2-WB4B-3: P1-24 gp3_ext_ops group/normalize/merge/reproject/outline", test_phase2_wb4b_p1_24_gp3_ext_ops)
+    runner.run("Phase2-WB4B-4: P1-25 vse_clip_ext_ops VSE & MovieClip 5.3 APIs", test_phase2_wb4b_p1_25_vse_and_clip_ext)
+    runner.run("Phase2-WB4B-5: P1-26 render_ext_ops view_layer/freestyle/light_linking/mixdown/bake", test_phase2_wb4b_p1_26_render_ext_ops)
+    runner.run("Phase2-WB4B-6: P1-27 object_types_ops LightProbePlane & PointCloud", test_phase2_wb4b_p1_27_object_types_ops)
+    runner.run("Phase2-WB4B-7: P1-43 set_fcurve_handle drag undo coalescing", test_phase2_wb4b_p1_43_fcurve_handle_drag_undo)
+    runner.run("Phase2-WB4B-8: P1-44 pose bone scale, bone_name filter & auto-key timeline", test_phase2_wb4b_p1_44_pose_bone_scale_bone_filter_and_autokey_timeline)
+    runner.run("Phase2-WB4C-1: P0-03 F3 dispatch security guards", test_phase2_wb4c_p0_03_f3_dispatch_security_guards)
+    runner.run("Phase2-WB4C-2: P1-17 & P0-01 blend_data_ops guards + handoff", test_phase2_wb4c_p1_17_p0_01_blend_data_ops_and_handoff)
+    runner.run("Phase2-WB4C-3: P1-17 delete_global removed_objects", test_phase2_wb4c_p1_17_delete_global_removed_objects)
+    runner.run("Phase2-WB4C-4: P1-08 node_registry_ext (nav, TEXTURE, swap_links)", test_phase2_wb4c_p1_08_node_registry_ext)
+    runner.run("Phase2-WB4C-5: P1-09 F3 catalog_bridge & allowlist", test_phase2_wb4c_p1_09_f3_catalog_bridge_and_allowlist)
+    runner.run("Phase2-WB4C-6: P1-11 info_log ok & timestamp", test_phase2_wb4c_p1_11_info_log_success_and_timestamp)
+    runner.run("Phase2-WB4C-7: P1-12 viewport_image_ops & library_link_append", test_phase2_wb4c_p1_12_viewport_image_and_library_ops)
+    runner.run("Phase2-WB4C-8: P1-28 & P1-42 node_ops panel & link validation", test_phase2_wb4c_p1_28_and_p1_42_node_ops)
+    runner.run("Phase2-WB-Rev: Fresh-Eyes Review Fixes (External Ops, Nested NodeGroups, Light Copy, F9 Attrs, GP3 Modes & Scale Drag)", test_phase2_wb_review_fixes)
+    runner.run("Phase2-WB-Rev-4ABC: Cross-Batch Review Fixes (4A Sculpt/RNA, 4B Host/Bake/Dict/Undo, 4C Wrangler/F3/VSE/NodeUndo)", test_phase2_wb_review_fixes_4abc)
     sys.exit(runner.summary())
 
 

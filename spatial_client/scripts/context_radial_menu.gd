@@ -18,6 +18,7 @@ const MenuCatalog = preload("res://scripts/menu_catalog.gd")
 
 signal radial_action_triggered(action_id: String, from_flick: bool)
 signal radial_slice_hovered(slice_idx: int)
+signal radial_closed(executed_action: String, was_aborted: bool)
 
 const RADIAL_RING_RADIUS: float = 0.308
 const RADIAL_DEADZONE_M: float = 0.095
@@ -116,7 +117,7 @@ func _header_for_context(target_kind: String) -> String:
 			return "WEIGHT TOOLS & LOCKS"
 		"pose_secondary":
 			return "POSE IN-BETWEENS & IK"
-		"gp3_secondary", "gp3_primitives":
+		"gp3", "gp3_draw", "gp3_secondary", "gp3_primitives":
 			return "GP3 SHAPES & ANIMATION"
 		"physics_quick":
 			return "PHYSICS QUICK EFFECTS"
@@ -146,6 +147,35 @@ func _header_for_context(target_kind: String) -> String:
 			return "MASKING • SPLINES"
 		_:
 			return "OBJECT MODE • %s" % _blender_sel_type
+
+
+static func resolve_secondary_kind(base_kind: String) -> String:
+	var kind: String = base_kind.to_lower().strip_edges()
+	match kind:
+		"object_secondary", "edit_secondary", "sculpt_secondary", "weight_secondary", "pose_secondary", "gp3_secondary":
+			return kind
+		"edit", "curve_edit":
+			return "edit_secondary"
+		"sculpt", "curves_sculpt":
+			return "sculpt_secondary"
+		"weight_paint":
+			return "weight_secondary"
+		"pose", "armature_pose":
+			return "pose_secondary"
+		"gp3", "gp3_draw", "gp3_primitives":
+			return "gp3_secondary"
+		"physics_quick":
+			return "physics_quick"
+		"clip_track":
+			return "clip_mask"
+		"clip_mask":
+			return "clip_track"
+		"timeline_dopesheet", "animation":
+			return "graph_editor"
+		"graph_editor":
+			return "nla_editor"
+		_:
+			return "object_secondary"
 
 
 static func _compute_view_aligned_basis(anchor_xform: Transform3D, camera_pos: Vector3) -> Basis:
@@ -193,11 +223,15 @@ func open_radial(anchor_xform: Transform3D, target_kind: String = "object", came
 func resolve_eyes_free_flick(
 	open_xform: Transform3D,
 	release_xform: Transform3D,
-	target_kind: String,
+	target_kind: String = "",
 	camera_pos: Vector3 = Vector3.ZERO,
 	stick_peak: Vector2 = Vector2.ZERO
 ) -> String:
 	var kind: String = target_kind.to_lower().strip_edges()
+	if kind.is_empty():
+		kind = _active_kind
+	if is_open() and _active_kind.ends_with("_secondary") and not kind.ends_with("_secondary"):
+		kind = _active_kind
 	var items: Array[Dictionary] = get_items_for_context(kind)
 	if items.is_empty():
 		return ""
@@ -304,6 +338,7 @@ func close_radial(execute: bool = true) -> String:
 		if not fired.is_empty():
 			radial_action_triggered.emit(fired, false)
 	_context_highlight_idx = -1
+	radial_closed.emit(fired, not execute)
 	return fired
 
 

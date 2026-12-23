@@ -162,7 +162,7 @@ class MeshExtraOpsHandler:
                 angle = params.get("angle", 30.0)
                 sharp_edges = []
                 for edge in bm.edges:
-                    if edge.calc_face_angle() > math.radians(angle):
+                    if len(edge.link_faces) == 2 and edge.calc_face_angle(0.0) > math.radians(angle):
                         sharp_edges.append(edge.index)
                 edges_sel = set(sharp_edges)
                 # Update verts from edges
@@ -417,15 +417,24 @@ class MeshExtraOpsHandler:
                     bmesh.ops.delete(bm, geom=hull['geom_unused'], context='VERTS')
                 
             elif action == "symmetrize":
-                # Symmetrize mesh
-                direction = params.get("direction", "negative_x")
-                threshold = params.get("threshold", 0.0001)
-                
+                # Symmetrize mesh (Blender 5.3 bmesh.ops.symmetrize uses '-X','-Y','-Z','X','Y','Z' and dist=)
+                dir_map = {
+                    "negative_x": "-X", "-x": "-X", "neg_x": "-X",
+                    "positive_x": "X", "+x": "X", "pos_x": "X", "x": "X",
+                    "negative_y": "-Y", "-y": "-Y", "neg_y": "-Y",
+                    "positive_y": "Y", "+y": "Y", "pos_y": "Y", "y": "Y",
+                    "negative_z": "-Z", "-z": "-Z", "neg_z": "-Z",
+                    "positive_z": "Z", "+z": "Z", "pos_z": "Z", "z": "Z",
+                }
+                raw_dir = str(params.get("direction", "negative_x")).strip().lower()
+                bm_dir = dir_map.get(raw_dir, "-X")
+                threshold = float(params.get("threshold", params.get("dist", 0.0001)))
+
                 bmesh.ops.symmetrize(
                     bm,
                     input=bm.verts[:] + bm.edges[:] + bm.faces[:],
-                    direction=direction,
-                    threshold=threshold
+                    direction=bm_dir,
+                    dist=threshold,
                 )
                 
             elif action == "normals":
@@ -496,9 +505,9 @@ class MeshExtraOpsHandler:
                 bmesh.ops.wireframe(
                     bm,
                     faces=selected_faces,
-                    thickness=thickness,
-                    offset=0.0,
-                    replace_faces=True
+                    thickness=float(thickness),
+                    offset=float(params.get("offset", 0.0)),
+                    use_replace=bool(params.get("use_replace", params.get("replace_faces", True))),
                 )
                 
             elif action == "randomize_verts":

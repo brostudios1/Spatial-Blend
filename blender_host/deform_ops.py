@@ -18,10 +18,12 @@ from typing import Any
 
 try:
     import bpy
+    from mathutils import Matrix
 
     HAS_BPY = True
 except ImportError:
     bpy = None  # type: ignore[assignment]
+    Matrix = None  # type: ignore[assignment]
     HAS_BPY = False
 
 
@@ -389,11 +391,11 @@ class DeformOpsHandler:
         if obj is None or con is None:
             return OpResult(False, "constraint_duplicate", object_id, f"Constraint '{cname}' not found", self.engine.revision, [], [])
         self.engine._push_undo()
-        new_con = ccoll.copy(con, f"{con.name}.001")
+        new_con = ccoll.copy(con)
         self.engine._view_layer().update()
         self.engine.revision += 1
         dirty = [obj.name] if obj.type == "MESH" else (self.engine.rig_ops._find_skinned_children(obj) if obj.type == "ARMATURE" else [])
-        return OpResult(True, "constraint_duplicate", obj.name, f"Duplicated constraint '{con.name}' on {label}", self.engine.revision, dirty, [])
+        return OpResult(True, "constraint_duplicate", obj.name, f"Duplicated constraint '{con.name}' as '{new_con.name}' on {label}", self.engine.revision, dirty, [])
 
     def op_constraint_apply(self, object_id: str, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
@@ -415,11 +417,12 @@ class DeformOpsHandler:
                 if pb:
                     eval_pb = pb.id_data.evaluated_get(depsgraph).pose.bones[bone_name]
                     pb.matrix = eval_pb.matrix
+        applied_name = con.name
         ccoll.remove(con)
         self.engine._view_layer().update()
         self.engine.revision += 1
         dirty = [obj.name] if obj.type == "MESH" else (self.engine.rig_ops._find_skinned_children(obj) if obj.type == "ARMATURE" else [])
-        return OpResult(True, "constraint_apply", obj.name, f"Applied constraint '{con.name}' on {label}", self.engine.revision, dirty, [])
+        return OpResult(True, "constraint_apply", obj.name, f"Applied constraint '{applied_name}' on {label}", self.engine.revision, dirty, [])
 
     def op_constraint_copy_to_selected(self, object_id: str, params: dict[str, Any]) -> Any:
         from mesh_ops import OpResult
@@ -465,7 +468,8 @@ class DeformOpsHandler:
             if op_type == "set_inverse":
                 con.set_inverse_pending = True
             elif op_type == "clear_inverse":
-                con.clear_inverse_pending = True
+                con.inverse_matrix = Matrix.Identity(4)
+                con.set_inverse_pending = False
         elif con.type == "OBJECT_SOLVER":
             if op_type == "set_inverse" and hasattr(con, "set_inverse_pending"):
                 con.set_inverse_pending = True
@@ -580,12 +584,13 @@ class DeformOpsHandler:
         if hasattr(owner, "constraints"):
             for con in owner.constraints:
                 card = rna_introspector.introspect_constraint_card(owner, con, is_bone=False)
+                target_obj = getattr(con, "target", None)
                 serialized = {
                     "name": con.name,
                     "type": con.type,
                     "enabled": con.enabled,
                     "influence": con.influence,
-                    "target": con.target.name if con.target else "",
+                    "target": target_obj.name if target_obj else "",
                     "subtarget": con.subtarget if hasattr(con, "subtarget") else "",
                     "owner_space": con.owner_space if hasattr(con, "owner_space") else "",
                     "target_space": con.target_space if hasattr(con, "target_space") else "",

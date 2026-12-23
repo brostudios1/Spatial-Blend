@@ -46,94 +46,207 @@ class SculptPaintExtOpsHandler:
     )
     
     def op_sculpt_extended(self, object_id: str, params: dict) -> OpResult:
-        """Execute extended sculpt operations with 34 brushes and filters"""
+        """Execute extended sculpt operations with 34 brushes and filters (Blender 5.3 headless-safe)."""
+        rev = self.engine.revision if self.engine else 0
         try:
             obj = bpy.data.objects.get(object_id)
             if not obj or obj.type != 'MESH':
-                return OpResult(False, f"Invalid mesh object: {object_id}")
-            
-            # Get brush type
+                return OpResult(False, "sculpt_extended", object_id, f"Invalid mesh object: {object_id}", rev, [], [])
+
             brush_type = params.get("brush_type", "draw")
             if brush_type not in self.SCULPT_BRUSHES_34:
-                return OpResult(False, "sculpt_extended", object_id, f"Invalid brush type: {brush_type}")
+                return OpResult(False, "sculpt_extended", object_id, f"Invalid brush type: {brush_type}", rev, [], [])
 
-            # Handle headless-safe sculpt actions before entering SCULPT mode (avoids C++ NULL View3D crash)
+            prev_mode = obj.mode
+
+            # Handle headless-safe sculpt actions without leaving object stuck in SCULPT mode
             action = params.get("action")
             if action in (
                 "list_brushes", "mesh_filter",
                 "mask_clear", "mask_fill", "mask_invert", "mask_expand",
-                "face_set_from_masked", "face_set_from_visible",
-                "auto_mask_set", "color_filter", "voxel_size_set", "multires_level_set",
+                "face_set_from_masked", "face_set_from_visible", "face_set_expand",
+                "auto_mask_set", "color_filter", "voxel_size_set",
+                "multires_level_set", "multires_set_level", "multires_subdivide",
+                "cloth_filter", "trim_box", "trim_lasso", "line_project", "dyntopo_config",
             ):
                 return self._handle_sculpt_action(obj, action, params)
 
-            # Ensure sculpt mode
+            # Configure sculpt brush settings, always restoring prev_mode via try/finally
             bpy.context.view_layer.objects.active = obj
-            if obj.mode != 'SCULPT':
-                try:
-                    bpy.ops.object.mode_set(mode='SCULPT')
-                except Exception:
-                    pass
-            
-            # Configure brush settings (Blender 5.3 uses sculpt_brush_type, not removed sculpt_tool)
-            brush = getattr(bpy.context.tool_settings.sculpt, "brush", None)
-            if brush is not None:
-                btype_up = str(brush_type).upper()
-                if hasattr(brush, "sculpt_brush_type"):
+            mode_changed = False
+            try:
+                if obj.mode != 'SCULPT':
                     try:
-                        brush.sculpt_brush_type = btype_up
+                        bpy.ops.object.mode_set(mode='SCULPT')
+                        mode_changed = True
+                    except Exception as exc:
+                        return OpResult(
+                            False, "sculpt_extended", object_id,
+                            f"Failed to enter SCULPT mode: {exc}", rev, [], [], error=str(exc),
+                        )
+
+                # Configure brush settings (Blender 5.3: sculpt_brush_type + curve_distance_falloff_preset)
+                brush = getattr(bpy.context.tool_settings.sculpt, "brush", None)
+                if brush is None:
+                    for b in bpy.data.brushes:
+                        if getattr(b, "use_paint_sculpt", False):
+                            brush = b
+                            try:
+                                bpy.context.tool_settings.sculpt.brush = b
+                            except Exception:
+                                pass
+                            break
+
+                if brush is not None:
+                    btype_up = str(brush_type).upper()
+                    if hasattr(brush, "sculpt_brush_type"):
+                        valid_bt = {e.identifier for e in brush.bl_rna.properties["sculpt_brush_type"].enum_items}
+                        if btype_up in valid_bt:
+                            brush.sculpt_brush_type = btype_up
+
+                    falloff = str(params.get("falloff", "SMOOTH")).upper()
+                    if hasattr(brush, "curve_distance_falloff_preset"):
+                        valid_fo = {
+                            e.identifier for e in brush.bl_rna.properties["curve_distance_falloff_preset"].enum_items
+                        }
+                        if falloff in valid_fo:
+                            brush.curve_distance_falloff_preset = falloff
+
+                    falloff_shape = str(params.get("falloff_shape", "")).upper()
+                    if falloff_shape in ("SPHERE", "PROJECTED") and hasattr(brush, "falloff_shape"):
+                        brush.falloff_shape = falloff_shape
+
+                    if hasattr(brush, "use_automasking_topology"):
+                        brush.use_automasking_topology = bool(params.get("auto_mask_topology", False))
+                    if hasattr(brush, "use_automasking_face_sets"):
+                        brush.use_automasking_face_sets = bool(params.get("auto_mask_face_sets", False))
+                    if hasattr(brush, "use_frontface"):
+                        brush.use_frontface = bool(params.get("front_faces_only", False))
+
+                if action:
+                    return self._handle_sculpt_action(obj, action, params)
+
+                # Apply sculpt stroke if coordinates provided
+                if "location" in params:
+                    strength = float(params.get("strength", 1.0))
+                    radius = float(params.get("radius", 0.28))
+                    pressure = float(params.get("pressure", max(0.05, min(1.0, strength))))
+                    invert = bool(params.get("invert", False))
+                    delta = params.get("delta")
+                    dyntopo = bool(params.get("dyntopo", obj.get("sb_dyntopo_enabled", False)))
+
+                    headless = bool(bpy.app.background)
+                    if not headless:
+                        try:
+                            headless = not bpy.ops.sculpt.brush_stroke.poll()
+                        except Exception:
+                            headless = True
+
+                    if headless:
+                        if obj.mode != 'OBJECT':
+                            bpy.ops.object.mode_set(mode='OBJECT')
+
+                        if self.engine is not None and hasattr(self.engine, "sculpt_draw"):
+                            alias_map = {
+                                "sculpt_inflate": "inflate", "inflate": "inflate",
+                                "draw_sharp": "crease", "crease": "crease",
+                                "clay": "clay_strips", "clay_strips": "clay_strips",
+                                "sculpt_smooth": "smooth", "smooth": "smooth",
+                                "blur": "smooth", "soften": "smooth",
+                                "sculpt_grab": "grab", "grab": "grab",
+                                "elastic_deform": "grab", "snake_hook": "grab",
+                                "pose": "grab", "nudge": "grab", "thumbs": "grab",
+                                "sculpt_pinch": "pinch", "pinch": "pinch",
+                                "mask": "mask",
+                            }
+                            stroke_brush = alias_map.get(str(brush_type).lower(), "draw")
+                            stroke_params: dict[str, object] = {
+                                "brush": stroke_brush,
+                                "points": [list(params["location"])],
+                                "radius": radius,
+                                "strength": strength,
+                                "pressure": pressure,
+                                "invert": invert,
+                                "dyntopo": dyntopo,
+                                "automask_topology": bool(params.get("automask_topology", params.get("auto_mask_topology", False))),
+                                "automask_boundary": bool(params.get("automask_boundary", params.get("auto_mask_boundary", False))),
+                            }
+                            if delta is not None:
+                                stroke_params["delta"] = list(delta) if isinstance(delta, (list, tuple)) else delta
+                            for fwd_key in ("normals", "symmetry_x", "symmetry_y", "symmetry_z", "symmetry_axes", "record_undo"):
+                                if fwd_key in params:
+                                    stroke_params[fwd_key] = params[fwd_key]
+                            res = self.engine.sculpt_draw.op_sculpt_stroke(obj.name, stroke_params)
+                            if res.ok:
+                                return OpResult(
+                                    True, "sculpt_extended", obj.name,
+                                    f"Sculpt stroke '{stroke_brush}' applied",
+                                    self.engine.revision, [obj.name], [],
+                                )
+                            return OpResult(
+                                False, "sculpt_extended", obj.name,
+                                f"Sculpt stroke failed: {res.message}",
+                                self.engine.revision, [], [], error=res.error or res.message,
+                            )
+
+                        # Direct BMesh fallback when engine.sculpt_draw is unavailable
+                        bm = bmesh.new()
+                        try:
+                            bm.from_mesh(obj.data)
+                            bm.normal_update()
+                            center = obj.matrix_world.inverted_safe() @ Vector(godot_vec_to_blender(params["location"]))
+                            r2 = max(1e-6, radius * radius)
+                            sign = -1.0 if invert else 1.0
+                            for v in bm.verts:
+                                d2 = (v.co - center).length_squared
+                                if d2 > r2:
+                                    continue
+                                falloff_w = 1.0 - math.sqrt(d2) / max(1e-6, radius)
+                                n = v.normal if v.normal.length_squared > 1e-12 else Vector((0.0, 0.0, 1.0))
+                                v.co += n.normalized() * (radius * 0.1 * falloff_w * strength * sign)
+                            bm.normal_update()
+                            bm.to_mesh(obj.data)
+                            obj.data.update()
+                        finally:
+                            bm.free()
+                        if self.engine is not None:
+                            self.engine.revision += 1
+                        return OpResult(
+                            True, "sculpt_extended", obj.name,
+                            f"Sculpt stroke '{brush_type}' applied",
+                            self.engine.revision if self.engine else 0, [obj.name], [],
+                        )
+
+                    location = godot_vec_to_blender(params["location"])
+                    try:
+                        bpy.ops.sculpt.brush_stroke(
+                            stroke=[{"location": location, "pressure": pressure}],
+                            mode='NORMAL',
+                        )
+                    except Exception as exc:
+                        return OpResult(
+                            False, "sculpt_extended", object_id,
+                            f"Sculpt brush stroke failed: {exc}", rev, [], [], error=str(exc),
+                        )
+
+                return OpResult(
+                    True, "sculpt_extended", object_id,
+                    f"Sculpt operation '{brush_type}' applied",
+                    self.engine.revision if self.engine else 0, [obj.name], [],
+                )
+            finally:
+                if (mode_changed or obj.mode != prev_mode) and obj.mode != prev_mode:
+                    try:
+                        bpy.context.view_layer.objects.active = obj
+                        bpy.ops.object.mode_set(mode=prev_mode)
                     except Exception:
                         pass
-                elif hasattr(brush, "sculpt_tool"):
-                    try:
-                        brush.sculpt_tool = btype_up
-                    except Exception:
-                        pass
-                
-                # Falloff settings
-                falloff_map = {
-                    "SMOOTH": 'SMOOTH',
-                    "SPHERE": 'SPHERE', 
-                    "ROOT": 'ROOT',
-                    "SHARP": 'SHARP',
-                    "CONSTANT": 'CONSTANT'
-                }
-                falloff = str(params.get("falloff", "SMOOTH")).upper()
-                if falloff in falloff_map and hasattr(brush, "falloff_shape"):
-                    try:
-                        brush.falloff_shape = falloff_map[falloff]
-                    except Exception:
-                        pass
-                
-                # Auto-masking
-                if hasattr(brush, "use_automasking_topology"):
-                    brush.use_automasking_topology = bool(params.get("auto_mask_topology", False))
-                if hasattr(brush, "use_automasking_face_sets"):
-                    brush.use_automasking_face_sets = bool(params.get("auto_mask_face_sets", False))
-                if hasattr(brush, "use_frontface"):
-                    brush.use_frontface = bool(params.get("front_faces_only", False))
-            
-            # Handle sculpt filters and gestures
-            action = params.get("action")
-            if action:
-                return self._handle_sculpt_action(obj, action, params)
-            
-            # Apply sculpt stroke if coordinates provided
-            if "location" in params:
-                location = godot_vec_to_blender(params["location"])
-                strength = params.get("strength", 1.0)
-                try:
-                    bpy.ops.sculpt.brush_stroke(
-                        stroke=[{"location": location, "pressure": strength}],
-                        mode='NORMAL'
-                    )
-                except Exception as exc:
-                    return OpResult(False, "sculpt_extended", object_id, f"Sculpt brush stroke failed: {exc}", self.engine.revision if self.engine else 0, [], [], error=str(exc))
-            
-            return OpResult(True, "sculpt_extended", object_id, f"Sculpt operation '{brush_type}' applied", dirty_objects=[obj.name])
-            
+
         except Exception as e:
-            return OpResult(False, "sculpt_extended", object_id, f"Sculpt operation failed: {str(e)}")
+            return OpResult(
+                False, "sculpt_extended", object_id,
+                f"Sculpt operation failed: {str(e)}", rev, [], [], error=str(e),
+            )
     
     def _handle_sculpt_action(self, obj, action: str, params: dict) -> OpResult:
         """Handle sculpt filters, gestures, masks, face sets & config (headless-safe)."""
@@ -286,39 +399,278 @@ class SculptPaintExtOpsHandler:
                     obj.data.remesh_voxel_size = vs
                 return OpResult(True, "sculpt_extended", obj.name, f"Voxel size set to {vs}", dirty_objects=[obj.name])
 
-            if action == "multires_level_set":
-                level = max(0, min(6, int(params.get("level", 0))))
+            if action in ("multires_level_set", "multires_set_level"):
+                level = max(0, min(6, int(params.get("level", params.get("levels", 0)))))
                 mod = next((m for m in obj.modifiers if m.type == 'MULTIRES'), None)
                 if mod is None:
                     return OpResult(False, "sculpt_extended", obj.name, "No MULTIRES modifier found")
                 for prop in ("levels", "sculpt_levels", "render_levels"):
                     if hasattr(mod, prop):
-                        try:
-                            setattr(mod, prop, level)
-                        except Exception:
-                            pass
+                        setattr(mod, prop, level)
                 return OpResult(True, "sculpt_extended", obj.name, f"Multires level set to {level}", dirty_objects=[obj.name])
 
+            if action == "multires_subdivide":
+                mod = next((m for m in obj.modifiers if m.type == 'MULTIRES'), None)
+                if mod is None:
+                    mod = obj.modifiers.new(name="Multires", type='MULTIRES')
+                subdiv_mode = str(params.get("subdiv_mode", "CATMULL_CLARK")).upper()
+                if subdiv_mode not in ("CATMULL_CLARK", "SIMPLE", "LINEAR"):
+                    subdiv_mode = "CATMULL_CLARK"
+                prev_mode = obj.mode
+                try:
+                    bpy.context.view_layer.objects.active = obj
+                    if obj.mode != 'OBJECT':
+                        bpy.ops.object.mode_set(mode='OBJECT')
+                    with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
+                        bpy.ops.object.multires_subdivide(modifier=mod.name, mode=subdiv_mode)
+                finally:
+                    if obj.mode != prev_mode:
+                        try:
+                            bpy.context.view_layer.objects.active = obj
+                            bpy.ops.object.mode_set(mode=prev_mode)
+                        except Exception:
+                            pass
+                if self.engine is not None:
+                    self.engine.revision += 1
+                return OpResult(True, "sculpt_extended", obj.name, f"Multires subdivided ({subdiv_mode})", dirty_objects=[obj.name])
+
+            if action == "face_set_expand":
+                iterations = max(1, int(params.get("iterations", 1)))
+                mesh = obj.data
+                n_polys = len(mesh.polygons)
+                if n_polys == 0:
+                    return OpResult(False, "sculpt_extended", obj.name, "Mesh has no polygons")
+                fs_attr = mesh.attributes.get(".sculpt_face_set") or mesh.attributes.new(
+                    name=".sculpt_face_set", type='INT', domain='FACE'
+                )
+                ids = [int(fs_attr.data[i].value) for i in range(n_polys)]
+                if "face_set_id" in params:
+                    target_id = int(params["face_set_id"])
+                else:
+                    uniq = set(ids)
+                    if len(uniq) > 1:
+                        target_id = max(uniq)
+                    else:
+                        target_id = (ids[0] + 1) if ids else 1
+                        ids[0] = target_id
+                # Build shared-edge face adjacency
+                edge_faces: dict[tuple[int, int], list[int]] = {}
+                for poly in mesh.polygons:
+                    for ek in poly.edge_keys:
+                        edge_faces.setdefault(ek, []).append(poly.index)
+                adj: dict[int, set[int]] = {i: set() for i in range(n_polys)}
+                for flist in edge_faces.values():
+                    if len(flist) >= 2:
+                        for fi in flist:
+                            for fj in flist:
+                                if fi != fj:
+                                    adj[fi].add(fj)
+                for _ in range(iterations):
+                    frontier = [i for i, val in enumerate(ids) if val == target_id]
+                    if not frontier:
+                        break
+                    for fi in frontier:
+                        for nb in adj[fi]:
+                            ids[nb] = target_id
+                for i, val in enumerate(ids):
+                    fs_attr.data[i].value = val
+                mesh.update()
+                if self.engine is not None:
+                    self.engine.revision += 1
+                return OpResult(True, "sculpt_extended", obj.name, f"Face set {target_id} expanded ({iterations})", dirty_objects=[obj.name])
+
+            if action == "line_project":
+                plane_co = Vector(params.get("plane_co", (0.0, 0.0, 0.0)))
+                plane_no = Vector(params.get("plane_no", (1.0, 0.0, 0.0)))
+                if plane_no.length < 1e-9:
+                    plane_no = Vector((1.0, 0.0, 0.0))
+                plane_no.normalize()
+                flip = bool(params.get("flip", False))
+                prev_mode = obj.mode
+                try:
+                    if prev_mode != 'OBJECT':
+                        bpy.context.view_layer.objects.active = obj
+                        bpy.ops.object.mode_set(mode='OBJECT')
+                    bm = bmesh.new()
+                    try:
+                        bm.from_mesh(obj.data)
+                        for v in bm.verts:
+                            d = (v.co - plane_co).dot(plane_no)
+                            if (d < 0.0) if flip else (d > 0.0):
+                                v.co -= plane_no * d
+                        bm.normal_update()
+                        bm.to_mesh(obj.data)
+                    finally:
+                        bm.free()
+                    obj.data.update()
+                finally:
+                    if obj.mode != prev_mode:
+                        try:
+                            bpy.context.view_layer.objects.active = obj
+                            bpy.ops.object.mode_set(mode=prev_mode)
+                        except Exception:
+                            pass
+                if self.engine is not None:
+                    self.engine.revision += 1
+                return OpResult(True, "sculpt_extended", obj.name, "Line project applied", dirty_objects=[obj.name])
+
             if action == "cloth_filter":
-                bpy.ops.sculpt.cloth_filter(type=params.get("cloth_type", "GRAVITY"))
-            elif action == "face_set_expand":
-                bpy.ops.sculpt.face_set_expand()
-            elif action == "trim_box":
-                bpy.ops.sculpt.trim_box_gesture()
-            elif action == "trim_lasso":
-                bpy.ops.sculpt.trim_lasso_gesture()
-            elif action == "line_project":
-                bpy.ops.sculpt.line_project()
-            elif action == "multires_subdivide":
-                bpy.ops.sculpt.multires_subdivide()
-            elif action == "multires_set_level":
-                bpy.ops.sculpt.multires_set_level(level=params.get("level", 1))
-            elif action == "dyntopo_config":
-                bpy.ops.sculpt.dynamic_topology_toggle()
-            else:
-                return OpResult(False, "sculpt_extended", obj.name, f"Unknown sculpt action: {action}")
-            
-            return OpResult(True, "sculpt_extended", obj.name, f"Sculpt action '{action}' executed", dirty_objects=[obj.name])
+                ctype = str(params.get("cloth_type", "GRAVITY")).upper()
+                if ctype not in ("GRAVITY", "INFLATE", "EXPAND", "PINCH", "SCALE"):
+                    ctype = "GRAVITY"
+                strength = float(params.get("strength", 0.1))
+                prev_mode = obj.mode
+                try:
+                    if prev_mode != 'OBJECT':
+                        bpy.context.view_layer.objects.active = obj
+                        bpy.ops.object.mode_set(mode='OBJECT')
+                    mask_attr = obj.data.attributes.get(".sculpt_mask")
+                    mask_vals = (
+                        [float(mask_attr.data[i].value) for i in range(len(obj.data.vertices))]
+                        if mask_attr is not None and len(mask_attr.data) == len(obj.data.vertices)
+                        else None
+                    )
+                    bm = bmesh.new()
+                    try:
+                        bm.from_mesh(obj.data)
+                        bm.verts.ensure_lookup_table()
+                        bm.normal_update()
+                        unmasked_verts = []
+                        for v in bm.verts:
+                            w = 1.0 - max(0.0, min(1.0, mask_vals[v.index])) if mask_vals is not None else 1.0
+                            if w <= 1e-4:
+                                continue
+                            unmasked_verts.append(v)
+                            if ctype == "GRAVITY":
+                                v.co.z -= strength * w
+                            elif ctype == "INFLATE":
+                                v.co += v.normal * (strength * w)
+                            elif ctype == "EXPAND":
+                                v.co += v.normal * (strength * 0.5 * w)
+                            elif ctype == "PINCH":
+                                v.co -= v.normal * (strength * 0.5 * w)
+                            elif ctype == "SCALE":
+                                v.co *= (1.0 + strength * w)
+                        if unmasked_verts:
+                            bmesh.ops.smooth_vert(
+                                bm, verts=unmasked_verts, factor=0.25,
+                                use_axis_x=True, use_axis_y=True, use_axis_z=True,
+                            )
+                        bm.normal_update()
+                        bm.to_mesh(obj.data)
+                    finally:
+                        bm.free()
+                    obj.data.update()
+                finally:
+                    if obj.mode != prev_mode:
+                        try:
+                            bpy.context.view_layer.objects.active = obj
+                            bpy.ops.object.mode_set(mode=prev_mode)
+                        except Exception:
+                            pass
+                if self.engine is not None:
+                    self.engine.revision += 1
+                return OpResult(True, "sculpt_extended", obj.name, f"Cloth filter '{ctype}' applied", dirty_objects=[obj.name])
+
+            if action == "trim_box":
+                prev_mode = obj.mode
+                try:
+                    if prev_mode != 'OBJECT':
+                        bpy.context.view_layer.objects.active = obj
+                        bpy.ops.object.mode_set(mode='OBJECT')
+                    bm = bmesh.new()
+                    try:
+                        bm.from_mesh(obj.data)
+                        if "box_min" in params and "box_max" in params:
+                            bmin = Vector(params["box_min"])
+                            bmax = Vector(params["box_max"])
+                            plane_co = (bmin + bmax) * 0.5
+                            plane_no = Vector((1.0, 0.0, 0.0))
+                        else:
+                            xs = [v.co.x for v in bm.verts] or [0.0]
+                            plane_co = Vector((min(xs) + (max(xs) - min(xs)) * 0.75, 0.0, 0.0))
+                            plane_no = Vector((1.0, 0.0, 0.0))
+                        res_bisect = bmesh.ops.bisect_plane(
+                            bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
+                            plane_co=plane_co, plane_no=plane_no,
+                            clear_outer=True,
+                        )
+                        cut_edges = [g for g in res_bisect.get("geom_cut", []) if isinstance(g, bmesh.types.BMEdge)]
+                        if cut_edges:
+                            bmesh.ops.contextual_create(bm, geom=cut_edges)
+                        bm.normal_update()
+                        bm.to_mesh(obj.data)
+                    finally:
+                        bm.free()
+                    obj.data.update()
+                finally:
+                    if obj.mode != prev_mode:
+                        try:
+                            bpy.context.view_layer.objects.active = obj
+                            bpy.ops.object.mode_set(mode=prev_mode)
+                        except Exception:
+                            pass
+                if self.engine is not None:
+                    self.engine.revision += 1
+                return OpResult(True, "sculpt_extended", obj.name, "Trim box applied", dirty_objects=[obj.name])
+
+            if action == "trim_lasso":
+                prev_mode = obj.mode
+                try:
+                    if prev_mode != 'OBJECT':
+                        bpy.context.view_layer.objects.active = obj
+                        bpy.ops.object.mode_set(mode='OBJECT')
+                    bm = bmesh.new()
+                    try:
+                        bm.from_mesh(obj.data)
+                        if "center" in params:
+                            plane_co = Vector(params["center"])
+                            plane_no = Vector((0.0, 1.0, 0.0))
+                        else:
+                            ys = [v.co.y for v in bm.verts] or [0.0]
+                            plane_co = Vector((0.0, min(ys) + (max(ys) - min(ys)) * 0.75, 0.0))
+                            plane_no = Vector((0.0, 1.0, 0.0))
+                        res_bisect = bmesh.ops.bisect_plane(
+                            bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
+                            plane_co=plane_co, plane_no=plane_no,
+                            clear_outer=True,
+                        )
+                        cut_edges = [g for g in res_bisect.get("geom_cut", []) if isinstance(g, bmesh.types.BMEdge)]
+                        if cut_edges:
+                            bmesh.ops.contextual_create(bm, geom=cut_edges)
+                        bm.normal_update()
+                        bm.to_mesh(obj.data)
+                    finally:
+                        bm.free()
+                    obj.data.update()
+                finally:
+                    if obj.mode != prev_mode:
+                        try:
+                            bpy.context.view_layer.objects.active = obj
+                            bpy.ops.object.mode_set(mode=prev_mode)
+                        except Exception:
+                            pass
+                if self.engine is not None:
+                    self.engine.revision += 1
+                return OpResult(True, "sculpt_extended", obj.name, "Trim lasso applied", dirty_objects=[obj.name])
+
+            if action == "dyntopo_config":
+                ts = bpy.context.tool_settings.sculpt
+                for key in (
+                    "detail_size", "detail_percent", "constant_detail_resolution",
+                    "detail_refine_method", "detail_type_method",
+                ):
+                    if key in params and hasattr(ts, key):
+                        setattr(ts, key, params[key])
+                if not bpy.app.background and bpy.ops.sculpt.dynamic_topology_toggle.poll():
+                    bpy.ops.sculpt.dynamic_topology_toggle()
+                else:
+                    obj["sb_dyntopo_enabled"] = bool(
+                        params.get("enabled", not obj.get("sb_dyntopo_enabled", False))
+                    )
+                return OpResult(True, "sculpt_extended", obj.name, "Dyntopo configured", dirty_objects=[obj.name])
+
+            return OpResult(False, "sculpt_extended", obj.name, f"Unknown sculpt action: {action}")
         except Exception as e:
             return OpResult(False, "sculpt_extended", obj.name, f"Sculpt action failed: {str(e)}")
     
@@ -366,7 +718,9 @@ class SculptPaintExtOpsHandler:
                         p_next = Vector(pos_attr.data[i + 1].vector)
                         p = p.lerp((p_prev + p_next) * 0.5, falloff)
                     pos_attr.data[i].vector = p
-                curves.update()
+                curves.update_tag()
+                if bpy.context.view_layer is not None:
+                    bpy.context.view_layer.update()
 
             if self.engine is not None:
                 self.engine.revision += 1

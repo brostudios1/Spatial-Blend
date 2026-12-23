@@ -143,14 +143,38 @@ func get_selection_centroid_world(object_id: String, mode: String = "") -> Dicti
 	return {"valid": true, "pos": _target_node.global_transform * (acc / float(cnt))}
 
 
+func clear_cache() -> void:
+	_cache.clear()
+	_active_object_id = ""
+	_target_node = null
+	visible = false
+	_refresh_active_visuals()
+
+
+static func peek_sbtp_object_id(packet: PackedByteArray) -> String:
+	if packet.size() < SBTP_HEADER_SIZE:
+		return ""
+	if packet[0] != 0x53 or packet[1] != 0x42 or packet[2] != 0x54 or packet[3] != 0x50:
+		return ""
+	var name_len: int = packet.decode_u16(6)
+	if name_len <= 0:
+		return ""
+	var name_padded: int = name_len + ((4 - (name_len % 4)) % 4)
+	if packet.size() < SBTP_HEADER_SIZE + name_padded:
+		return ""
+	return packet.slice(SBTP_HEADER_SIZE, SBTP_HEADER_SIZE + name_len).get_string_from_utf8()
+
+
 ## Decode an SBTP v1 binary packet from Blender 5.3 into raw BMesh quad/n-gon topology.
-func apply_sbtp_packet(packet: PackedByteArray, target_node: Node3D = null) -> String:
+func apply_sbtp_packet(packet: PackedByteArray, target_node: Node3D = null, auto_activate: bool = true) -> String:
 	if packet.size() < SBTP_HEADER_SIZE:
 		return ""
 	if packet[0] != 0x53 or packet[1] != 0x42 or packet[2] != 0x54 or packet[3] != 0x50:
 		return ""
 
 	var name_len: int = packet.decode_u16(6)
+	if name_len <= 0:
+		return ""
 	var rev: int = packet.decode_u32(8)
 	var v_count: int = packet.decode_u32(12)
 	var e_count: int = packet.decode_u32(16)
@@ -168,6 +192,11 @@ func apply_sbtp_packet(packet: PackedByteArray, target_node: Node3D = null) -> S
 		return ""
 	var obj_id: String = packet.slice(cursor, cursor + name_len).get_string_from_utf8()
 	cursor += name_padded
+
+	# Respect monotonic revision ordering per object (reject stale out-of-order packets)
+	var prev_tc: TopologyCache = _cache.get(obj_id, null)
+	if prev_tc != null and rev > 0 and prev_tc.revision > 0 and rev < prev_tc.revision:
+		return ""
 
 	var tc := TopologyCache.new()
 	tc.object_id = obj_id
@@ -224,14 +253,21 @@ func apply_sbtp_packet(packet: PackedByteArray, target_node: Node3D = null) -> S
 		tc.vert_weights_u8 = packet.slice(cursor, cursor + mini(v_count, weight_bytes))
 
 	_cache[obj_id] = tc
-	if target_node != null:
-		_target_node = target_node
-	if tc.edit_active or tc.has_seams or (_weight_overlay_enabled and tc.has_weights):
-		_active_object_id = obj_id
-		visible = true
-	elif obj_id == _active_object_id:
-		visible = false
-	_refresh_active_visuals()
+	if obj_id == _active_object_id:
+		if target_node != null:
+			_target_node = target_node
+		if tc.edit_active or tc.has_seams or (_weight_overlay_enabled and tc.has_weights):
+			visible = (_target_node != null)
+		else:
+			visible = false
+		_refresh_active_visuals()
+	elif auto_activate and _active_object_id.is_empty():
+		if target_node != null:
+			_target_node = target_node
+		if tc.edit_active or tc.has_seams or (_weight_overlay_enabled and tc.has_weights):
+			_active_object_id = obj_id
+			visible = (_target_node != null)
+		_refresh_active_visuals()
 	return obj_id
 
 

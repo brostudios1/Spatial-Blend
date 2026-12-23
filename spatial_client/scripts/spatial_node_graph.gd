@@ -43,6 +43,9 @@ var _max_card_top_y: float = 0.24
 var _nodes_data: Array = []
 var _links_data: Array = []
 var _catalog_data: Array = []
+var _catalog_by_kind: Dictionary = {}
+var group_breadcrumb: Array = []
+var last_link_rejected_reason: String = ""
 
 # Wire dragging & magnetic port snapping state
 var _dragging_wire: bool = false
@@ -54,6 +57,8 @@ var _drag_end_world: Vector3 = Vector3.ZERO
 var _snapped_target_node: String = ""
 var _snapped_target_socket: String = ""
 var _snap_halo: MeshInstance3D = null
+var _feedback_label: Label3D = null
+var _feedback_hide_msec: int = 0
 
 # Floating Drop-in-Air Add Node Browser
 var _browser_root: Node3D = null
@@ -65,6 +70,8 @@ func _ready() -> void:
 
 
 func _process(_delta: float) -> void:
+	if _feedback_label != null and _feedback_label.visible and _feedback_hide_msec > 0 and Time.get_ticks_msec() >= _feedback_hide_msec:
+		_feedback_label.visible = false
 	if visible and not is_packed:
 		_rebuild_bezier_wires()
 		if _dragging_wire:
@@ -74,13 +81,44 @@ func _process(_delta: float) -> void:
 func set_graph_visible(vis: bool) -> void:
 	visible = vis
 	if not vis:
-		_dragging_wire = false
-		if _live_wire_mesh != null:
-			_live_wire_mesh.visible = false
+		cancel_active_wire_drag()
 		if _browser_root != null:
 			_browser_root.visible = false
+		if _feedback_label != null:
+			_feedback_label.visible = false
 	_sync_colliders()
 	graph_visibility_changed.emit(vis)
+
+
+func cancel_active_wire_drag() -> void:
+	_dragging_wire = false
+	_drag_from_node = ""
+	_drag_from_socket = ""
+	_drag_from_type = ""
+	_drag_start_world = Vector3.ZERO
+	_drag_end_world = Vector3.ZERO
+	_snapped_target_node = ""
+	_snapped_target_socket = ""
+	if _live_wire_mesh != null:
+		_live_wire_mesh.visible = false
+		_tint_live_wire(Color(1.0, 0.86, 0.25))
+	if _snap_halo != null:
+		_snap_halo.visible = false
+		_tint_snap_halo(Color(0.28, 1.0, 0.78, 0.96))
+
+
+func _tint_snap_halo(col: Color) -> void:
+	if _snap_halo != null:
+		var mat: StandardMaterial3D = _snap_halo.material_override as StandardMaterial3D
+		if mat != null:
+			mat.albedo_color = col
+
+
+func _tint_live_wire(col: Color) -> void:
+	if _live_wire_mesh != null:
+		var mat: StandardMaterial3D = _live_wire_mesh.material_override as StandardMaterial3D
+		if mat != null:
+			mat.albedo_color = col
 
 
 func toggle_graph_visible() -> bool:
@@ -109,18 +147,40 @@ func _set_area_subtree_active(node: Node, active: bool) -> void:
 
 
 func apply_node_tree_state(state: Dictionary, anchor_world_pos: Vector3) -> void:
-	owner_object_id = str(state.get("object_id", ""))
-	tree_kind = str(state.get("tree_kind", "GEOMETRY"))
-	is_packed = bool(state.get("packed", false))
-	_nodes_data = state.get("nodes", []) if state.get("nodes") is Array else []
-	_links_data = state.get("links", []) if state.get("links") is Array else []
-	_catalog_data = state.get("catalog", []) if state.get("catalog") is Array else []
+	var src: Dictionary = state
+	if (not src.has("nodes")) and state.get("node_tree") is Dictionary:
+		src = state.get("node_tree", {}) as Dictionary
+
+	owner_object_id = str(src.get("object_id", state.get("object_id", "")))
+	tree_kind = str(src.get("tree_kind", state.get("tree_kind", "GEOMETRY"))).to_upper()
+	is_packed = bool(src.get("packed", state.get("packed", false)))
+	_nodes_data = src.get("nodes", []) if src.get("nodes") is Array else []
+	_links_data = src.get("links", []) if src.get("links") is Array else []
+
+	var bc_raw: Variant = state.get("breadcrumb", src.get("breadcrumb", []))
+	group_breadcrumb = (bc_raw as Array).duplicate() if bc_raw is Array else []
+
+	if src.has("catalog") and src.get("catalog") is Array:
+		_catalog_data = src.get("catalog", []) as Array
+		_catalog_by_kind[tree_kind] = _catalog_data
+	elif state.has("catalog") and state.get("catalog") is Array:
+		_catalog_data = state.get("catalog", []) as Array
+		_catalog_by_kind[tree_kind] = _catalog_data
+	else:
+		var cached_cat: Variant = _catalog_by_kind.get(tree_kind, [])
+		_catalog_data = cached_cat if cached_cat is Array else []
 
 	if not visible:
 		global_position = anchor_world_pos + Vector3(0.0, 0.35, 0.0)
 
 	_orb_node.visible = is_packed
-	_orb_label.text = "%s ORB\n%s" % [tree_kind, owner_object_id]
+	var orb_owner: String = "Scene" if owner_object_id.is_empty() else owner_object_id
+	if not group_breadcrumb.is_empty():
+		var bc_parts: PackedStringArray = PackedStringArray()
+		for b in group_breadcrumb:
+			bc_parts.append(str(b))
+		orb_owner = "%s / %s" % [orb_owner, " / ".join(bc_parts)]
+	_orb_label.text = "%s ORB\n%s" % [tree_kind, orb_owner]
 	_graph_root.visible = not is_packed
 	_wires_mesh.visible = not is_packed
 	if _hide_btn_area != null:
@@ -142,6 +202,46 @@ func apply_node_tree_state(state: Dictionary, anchor_world_pos: Vector3) -> void
 
 	set_graph_visible(true)
 	tree_state_applied.emit(state, selected_node_name)
+
+
+func get_group_breadcrumb() -> Array:
+	return group_breadcrumb.duplicate()
+
+
+func apply_node_catalog(st: Dictionary) -> void:
+	var kind: String = str(st.get("tree_kind", tree_kind)).to_upper()
+	var raw: Variant = st.get("items", st.get("nodes", st.get("catalog", [])))
+	var raw_list: Array = raw if raw is Array else []
+	var normalized: Array = []
+	for entry in raw_list:
+		if entry is Dictionary:
+			var e: Dictionary = entry as Dictionary
+			var idname: String = str(e.get("idname", e.get("id", e.get("name", ""))))
+			if idname.is_empty():
+				continue
+			var label: String = str(e.get("label", e.get("name", idname)))
+			var category: String = str(e.get("category", e.get("group", "")))
+			var accepts: Array = e.get("accepts", []) if e.get("accepts") is Array else []
+			normalized.append({
+				"idname": idname,
+				"label": label,
+				"category": category,
+				"accepts": accepts,
+			})
+		elif entry is String and not str(entry).is_empty():
+			var s_id: String = str(entry)
+			normalized.append({"idname": s_id, "label": s_id, "category": "", "accepts": []})
+	_catalog_by_kind[kind] = normalized
+	if kind == tree_kind.to_upper() or _catalog_data.is_empty():
+		_catalog_data = normalized
+	if _browser_root != null and _browser_root.visible:
+		_show_drop_add_browser(_browser_root.global_position)
+
+
+func get_node_catalog(kind: String = "") -> Array:
+	var k: String = kind.to_upper() if not kind.is_empty() else tree_kind.to_upper()
+	var cached: Variant = _catalog_by_kind.get(k, [])
+	return cached if cached is Array else []
 
 
 func select_node(node_name: String) -> void:
@@ -186,7 +286,7 @@ func _refresh_card_selection_highlight() -> void:
 
 
 func toggle_pack() -> void:
-	if owner_object_id.is_empty():
+	if owner_object_id.is_empty() and tree_kind.to_upper() != "COMPOSITOR":
 		return
 	if is_packed:
 		command_requested.emit("unpack_node_tree", owner_object_id, {"tree_kind": tree_kind})
@@ -194,14 +294,34 @@ func toggle_pack() -> void:
 		command_requested.emit("pack_node_tree", owner_object_id, {"tree_kind": tree_kind})
 
 
+static func are_socket_types_compatible(from_type: String, to_type: String) -> bool:
+	var a: String = from_type.to_upper()
+	var b: String = to_type.to_upper()
+	if a.is_empty() or b.is_empty():
+		return true
+	if a == "CUSTOM" or b == "CUSTOM" or a == "VIRTUAL" or b == "VIRTUAL":
+		return true
+	if a == b:
+		return true
+	if a == "SHADER" or b == "SHADER" or a == "GEOMETRY" or b == "GEOMETRY":
+		return false
+	var numeric_group: PackedStringArray = PackedStringArray(["VALUE", "FLOAT", "INT", "BOOLEAN", "VECTOR", "RGBA", "COLOR"])
+	if a in numeric_group and b in numeric_group:
+		return true
+	if (a == "ROTATION" and b == "VECTOR") or (a == "VECTOR" and b == "ROTATION"):
+		return true
+	return false
+
+
 func begin_wire_drag(from_node: String, from_socket: String, socket_type: String, start_world: Vector3) -> void:
 	_dragging_wire = true
 	_drag_from_node = from_node
 	_drag_from_socket = from_socket
-	_drag_from_type = socket_type
+	_drag_from_type = socket_type.to_upper()
 	_drag_start_world = start_world
 	_drag_end_world = start_world
 	_live_wire_mesh.visible = true
+	_tint_live_wire(Color(1.0, 0.86, 0.25))
 
 
 func update_wire_drag(hand_world_pos: Vector3) -> void:
@@ -215,12 +335,34 @@ func update_wire_drag(hand_world_pos: Vector3) -> void:
 		if _snap_halo != null:
 			_snap_halo.global_position = _drag_end_world
 			_snap_halo.visible = true
-	else:
+			_tint_snap_halo(Color(0.28, 1.0, 0.78, 0.96))
+		_tint_live_wire(Color(1.0, 0.86, 0.25))
+		if _feedback_label != null:
+			_feedback_label.visible = false
+		return
+	var bad: Dictionary = _find_nearest_incompatible_input_socket(hand_world_pos, 0.095)
+	if not bad.is_empty():
 		_snapped_target_node = ""
 		_snapped_target_socket = ""
-		_drag_end_world = hand_world_pos
+		_drag_end_world = bad["pos"] as Vector3
 		if _snap_halo != null:
-			_snap_halo.visible = false
+			_snap_halo.global_position = _drag_end_world
+			_snap_halo.visible = true
+			_tint_snap_halo(Color(1.0, 0.22, 0.22, 0.96))
+		_tint_live_wire(Color(1.0, 0.22, 0.22))
+		if _feedback_label != null:
+			_feedback_label.text = "Incompatible: %s -> %s" % [_drag_from_type, str(bad["type"])]
+			_feedback_label.global_position = _drag_end_world + Vector3(0.0, 0.045, 0.0)
+			_feedback_label.visible = true
+		return
+	_snapped_target_node = ""
+	_snapped_target_socket = ""
+	_drag_end_world = hand_world_pos
+	if _snap_halo != null:
+		_snap_halo.visible = false
+	if _feedback_label != null:
+		_feedback_label.visible = false
+	_tint_live_wire(Color(1.0, 0.86, 0.25))
 
 
 func find_magnetic_input_socket(world_pos: Vector3, snap_radius: float = 0.095) -> Dictionary:
@@ -233,6 +375,9 @@ func find_magnetic_input_socket(world_pos: Vector3, snap_radius: float = 0.095) 
 		var marker: Node3D = _socket_positions[key]
 		if not is_instance_valid(marker):
 			continue
+		var target_type: String = str(marker.get_meta(&"sb_socket_type", ""))
+		if not are_socket_types_compatible(_drag_from_type, target_type):
+			continue
 		var d: float = marker.global_position.distance_to(world_pos)
 		if d < best_d:
 			best_d = d
@@ -240,30 +385,66 @@ func find_magnetic_input_socket(world_pos: Vector3, snap_radius: float = 0.095) 
 	return best
 
 
+func _find_nearest_incompatible_input_socket(world_pos: Vector3, snap_radius: float = 0.095) -> Dictionary:
+	var best_d: float = snap_radius
+	var best: Dictionary = {}
+	for key in _socket_positions.keys():
+		var parts: PackedStringArray = str(key).split("::")
+		if parts.size() != 3 or parts[1] != "in" or parts[0] == _drag_from_node:
+			continue
+		var marker: Node3D = _socket_positions[key]
+		if not is_instance_valid(marker):
+			continue
+		var target_type: String = str(marker.get_meta(&"sb_socket_type", ""))
+		if are_socket_types_compatible(_drag_from_type, target_type):
+			continue
+		var d: float = marker.global_position.distance_to(world_pos)
+		if d < best_d:
+			best_d = d
+			best = {"node": parts[0], "socket": parts[2], "pos": marker.global_position, "type": target_type}
+	return best
+
+
 func finish_wire_drag(target_node: String, target_socket: String, drop_world_pos: Vector3) -> void:
 	if not _dragging_wire:
 		return
-	_dragging_wire = false
-	_live_wire_mesh.visible = false
-	if _snap_halo != null:
-		_snap_halo.visible = false
-
+	var from_node: String = _drag_from_node
+	var from_sock: String = _drag_from_socket
+	var from_type: String = _drag_from_type
 	var final_node: String = target_node if not target_node.is_empty() else _snapped_target_node
 	var final_sock: String = target_socket if not target_socket.is_empty() else _snapped_target_socket
-	_snapped_target_node = ""
-	_snapped_target_socket = ""
+	cancel_active_wire_drag()
 
 	if not final_node.is_empty() and not final_sock.is_empty():
+		var target_type: String = ""
+		var marker_v: Variant = _socket_positions.get("%s::in::%s" % [final_node, final_sock], null)
+		if marker_v is Node3D and is_instance_valid(marker_v as Node3D):
+			target_type = str((marker_v as Node3D).get_meta(&"sb_socket_type", ""))
+		if not are_socket_types_compatible(from_type, target_type):
+			last_link_rejected_reason = "Incompatible sockets: %s -> %s" % [from_type, target_type]
+			if _feedback_label != null:
+				_feedback_label.text = last_link_rejected_reason
+				_feedback_label.global_position = drop_world_pos + Vector3(0.0, 0.05, 0.0)
+				_feedback_label.visible = true
+				_feedback_hide_msec = Time.get_ticks_msec() + 2500
+			return
+		last_link_rejected_reason = ""
 		command_requested.emit("link_sockets", owner_object_id, {
 			"tree_kind": tree_kind,
-			"from_node": _drag_from_node,
-			"from_socket": _drag_from_socket,
+			"from_node": from_node,
+			"from_socket": from_sock,
 			"to_node": final_node,
 			"to_socket": final_sock,
 		})
 	else:
 		# Dropped in empty air -> spawn type-filtered Add Node Browser right at drop point!
+		_drag_from_node = from_node
+		_drag_from_socket = from_sock
+		_drag_from_type = from_type
 		_show_drop_add_browser(drop_world_pos)
+		_drag_from_node = ""
+		_drag_from_socket = ""
+		_drag_from_type = ""
 
 
 ## Support Trigger Wire Slicing: find closest Bezier wire segment to controller ray/tip and slice it!
@@ -297,7 +478,7 @@ func try_slice_wire_near(world_point: Vector3, max_dist: float = 0.08) -> bool:
 
 ## Spatial Drag-to-Slot: drop a held 3D scene object directly onto an OBJECT socket in 3D space.
 func try_drop_object_onto_node_socket(dropped_object_id: String, world_pos: Vector3) -> bool:
-	if not visible or is_packed or owner_object_id.is_empty():
+	if not visible or is_packed or (owner_object_id.is_empty() and tree_kind.to_upper() != "COMPOSITOR"):
 		return false
 	for skey in _socket_positions.keys():
 		var marker: Node3D = _socket_positions[skey]
@@ -422,6 +603,19 @@ func _build_base_nodes() -> void:
 	_snap_halo.material_override = h_smat
 	_snap_halo.visible = false
 	add_child(_snap_halo)
+
+	_feedback_label = Label3D.new()
+	_feedback_label.name = "WireFeedbackLabel"
+	_feedback_label.top_level = true
+	_feedback_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	_feedback_label.pixel_size = 0.00095
+	_feedback_label.font_size = 22
+	_feedback_label.outline_size = 4
+	_feedback_label.modulate = Color(1.0, 0.40, 0.40)
+	_feedback_label.no_depth_test = true
+	_feedback_label.render_priority = 98
+	_feedback_label.visible = false
+	add_child(_feedback_label)
 
 	_browser_root = Node3D.new()
 	_browser_root.name = "DropAddNodeBrowser"
@@ -607,7 +801,7 @@ func _rebuild_node_cards(nodes_arr: Array) -> void:
 		hdr.modulate = Color(0.94, 0.98, 1.0)
 		card.add_child(hdr)
 
-		var n_ico_name: String = "node_material" if (tree_kind.to_upper() == "SHADER" or ntype_s.contains("BSDF") or ntype_s.contains("SHADER")) else ("geometry_nodes" if tree_kind.to_upper() == "GEOMETRY" else "node")
+		var n_ico_name: String = "node_material" if (tree_kind.to_upper() == "SHADER" or ntype_s.contains("BSDF") or ntype_s.contains("SHADER")) else ("geometry_nodes" if tree_kind.to_upper() == "GEOMETRY" else ("shading_texture" if tree_kind.to_upper() == "TEXTURE" else ("nodetree" if tree_kind.to_upper() == "COMPOSITOR" else "node")))
 		var n_ico := Sprite3D.new()
 		n_ico.name = "NodeCardIcon"
 		n_ico.texture = BlenderIcons.get_icon(n_ico_name, 28)

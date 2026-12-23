@@ -57,6 +57,22 @@ var _dock_on_right: bool = false
 var _desktop_overlay_layer: CanvasLayer = null
 var _local_peer_id: String = ""
 var _hidden_peer_ids: Dictionary = {}
+var _3d_overlay_active: bool = false
+
+
+func set_3d_overlay_active(active: bool) -> void:
+	if _3d_overlay_active == active:
+		return
+	_3d_overlay_active = active
+	for pid in _panels.keys():
+		var p: SpatialPanel = _panels[pid]
+		if not is_instance_valid(p):
+			continue
+		_apply_panel_render_mode(p)
+
+
+func is_3d_overlay_active() -> bool:
+	return _3d_overlay_active
 
 
 func _process(delta: float) -> void:
@@ -778,8 +794,8 @@ func _ensure_panel_xr_quad(p: SpatialPanel) -> void:
 		qn.set(&"layer_viewport", p.sub_viewport)
 		qn.set(&"quad_size", p.size_m)
 		qn.set(&"alpha_blend", true)
-		qn.set(&"enable_hole_punch", false)
-		qn.set(&"sort_order", 2)
+		qn.set(&"enable_hole_punch", true)
+		qn.set(&"sort_order", -2)
 
 
 func _set_3d_panel_state(p: SpatialPanel, vis_3d: bool) -> void:
@@ -787,9 +803,9 @@ func _set_3d_panel_state(p: SpatialPanel, vis_3d: bool) -> void:
 	if vis_3d and _is_vr_mode:
 		_ensure_panel_xr_quad(p)
 	if p.xr_quad != null:
-		p.xr_quad.visible = vis_3d and _is_vr_mode
+		p.xr_quad.visible = vis_3d and _is_vr_mode and (not _3d_overlay_active)
 	if p.mesh_quad != null:
-		p.mesh_quad.visible = vis_3d and (not _is_vr_mode or p.xr_quad == null)
+		p.mesh_quad.visible = vis_3d and (_3d_overlay_active or not _is_vr_mode or p.xr_quad == null)
 	if p.hit_area != null:
 		p.hit_area.collision_layer = 16 if vis_3d else 0
 		p.hit_area.monitorable = vis_3d
@@ -855,5 +871,10 @@ func bring_panel_to_front(panel_id: String) -> void:
 		(p.mesh_quad.material_override as StandardMaterial3D).render_priority = next_rp
 	if p.handle_mesh != null and p.handle_mesh.material_override is StandardMaterial3D:
 		(p.handle_mesh.material_override as StandardMaterial3D).render_priority = next_rp + 1
+	for pid in _panels.keys():
+		var op: SpatialPanel = _panels[pid]
+		if op == null or op == p or op.xr_quad == null:
+			continue
+		op.xr_quad.set(&"sort_order", -2)
 	if p.xr_quad != null:
-		p.xr_quad.set(&"sort_order", 4)
+		p.xr_quad.set(&"sort_order", -1)
