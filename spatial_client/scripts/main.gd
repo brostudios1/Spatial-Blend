@@ -103,6 +103,11 @@ var _vr_handoff_path_override: String = ""
 var _xr_signals_connected: bool = false
 var _xr_signals_iface: XRInterface = null
 var _xr_session_focussed: bool = false
+# VR was active when the runtime stopped the session (headset asleep), so resume when the session begins again.
+var _vr_resume_pending: bool = false
+var _vr_resume_palette_visible: bool = true
+# The runtime ended the session for good (Quit from the headset menu); only a relaunch can start a new one.
+var _xr_instance_exited: bool = false
 var _status_toast_gen: int = 0
 var _vr_toggle_queued: bool = false
 var _native_window_size: Vector2i = Vector2i(1440, 900)
@@ -334,6 +339,7 @@ func _connect_xr_interface_signals(iface: XRInterface) -> void:
 	var sig_map: Dictionary = {
 		&"session_begun": _on_xr_session_begun,
 		&"session_stopping": _on_xr_session_stopping,
+		&"instance_exiting": _on_xr_instance_exiting,
 		&"session_focussed": _on_xr_session_focussed,
 		&"session_visible": _on_xr_session_visible,
 		&"session_loss_pending": _on_xr_session_loss_pending,
@@ -350,7 +356,25 @@ func _connect_xr_interface_signals(iface: XRInterface) -> void:
 func _on_xr_session_begun() -> void:
 	print("[SpatialBlend] OpenXR session begun")
 	_xr_runtime_detected = true
+	if _vr_resume_pending and not _is_vr_mode:
+		_resume_vr_after_wake.call_deferred()
 	_refresh_vr_recovery_button()
+
+
+func _resume_vr_after_wake() -> void:
+	if not _vr_resume_pending or _is_vr_mode:
+		return
+	_vr_resume_pending = false
+	print("[SpatialBlend] OpenXR session is back — resuming VR mode")
+	_set_vr_mode(true, true, false)
+	if _is_vr_mode and window_mgr != null:
+		window_mgr.set_panel_visible("workspace_palette", _vr_resume_palette_visible)
+
+
+func _on_xr_instance_exiting() -> void:
+	print("[SpatialBlend] OpenXR instance exiting — F8 will relaunch into VR")
+	_vr_resume_pending = false
+	_xr_instance_exited = true
 
 
 func _on_xr_session_focussed() -> void:
@@ -376,6 +400,8 @@ func _on_xr_session_stopping() -> void:
 	if vr_rig != null:
 		vr_rig.cancel_active_interaction(false)
 	if _is_vr_mode or (get_viewport() != null and get_viewport().use_xr):
+		_vr_resume_pending = _is_vr_mode
+		_vr_resume_palette_visible = window_mgr == null or window_mgr.is_panel_visible("workspace_palette")
 		_set_vr_mode(false, false, true)
 		_show_toast("OpenXR session stopped — restored Desktop mode (press F8 to reconnect VR)", Color(1.0, 0.72, 0.28))
 
@@ -732,6 +758,10 @@ func _unhandled_input(event: InputEvent) -> void:
 # ---------------------------------------------------------------------------
 
 func _toggle_vr_mode() -> void:
+	_vr_resume_pending = false
+	if not _is_vr_mode and _xr_instance_exited:
+		if _trigger_vr_hot_relaunch(desktop_ctrl.get_camera_world_transform()):
+			return
 	_set_vr_mode(not _is_vr_mode, true, true)
 
 

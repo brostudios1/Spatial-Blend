@@ -2431,6 +2431,7 @@ func _run_assertions(main_node: Node) -> void:
 	test_phase2_wave_c_6b()
 	test_phase2_wave_c_review_fixes(main_node)
 	test_phase2_wave_d_p1_51(main_node)
+	test_vr_resumes_after_headset_sleep(main_node)
 
 	_assertions_completed = true
 
@@ -3665,6 +3666,39 @@ func test_phase2_wave_c_review_fixes(main_node: Node) -> void:
 	tl.set_board_visible(false)
 	spy.free()
 	XRServer.remove_tracker(lt)
+	main_node._set_vr_mode(false, false, false)
+	main_node._xr_interface_override = null
+	mock_xr.uninitialize()
+
+
+
+func test_vr_resumes_after_headset_sleep(main_node: Node) -> void:
+	var wm: SpatialWindowManager = main_node.window_mgr
+	var mock_xr := MockOpenXRInterface.new()
+	main_node._xr_interface_override = mock_xr
+	main_node._set_vr_mode(true, false, false)
+	wm.set_panel_visible("workspace_palette", false)
+
+	mock_xr.session_stopping.emit()
+	var slept: bool = not main_node._is_vr_mode
+	mock_xr.session_begun.emit()
+	main_node._resume_vr_after_wake() # normally deferred
+	_check(slept and main_node._is_vr_mode, "VR resume: VR mode returns when the session begins again after headset sleep")
+	_check(not wm.is_panel_visible("workspace_palette"), "VR resume: a closed hand menu stays closed")
+
+	main_node._toggle_vr_mode()
+	mock_xr.session_stopping.emit()
+	mock_xr.session_begun.emit()
+	main_node._resume_vr_after_wake()
+	_check(not main_node._is_vr_mode, "VR resume: stays in Desktop mode if the user switched to it")
+
+	main_node._set_vr_mode(true, false, false)
+	mock_xr.session_stopping.emit()
+	main_node._on_xr_instance_exiting()
+	main_node._resume_vr_after_wake()
+	_check(not main_node._is_vr_mode and main_node._xr_instance_exited, "VR resume: quitting from the headset does not resume VR")
+
+	main_node._xr_instance_exited = false
 	main_node._set_vr_mode(false, false, false)
 	main_node._xr_interface_override = null
 	mock_xr.uninitialize()
