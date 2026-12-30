@@ -2431,6 +2431,7 @@ func _run_assertions(main_node: Node) -> void:
 	test_phase2_wave_c_6b()
 	test_phase2_wave_c_review_fixes(main_node)
 	test_phase2_wave_d_p1_51(main_node)
+	test_hand_menu_tap_timing(main_node)
 
 	_assertions_completed = true
 
@@ -3665,6 +3666,48 @@ func test_phase2_wave_c_review_fixes(main_node: Node) -> void:
 	tl.set_board_visible(false)
 	spy.free()
 	XRServer.remove_tracker(lt)
+	main_node._set_vr_mode(false, false, false)
+	main_node._xr_interface_override = null
+	mock_xr.uninitialize()
+
+
+
+func test_hand_menu_tap_timing(main_node: Node) -> void:
+	var ir: VRInputRouter = main_node.vr_rig.input_router
+	var mock_xr := MockOpenXRInterface.new()
+	var trackers: Array[XRControllerTracker] = []
+	for side: String in ["left_hand", "right_hand"]:
+		var tr := XRControllerTracker.new()
+		tr.name = StringName(side)
+		tr.type = XRServer.TRACKER_CONTROLLER
+		tr.hand = XRPositionalTracker.TRACKER_HAND_LEFT if side == "left_hand" else XRPositionalTracker.TRACKER_HAND_RIGHT
+		tr.set_pose(&"aim", Transform3D(Basis.IDENTITY, Vector3(0.0, 1.2, -0.4)), Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+		XRServer.add_tracker(tr)
+		trackers.append(tr)
+	main_node._xr_interface_override = mock_xr
+	main_node._set_vr_mode(true, false, false)
+	var lt: XRControllerTracker = trackers[0]
+	var events: Array[String] = []
+	var on_toggle := func() -> void: events.append("toggle")
+	var on_radial := func(_xf: Transform3D) -> void: events.append("radial")
+	ir.palette_toggle_requested.connect(on_toggle)
+	ir.shading_radial_requested.connect(on_radial)
+
+	# Each case: [frame time, frames held, expected event]
+	for c: Array in [[0.016, 12, "toggle"], [0.3, 2, "toggle"], [0.016, 20, "radial"]]:
+		events.clear()
+		ir.process_frame(0.016)
+		lt.set_input(&"by_button", true)
+		for i: int in range(int(c[1])):
+			ir.process_frame(float(c[0]))
+		lt.set_input(&"by_button", false)
+		ir.process_frame(0.016)
+		_check(events.size() == 1 and events[0] == c[2], "Hand menu: support Y/B held %d frames of %.0f ms -> %s (got %s)" % [c[1], float(c[0]) * 1000.0, c[2], events])
+
+	ir.palette_toggle_requested.disconnect(on_toggle)
+	ir.shading_radial_requested.disconnect(on_radial)
+	for tr: XRControllerTracker in trackers:
+		XRServer.remove_tracker(tr)
 	main_node._set_vr_mode(false, false, false)
 	main_node._xr_interface_override = null
 	mock_xr.uninitialize()

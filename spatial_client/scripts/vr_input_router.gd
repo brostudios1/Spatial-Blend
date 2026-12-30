@@ -64,6 +64,8 @@ signal modal_step_delta(delta: int)
 
 const HOLD_THRESHOLD: float = 0.25
 const FLICK_MAX_DURATION: float = 0.15
+## Most time one frame may add to a press timer, so a single slow frame can't turn a tap into a hold.
+const MAX_PRESS_STEP: float = 0.05
 const DIRECT_TOUCH_RADIUS: float = 0.16
 const SUMMON_FLICK_SPEED: float = 1.45
 const UNDO_REPEAT_DELAY: float = 0.42
@@ -601,11 +603,13 @@ func process_frame(
 		_sup_shade_open_xform = dom.global_transform
 		_sup_shade_stick_peak = Vector2.ZERO
 	elif shade_now and _sup_shade_pressed:
-		_sup_shade_press_time += delta
+		_sup_shade_press_time += minf(delta, MAX_PRESS_STEP)
 		var s_ds: Vector2 = get_dominant_stick()
 		if s_ds.length() > _sup_shade_stick_peak.length():
 			_sup_shade_stick_peak = s_ds
-		if not _sup_shade_visual_open and _sup_shade_press_time > FLICK_MAX_DURATION:
+		# Y/B also closes the hand menu on tap, so it gets the longer hold time that X and dominant B/Y use.
+		var shade_hold: float = HOLD_THRESHOLD if _sup_shade_from_by else FLICK_MAX_DURATION
+		if not _sup_shade_visual_open and _sup_shade_press_time > shade_hold:
 			_sup_shade_visual_open = true
 			trigger_haptic(true, 170.0, 0.26, 0.02)
 			shading_radial_requested.emit(_sup_shade_open_xform)
