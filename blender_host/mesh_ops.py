@@ -5301,6 +5301,34 @@ class BlenderMeshEngine:
             cur = cur.parent
         return False
 
+    # Modifiers whose result depends only on the object's own mesh, never on where the object is.
+    _TRANSFORM_INVARIANT_MODIFIERS = frozenset({
+        "BEVEL", "DECIMATE", "EDGE_SPLIT", "MULTIRES", "REMESH", "SOLIDIFY", "SUBSURF",
+        "TRIANGULATE", "WEIGHTED_NORMAL", "WELD", "WIREFRAME",
+    })
+
+    def _transform_changes_geometry(self, obj: Any) -> bool:
+        """True if moving `obj` can change its evaluated local-space mesh, so clients need a new SBMS packet.
+
+        A plain move/rotate/scale only changes the transform, which `scene_state` already carries.
+        """
+        if obj.name in self._edit_mode_objects:
+            return True
+        shape_keys = getattr(obj.data, "shape_keys", None)
+        for owner in (obj, obj.data, shape_keys):
+            anim = getattr(owner, "animation_data", None)
+            if anim is not None and len(anim.drivers) > 0:
+                return True
+        for mod in obj.modifiers:
+            if mod.type in self._TRANSFORM_INVARIANT_MODIFIERS:
+                continue
+            if mod.type == "MIRROR" and mod.mirror_object is None:
+                continue
+            if mod.type == "ARRAY" and not mod.use_object_offset and mod.fit_type != "FIT_CURVE":
+                continue
+            return True
+        return False
+
     def _op_transform(self, object_id: str, params: dict[str, Any]) -> OpResult:
         obj = self._find_object(object_id, allow_curve=True, allow_any=True)
         if obj is None:
@@ -5329,7 +5357,9 @@ class BlenderMeshEngine:
         except Exception:
             pass
         self.revision += 1
-        dirty = [obj.name] + self._find_boolean_dependents(obj.name)
+        dirty = self._find_boolean_dependents(obj.name)
+        if obj.type in ("MESH", "CURVE") and self._transform_changes_geometry(obj):
+            dirty.insert(0, obj.name)
         topo_set: list[str] = []
         if obj.type == "ARMATURE":
             for sk in self.rig_ops._find_skinned_children(obj):
@@ -5395,7 +5425,7 @@ class BlenderMeshEngine:
                     pass
 
             updated_names.append(obj.name)
-            if obj.type in ("MESH", "CURVE") and obj.name not in dirty_set:
+            if obj.type in ("MESH", "CURVE") and obj.name not in dirty_set and self._transform_changes_geometry(obj):
                 dirty_set.append(obj.name)
             if obj.type == "MESH" and (
                 has_parent_in_batch

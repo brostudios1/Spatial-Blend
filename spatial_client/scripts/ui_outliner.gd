@@ -12,6 +12,8 @@ var _window_mgr: SpatialWindowManager = null
 var _panel_id: String = "outliner"
 var _list_box: VBoxContainer = null
 var _selected_id: String = ""
+var _rows_signature: int = 0
+var _row_select_btns: Dictionary = {} # object_id -> Button
 
 const _DISPLAY_MODE_IDS: Array[String] = [
 	"VIEW_LAYER", "SCENES", "BLENDER_FILE", "DATA_API", "ORPHAN_DATA", "LIBRARY_OVERRIDES",
@@ -35,6 +37,14 @@ func refresh(outliner_entries: Array, collections: Array, selected_id: String) -
 	_selected_id = selected_id
 	if _list_box == null:
 		return
+	# scene_state arrives after every command. Only rebuild the rows when their contents changed.
+	var signature: int = [outliner_entries, collections].hash()
+	if signature == _rows_signature and _list_box.get_child_count() > 0:
+		for row_id: String in _row_select_btns:
+			(_row_select_btns[row_id] as Button).set_pressed_no_signal(row_id == _selected_id)
+		return
+	_rows_signature = signature
+	_row_select_btns.clear()
 	for ch in _list_box.get_children():
 		ch.queue_free()
 
@@ -102,6 +112,7 @@ func refresh(outliner_entries: Array, collections: Array, selected_id: String) -
 		sel_btn.pressed.connect(func() -> void: object_selected.emit(oid))
 		BlenderIcons.apply_button_icon(sel_btn, icon_name, 14)
 		row.add_child(sel_btn)
+		_row_select_btns[oid] = sel_btn
 
 		var eye_btn := _mini_btn("" if BlenderIcons.get_icon("hide_off") != null else ("Eye" if vis else "Off"), func() -> void:
 			command_requested.emit("set_visibility", oid, {"visible": not vis})

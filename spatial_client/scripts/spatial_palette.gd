@@ -50,6 +50,7 @@ var param_value: float = 0.28
 var is_pinned: bool = false
 var is_vr_active: bool = false
 var is_menu_open: bool = true
+var _outliner_signature: int = 0
 var on_right_hand: bool = false
 var multi_select_enabled: bool = true # Default ON so clicking 4 verts easily builds a quad selection!
 var proportional_enabled: bool = false
@@ -398,6 +399,10 @@ func refresh_dynamic_panels(
 func _rebuild_outliner_list(outliner: Array, selected_obj_id: String) -> void:
 	if _outliner_vbox == null:
 		return
+	var signature: int = [outliner, selected_obj_id].hash()
+	if signature == _outliner_signature and _outliner_vbox.get_child_count() > 0:
+		return
+	_outliner_signature = signature
 	for ch in _outliner_vbox.get_children():
 		ch.queue_free()
 

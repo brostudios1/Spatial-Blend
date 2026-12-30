@@ -2431,6 +2431,7 @@ func _run_assertions(main_node: Node) -> void:
 	test_phase2_wave_c_6b()
 	test_phase2_wave_c_review_fixes(main_node)
 	test_phase2_wave_d_p1_51(main_node)
+	test_outliner_rebuilds_only_on_change(main_node)
 
 	_assertions_completed = true
 
@@ -3668,6 +3669,20 @@ func test_phase2_wave_c_review_fixes(main_node: Node) -> void:
 	main_node._set_vr_mode(false, false, false)
 	main_node._xr_interface_override = null
 	mock_xr.uninitialize()
+
+
+
+func test_outliner_rebuilds_only_on_change(main_node: Node) -> void:
+	var ol: UIOutlinerPanel = main_node.outliner_panel
+	var rows: Array = [{"id": "RowA", "type": "MESH", "visible": true}, {"id": "RowB", "type": "MESH", "visible": true}]
+	ol.refresh(rows, [], "RowA")
+	var btn_a: Button = ol._row_select_btns["RowA"]
+	var btn_b: Button = ol._row_select_btns["RowB"]
+	ol.refresh(rows.duplicate(true), [], "RowB")
+	_check(ol._row_select_btns["RowA"] == btn_a and btn_b.button_pressed and not btn_a.button_pressed, "Outliner: unchanged contents keep their rows and still move the selection highlight")
+	rows[0]["visible"] = false
+	ol.refresh(rows, [], "RowB")
+	_check(ol._row_select_btns["RowA"] != btn_a, "Outliner: changed contents rebuild the rows")
 
 
 func _wd_remove_tree(dir_path: String) -> void:

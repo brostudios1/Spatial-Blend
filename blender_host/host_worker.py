@@ -260,6 +260,7 @@ class BlenderHostBridge:
     """Bridges outbound WebSocket traffic with Blender's single-threaded bpy core."""
 
     GUI_SYNC_DEBOUNCE_SEC = 0.14
+    DRAG_STATE_INTERVAL_SEC: float = 0.1
 
     def __init__(
         self,
@@ -294,6 +295,10 @@ class BlenderHostBridge:
         self._gui_dirty_objects: set[str] = set()
         self._gui_scene_dirty = False
         self._gui_last_edit_time = 0.0
+
+        # Mid-drag scene_state throttle (see _is_drag_step)
+        self._last_drag_state_time = 0.0
+        self._drag_state_pending = False
         self._last_context_sig: tuple[Any, ...] = ()
         self._last_context_poll_time = 0.0
         self._depsgraph_handler: Any = None
@@ -556,6 +561,12 @@ class BlenderHostBridge:
             self._last_context_poll_time = now_m
             self._poll_blender_context_change()
 
+        # Send the scene_state held back by the drag throttle once its interval has passed.
+        if self._drag_state_pending and (now_m - self._last_drag_state_time) >= self.DRAG_STATE_INTERVAL_SEC:
+            self._last_drag_state_time = now_m
+            self._drag_state_pending = False
+            self.send_json(self.engine.build_scene_state())
+
         # Flush any debounced edits made directly inside Desktop Blender GUI back to VR.
         if self._gui_scene_dirty and (time.monotonic() - self._gui_last_edit_time) >= self.GUI_SYNC_DEBOUNCE_SEC:
             self._flush_gui_edits()
@@ -647,6 +658,11 @@ class BlenderHostBridge:
                 total_bytes += len(sbtx_pkt)
         dt_ms = (time.perf_counter() - t0) * 1000.0
         logger.info("Published full scene (%d meshes, %.1f KiB) in %.2f ms", count, total_bytes / 1024.0, dt_ms)
+
+    @staticmethod
+    def _is_drag_step(op: str, params: dict[str, Any]) -> bool:
+        """Uncommitted step of an object drag. The releasing command always has record_undo=True."""
+        return op in ("transform", "transform_multi") and not bool(params.get("record_undo", True))
 
     def _handle_main_thread_msg(self, msg: dict[str, Any]) -> None:
         mtype = msg.get("type")
@@ -845,10 +861,19 @@ class BlenderHostBridge:
         if result.full_sync:
             self._publish_full_scene(removed=result.removed_objects, sender_id=sender_id)
         else:
-            sc_state = self.engine.build_scene_state(removed=result.removed_objects)
-            if sender_id:
-                sc_state["sender_id"] = sender_id
-            self.send_json(sc_state)
+            # Drags stream at ~25 Hz, but every scene_state describes the whole scene, so limit those.
+            now_m = time.monotonic()
+            hold_state = (
+                self._is_drag_step(op, params)
+                and (now_m - self._last_drag_state_time) < self.DRAG_STATE_INTERVAL_SEC
+            )
+            self._drag_state_pending = hold_state
+            if not hold_state:
+                self._last_drag_state_time = now_m
+                sc_state = self.engine.build_scene_state(removed=result.removed_objects)
+                if sender_id:
+                    sc_state["sender_id"] = sender_id
+                self.send_json(sc_state)
             for dirty_name in result.dirty_objects:
                 obj = bpy.data.objects.get(dirty_name)
                 if obj is not None and obj.type in ("MESH", "CURVE"):

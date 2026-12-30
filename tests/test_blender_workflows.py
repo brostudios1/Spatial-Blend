@@ -6657,6 +6657,65 @@ def test_phase2_wb_review_fixes_4abc() -> None:
     _assert(r_sc_redundant.ok and len(eng4c._undo_stack) == u_sc0 + 2, f"Redundant empty commit marker mutated undo stack ({u_sc0 + 2} -> {len(eng4c._undo_stack)})")
 
 
+def test_drag_streaming_cost() -> None:
+    """Moving an object must not resend its mesh, unless its modifiers depend on where it is."""
+    import host_worker
+
+    bridge = host_worker.BlenderHostBridge(relay_url="ws://127.0.0.1:1", room="drag", name="DragHost")
+    eng = bridge.engine
+    for name in ("DragBox", "DragOther"):
+        obj = bpy.data.objects.new(name, bpy.data.meshes.new(name))
+        obj.data.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        bpy.context.scene.collection.objects.link(obj)
+    box, other = bpy.data.objects["DragBox"], bpy.data.objects["DragOther"]
+
+    def dirty(op: str = "transform") -> list[str]:
+        rec = {"object_id": "DragBox", "pos": [1.0, 2.0, 3.0]}
+        params = {"transforms": [rec]} if op == "transform_multi" else dict(rec)
+        res = eng.execute_command(op, "DragBox", params)
+        _assert(res.ok, f"{op} failed: {res.message}")
+        return res.dirty_objects
+
+    _assert(dirty() == [] and dirty("transform_multi") == [], "Plain move resent an unchanged mesh")
+    box.modifiers.new("Bevel", "BEVEL")
+    _assert(dirty() == [], "Move with a self-contained modifier resent an unchanged mesh")
+    mirror = box.modifiers.new("Mirror", "MIRROR")
+    mirror.mirror_object = other
+    _assert(dirty() == ["DragBox"] and dirty("transform_multi") == ["DragBox"], "Mirror Object move must resend the mesh")
+    box.modifiers.clear()
+    boolean = other.modifiers.new("Cut", "BOOLEAN")
+    boolean.object = box
+    _assert(dirty() == ["DragOther"], "Moving a boolean cutter must resend only the object it cuts")
+    other.modifiers.clear()
+
+    sent: list[dict] = []
+    bridge.send_json = sent.append  # type: ignore[method-assign]
+    bridge.send_binary = lambda _data: None  # type: ignore[method-assign]
+
+    def step(x: float, record_undo: bool) -> None:
+        bridge._handle_main_thread_msg({
+            "type": "cmd", "op": "transform", "object_id": "DragBox",
+            "params": {"pos": [x, 0.0, 0.0], "record_undo": record_undo},
+        })
+
+    def states() -> list[float]:
+        return [o["pos"][0] for m in sent if m["type"] == "scene_state" for o in m["objects"] if o["object_id"] == "DragBox"]
+
+    bridge._poll_blender_context_change()  # its first call always sends a scene_state
+    sent.clear()
+    for i in range(4):
+        step(float(i), False)
+    _assert(states() == [0.0], f"Mid-drag scene_state was not throttled: {states()}")
+    bridge._last_drag_state_time -= 1.0
+    bridge.process_pending_on_main_thread()
+    _assert(states() == [0.0, 3.0], f"Held-back scene_state was not sent: {states()}")
+    step(4.0, False)
+    step(5.0, True)
+    _assert(states()[-1] == 5.0, "Releasing a drag must send scene_state at once")
+    for obj in (box, other):
+        bpy.data.objects.remove(obj)
+
+
 def main() -> None:
     runner = TestRunner()
     runner.run("W1: Object & Scene Management", test_w1_object_and_scene_management)
@@ -6754,6 +6813,7 @@ def main() -> None:
     runner.run("Phase2-WB4C-8: P1-28 & P1-42 node_ops panel & link validation", test_phase2_wb4c_p1_28_and_p1_42_node_ops)
     runner.run("Phase2-WB-Rev: Fresh-Eyes Review Fixes (External Ops, Nested NodeGroups, Light Copy, F9 Attrs, GP3 Modes & Scale Drag)", test_phase2_wb_review_fixes)
     runner.run("Phase2-WB-Rev-4ABC: Cross-Batch Review Fixes (4A Sculpt/RNA, 4B Host/Bake/Dict/Undo, 4C Wrangler/F3/VSE/NodeUndo)", test_phase2_wb_review_fixes_4abc)
+    runner.run("Drag: Object Moves Skip Unchanged Mesh Packets & Throttle scene_state", test_drag_streaming_cost)
     sys.exit(runner.summary())
 
 
