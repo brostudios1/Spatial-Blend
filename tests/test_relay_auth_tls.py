@@ -8,9 +8,11 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import socket
 import struct
 import sys
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -18,7 +20,7 @@ sys.path.insert(0, str(ROOT / "relay_server"))
 sys.path.insert(0, str(ROOT / "blender_host"))
 
 import relay  # noqa: E402
-from host_worker import AsyncWebSocketClient  # noqa: E402
+from host_worker import AsyncWebSocketClient, BlenderHostBridge  # noqa: E402
 
 
 def _free_port() -> int:
@@ -1574,6 +1576,44 @@ async def _run_fresh_eyes_review_regressions() -> None:
         await srv3.stop()
 
 
+async def _run_host_outbound_before_welcome() -> None:
+    """Scene traffic queued while the host is still logging in must wait for `welcome`."""
+    port = _free_port()
+    secret = "TestPass-9xK!2mQz"
+    srv = relay.SpatialBlendRelay(host="127.0.0.1", port=port, password=secret)
+    await srv.start()
+    # Only the network half of the bridge is under test, so skip __init__ (it builds the Blender engine).
+    bridge = BlenderHostBridge.__new__(BlenderHostBridge)
+    bridge.relay_url = f"ws://127.0.0.1:{port}"
+    bridge.room = "login-race"
+    bridge.name = "RaceHost"
+    bridge.password = secret
+    bridge.tls_cert = ""
+    bridge.tls_insecure = False
+    bridge.host_token = ""
+    bridge._inbound_queue = queue.Queue()
+    bridge._outbound_queue = None
+    bridge._welcomed = None
+    bridge._stop_event = threading.Event()
+    bridge._last_rx_time = 0.0
+    task = asyncio.create_task(bridge._network_supervisor())
+    try:
+        while bridge._outbound_queue is None:
+            await asyncio.sleep(0)
+        bridge._outbound_queue.put_nowait((relay.OP_TEXT, json.dumps({"type": "scene_state", "objects": []}).encode("utf-8")))
+        for _ in range(300):
+            if bridge._stop_event.is_set() or not bridge._inbound_queue.empty():
+                break
+            await asyncio.sleep(0.01)
+        assert not bridge._stop_event.is_set(), "Host sent scene traffic before welcome and was rejected"
+        assert bridge._inbound_queue.get_nowait().get("type") == "sync_request", "Host never received welcome"
+    finally:
+        bridge._stop_event.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await srv.stop()
+
+
 def main() -> int:
     asyncio.run(_run_auth_tests())
     asyncio.run(_run_avatar_and_kick_tests())
@@ -1588,6 +1628,7 @@ def main() -> int:
     asyncio.run(_run_p1_burst_and_idle_timeout())
     asyncio.run(_run_p1_security_races_and_rate_limits())
     asyncio.run(_run_fresh_eyes_review_regressions())
+    asyncio.run(_run_host_outbound_before_welcome())
     print("RELAY AUTH TEST: ALL PASSED")
     return 0
 

@@ -283,6 +283,7 @@ class BlenderHostBridge:
 
         self._inbound_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._outbound_queue: asyncio.Queue[tuple[int, bytes]] | None = None
+        self._welcomed: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._supervisor_task: asyncio.Task[Any] | None = None
         self._stop_event = threading.Event()
@@ -411,6 +412,8 @@ class BlenderHostBridge:
                 tls_insecure=self.tls_insecure,
             )
             self._outbound_queue = asyncio.Queue()
+            # The relay rejects anything but `auth` until it has sent `welcome`, so hold scene traffic until then.
+            self._welcomed = asyncio.Event()
             try:
                 logger.info("Connecting Blender host to %s (room='%s')...", self.relay_url, self.room)
                 await client.connect()
@@ -471,7 +474,8 @@ class BlenderHostBridge:
                 backoff = min(backoff * 1.7, 15.0)
 
     async def _sender_loop(self, client: AsyncWebSocketClient) -> None:
-        assert self._outbound_queue is not None
+        assert self._outbound_queue is not None and self._welcomed is not None
+        await self._welcomed.wait()
         while not self._stop_event.is_set() and not client.closed:
             opcode, payload = await self._outbound_queue.get()
             await client.send_frame(opcode, payload)
@@ -516,6 +520,8 @@ class BlenderHostBridge:
                 ).hexdigest()
                 await client.send_json({"type": "auth", "proof": proof})
             elif mtype == "welcome":
+                if self._welcomed is not None:
+                    self._welcomed.set()
                 logger.info(
                     "Connected to room '%s' as host id=%s (peers=%d)",
                     msg.get("room"),
